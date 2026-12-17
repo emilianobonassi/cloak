@@ -16,7 +16,9 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
 };
 use cloak_desktop_service::{DesktopService, LifecycleEvent, ServiceError};
 use cloak_platform::chrome::CloakDestination;
-use cloak_ui_kit::{BreakUiMode, NoticeTone, dev_preview_banner, notice_banner, window_mount_hook};
+use cloak_ui_kit::{
+    BreakUiMode, NoticeTone, banner, col, dev_preview_banner, pick, window_mount_hook,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -111,19 +113,24 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    fn take_private_funds_sub_route(&self, cx: &mut App) -> Option<&'static str> {
+        match crate::router::consume_destination_for_window(&self.window_id, cx, |destination| {
+            matches!(destination, CloakDestination::PrivateFunds { .. })
+        })? {
+            CloakDestination::PrivateFunds { sub } => Some(sub.canonical_slug()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn sync_private_funds_from_router(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(CloakDestination::PrivateFunds { sub }) =
-            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
-                matches!(d, CloakDestination::PrivateFunds { .. })
-            })
-        else {
+        let Some(sub) = self.take_private_funds_sub_route(cx) else {
             return false;
         };
-        self.apply_private_funds_sub_route(Some(sub.canonical_slug()), None, window, cx);
+        self.apply_private_funds_sub_route(Some(sub), None, window, cx);
         true
     }
 
@@ -150,8 +157,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn teardown_private_funds_on_leave(&mut self, cx: &mut Context<Self>) {
-        let wid = self.window_id.clone();
-        state::teardown_window_if_present(cx, &wid);
+        state::teardown_window_if_present(cx, &self.window_id);
         self.evict_private_funds_qr_slot(cx);
         self.service
             .teardown_custody_sidecars("Left Private Funds surface");
@@ -163,15 +169,9 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let win_id = self.window_id.clone();
-        let pending_sub = crate::router::consume_destination_for_window(&win_id, cx, |d| {
-            matches!(d, CloakDestination::PrivateFunds { .. })
-        })
-        .and_then(|d| match d {
-            CloakDestination::PrivateFunds { sub } => Some(sub.canonical_slug()),
-            _ => None,
+        let switched_rail = self.take_private_funds_sub_route(cx).and_then(|sub| {
+            with_window_state(cx, &win_id, |state| state.apply_sub_route(Some(sub), None))
         });
-        let switched_rail = pending_sub
-            .and_then(|sub| with_window_state(cx, &win_id, |s| s.apply_sub_route(Some(sub), None)));
         if let Some(target) = switched_rail {
             self.apply_rail_change_lifecycle(target, cx);
             let weak = cx.weak_entity();
@@ -189,24 +189,41 @@ impl WorkspaceWindow {
             s.sync_with_session(&sess);
             s.clone()
         });
-        let win_hook = win_id.clone();
+        let terms_accepted = st.terms_accepted;
         let weak_ws = cx.weak_entity();
+        let mount = window_mount_hook(move |window, cx| {
+            ensure_window_eviction(&win_id, window, cx);
+            let (sync_rail, need_focus) = with_window_state(cx, &win_id, |state| {
+                (
+                    state.pending_input_sync.take(),
+                    terms_accepted && std::mem::take(&mut state.pending_modal_focus),
+                )
+            });
+            if sync_rail.is_some() || need_focus {
+                let _ = weak_ws.update(cx, |_, cx| {
+                    ensure_window_inputs(window, cx, &win_id);
+                    if let Some(rail) = sync_rail {
+                        sync_inputs_for_rail(window, cx, &win_id, rail);
+                    }
+                });
+            }
+            if need_focus
+                && let Some(focus) = with_window_state(cx, &win_id, |state| {
+                    state
+                        .inputs
+                        .as_ref()
+                        .map(|inputs| inputs.surface_focus.clone())
+                })
+            {
+                window.focus(&focus, cx);
+            }
+        });
 
-        if !st.terms_accepted {
+        if !terms_accepted {
             return div()
                 .id("private-funds-surface")
                 .size_full()
-                .child(window_mount_hook(move |w, cx| {
-                    ensure_window_eviction(&win_hook, w, cx);
-                    if let Some(rail) =
-                        with_window_state(cx, &win_hook, |s| s.pending_input_sync.take())
-                    {
-                        let _ = weak_ws.update(cx, |_, cx| {
-                            ensure_window_inputs(w, cx, &win_hook);
-                            sync_inputs_for_rail(w, cx, &win_hook, rail);
-                        });
-                    }
-                }))
+                .child(mount)
                 .child(self.render_terms_gate(cx))
                 .into_any_element();
         }
@@ -228,28 +245,44 @@ impl WorkspaceWindow {
             .into_any_element();
         let modal_el = self.render_active_private_modal(&st, sess.tor_available, locked_or_off, cx);
         let content_el = self.render_active_rail_content(&st, &sess, &funds, &posture, cx);
-        let shared_list_el = st
-            .active_rail
-            .spec()
-            .list_heading
-            .filter(|_| !locked_or_off)
-            .map(|heading| {
-                let live_outcomes = self.service.list_clear_sign_outcomes();
-                let rows = rail_rows_for_mode_with_live(
-                    &st,
-                    st.active_rail,
-                    self.break_ui_mode(cx),
-                    &live_outcomes,
-                );
-                self.render_virtualized_rail_rows(
-                    &st,
-                    heading,
-                    st.active_rail.spec().list_empty,
-                    rows,
-                    cx,
-                )
+        let spec = st.active_rail.spec();
+        let mode = self.break_ui_mode(cx);
+        let shared_list_el = spec.list_heading.filter(|_| !locked_or_off).map(|heading| {
+            let outcomes = self.service.list_clear_sign_outcomes();
+            let rows = rail_rows_for_mode_with_live(&st, st.active_rail, mode, &outcomes);
+            self.render_virtualized_rail_rows(&st, heading, spec.list_empty, rows, cx)
                 .into_any_element()
-            });
+        });
+        let notices = [
+            (
+                NoticeTone::Neutral,
+                "Lifecycle Teardown",
+                funds.deactivated_message,
+            ),
+            (NoticeTone::InfoBlue, "Status", st.status_banner.clone()),
+            (
+                NoticeTone::ErrorRed,
+                "Action Blocked",
+                st.error_banner.clone(),
+            ),
+        ];
+        let content = col()
+            .p_3()
+            .gap_3()
+            .child(toolbar_el)
+            .when(mode != BreakUiMode::Normal, |column| {
+                column.child(dev_preview_banner(
+                    mode,
+                    "Synthetic preview rows & hardware devices shown (not live balances).",
+                    cx,
+                ))
+            })
+            .children(notices.into_iter().filter_map(|(tone, title, message)| {
+                message.map(|body| banner(tone, title, body, cx))
+            }))
+            .children(modal_el)
+            .child(content_el)
+            .children(shared_list_el);
 
         v_flex()
             .id("private-funds-surface")
@@ -259,30 +292,7 @@ impl WorkspaceWindow {
             .when_some(st.inputs.as_ref(), |el, inp| {
                 el.track_focus(&inp.surface_focus)
             })
-            .child(window_mount_hook(move |w, cx| {
-                ensure_window_eviction(&win_hook, w, cx);
-                let (sync_rail, need_focus) = with_window_state(cx, &win_hook, |s| {
-                    (
-                        s.pending_input_sync.take(),
-                        std::mem::take(&mut s.pending_modal_focus),
-                    )
-                });
-                if sync_rail.is_some() || need_focus {
-                    let _ = weak_ws.update(cx, |_, cx| {
-                        ensure_window_inputs(w, cx, &win_hook);
-                        if let Some(rail) = sync_rail {
-                            sync_inputs_for_rail(w, cx, &win_hook, rail);
-                        }
-                    });
-                }
-                if need_focus
-                    && let Some(fh) = with_window_state(cx, &win_hook, |s| {
-                        s.inputs.as_ref().map(|i| i.surface_focus.clone())
-                    })
-                {
-                    w.focus(&fh, cx);
-                }
-            }))
+            .child(mount)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" && this.close_private_modal(cx) {
                     cx.stop_propagation();
@@ -305,48 +315,7 @@ impl WorkspaceWindow {
                             .min_h_0()
                             .h_full()
                             .overflow_y_scroll()
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .p_3()
-                                    .gap_3()
-                                    .child(toolbar_el)
-                                    .when(self.break_ui_mode(cx) != BreakUiMode::Normal, |el| {
-                                        el.child(dev_preview_banner(
-                                            self.break_ui_mode(cx),
-                                            "Synthetic preview rows & hardware devices shown (not live balances).",
-                                            cx,
-                                        ))
-                                    })
-                                    .when_some(funds.deactivated_message, |el, msg| {
-                                        el.child(notice_banner(
-                                            NoticeTone::Neutral,
-                                            "Lifecycle Teardown",
-                                            Some(msg.into()),
-                                            cx,
-                                        ))
-                                    })
-                                    .when_some(st.status_banner.clone(), |el, msg| {
-                                        el.child(notice_banner(
-                                            NoticeTone::InfoBlue,
-                                            "Status",
-                                            Some(msg.into()),
-                                            cx,
-                                        ))
-                                    })
-                                    .when_some(st.error_banner.clone(), |el, err| {
-                                        el.child(notice_banner(
-                                            NoticeTone::ErrorRed,
-                                            "Action Blocked",
-                                            Some(err.into()),
-                                            cx,
-                                        ))
-                                    })
-                                    .when_some(modal_el, |el, modal| el.child(modal))
-                                    .child(content_el)
-                                    .when_some(shared_list_el, |el, list| el.child(list)),
-                            ),
+                            .child(content),
                     ),
             )
             .into_any_element()
@@ -631,17 +600,10 @@ impl WorkspaceWindow {
         else {
             return false;
         };
-        let node = if cfg!(windows) { "node.exe" } else { "node" };
-        let zcash = if cfg!(windows) {
-            "cloak-zcash-wallet.exe"
-        } else {
-            "cloak-zcash-wallet"
-        };
-        let aztec = if cfg!(windows) {
-            "cloak-aztec-helper.exe"
-        } else {
-            "cloak-aztec-helper"
-        };
+        let windows = cfg!(windows);
+        let node = pick(windows, "node.exe", "node");
+        let zcash = pick(windows, "cloak-zcash-wallet.exe", "cloak-zcash-wallet");
+        let aztec = pick(windows, "cloak-aztec-helper.exe", "cloak-aztec-helper");
         let required: &[&str] = match pack_id {
             "anon_funds_ppv2" => &[node, "worker/src/worker.mjs"],
             "anon_funds_zcash" => &[zcash],
@@ -866,10 +828,7 @@ impl WorkspaceWindow {
             s.clear_sign_revision
         });
         let value_wei_dec = resolve_rail_value_wei_dec(&spec);
-        let (token_symbol, token_decimals) = match spec.token {
-            Some((sym, dec)) => (Some(sym), Some(dec)),
-            None => (None, None),
-        };
+        let (token_symbol, token_decimals) = spec.token.unzip();
         let req = PrivateClearSignRequest {
             rail: spec.rail,
             operation_kind: spec.op_kind.into(),
@@ -938,27 +897,21 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         match (rail, action_label) {
-            (PrivateFundsRailId::GnosisVpn, "Select Exit") => {
-                self.pf_update(cx, |s| {
-                    s.gnosis_selected_dest = payload.to_owned();
-                    s.invalidate_clear_sign("HOPR exit destination changed — re-stage review.");
-                    s.set_status(format!("Selected HOPR exit destination {payload}."));
-                });
-            }
+            (PrivateFundsRailId::GnosisVpn, "Select Exit") => self.pf_update(cx, |state| {
+                state.gnosis_selected_dest = payload.to_owned();
+                state.invalidate_clear_sign("HOPR exit destination changed — re-stage review.");
+                state.set_status(format!("Selected HOPR exit destination {payload}."));
+            }),
             (PrivateFundsRailId::PqaiEthereum, "Dry-Run") => {
-                self.run_pqai_offline_structural_check(cx);
+                self.run_pqai_offline_structural_check(cx)
             }
-            (_, "Reconcile") => {
-                self.reconcile_private_rail_pending(rail, Some(payload), cx);
-            }
-            _ => {
-                self.pf_update(cx, |s| {
-                    s.set_status(format!(
-                        "{}: {action_label} ({payload}) requires an attached verified custody sidecar.",
-                        rail.spec().short_label
-                    ));
-                });
-            }
+            (_, "Reconcile") => self.reconcile_private_rail_pending(rail, Some(payload), cx),
+            _ => self.pf_update(cx, |state| {
+                state.set_status(format!(
+                    "{}: {action_label} ({payload}) requires an attached verified custody sidecar.",
+                    rail.spec().short_label
+                ));
+            }),
         }
     }
 }

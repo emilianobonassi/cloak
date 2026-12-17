@@ -5,9 +5,9 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::LifecycleEvent;
 use cloak_ui_kit::{
-    AgentDetailsSpec, Btn, ElementTier, LucideIcon, NoticeTone, PrivacyBadgeTone, act_btn,
-    check_row, choice_strip, clamped_sheet, col, notice_banner, privacy_pill, quiet_value,
-    selectable_text, virtual_list_frame, vlist_row, wrap_bar,
+    AgentDetailsSpec, Btn, ElementTier, LucideIcon, NoticeTone, PrivacyBadgeTone, act_btn, banner,
+    check_row, choice_strip, clamped_sheet, col, privacy_pill, quiet_value, selectable_text,
+    virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _, VirtualListScrollHandle,
@@ -88,7 +88,6 @@ const fn pillar(
     element_id: &'static str,
     label: &'static str,
     icon: LucideIcon,
-    default_page: LocalPage,
     pages: &'static [LocalPage],
 ) -> PillarSpec {
     PillarSpec {
@@ -96,7 +95,7 @@ const fn pillar(
         element_id,
         label,
         icon,
-        default_page,
+        default_page: pages[0],
         pages,
     }
 }
@@ -112,24 +111,26 @@ const VOICE_MEDIA_LABEL: &str = "Voice & Media";
 const VOICE_MEDIA_LABEL: &str = "Voice";
 
 const fn page(
-    id: LocalPage,
-    pillar: LocalPillar,
-    meta: (&'static str, &'static str, &'static str),
+    (id, pillar): (LocalPage, LocalPillar),
+    (element_id, agent_id): (&'static str, &'static str),
+    title: &'static str,
+    subtitle: &'static str,
     deep_link_aliases: &'static [&'static str],
-    agent: (&'static str, &'static str, &'static [&'static str]),
+    boundary: &'static str,
+    mcp_tools: &'static [&'static str],
 ) -> PageSpec {
     PageSpec {
         id,
-        element_id: meta.0,
+        element_id,
         pillar,
-        title: meta.1,
-        subtitle: meta.2,
+        title,
+        subtitle,
         deep_link_aliases,
         agent_details: AgentDetailsSpec {
-            element_id: agent.0,
+            element_id: agent_id,
             tier: ElementTier::Surface,
-            boundary: agent.1,
-            mcp_tools: agent.2,
+            boundary,
+            mcp_tools,
         },
     }
 }
@@ -140,7 +141,6 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         "local-pillar-models",
         "Models",
         LucideIcon::Cpu,
-        Pg::Models,
         &[Pg::Models, Pg::Benchmarks],
     ),
     pillar(
@@ -148,7 +148,6 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         "local-pillar-swarm",
         "Swarm",
         LucideIcon::GitBranch,
-        Pg::Swarm,
         &[Pg::Swarm],
     ),
     pillar(
@@ -156,7 +155,6 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         "local-pillar-files",
         "Files",
         LucideIcon::Library,
-        Pg::Library,
         &[Pg::Library, Pg::Websites, Pg::Notebooks, Pg::Recipes],
     ),
     pillar(
@@ -164,7 +162,6 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         "local-pillar-voice-media",
         VOICE_MEDIA_LABEL,
         LucideIcon::AudioWaveform,
-        Pg::Voice,
         VOICE_MEDIA_PAGES,
     ),
     pillar(
@@ -172,7 +169,6 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         "local-pillar-inbox-profile",
         "Inbox & Profile",
         LucideIcon::Inbox,
-        Pg::Inbox,
         &[Pg::Inbox, Pg::AiProfile, Pg::MemoryProjects],
     ),
     pillar(
@@ -180,7 +176,6 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         "local-pillar-secrets",
         "Secrets & SSH",
         LucideIcon::KeyRound,
-        Pg::SecretsBroker,
         &[Pg::SecretsBroker],
     ),
     pillar(
@@ -188,262 +183,163 @@ pub(crate) const LOCAL_PILLARS: &[PillarSpec] = &[
         "local-pillar-offline-packs",
         "Offline Packs",
         LucideIcon::HardDrive,
-        Pg::Datasets,
         &[Pg::Datasets, Pg::Archive, Pg::LocalAccess, Pg::Overview],
     ),
 ];
 
 pub(crate) const LOCAL_PAGES: &[PageSpec] = &[
     page(
-        Pg::Models,
-        Pl::Models,
-        (
-            "local-page-models",
-            "Models",
-            "Verified on-device weights, hardware recommendations, Model Studio, KV cache, and local servers.",
-        ),
+        (Pg::Models, Pl::Models),
+        ("local-page-models", "local.models"),
+        "Models",
+        "Verified on-device weights, hardware recommendations, Model Studio, KV cache, and local servers.",
         &["models", "local-models"],
-        (
-            "local.models",
-            "Local weights; online downloads blocked in Local only",
-            &["cloak_local_models_status", "cloak_local_servers_scan"],
-        ),
+        "Local weights; online downloads blocked in Local only",
+        &["cloak_local_models_status", "cloak_local_servers_scan"],
     ),
     page(
-        Pg::Benchmarks,
-        Pl::Models,
-        (
-            "local-page-benchmarks",
-            "Benchmarks",
-            "Offline loopback speed and tool-calling suites with signed Ed25519 JCS receipts.",
-        ),
+        (Pg::Benchmarks, Pl::Models),
+        ("local-page-benchmarks", "local.benchmarks"),
+        "Benchmarks",
+        "Offline loopback speed and tool-calling suites with signed Ed25519 JCS receipts.",
         &["benchmarks", "bench"],
-        (
-            "local.benchmarks",
-            "Strict loopback execution (0 bytes out); opt-in submit",
-            &["cloak_bench_list_receipts"],
-        ),
+        "Strict loopback execution (0 bytes out); opt-in submit",
+        &["cloak_bench_list_receipts"],
     ),
     page(
-        Pg::Swarm,
-        Pl::Swarm,
-        (
-            "local-page-swarm",
-            "Swarm",
-            "Offline Ed25519 witnessed catalog search, 8x HTTPS vs confined P2P, CoW cross-seeding, and cache export.",
-        ),
+        (Pg::Swarm, Pl::Swarm),
+        ("local-page-swarm", "local.swarm"),
+        "Swarm",
+        "Offline Ed25519 witnessed catalog search, 8x HTTPS vs confined P2P, CoW cross-seeding, and cache export.",
         &["swarm", "openface", "pirateface"],
-        (
-            "local.swarm",
-            "Offline witness snapshot; P2P requires explicit IP disclosure",
-            &["cloak_swarm_status", "cloak_swarm_search"],
-        ),
+        "Offline witness snapshot; P2P requires explicit IP disclosure",
+        &["cloak_swarm_status", "cloak_swarm_search"],
     ),
     page(
-        Pg::Library,
-        Pl::Files,
-        (
-            "local-page-library",
-            "Files & Search",
-            "Approved local RAG folders, exact citations, renewal checks, and encrypted .cloaklibrary backups.",
-        ),
+        (Pg::Library, Pl::Files),
+        ("local-page-library", "local.files.library"),
+        "Files & Search",
+        "Approved local RAG folders, exact citations, renewal checks, and encrypted .cloaklibrary backups.",
         &["library", "files", "rag"],
-        (
-            "local.files.library",
-            "Approved local folders only; secret files automatically excluded",
-            &["cloak_rag_search", "cloak_rag_list_folders"],
-        ),
+        "Approved local folders only; secret files automatically excluded",
+        &["cloak_rag_search", "cloak_rag_list_folders"],
     ),
     page(
-        Pg::Websites,
-        Pl::Files,
-        (
-            "local-page-websites",
-            "Websites",
-            "Save clean offline Markdown snapshots of documentation sites into your local Library.",
-        ),
+        (Pg::Websites, Pl::Files),
+        ("local-page-websites", "local.files.websites"),
+        "Websites",
+        "Save clean offline Markdown snapshots of documentation sites into your local Library.",
         &["websites", "web"],
-        (
-            "local.files.websites",
-            "Captures blocked in Local only; saved sites remain readable offline",
-            &[],
-        ),
+        "Captures blocked in Local only; saved sites remain readable offline",
+        &[],
     ),
     page(
-        Pg::Notebooks,
-        Pl::Files,
-        (
-            "local-page-notebooks",
-            "Notebooks (marimo)",
-            "Reactive Python marimo notebooks with inline diff gutter and external browser launch (never inline webview).",
-        ),
+        (Pg::Notebooks, Pl::Files),
+        ("local-page-notebooks", "local.files.notebooks"),
+        "Notebooks (marimo)",
+        "Reactive Python marimo notebooks with inline diff gutter and external browser launch (never inline webview).",
         &["notebooks", "marimo"],
-        (
-            "local.files.notebooks",
-            "Source review in GPUI; live server launches in external window",
-            &["cloak_notebook_list", "cloak_notebook_propose_edit"],
-        ),
+        "Source review in GPUI; live server launches in external window",
+        &["cloak_notebook_list", "cloak_notebook_propose_edit"],
     ),
     page(
-        Pg::Recipes,
-        Pl::Files,
-        (
-            "local-page-recipes",
-            "Recipes",
-            "Privacy-scrubbed local datasets (ChatML, ShareGPT, DPO, GRPO) and repeatable folder workflows.",
-        ),
+        (Pg::Recipes, Pl::Files),
+        ("local-page-recipes", "local.files.recipes"),
+        "Recipes",
+        "Privacy-scrubbed local datasets (ChatML, ShareGPT, DPO, GRPO) and repeatable folder workflows.",
         &["recipes"],
-        (
-            "local.files.recipes",
-            "On-device secret & PII scrubbing before JSONL export",
-            &[],
-        ),
+        "On-device secret & PII scrubbing before JSONL export",
+        &[],
     ),
     page(
-        Pg::Voice,
-        Pl::VoiceMedia,
-        (
-            "local-page-voice",
-            "Voice & Translate",
-            "Supertonic offline text-to-speech, Voice Notes inbox, and Offline Translate with honest OS engine status.",
-        ),
+        (Pg::Voice, Pl::VoiceMedia),
+        ("local-page-voice", "local.voice"),
+        "Voice & Translate",
+        "Supertonic offline text-to-speech, Voice Notes inbox, and Offline Translate with honest OS engine status.",
         &["voice", "translate"],
-        (
-            "local.voice",
-            "100% on-device speech and translation when engine pack is present",
-            &[],
-        ),
+        "100% on-device speech and translation when engine pack is present",
+        &[],
     ),
     page(
-        Pg::Media,
-        Pl::VoiceMedia,
-        (
-            "local-page-media",
-            "Media",
-            "Local image, OCR, and transcript search powered by on-device vision models and OS indexers.",
-        ),
+        (Pg::Media, Pl::VoiceMedia),
+        ("local-page-media", "local.media"),
+        "Media",
+        "Local image, OCR, and transcript search powered by on-device vision models and OS indexers.",
         &["media", "photos"],
-        (
-            "local.media",
-            "Local media folders only; zero cloud image uploads",
-            &[],
-        ),
+        "Local media folders only; zero cloud image uploads",
+        &[],
     ),
     page(
-        Pg::Inbox,
-        Pl::InboxProfile,
-        (
-            "local-page-inbox",
-            "Private Inbox",
-            "Capture local notes and transcripts with automatic .env and key-file refusal, then promote to Library.",
-        ),
+        (Pg::Inbox, Pl::InboxProfile),
+        ("local-page-inbox", "local.inbox"),
+        "Private Inbox",
+        "Capture local notes and transcripts with automatic .env and key-file refusal, then promote to Library.",
         &["inbox", "private-inbox"],
-        (
-            "local.inbox",
-            "Refuses .env, .pem, .key, .p12, .kdbx, and .cloakvault files",
-            &[],
-        ),
+        "Refuses .env, .pem, .key, .p12, .kdbx, and .cloakvault files",
+        &[],
     ),
     page(
-        Pg::AiProfile,
-        Pl::InboxProfile,
-        (
-            "local-page-ai-profile",
-            "AI Profile",
-            "How I work, Onefold v0.2.3 read-only import, lossless 500/1,200-char storage, and immediate revocation.",
-        ),
+        (Pg::AiProfile, Pl::InboxProfile),
+        ("local-page-ai-profile", "local.ai_profile"),
+        "AI Profile",
+        "How I work, Onefold v0.2.3 read-only import, lossless 500/1,200-char storage, and immediate revocation.",
         &["profile", "ai-profile", "aiprofile", "default"],
-        (
-            "local.ai_profile",
-            "Host-owned preferences; never auto-writes external coding apps",
-            &[],
-        ),
+        "Host-owned preferences; never auto-writes external coding apps",
+        &[],
     ),
     page(
-        Pg::MemoryProjects,
-        Pl::InboxProfile,
-        (
-            "local-page-memory-projects",
-            "Memory & Projects",
-            "Granted project folders, saved project profiles, and versioned Knowledge Snapshots with rollback.",
-        ),
+        (Pg::MemoryProjects, Pl::InboxProfile),
+        ("local-page-memory-projects", "local.memory_projects"),
+        "Memory & Projects",
+        "Granted project folders, saved project profiles, and versioned Knowledge Snapshots with rollback.",
         &["projects", "memory", "memory-projects"],
-        (
-            "local.memory_projects",
-            "Scoped folder grants and owner-only 0600 snapshot rollback",
-            &[],
-        ),
+        "Scoped folder grants and owner-only 0600 snapshot rollback",
+        &[],
     ),
     page(
-        Pg::SecretsBroker,
-        Pl::SecretsBroker,
-        (
-            "local-page-secrets-broker",
-            "Secrets & SSH",
-            "Per-request 1Password and hostbound SSH signing broker with nested offline-first Local PQC Audit.",
-        ),
+        (Pg::SecretsBroker, Pl::SecretsBroker),
+        ("local-page-secrets-broker", "local.secrets_broker"),
+        "Secrets & SSH",
+        "Per-request 1Password and hostbound SSH signing broker with nested offline-first Local PQC Audit.",
         &["secrets-broker", "secrets", "ssh", "pqc"],
-        (
-            "local.secrets_broker",
-            "Owner-only local sockets; zero plaintext credentials on agents",
-            &[],
-        ),
+        "Owner-only local sockets; zero plaintext credentials on agents",
+        &[],
     ),
     page(
-        Pg::Datasets,
-        Pl::OfflinePacks,
-        (
-            "local-page-datasets",
-            "Offline Packs",
-            "Categorized optional packs: Local AI, Private Cloud & Sealed Sandbox, and Private Money (Opt-in over Tor).",
-        ),
+        (Pg::Datasets, Pl::OfflinePacks),
+        ("local-page-datasets", "local.offline_packs"),
+        "Offline Packs",
+        "Categorized optional packs: Local AI, Private Cloud & Sealed Sandbox, and Private Money (Opt-in over Tor).",
         &["datasets", "offline", "packs"],
-        (
-            "local.offline_packs",
-            "Private Money packs strictly require Tor; clearnet blocked in Local only",
-            &[],
-        ),
+        "Private Money packs strictly require Tor; clearnet blocked in Local only",
+        &[],
     ),
     page(
-        Pg::Archive,
-        Pl::OfflinePacks,
-        (
-            "local-page-archive",
-            "Backup & Restore",
-            "Portable encrypted .cloaklibrary v2 archives covering Library files, AI Profile, Projects, Recipes, and Inbox.",
-        ),
+        (Pg::Archive, Pl::OfflinePacks),
+        ("local-page-archive", "local.archive"),
+        "Backup & Restore",
+        "Portable encrypted .cloaklibrary v2 archives covering Library files, AI Profile, Projects, Recipes, and Inbox.",
         &["archive", "backup"],
-        (
-            "local.archive",
-            "AES-256-GCM + PBKDF2-HMAC-SHA256 cross-OS archive format",
-            &[],
-        ),
+        "AES-256-GCM + PBKDF2-HMAC-SHA256 cross-OS archive format",
+        &[],
     ),
     page(
-        Pg::LocalAccess,
-        Pl::OfflinePacks,
-        (
-            "local-page-local-access",
-            "Local Access",
-            "Loopback API binding, approved folder permissions, and Strict Offline Session status.",
-        ),
+        (Pg::LocalAccess, Pl::OfflinePacks),
+        ("local-page-local-access", "local.local_access"),
+        "Local Access",
+        "Loopback API binding, approved folder permissions, and Strict Offline Session status.",
         &["local-access", "access"],
-        (
-            "local.local_access",
-            "127.0.0.1 loopback-only listener; owner-only authorization",
-            &[],
-        ),
+        "127.0.0.1 loopback-only listener; owner-only authorization",
+        &[],
     ),
     page(
-        Pg::Overview,
-        Pl::OfflinePacks,
-        (
-            "local-page-overview",
-            "Summary",
-            "Unified readiness snapshot across local models, packs, personal profile, inbox, and PQC posture.",
-        ),
+        (Pg::Overview, Pl::OfflinePacks),
+        ("local-page-overview", "local.overview"),
+        "Summary",
+        "Unified readiness snapshot across local models, packs, personal profile, inbox, and PQC posture.",
         &["overview", "summary"],
-        ("local.overview", "Read-only aggregated local status", &[]),
+        "Read-only aggregated local status",
+        &[],
     ),
 ];
 
@@ -495,8 +391,7 @@ impl WorkspaceWindow {
             sub,
             spec,
             cx.listener(move |this, checked: &bool, _, cx| {
-                let v = *checked;
-                this.update_local_ui(cx, |s| mutate(s, v));
+                this.update_local_ui(cx, |state| mutate(state, *checked));
             }),
             cx,
         )
@@ -541,7 +436,7 @@ pub(crate) fn resolve_page_from_route_alias(alias: &str) -> Option<LocalPage> {
     let needle = alias.trim().to_ascii_lowercase();
     let page = LOCAL_PAGES
         .iter()
-        .find(|spec| spec.deep_link_aliases.iter().any(|a| *a == needle))
+        .find(|spec| spec.deep_link_aliases.contains(&needle.as_str()))
         .map(|spec| spec.id)?;
     if page == LocalPage::Media && !cloak_ui_kit::SHOW_BREAK_UI {
         return Some(LocalPage::Voice);
@@ -682,10 +577,10 @@ pub(crate) fn render_inline_mode_switch_bar(
     };
     col()
         .id(elem_id)
-        .child(notice_banner(
+        .child(banner(
             NoticeTone::SecurityOrange,
             format!("Blocked by privacy mode · {action_label}"),
-            Some(blocked_download_reason(profile, offline_enforced).into()),
+            blocked_download_reason(profile, offline_enforced),
             cx,
         ))
         .child(
@@ -739,12 +634,14 @@ pub(crate) fn render_wrapped_url_row(
     cx: &mut Context<WorkspaceWindow>,
 ) -> Div {
     let elem_key = format!("{}", id.into());
-    let (url_link, url_btn) = (url.to_owned(), url.to_owned());
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2()
-        .flex_wrap()
+    let copy_url = |message: &'static str| {
+        let url = url.to_owned();
+        cx.listener(move |this, _: &ClickEvent, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+            this.set_local_status_notice(format!("{message}: {url}"), cx);
+        })
+    };
+    wrap_bar()
         .items_start()
         .justify_between()
         .child(
@@ -761,13 +658,9 @@ pub(crate) fn render_wrapped_url_row(
                         .cursor_pointer()
                         .text_xs()
                         .text_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(url_link.clone()));
-                            this.set_local_status_notice(
-                                format!("Copied verified URL to clipboard (open in your browser when online): {url_link}"),
-                                cx,
-                            );
-                        }))
+                        .on_click(copy_url(
+                            "Copied verified URL to clipboard (open in your browser when online)",
+                        ))
                         .child(wrappable_display_url(url)),
                 ),
         )
@@ -775,10 +668,7 @@ pub(crate) fn render_wrapped_url_row(
             format!("copy-url-{elem_key}"),
             "Copy URL",
             Btn::Ghost,
-            cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(url_btn.clone()));
-                this.set_local_status_notice(format!("Copied download URL to clipboard: {url_btn}"), cx);
-            }),
+            copy_url("Copied download URL to clipboard"),
         ))
 }
 
