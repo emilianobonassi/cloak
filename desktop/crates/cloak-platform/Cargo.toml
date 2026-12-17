@@ -10,3 +10,6 @@ description = "Cross-OS platform service traits and capability descriptors for t
 [dependencies]
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

@@ -4,8 +4,8 @@
 //!   `regents-cloak/chat/v1/{chat}/{id}` & `continued-from` metadata + `chat_saving` preference)
 //!
 //! Guarantees:
-//! - Strictly read-only on legacy sources; NEVER generates a replacement key over an unreadable
-//!   or locked store.
+//! - Reads legacy data without checkpointing SQLite or generating replacement keys. SQLite
+//!   may maintain WAL reader coordination files when the source directory is writable.
 //! - Deterministic stable thread ID derived from `(original_profile, legacy_conversation_id)` so
 //!   re-running or resuming after interruption produces zero duplicate threads or messages.
 //! - Preserves message order, timestamps, roles, `continued_from` metadata, attachment metadata,
@@ -23,6 +23,8 @@ use cloak_core::storage::{
     open_regular_file_no_follow, read_bounded_regular_file_if_present, reject_symlink_path,
     with_file_lock, write_owner_only_atomically,
 };
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -451,10 +453,9 @@ impl DesktopService {
             (ws_root, committed?)
         };
 
-        let applied_saving = committed.3;
+        let saving_to_seed = committed.3;
         let report = verified_import_report(&workspace_root, committed)?;
-        if applied_saving
-            && let Some(saving) = report.chat_saving_preference
+        if let Some(saving) = saving_to_seed
             && seed_save_chat_history_if_absent(&workspace_root, saving).map_err(|err| {
                 LegacyImportError::GateStore(format!(
                     "Chat import verified, but the new-chat preference could not be saved ({err}). Set it in Settings."
@@ -544,7 +545,7 @@ type CommitBatchResult = (
     LegacyChatImportReport,
     BTreeSet<String>,
     BTreeMap<String, ImportedThreadSnapshot>,
-    bool,
+    Option<bool>,
 );
 
 fn commit_batch_to_gate_store(
@@ -665,11 +666,16 @@ fn commit_batch_to_gate_store(
         }
     }
 
-    let applied_saving = match batch.chat_saving_preference {
-        Some(saving) if batch.unreadable_entries.is_empty() => store
-            .import_legacy_chat_saving_once(saving)
-            .map_err(|e| LegacyImportError::GateStore(e.to_string()))?,
-        _ => false,
+    // A crash can separate the sealed import record from the Settings write. Retry
+    // only the missing setting, always using the first clean import's choice.
+    let saving_to_seed = match batch.chat_saving_preference {
+        Some(saving) if batch.unreadable_entries.is_empty() => {
+            store
+                .import_legacy_chat_saving_once(saving)
+                .map_err(|e| LegacyImportError::GateStore(e.to_string()))?;
+            store.legacy_chat_saving()
+        }
+        _ => None,
     };
 
     Ok((
@@ -695,7 +701,7 @@ fn commit_batch_to_gate_store(
         },
         inserted_ids,
         inserted_snapshots,
-        applied_saving,
+        saving_to_seed,
     ))
 }
 
@@ -1368,6 +1374,15 @@ fn read_macos_conversations_readonly(
     }
     #[cfg(target_os = "macos")]
     read_macos_chat_saving(source_dir, key_source, conv_dir.is_some(), &mut batch);
+    // A copied Swift store without preferences keeps the Swift default. Don't
+    // infer a value from a plist when this host cannot read it.
+    #[cfg(not(target_os = "macos"))]
+    if conv_dir.is_some()
+        && fs::symlink_metadata(source_dir.join("sh.regents.cloak.plist"))
+            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        batch.chat_saving_preference = Some(true);
+    }
     let Some(conv_dir) = conv_dir else {
         return Ok(batch);
     };
@@ -1862,12 +1877,43 @@ fn unprotect_legacy_sqlite_blob_readonly(
         .map_err(|e| e.to_string())
 }
 
-fn copy_sqlite_file(source: &Path, destination: &Path) -> io::Result<Option<u64>> {
-    let Some((mut input, _)) = open_regular_file_no_follow(source, "legacy SQLite file")? else {
-        return Ok(None);
+fn backup_legacy_sqlite(source: &Path, destination: &Path) -> io::Result<Connection> {
+    // SQLite NOFOLLOW rejects even the two macOS system aliases that
+    // reject_symlink_path accepts. Expand only those, never a user link.
+    #[cfg(target_os = "macos")]
+    let (ref source, ref destination) = {
+        let physical = |path: &Path| match path.strip_prefix("/") {
+            Ok(rest) if rest.starts_with("tmp") || rest.starts_with("var") => {
+                Path::new("/private").join(rest)
+            }
+            _ => path.to_path_buf(),
+        };
+        (physical(source), physical(destination))
     };
-    let mut output = create_new_owner_only_file(destination)?;
-    io::copy(&mut input, &mut output).map(Some)
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    // A read-only WAL reader needs readable -wal and -shm files or permission to
+    // create them. SQLite may update shared reader marks. immutable=1 would ignore
+    // live WAL commits, so an inaccessible WAL must stop the import.
+    let source = Connection::open_with_flags(source, read_only).map_err(io::Error::other)?;
+    source
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+        .map_err(io::Error::other)?;
+    create_new_owner_only_file(destination)?;
+    {
+        let mut copy = Connection::open_with_flags(destination, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(io::Error::other)?;
+        // One read transaction captures all committed pages, including WAL frames.
+        // Surface contention instead of looping indefinitely or reading a partial copy.
+        let backup = Backup::new(&source, &mut copy).map_err(io::Error::other)?;
+        if backup.step(-1).map_err(io::Error::other)? != StepResult::Done {
+            return Err(io::Error::other(
+                "Chat history is busy. Close Cloak and retry.",
+            ));
+        }
+    }
+    Connection::open_with_flags(destination, read_only).map_err(io::Error::other)
 }
 
 fn read_winlinux_sqlite_readonly(
@@ -1890,30 +1936,36 @@ fn read_winlinux_sqlite_readonly(
         )
     };
 
-    // Even a read-only SQLite connection may create or update shared memory.
-    // Keep SQLite and its WAL together in a private directory until the connection drops.
     let mut batch = PreparedImportBatch::empty(kind, original_profile, &db_path);
-    let scratch = tempfile::tempdir()
-        .map_err(|e| LegacyImportError::Source(format!("create temporary import folder: {e}")))?;
-    make_owner_only_dir(scratch.path())
-        .map_err(|e| LegacyImportError::Source(format!("make import folder private: {e}")))?;
-    let copy_path = scratch.path().join("chat-history.sqlite3");
-    for suffix in ["", "-wal", "-shm"] {
+    // Check sidecars before SQLite can follow them. Only SQLite reads the pages.
+    for suffix in ["", "-wal", "-shm", "-journal"] {
         let mut name = db_path.as_os_str().to_owned();
         name.push(suffix);
         let path = Path::new(&name);
-        let destination = scratch.path().join(format!("chat-history.sqlite3{suffix}"));
-        match copy_sqlite_file(path, &destination) {
-            Ok(Some(len)) => batch.bytes_preserved = batch.bytes_preserved.saturating_add(len),
-            Ok(None) if suffix.is_empty() => return Ok(batch),
-            Ok(None) => {}
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                batch.bytes_preserved = batch.bytes_preserved.saturating_add(meta.len());
+            }
+            Ok(_) => {
+                batch.skip_file(path, "expected a regular SQLite file");
+                return Ok(batch);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if suffix.is_empty() {
+                    return Ok(batch);
+                }
+            }
             Err(e) => {
-                // A missing WAL is normal. An unreadable one may hold newer commits.
                 batch.skip_file(path, e);
                 return Ok(batch);
             }
         }
     }
+    let scratch = tempfile::tempdir()
+        .map_err(|e| LegacyImportError::Source(format!("create temporary import folder: {e}")))?;
+    make_owner_only_dir(scratch.path())
+        .map_err(|e| LegacyImportError::Source(format!("make import folder private: {e}")))?;
+    let copy_path = scratch.path().join("chat-history.sqlite3");
 
     let secret_store = match passphrase {
         Some(pass) => SecretStore::with_passphrase(&key_dir, pass)
@@ -1921,10 +1973,7 @@ fn read_winlinux_sqlite_readonly(
         None => SecretStore::new(&key_dir),
     };
 
-    let db = match Connection::open_with_flags(
-        &copy_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    let db = match backup_legacy_sqlite(&db_path, &copy_path) {
         Ok(c) => c,
         Err(e) => {
             batch.unreadable_entries.push(unreadable(
@@ -1932,18 +1981,31 @@ fn read_winlinux_sqlite_readonly(
                 db_path,
                 "chat-history.sqlite3".into(),
                 batch.bytes_preserved,
-                format!("Could not open legacy SQLite database read-only: {e}"),
-                "Close Cloak 0.11.5 and verify file permissions. The original database was left untouched.",
+                format!("Could not take a consistent copy of chat history ({e})."),
+                "Close the older Cloak app and check access to the database and its WAL files.",
             ));
             return Ok(batch);
         }
     };
 
-    batch.chat_saving_preference = db
-        .query_row("SELECT EXISTS (SELECT 1 FROM chat_saving)", [], |r| {
-            r.get::<_, bool>(0)
-        })
-        .ok();
+    // Tauri opted in by inserting a row. Older schemas without the table default off.
+    let saving = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type='table' AND name='chat_saving' COLLATE NOCASE)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .and_then(|exists| {
+            if exists {
+                db.query_row("SELECT EXISTS (SELECT 1 FROM chat_saving)", [], |r| r.get(0))
+            } else {
+                Ok(false)
+            }
+        });
+    match saving {
+        Ok(value) => batch.chat_saving_preference = Some(value),
+        Err(e) => batch.skip_file(&db_path, e),
+    }
 
     type SqliteChatRow = (String, i64, Option<Vec<u8>>);
     let chats_res: rusqlite::Result<Vec<SqliteChatRow>> = db

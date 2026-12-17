@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MIGRATION_SCHEMA_VERSION: u32 = 1;
+const NO_PREVIOUS_POINTER: &str = "none\n";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -457,6 +458,24 @@ pub struct MigrationExecutionConfig {
     pub dry_run_only: bool,
 }
 
+/// A plain config can only preview. The caller holds other writers paused for
+/// the approved run and supplies live session and pause checks through publication.
+pub enum MigrationRequest<'a> {
+    Preview(&'a MigrationExecutionConfig),
+    Approved {
+        config: &'a MigrationExecutionConfig,
+        reviewed_digest: &'a str,
+        session_unlocked: &'a dyn Fn() -> bool,
+        writers_paused: &'a dyn Fn() -> bool,
+    },
+}
+
+impl<'a> From<&'a MigrationExecutionConfig> for MigrationRequest<'a> {
+    fn from(config: &'a MigrationExecutionConfig) -> Self {
+        Self::Preview(config)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MigrationRunReport {
@@ -569,7 +588,7 @@ impl LegacyMigrator {
                         source_sha256: None,
                         label: "Sealed .conversation files".into(),
                         category: "Chat History".into(),
-                        action: conv_action,
+                        action: MigrationUnitAction::SkipAbsent,
                         record_count: 0,
                         unreadable_count: 0,
                         bytes: 0,
@@ -763,10 +782,21 @@ impl LegacyMigrator {
                     key_availability,
                     KeyAvailability::LockedOrUnreadable | KeyAvailability::MissingWithSealedData
                 );
+                // A standalone copy of the main file can omit committed chats.
+                // Leave journaled stores together for the service's SQLite backup.
+                let journals: Vec<_> = ["chat-history.sqlite3-wal", "chat-history.sqlite3-journal"]
+                    .into_iter()
+                    .filter(|name| !matches!(source_dir.join(name).try_exists(), Ok(false)))
+                    .collect();
+                if !journals.is_empty() && !has_db {
+                    blocking_reason =
+                        Some("Restore the original chat database alongside its journal.".into());
+                }
                 for &(rel, desc, sensitive) in WIN_LINUX_LEGACY_FILES {
                     let full = source_dir.join(rel);
                     let exists = full.exists();
                     let is_weights = matches!(rel, "models" | "offline-data");
+                    let journaled = rel == "chat-history.sqlite3" && !journals.is_empty();
                     let bytes = if full.is_dir() {
                         dir_bytes(&full)
                     } else {
@@ -779,6 +809,8 @@ impl LegacyMigrator {
                         MigrationUnitAction::ReuseInPlace
                     } else if sensitive {
                         vault_refs += 1;
+                        MigrationUnitAction::PreserveReferenceOnly
+                    } else if journaled {
                         MigrationUnitAction::PreserveReferenceOnly
                     } else {
                         copy_bytes = copy_bytes.saturating_add(bytes);
@@ -800,8 +832,16 @@ impl LegacyMigrator {
                             }
                         }
                     }
-                    let src_hash = if action == MigrationUnitAction::MigrateCopy && full.is_file() {
-                        sha256_file(&full).ok()
+                    let src_hash = if exists && !is_weights {
+                        sha256_file(&full).ok().and_then(|hash| {
+                            if !journaled {
+                                return Some(hash);
+                            }
+                            journals.iter().try_fold(hash, |db, name| {
+                                let log = sha256_file(&source_dir.join(name)).ok()?;
+                                Some(sha256_hex(format!("{db}|{name}|{log}").as_bytes()))
+                            })
+                        })
                     } else {
                         None
                     };
@@ -815,14 +855,30 @@ impl LegacyMigrator {
                         record_count: usize::from(exists),
                         unreadable_count: bad,
                         bytes,
-                        non_rollback_ledger: rel == "spend-ledger.json",
-                        note: desc.into(),
+                        non_rollback_ledger: sensitive,
+                        note: if journaled {
+                            "Kept with its journal for the chat history import.".into()
+                        } else {
+                            desc.into()
+                        },
                     });
                 }
             }
         }
 
-        let source_digest = compute_inventory_digest(&items);
+        if blocking_reason.is_none()
+            && (key_availability == KeyAvailability::LockedOrUnreadable
+                || items.iter().any(|item| {
+                    (item.action == MigrationUnitAction::MigrateCopy
+                        || (item.action == MigrationUnitAction::PreserveReferenceOnly
+                            && item.rel_path.is_some()))
+                        && item.source_sha256.is_none()
+                }))
+        {
+            blocking_reason =
+                Some("Unlock the original store and check file access before migrating.".into());
+        }
+        let source_digest = compute_inventory_digest(source_dir, platform, dev_namespace, &items);
         MigrationInventory {
             schema_version: MIGRATION_SCHEMA_VERSION,
             platform,
@@ -842,53 +898,72 @@ impl LegacyMigrator {
         }
     }
 
-    pub fn execute_transactional(
-        cfg: &MigrationExecutionConfig,
+    pub fn execute_transactional<'a>(
+        request: impl Into<MigrationRequest<'a>>,
         vault: &dyn SecretVault,
     ) -> Result<MigrationRunReport, PlatformError> {
-        let inventory =
-            Self::dry_run_inventory(&cfg.source_dir, cfg.platform, cfg.dev_namespace, vault);
-        if cfg.dry_run_only {
+        let request = request.into();
+        let cfg = match &request {
+            MigrationRequest::Preview(cfg) | MigrationRequest::Approved { config: cfg, .. } => *cfg,
+        };
+        let scan =
+            || Self::dry_run_inventory(&cfg.source_dir, cfg.platform, cfg.dev_namespace, vault);
+        let inventory = scan();
+        if cfg.dry_run_only || !inventory.source_exists || !inventory.safe_to_proceed {
+            let (phase, summary) = if cfg.dry_run_only {
+                (
+                    MigrationPhase::Inventoried,
+                    "Read-only inventory complete. No files were written.".into(),
+                )
+            } else {
+                (
+                    MigrationPhase::FailedPreservingSource,
+                    inventory
+                        .blocking_reason
+                        .clone()
+                        .unwrap_or_else(|| "Legacy source directory does not exist.".into()),
+                )
+            };
             return Ok(MigrationRunReport {
-                phase: MigrationPhase::Inventoried,
+                phase,
                 verified_record_count: 0,
                 preserved_unreadable_count: inventory.unreadable_record_count,
                 source_preserved_untouched: true,
                 rollback_available: false,
-                summary: "Read-only dry-run inventory complete (zero files written).".into(),
+                summary,
                 inventory,
                 checkpoint: None,
             });
         }
-        if !inventory.source_exists {
-            return Ok(MigrationRunReport {
-                phase: MigrationPhase::FailedPreservingSource,
-                verified_record_count: 0,
-                preserved_unreadable_count: 0,
-                source_preserved_untouched: true,
-                rollback_available: false,
-                summary: "Legacy source directory does not exist; no migration pointer switched."
-                    .into(),
-                inventory,
-                checkpoint: None,
-            });
+        let MigrationRequest::Approved {
+            reviewed_digest,
+            session_unlocked,
+            writers_paused,
+            ..
+        } = request
+        else {
+            return Err(PlatformError::AuthDenied(
+                "Review and approve the migration first.".into(),
+            ));
+        };
+        let check_session = || {
+            if !session_unlocked() {
+                return Err(PlatformError::AuthDenied(
+                    "Unlock Cloak before migrating.".into(),
+                ));
+            }
+            if !writers_paused() {
+                return Err(PlatformError::Storage(
+                    "Pause other writers before migrating.".into(),
+                ));
+            }
+            Ok(())
+        };
+        check_session()?;
+        if reviewed_digest != inventory.source_digest {
+            return Err(inventory_changed());
         }
-        if !inventory.safe_to_proceed {
-            return Ok(MigrationRunReport {
-                phase: MigrationPhase::FailedPreservingSource,
-                verified_record_count: 0,
-                preserved_unreadable_count: inventory.unreadable_record_count,
-                source_preserved_untouched: true,
-                rollback_available: false,
-                summary: inventory
-                    .blocking_reason
-                    .clone()
-                    .unwrap_or_else(|| "Migration halted safely to preserve source.".into()),
-                inventory,
-                checkpoint: None,
-            });
-        }
-
+        let original_key = readable_key_digest(&inventory, vault)?;
         let target_root = if cfg.dev_namespace {
             cfg.target_dir.join("dev-migration-trial")
         } else {
@@ -899,210 +974,227 @@ impl LegacyMigrator {
                 "migration target directory must be disjoint from source directory".into(),
             ));
         }
+        let recheck = || {
+            check_session()?;
+            let current = scan();
+            if !current.source_exists
+                || !current.safe_to_proceed
+                || current.source_digest != reviewed_digest
+                || readable_key_digest(&current, vault)? != original_key
+            {
+                return Err(inventory_changed());
+            }
+            check_session()
+        };
 
+        check_session()?;
         let _lock = MigrationLockGuard::acquire(&target_root)?;
+        recheck()?;
         let cp_path = target_root.join("migration-checkpoint.kv");
-        let staged_dir = target_root.join("staged");
+        let ptr_path = target_root.join("active-store-pointer.kv");
+        let active = read_pointer(&ptr_path)?;
         let source_canon = canonical_path_string(&cfg.source_dir);
-
-        let prev_cp = if cp_path.is_file() {
-            read_checkpoint(&cp_path)
+        let profile =
+            compute_inventory_digest(&cfg.source_dir, cfg.platform, cfg.dev_namespace, &[]);
+        let previous = if cp_path.try_exists().map_err(migration_io)? {
+            Some(read_checkpoint(&cp_path).ok_or_else(|| {
+                PlatformError::Storage("Cannot read the existing migration checkpoint.".into())
+            })?)
         } else {
             None
         };
-        let next_gen = prev_cp
-            .as_ref()
-            .map(|c| c.generation.saturating_add(1))
-            .unwrap_or(1);
-        let snapshot_dir = target_root.join(format!("rollback-snapshot-gen-{next_gen}"));
-        fs::create_dir_all(&snapshot_dir)
-            .and_then(|_| fs::create_dir_all(&staged_dir))
-            .map_err(|e| PlatformError::Storage(format!("prepare migration dirs: {e}")))?;
+        if let Some(body) = active.as_deref() {
+            let generation = pointer_generation(body, &profile)?;
+            if previous
+                .as_ref()
+                .is_none_or(|cp| cp.generation < generation)
+            {
+                return Err(PlatformError::Storage(
+                    "The active generation has no matching checkpoint.".into(),
+                ));
+            }
+            // The pointer is the commit record. A crash can leave the checkpoint at Verifying.
+            if let Some(cp) = &previous
+                && cp.generation == generation
+            {
+                if body != pointer_body(cp, &profile) {
+                    return Err(PlatformError::Storage(
+                        "The active pointer and checkpoint disagree.".into(),
+                    ));
+                }
+                if !cp.active_pointer_switched {
+                    verify_generation(&target_root, body, &profile)?;
+                    return finish_migration(&cp_path, cp.clone(), inventory);
+                }
+            }
+        }
 
-        let can_resume = cfg.allow_resume
-            && prev_cp.as_ref().is_some_and(|prev| {
-                prev.phase != MigrationPhase::RolledBack
-                    && prev.source_dir == source_canon
-                    && prev.source_digest == inventory.source_digest
+        let resume = cfg.allow_resume
+            && previous.as_ref().is_some_and(|cp| {
+                !cp.active_pointer_switched && cp.phase != MigrationPhase::RolledBack
             });
-        let mut cp = if can_resume {
-            let mut resumed = prev_cp.expect("checked");
-            resumed.generation = next_gen;
-            resumed.snapshot_dir = snapshot_dir.to_string_lossy().into_owned();
-            resumed
+        let mut cp = if resume {
+            let cp = previous.expect("resuming a checkpoint");
+            if cp.source_dir != source_canon || cp.source_digest != reviewed_digest {
+                return Err(inventory_changed());
+            }
+            cp
         } else {
-            let mut fresh = new_checkpoint(&snapshot_dir, &source_canon, &inventory.source_digest);
-            fresh.generation = next_gen;
-            fresh
+            let next_gen = previous
+                .as_ref()
+                .map_or(0, |cp| cp.generation)
+                .checked_add(1)
+                .ok_or_else(|| PlatformError::Storage("No migration generations remain.".into()))?;
+            let snapshot = target_root.join(format!("rollback-snapshot-gen-{next_gen}"));
+            let staged = target_root.join(format!("staged-gen-{next_gen}"));
+            if snapshot.try_exists().map_err(migration_io)?
+                || staged.try_exists().map_err(migration_io)?
+            {
+                return Err(PlatformError::Storage(
+                    "The next generation already exists.".into(),
+                ));
+            }
+            let mut cp = new_checkpoint(&snapshot, &source_canon, reviewed_digest, next_gen);
+            cp.non_rollback_ledgers = inventory
+                .items
+                .iter()
+                .filter(|item| {
+                    item.non_rollback_ledger && item.action != MigrationUnitAction::SkipAbsent
+                })
+                .map(|item| item.id.clone())
+                .collect();
+            // Reserve the generation before creating either directory.
+            write_checkpoint_atomic(&cp_path, &cp)?;
+            cp
         };
-        cp.phase = MigrationPhase::SnapshotProtected;
-        cp.non_rollback_ledgers = inventory
-            .items
-            .iter()
-            .filter(|i| i.non_rollback_ledger)
-            .map(|i| i.id.clone())
-            .collect();
-        cp.updated_at_unix = now_unix_secs();
-        write_checkpoint_atomic(&cp_path, &cp)?;
-        write_text_atomic(
-            &snapshot_dir.join("inventory-snapshot.kv"),
-            &format_inventory_snapshot(&inventory),
-        )?;
+        let snapshot_dir = target_root.join(format!("rollback-snapshot-gen-{}", cp.generation));
+        let staged_dir = target_root.join(format!("staged-gen-{}", cp.generation));
+        let prior = snapshot_dir.join("previous-active-store-pointer.kv");
+        if cp.phase == MigrationPhase::LockAcquired {
+            fs::create_dir_all(&snapshot_dir).map_err(migration_io)?;
+            fs::create_dir_all(&staged_dir).map_err(migration_io)?;
+        }
+        if !is_real_dir(&snapshot_dir) || !is_real_dir(&staged_dir) {
+            return Err(PlatformError::Storage(
+                "Cannot open the migration generation.".into(),
+            ));
+        }
+        let prior_body = active.as_deref().unwrap_or(NO_PREVIOUS_POINTER);
+        if cp.phase == MigrationPhase::LockAcquired {
+            // Missing or truncated backups must never mean first publication.
+            write_text_atomic(&prior, prior_body)?;
+            write_text_atomic(
+                &snapshot_dir.join("inventory-snapshot.kv"),
+                &format_inventory_snapshot(&inventory),
+            )?;
+            cp.phase = MigrationPhase::SnapshotProtected;
+            write_checkpoint_atomic(&cp_path, &cp)?;
+        } else if fs::read_to_string(&prior).map_err(migration_io)? != prior_body {
+            return Err(PlatformError::Storage(
+                "The previous generation changed. Migration stopped.".into(),
+            ));
+        }
 
         cp.phase = MigrationPhase::Migrating;
         write_checkpoint_atomic(&cp_path, &cp)?;
-
-        let mut verified_records = 0usize;
+        let mut verified = 0;
         for item in &inventory.items {
-            if cp.completed_unit_ids.contains(&item.id)
-                && is_resumed_unit_intact(item, &staged_dir, &cp)
-            {
-                verified_records = verified_records.saturating_add(item.record_count);
+            if cp.completed_unit_ids.contains(&item.id) {
+                if !is_resumed_unit_intact(item, &staged_dir, &cp) {
+                    return stop_migration(
+                        &cp_path,
+                        cp,
+                        inventory,
+                        verified,
+                        "A previously verified file changed.",
+                    );
+                }
+                verified += item.record_count;
                 continue;
             }
-            cp.completed_unit_ids.retain(|id| id != &item.id);
-            cp.completed_digests.remove(&item.id);
-
+            check_session()?;
             match item.action {
                 MigrationUnitAction::MigrateCopy => {
-                    let Some(rel) = item.rel_path.as_deref() else {
-                        return Err(PlatformError::Storage(format!(
-                            "migration copy unit '{}' is missing relative path",
-                            item.id
-                        )));
+                    let (Some(rel), Some(expected)) = (&item.rel_path, &item.source_sha256) else {
+                        return Err(PlatformError::Storage(
+                            "A migration file could not be verified.".into(),
+                        ));
                     };
-                    let Some(expected_sha) = item.source_sha256.as_deref() else {
-                        return Err(PlatformError::Storage(format!(
-                            "migration copy unit '{}' is missing source SHA-256 digest",
-                            item.id
-                        )));
-                    };
-                    let src = if item.id == "macos.user_defaults"
-                        && !is_regular_non_symlink(&cfg.source_dir.join(rel))
-                    {
-                        macos_user_defaults_plist_path().unwrap_or_else(|| cfg.source_dir.join(rel))
-                    } else {
-                        cfg.source_dir.join(rel)
-                    };
-                    let before_sha = sha256_file(&src).ok();
-                    if before_sha.as_deref() != Some(expected_sha) || file_len(&src) != item.bytes {
-                        cp.phase = MigrationPhase::FailedPreservingSource;
-                        write_checkpoint_atomic(&cp_path, &cp)?;
-                        let ptr_exists = target_root.join("active-store-pointer.kv").is_file();
-                        return Ok(MigrationRunReport {
-                            phase: MigrationPhase::FailedPreservingSource,
-                            verified_record_count: verified_records,
-                            preserved_unreadable_count: cp.preserved_unreadable_ids.len(),
-                            source_preserved_untouched: true,
-                            rollback_available: cp.active_pointer_switched || ptr_exists,
-                            summary: format!(
-                                "Source file '{rel}' changed during migration (SHA-256 mismatch); halted preserving source."
-                            ),
+                    let mut src = cfg.source_dir.join(rel);
+                    if item.id == "macos.user_defaults" && !is_regular_non_symlink(&src) {
+                        src = macos_user_defaults_plist_path().ok_or_else(inventory_changed)?;
+                    }
+                    if sha256_file(&src)? != *expected || file_len(&src) != item.bytes {
+                        return stop_migration(
+                            &cp_path,
+                            cp,
                             inventory,
-                            checkpoint: Some(cp),
-                        });
+                            verified,
+                            "A source file changed.",
+                        );
                     }
                     let dst = staged_dir.join(rel);
-                    copy_file_atomic(&src, &dst)?;
-                    let dst_sha = sha256_file(&dst)?;
-                    let after_src_sha = sha256_file(&src)?;
-                    if dst_sha != expected_sha
-                        || after_src_sha != expected_sha
+                    copy_file_atomic(&src, &dst, &target_root)?;
+                    if sha256_file(&dst)? != *expected
+                        || sha256_file(&src)? != *expected
                         || file_len(&dst) != item.bytes
                     {
-                        let _ = fs::remove_file(&dst);
-                        cp.phase = MigrationPhase::FailedPreservingSource;
-                        write_checkpoint_atomic(&cp_path, &cp)?;
-                        return Err(PlatformError::Storage(format!(
-                            "staged SHA-256 content verification mismatch for '{rel}'"
-                        )));
+                        return stop_migration(
+                            &cp_path,
+                            cp,
+                            inventory,
+                            verified,
+                            "The staged copy changed.",
+                        );
                     }
-                    verified_records = verified_records.saturating_add(item.record_count);
-                    cp.completed_unit_ids.push(item.id.clone());
-                    cp.completed_digests.insert(item.id.clone(), dst_sha);
-                    cp.updated_at_unix = now_unix_secs();
-                    write_checkpoint_atomic(&cp_path, &cp)?;
+                    cp.completed_digests
+                        .insert(item.id.clone(), expected.clone());
                 }
-                MigrationUnitAction::ReuseInPlace | MigrationUnitAction::PreserveReferenceOnly => {
-                    verified_records = verified_records.saturating_add(item.record_count);
-                    cp.completed_unit_ids.push(item.id.clone());
-                    cp.updated_at_unix = now_unix_secs();
-                    write_checkpoint_atomic(&cp_path, &cp)?;
-                }
+                MigrationUnitAction::ReuseInPlace | MigrationUnitAction::PreserveReferenceOnly => {}
                 MigrationUnitAction::HaltUnreadable => {
                     cp.preserved_unreadable_ids.push(item.id.clone());
-                    cp.phase = MigrationPhase::FailedPreservingSource;
-                    write_checkpoint_atomic(&cp_path, &cp)?;
-                    let ptr_exists = target_root.join("active-store-pointer.kv").is_file();
-                    return Ok(MigrationRunReport {
-                        phase: MigrationPhase::FailedPreservingSource,
-                        verified_record_count: verified_records,
-                        preserved_unreadable_count: cp.preserved_unreadable_ids.len(),
-                        source_preserved_untouched: true,
-                        rollback_available: cp.active_pointer_switched || ptr_exists,
-                        summary: "Migration paused on unreadable item; source preserved.".into(),
+                    return stop_migration(
+                        &cp_path,
+                        cp,
                         inventory,
-                        checkpoint: Some(cp),
-                    });
+                        verified,
+                        "An original item could not be read.",
+                    );
                 }
-                MigrationUnitAction::SkipAbsent => {}
+                MigrationUnitAction::SkipAbsent => continue,
             }
+            verified += item.record_count;
+            cp.completed_unit_ids.push(item.id.clone());
+            cp.updated_at_unix = now_unix_secs();
+            write_checkpoint_atomic(&cp_path, &cp)?;
         }
 
         cp.phase = MigrationPhase::Verifying;
-        write_checkpoint_atomic(&cp_path, &cp)?;
-
-        // Preserve any previous active pointer atomically before switching generations.
-        let ptr_path = target_root.join("active-store-pointer.kv");
-        if ptr_path.is_file() {
-            let prev_body = fs::read_to_string(&ptr_path)
-                .map_err(|e| PlatformError::Storage(format!("read prior pointer: {e}")))?;
-            write_text_atomic(
-                &target_root.join("active-store-pointer.kv.prev"),
-                &prev_body,
-            )?;
-            write_text_atomic(
-                &snapshot_dir.join("previous-active-store-pointer.kv"),
-                &prev_body,
-            )?;
-        }
-
-        let pointer_body = format!(
-            concat!(
-                "schema_version={}\nrun_id={}\ngeneration={}\n",
-                "source_digest={}\nverified_records={}\nswitched_at_unix={}\n"
-            ),
-            MIGRATION_SCHEMA_VERSION,
-            cp.run_id,
-            cp.generation,
-            cp.source_digest,
-            verified_records,
-            now_unix_secs()
-        );
-        write_text_atomic(&ptr_path, &pointer_body)?;
-
-        cp.phase = MigrationPhase::PointerSwitched;
-        cp.active_pointer_switched = true;
         cp.updated_at_unix = now_unix_secs();
         write_checkpoint_atomic(&cp_path, &cp)?;
-
-        Ok(MigrationRunReport {
-            phase: MigrationPhase::PointerSwitched,
-            verified_record_count: verified_records,
-            preserved_unreadable_count: cp.preserved_unreadable_ids.len(),
-            source_preserved_untouched: true,
-            rollback_available: true,
-            summary: format!(
-                "SHA-256 verified and migrated {verified_records} item(s); generational rollback snapshot gen-{} retained.",
-                cp.generation
-            ),
-            inventory,
-            checkpoint: Some(cp),
-        })
+        let body = pointer_body(&cp, &profile);
+        verify_generation(&target_root, &body, &profile)?;
+        recheck()?;
+        if read_pointer(&ptr_path)? != active {
+            return stop_migration(
+                &cp_path,
+                cp,
+                inventory,
+                verified,
+                "The active store changed.",
+            );
+        }
+        if let Some(previous) = active {
+            write_text_atomic(&target_root.join("active-store-pointer.kv.prev"), &previous)?;
+        }
+        check_session()?;
+        publish_pointer(&ptr_path, &body)?;
+        finish_migration(&cp_path, cp, inventory)
     }
 
-    /// Reverts the active store pointer (restoring `.prev` when upgrading across generations)
-    /// while preserving non-rollback spend/approval/key ledgers and generational snapshots.
+    /// Only the verified content pointer moves. Keep the hold on spending,
+    /// approvals and key changes until the caller reconciles their live stores.
+    /// No migration or rollback copies or restores those stores or releases the hold.
     pub fn rollback_active_pointer(
         target_dir: &Path,
     ) -> Result<MigrationCheckpoint, PlatformError> {
@@ -1118,39 +1210,258 @@ impl LegacyMigrator {
         } else {
             target_dir.to_path_buf()
         };
-        let target_dir = target_root.as_path();
-        let _lock = MigrationLockGuard::acquire(target_dir)?;
-        let cp_path = target_dir.join("migration-checkpoint.kv");
+        let _lock = MigrationLockGuard::acquire(&target_root)?;
+        let cp_path = target_root.join("migration-checkpoint.kv");
         let mut cp = read_checkpoint(&cp_path)
             .ok_or_else(|| PlatformError::Storage("no migration checkpoint found".into()))?;
         if cp.phase == MigrationPhase::RolledBack {
             return Err(PlatformError::Storage(
-                "migration checkpoint is already rolled back".into(),
+                "Migration was already rolled back.".into(),
             ));
         }
-        let ptr = target_dir.join("active-store-pointer.kv");
-        if !cp.active_pointer_switched && !ptr.is_file() {
-            return Err(PlatformError::Storage(
-                "cannot roll back: active store pointer was never switched".into(),
-            ));
-        }
-        let prev_ptr = target_dir.join("active-store-pointer.kv.prev");
-        if prev_ptr.is_file() {
-            let prev_body = fs::read_to_string(&prev_ptr)
-                .map_err(|e| PlatformError::Storage(format!("read previous pointer: {e}")))?;
-            write_text_atomic(&ptr, &prev_body)?;
-            let _ = fs::remove_file(&prev_ptr);
-        } else if ptr.exists() {
-            fs::remove_file(&ptr)
-                .map_err(|e| PlatformError::Storage(format!("remove active pointer: {e}")))?;
+        let path = target_root.join("active-store-pointer.kv");
+        let active = read_pointer(&path)?;
+        let snapshot = target_root.join(format!("rollback-snapshot-gen-{}", cp.generation));
+        let previous = fs::read_to_string(snapshot.join("previous-active-store-pointer.kv"))
+            .map_err(migration_io)?;
+        // A retry after a committed rollback only needs the final checkpoint.
+        let restored = (previous != NO_PREVIOUS_POINTER).then_some(previous.as_str());
+        if !cp.active_pointer_switched || active.as_deref() != restored {
+            let current = active
+                .as_deref()
+                .ok_or_else(|| PlatformError::Storage("No active generation.".into()))?;
+            let profile = pointer_field(current, "profile")?;
+            if current != pointer_body(&cp, profile) {
+                return Err(PlatformError::Storage(
+                    "This migration did not switch the active store.".into(),
+                ));
+            }
+            if !cp.active_pointer_switched {
+                cp.active_pointer_switched = true;
+                cp.phase = MigrationPhase::PointerSwitched;
+                write_checkpoint_atomic(&cp_path, &cp)?;
+            }
+            if restored.is_none() {
+                if target_root
+                    .join("active-store-pointer.kv.prev")
+                    .try_exists()
+                    .map_err(migration_io)?
+                {
+                    return Err(PlatformError::Storage(
+                        "The previous store pointer is inconsistent.".into(),
+                    ));
+                }
+                fs::remove_file(&path).map_err(migration_io)?;
+                sync_parent_dir(&path)?;
+            } else {
+                if pointer_generation(&previous, profile)? >= cp.generation
+                    || read_pointer(&target_root.join("active-store-pointer.kv.prev"))?.as_deref()
+                        != Some(previous.as_str())
+                {
+                    return Err(PlatformError::Storage(
+                        "The rollback snapshot does not match the previous store.".into(),
+                    ));
+                }
+                verify_generation(&target_root, &previous, profile)?;
+                publish_pointer(&path, &previous)?;
+            }
         }
         cp.phase = MigrationPhase::RolledBack;
         cp.active_pointer_switched = false;
-        cp.generation = cp.generation.saturating_add(1);
         cp.updated_at_unix = now_unix_secs();
         write_checkpoint_atomic(&cp_path, &cp)?;
         Ok(cp)
     }
+}
+
+fn migration_io(error: std::io::Error) -> PlatformError {
+    PlatformError::Storage(format!("Migration storage: {error}"))
+}
+
+fn inventory_changed() -> PlatformError {
+    PlatformError::Storage("The original store changed. Review it again before migrating.".into())
+}
+
+// Metadata-only presence checks are sufficient for references that stay in the
+// Keychain. For sealed data, require a real read and compare only in memory.
+fn readable_key_digest(
+    inventory: &MigrationInventory,
+    vault: &dyn SecretVault,
+) -> Result<Option<[u8; 32]>, PlatformError> {
+    let (service, account) = match inventory.platform {
+        LegacySourcePlatform::MacOs if inventory.sealed_conversation_count > 0 => (
+            MACOS_CONVERSATION_KEYCHAIN.service,
+            MACOS_CONVERSATION_KEYCHAIN.account,
+        ),
+        LegacySourcePlatform::Windows | LegacySourcePlatform::Linux
+            if inventory.sealed_conversation_count > 0
+                || inventory.items.iter().any(|item| {
+                    item.id == "winlinux.credentials.enc"
+                        && item.action != MigrationUnitAction::SkipAbsent
+                }) =>
+        {
+            ("sh.regents.cloak.master", "chat_history")
+        }
+        _ => return Ok(None),
+    };
+    let key = vault
+        .get_secret(service, account)?
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| PlatformError::StoreLocked("Unlock or restore the original key.".into()))?;
+    Ok(Some(sha256_bytes(key.as_bytes())))
+}
+
+fn stop_migration(
+    path: &Path,
+    mut cp: MigrationCheckpoint,
+    inventory: MigrationInventory,
+    verified_record_count: usize,
+    reason: &str,
+) -> Result<MigrationRunReport, PlatformError> {
+    cp.phase = MigrationPhase::FailedPreservingSource;
+    cp.updated_at_unix = now_unix_secs();
+    write_checkpoint_atomic(path, &cp)?;
+    Ok(MigrationRunReport {
+        phase: cp.phase,
+        verified_record_count,
+        preserved_unreadable_count: cp.preserved_unreadable_ids.len(),
+        source_preserved_untouched: true,
+        rollback_available: false,
+        summary: format!("{reason} Migration stopped without switching stores."),
+        inventory,
+        checkpoint: Some(cp),
+    })
+}
+
+fn finish_migration(
+    path: &Path,
+    mut cp: MigrationCheckpoint,
+    inventory: MigrationInventory,
+) -> Result<MigrationRunReport, PlatformError> {
+    cp.phase = MigrationPhase::PointerSwitched;
+    cp.active_pointer_switched = true;
+    write_checkpoint_atomic(path, &cp)?;
+    Ok(MigrationRunReport {
+        phase: cp.phase,
+        verified_record_count: cp.completed_unit_ids.len(),
+        preserved_unreadable_count: cp.preserved_unreadable_ids.len(),
+        source_preserved_untouched: true,
+        rollback_available: true,
+        summary: format!(
+            "Verified and switched to generation {}. The original store is unchanged.",
+            cp.generation
+        ),
+        inventory,
+        checkpoint: Some(cp),
+    })
+}
+
+fn read_pointer(path: &Path) -> Result<Option<String>, PlatformError> {
+    match fs::read_to_string(path) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(migration_io(e)),
+    }
+}
+
+fn publish_pointer(path: &Path, body: &str) -> Result<(), PlatformError> {
+    // A replacement or directory sync can report an error after the switch.
+    if let Err(error) = write_text_atomic(path, body)
+        && read_pointer(path)?.as_deref() != Some(body)
+    {
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn pointer_body(cp: &MigrationCheckpoint, profile: &str) -> String {
+    format!(
+        concat!(
+            "schema_version={}\nrun_id={}\ngeneration={}\nstaged_dir=staged-gen-{}\n",
+            "profile={}\nsource_digest={}\ncontent_digest={}\nverified_records={}\nswitched_at_unix={}\n"
+        ),
+        cp.schema_version,
+        cp.run_id,
+        cp.generation,
+        cp.generation,
+        profile,
+        cp.source_digest,
+        sha256_hex(join_digests(&cp.completed_digests).as_bytes()),
+        cp.completed_unit_ids.len(),
+        cp.updated_at_unix,
+    )
+}
+
+fn pointer_field<'a>(body: &'a str, name: &str) -> Result<&'a str, PlatformError> {
+    body.lines()
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(key, value)| (key == name).then_some(value))
+        .ok_or_else(|| PlatformError::Storage("Incomplete store pointer.".into()))
+}
+
+fn pointer_generation(body: &str, profile: &str) -> Result<u64, PlatformError> {
+    let generation = pointer_field(body, "generation")?
+        .parse::<u64>()
+        .unwrap_or_default();
+    if generation == 0
+        || pointer_field(body, "schema_version")? != MIGRATION_SCHEMA_VERSION.to_string()
+        || pointer_field(body, "profile")? != profile
+        || pointer_field(body, "staged_dir")? != format!("staged-gen-{generation}")
+    {
+        return Err(PlatformError::Storage(
+            "Incompatible store generation.".into(),
+        ));
+    }
+    Ok(generation)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+// Only these content files can move with the pointer. Everything else, including
+// cloak_core::storage::FINANCIAL_STATE_REL_PATHS, nonces and rotations, stays live.
+fn verify_generation(root: &Path, body: &str, profile: &str) -> Result<(), PlatformError> {
+    let generation = pointer_generation(body, profile)?;
+    let stage = root.join(format!("staged-gen-{generation}"));
+    let invalid = || {
+        PlatformError::Storage("The staged content changed or contains incompatible files.".into())
+    };
+    if !is_real_dir(&stage) {
+        return Err(invalid());
+    }
+    let mut hashes = BTreeMap::new();
+    for entry in fs::read_dir(&stage).map_err(migration_io)? {
+        let entry = entry.map_err(migration_io)?;
+        let path = entry.path();
+        let name = entry.file_name().into_string().map_err(|_| invalid())?;
+        match name.as_str() {
+            "conversations" | "Conversations" if is_real_dir(&path) => {
+                for file in fs::read_dir(path).map_err(migration_io)? {
+                    let file = file.map_err(migration_io)?;
+                    let name = file.file_name().into_string().map_err(|_| invalid())?;
+                    if !name.ends_with(".conversation")
+                        || hashes
+                            .insert(format!("macos.conv.{name}"), sha256_file(&file.path())?)
+                            .is_some()
+                    {
+                        return Err(invalid());
+                    }
+                }
+            }
+            "sh.regents.cloak.plist" => {
+                hashes.insert("macos.user_defaults".into(), sha256_file(&path)?);
+            }
+            "chat-history.sqlite3" | "config.json" | "ai-profile.json" => {
+                hashes.insert(format!("winlinux.{name}"), sha256_file(&path)?);
+            }
+            _ => return Err(invalid()),
+        }
+    }
+    if pointer_field(body, "content_digest")? != sha256_hex(join_digests(&hashes).as_bytes()) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn is_resumed_unit_intact(
@@ -1359,62 +1670,35 @@ fn sha256_file(path: &Path) -> Result<String, PlatformError> {
     Ok(crate::sha256_hex_digest(hasher.finalize()))
 }
 
-fn copy_file_atomic(src: &Path, dst: &Path) -> Result<(), PlatformError> {
+fn copy_file_atomic(src: &Path, dst: &Path, root: &Path) -> Result<(), PlatformError> {
     if !is_regular_non_symlink(src) {
         return Err(PlatformError::Storage(format!(
             "refusing to migrate symlink or non-regular file: {}",
             src.display()
         )));
     }
-    if fs::symlink_metadata(dst).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(PlatformError::Storage(format!(
-            "refusing to overwrite symlink destination: {}",
-            dst.display()
-        )));
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| PlatformError::Storage(format!("create staged parent dir: {e}")))?;
-    }
-    let tmp = unique_part_path(dst);
-    let write_res = (|| -> std::io::Result<()> {
+    // A killed copy may leave a partial file. Keep it outside the published tree.
+    write_atomic(dst, &root.join("migration-copy"), |file| {
         let mut reader = BufReader::with_capacity(64 * 1024, File::open(src)?);
-        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            f.write_all(&buf[..n])?;
-        }
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(PlatformError::Storage(format!("copy staged file: {err}")));
-    }
-    #[cfg(windows)]
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
-    }
-    if let Err(err) = fs::rename(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(PlatformError::Storage(format!(
-            "commit staged file rename: {err}"
-        )));
-    }
-    sync_parent_dir(dst)
+        std::io::copy(&mut reader, file).map(drop)
+    })
 }
 
-fn compute_inventory_digest(items: &[MigrationArtifactItem]) -> String {
-    let mut acc = String::new();
+fn compute_inventory_digest(
+    source: &Path,
+    platform: LegacySourcePlatform,
+    dev_namespace: bool,
+    items: &[MigrationArtifactItem],
+) -> String {
+    let mut acc = format!(
+        "{platform:?}|{dev_namespace}|{}\n",
+        kv_escape(&canonical_path_string(source))
+    );
     for it in items {
-        acc.push_str(&it.id);
+        acc.push_str(&kv_escape(&it.id));
         acc.push('|');
         if let Some(r) = it.rel_path.as_deref() {
-            acc.push_str(r);
+            acc.push_str(&kv_escape(r));
         }
         acc.push('|');
         acc.push_str(&it.bytes.to_string());
@@ -1431,12 +1715,13 @@ fn new_checkpoint(
     snapshot_dir: &Path,
     source_dir: &str,
     source_digest: &str,
+    generation: u64,
 ) -> MigrationCheckpoint {
     MigrationCheckpoint {
         schema_version: MIGRATION_SCHEMA_VERSION,
-        run_id: format!("mig-{}", now_unix_secs()),
+        run_id: format!("mig-{}-{generation}", now_unix_secs()),
         phase: MigrationPhase::LockAcquired,
-        generation: 0,
+        generation,
         source_dir: source_dir.to_owned(),
         source_digest: source_digest.to_owned(),
         completed_unit_ids: Vec::new(),
@@ -1549,7 +1834,8 @@ fn split_digests(v: &str) -> BTreeMap<String, String> {
 
 fn read_checkpoint(path: &Path) -> Option<MigrationCheckpoint> {
     let raw = fs::read_to_string(path).ok()?;
-    let mut cp = new_checkpoint(Path::new(""), "", "");
+    let mut cp = new_checkpoint(Path::new(""), "", "", 0);
+    cp.schema_version = 0;
     cp.run_id.clear();
     for line in raw.lines() {
         let Some((k, v)) = line.split_once('=') else {
@@ -1572,7 +1858,12 @@ fn read_checkpoint(path: &Path) -> Option<MigrationCheckpoint> {
             _ => {}
         }
     }
-    (cp.schema_version == MIGRATION_SCHEMA_VERSION && !cp.run_id.is_empty()).then_some(cp)
+    (cp.schema_version == MIGRATION_SCHEMA_VERSION
+        && cp.generation > 0
+        && !cp.run_id.is_empty()
+        && !cp.source_dir.is_empty()
+        && !cp.source_digest.is_empty())
+    .then_some(cp)
 }
 
 fn write_checkpoint_atomic(path: &Path, cp: &MigrationCheckpoint) -> Result<(), PlatformError> {
@@ -1621,30 +1912,66 @@ fn format_inventory_snapshot(inv: &MigrationInventory) -> String {
 }
 
 fn write_text_atomic(path: &Path, content: &str) -> Result<(), PlatformError> {
+    write_atomic(path, path, |file| file.write_all(content.as_bytes()))
+}
+
+fn write_atomic(
+    path: &Path,
+    temp_base: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<(), PlatformError> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| PlatformError::Storage(format!("create parent dir: {e}")))?;
+        fs::create_dir_all(parent).map_err(migration_io)?;
+        if !is_real_dir(parent) {
+            return Err(PlatformError::Storage(
+                "Invalid migration directory.".into(),
+            ));
+        }
     }
-    let tmp = unique_part_path(path);
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(PlatformError::Storage(
+            "Cannot replace a symbolic link.".into(),
+        ));
+    }
+    let tmp = unique_part_path(temp_base);
+    let mut file = File::create_new(&tmp).map_err(migration_io)?;
+    let written = write(&mut file).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(err) = written.and_then(|()| replace_file(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
-        return Err(PlatformError::Storage(format!("write temp file: {err}")));
-    }
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(PlatformError::Storage(format!(
-            "atomic rename failed: {err}"
-        )));
+        return Err(migration_io(err));
     }
     sync_parent_dir(path)
+}
+
+#[cfg(not(windows))]
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp, path)
+}
+
+#[cfg(windows)]
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW,
+    };
+
+    let exists = path.try_exists()?;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let source = wide(tmp);
+    let target = wide(path);
+    // SAFETY: Both NUL-terminated buffers live through the call. The synced
+    // temp file is on the same volume. Initial publication cannot replace a racing file.
+    let ok = unsafe {
+        if exists {
+            ReplaceFileW(target.as_ptr(), source.as_ptr(), null(), 0, null(), null())
+        } else {
+            MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH)
+        }
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
