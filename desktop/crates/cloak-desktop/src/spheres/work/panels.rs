@@ -1585,12 +1585,14 @@ impl WorkWorkbenchView {
             "Local Only"
         };
         let warn = format!("{LEGAL_OWNERSHIP_WARNING} Unscanned files stay Local Confidential.");
-        let top = col().child(banner(
-            NoticeTone::SecurityOrange,
-            RIGHTS_INTERPRETATION_NOT_COMPUTED,
-            warn,
-            cx,
-        ));
+        let top = col()
+            .child(banner(
+                NoticeTone::SecurityOrange,
+                RIGHTS_INTERPRETATION_NOT_COMPUTED,
+                warn,
+                cx,
+            ))
+            .child(self.render_bio_molecule_viewer(s, cx));
         let Some(ro) = self.local.bio.loaded() else {
             let pre_kv = kv_sub("Science Network Gate", sci_s, badge, cx);
             let n = notebook_template_catalog().len();
