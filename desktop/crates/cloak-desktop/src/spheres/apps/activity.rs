@@ -1,4 +1,4 @@
-//! Connected Apps -> Live Activity (virtualized SQLite ledger, zero pagination footers)
+//! Connected Apps -> Live Activity (recent Door requests and the virtualized SQLite ledger)
 //! and Permissions (Personal Permission Center backed by `permissions/grants.json` +
 //! Independently Authoritative MCP Authz Matrix).
 
@@ -30,12 +30,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::Deserialize;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use uuid::Uuid;
 
 const BUNDLED_MCP_AUTHZ_MATRIX_JSON: &str =
     include_str!("../../../../../../reference/mcp-authz-matrix.v1.json");
+const REQUEST_NOT_FOUND: &str = "Request not found in recent activity";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +69,84 @@ fn matches_registry_domain(matrix_id: &str, reg: &DomainMcpDescriptor) -> bool {
         || (matrix_id == "science_bio_mol" && reg.domain_id == "science")
         || (matrix_id == "agent_home_packs" && reg.domain_id == "agent_home")
         || (matrix_id == "regents_work" && reg.domain_id == "regents")
+}
+
+fn door_activity_row(entry: &ActivityEntryDto) -> LiveActivityRow {
+    // Door only accepts POST on these routes. A generic "Local API" entry has no known method.
+    let method = match entry.endpoint.as_str() {
+        "/v1/chat/completions"
+        | "/v1/completions"
+        | "/v1/messages"
+        | "/v1/responses"
+        | "/v1/embeddings"
+        | "/v1/decisions"
+        | "/v1/systemone" => "POST ",
+        _ => "",
+    };
+    LiveActivityRow {
+        request_id: Some(entry.id),
+        seq: 0,
+        category: "Firewall",
+        source: entry.app_name.clone(),
+        title: format!("{method}{} · {}", entry.endpoint, entry.stage),
+        detail: format!("HTTP {} · {} ms", entry.status_code, entry.duration_ms),
+        outcome: "Inspect",
+        timestamp_label: entry.timestamp.to_rfc3339(),
+    }
+}
+
+fn render_activity_row(
+    row: &LiveActivityRow,
+    ix: usize,
+    cx: &mut Context<WorkspaceWindow>,
+) -> AnyElement {
+    let source = end_truncate(&row.source, 32);
+    let detail = end_truncate(&row.detail, 52);
+    let right = h_flex()
+        .gap_2()
+        .items_center()
+        .child(quiet_value(row.outcome, cx))
+        .when(row.request_id.is_none(), |el| {
+            el.child(quiet_value(row.timestamp_label.clone(), cx))
+        });
+    let item = vlist_row(
+        row.request_id
+            .map_or_else(|| ("apps-act-row", ix).into(), ElementId::Uuid),
+        48.0,
+        cx.theme().border,
+        format!("[{}] {}", row.category, end_truncate(&row.title, 60)),
+        Some(format!("{source} · {detail}").into()),
+        right,
+        cx,
+    );
+    let Some(id) = row.request_id else {
+        return item.into_any_element();
+    };
+    item.role(Role::Button)
+        .aria_label(format!(
+            "Inspect request from {} · {}",
+            row.source, row.title
+        ))
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|s| s.bg(cx.theme().accent))
+        .focus_visible(|s| s.bg(cx.theme().accent))
+        .on_click(
+            cx.listener(move |this, _, window, cx| this.inspect_door_request(id, &[], window, cx)),
+        )
+        .test_support()
+        .into_any_element()
+}
+
+impl AppsUiState {
+    fn select_door_request(&mut self, id: Uuid, recent: &[ActivityEntryDto]) {
+        self.pending_inspect_request_id = Some(id);
+        let request = recent.iter().find(|r| r.id == id);
+        if self.inspected_request.as_ref().and_then(|r| r.request_id) != request.map(|r| r.id) {
+            self.inspected_request = request.map(door_activity_row);
+            self.selected_item_id = request.map(|_| id.to_string());
+        }
+    }
 }
 
 impl WorkspaceWindow {
@@ -207,11 +285,21 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    /// Resolve against the caller's current Door snapshot. Ledger proposal IDs are unrelated.
+    fn current_door_activity(&self, cx: &App) -> Option<Vec<ActivityEntryDto>> {
+        let session = self.session.read(cx);
+        if session.locked || self.is_any_break_ui_active(cx) {
+            return None;
+        }
+        self.service
+            .door_recent_activity(session.service_generation)
+            .ok()
+    }
+
+    /// Keep the legacy slice parameter, but never trust a caller's potentially stale snapshot.
     pub fn inspect_door_request(
         &mut self,
         id: Uuid,
-        recent: &[ActivityEntryDto],
+        _recent: &[ActivityEntryDto],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -225,29 +313,9 @@ impl WorkspaceWindow {
             window,
             cx,
         );
-        let session = self.session.read(cx);
-        if session.locked || self.is_any_break_ui_active(cx) {
-            return;
+        if let Some(recent) = self.current_door_activity(cx) {
+            self.update_apps_ui(cx, |st| st.select_door_request(id, &recent));
         }
-        let current = self
-            .service
-            .snapshot()
-            .is_ok_and(|s| !s.locked && s.service_generation == session.service_generation);
-        let request = recent.iter().find(|r| current && r.id == id);
-        self.update_apps_ui(cx, |st| {
-            st.pending_inspect_request_id = Some(id);
-            st.inspected_request = request.map(|r| LiveActivityRow {
-                request_id: Some(r.id),
-                seq: 0,
-                category: "Firewall",
-                source: r.app_name.clone(),
-                title: r.stage.clone(),
-                detail: format!("HTTP {} · {} ms", r.status_code, r.duration_ms),
-                outcome: "Logged",
-                timestamp_label: r.timestamp.to_rfc3339(),
-            });
-            st.selected_item_id = st.inspected_request.as_ref().map(|_| id.to_string());
-        });
     }
 
     pub(super) fn render_live_activity_tab(
@@ -256,38 +324,57 @@ impl WorkspaceWindow {
         door_port: u16,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.session.read(cx).locked {
-            return banner(
-                NoticeTone::Neutral,
-                "Cloak is locked",
-                "Unlock to view activity.",
-                cx,
-            )
-            .into_any_element();
-        }
         let break_mode = self.break_ui_mode(cx);
+        let recent = self.current_door_activity(cx);
+        if recent.is_none() {
+            self.apps_ui_mut(cx).clear_request_inspection();
+            if break_mode == BreakUiMode::Normal || self.session.read(cx).locked {
+                return banner(
+                    NoticeTone::Neutral,
+                    "Activity unavailable",
+                    "Unlock Cloak or wait for your session to refresh.",
+                    cx,
+                )
+                .into_any_element();
+            }
+        }
+        let recent = recent.unwrap_or_default();
         let cursor_seq = self.session.read(cx).cursor_seq;
-        if let Some(id) = ui.pending_inspect_request_id {
-            let row = ui
-                .inspected_request
-                .as_ref()
-                .filter(|r| break_mode == BreakUiMode::Normal && r.request_id == Some(id));
-            let detail = match row {
-                Some(r) => grouped_rows(
-                    "apps-inspected-request",
-                    [
-                        kv_sub(r.source.clone(), r.title.clone(), r.detail.clone(), cx),
-                        kv_sub("Request", id.to_string(), r.timestamp_label.clone(), cx),
-                    ],
-                    cx,
-                )
-                .into_any_element(),
+        if let Some(id) = ui.pending_inspect_request_id
+            && break_mode == BreakUiMode::Normal
+        {
+            let st = self.apps_ui_mut(cx);
+            st.select_door_request(id, &recent);
+            let detail = match st.inspected_request.clone() {
+                Some(r) => {
+                    let summary = format!(
+                        "{} · {} · {} · {}",
+                        r.source, r.title, r.detail, r.timestamp_label
+                    );
+                    grouped_rows(
+                        "apps-inspected-request",
+                        [
+                            kv_sub(r.source, r.title, r.detail, cx),
+                            kv_sub("Request", id.to_string(), r.timestamp_label, cx),
+                        ],
+                        cx,
+                    )
+                    .role(Role::Group)
+                    .aria_label(format!("Request {id}"))
+                    .aria_description(summary)
+                    .test_support()
+                    .into_any_element()
+                }
                 None => banner(
-                    NoticeTone::SecurityOrange,
-                    "Request unavailable",
-                    "This request may have expired or left Live Activity.",
+                    NoticeTone::Neutral,
+                    REQUEST_NOT_FOUND,
+                    "Return to Live Activity to see the latest requests.",
                     cx,
                 )
+                .id("apps-missing-request")
+                .role(Role::Status)
+                .aria_label(REQUEST_NOT_FOUND)
+                .test_support()
                 .into_any_element(),
             };
             return v_flex()
@@ -349,31 +436,27 @@ impl WorkspaceWindow {
             fresh
         };
 
-        let mut combined = live_audit_rows;
-        let max_seq = combined.iter().map(|r| r.seq).max().unwrap_or(0);
-        combined.extend(build_extra_activity_rows(break_mode, max_seq));
-
+        let max_seq = live_audit_rows.iter().map(|r| r.seq).max().unwrap_or(0);
         let live_query = ui
             .activity_search_input
             .as_ref()
             .map(|inp| inp.read(cx).value().to_string())
             .unwrap_or_else(|| ui.activity_search_query.clone());
         let q = live_query.trim().to_ascii_lowercase();
-        let filtered: Rc<Vec<LiveActivityRow>> = Rc::new(
-            combined
-                .into_iter()
-                .filter(|r| {
-                    (ui.activity_category_filter == "All"
-                        || r.category == ui.activity_category_filter)
-                        && (q.is_empty()
-                            || r.title.to_ascii_lowercase().contains(&q)
-                            || r.source.to_ascii_lowercase().contains(&q)
-                            || r.detail.to_ascii_lowercase().contains(&q))
-                })
-                .collect(),
-        );
-        let count = filtered.len();
-        let rows_ref = Rc::clone(&filtered);
+        let rows: Vec<_> = recent
+            .iter()
+            .map(door_activity_row)
+            .chain(live_audit_rows)
+            .chain(build_extra_activity_rows(break_mode, max_seq))
+            .filter(|r| {
+                (ui.activity_category_filter == "All" || r.category == ui.activity_category_filter)
+                    && (q.is_empty()
+                        || r.title.to_ascii_lowercase().contains(&q)
+                        || r.source.to_ascii_lowercase().contains(&q)
+                        || r.detail.to_ascii_lowercase().contains(&q))
+            })
+            .collect();
+        let count = rows.len();
 
         let (wid_cat, weak_cat) = (self.window_id.clone(), cx.weak_entity());
         let filters = btn_pair(
@@ -475,35 +558,7 @@ impl WorkspaceWindow {
                             count,
                             cx.processor(move |_this, range: std::ops::Range<usize>, _, cx| {
                                 range
-                                    .map(|ix| {
-                                        let row = &rows_ref[ix];
-                                        let right = h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(quiet_value(row.outcome, cx))
-                                            .child(quiet_value(row.timestamp_label.clone(), cx));
-                                        vlist_row(
-                                            ("apps-act-row", ix),
-                                            48.0,
-                                            cx.theme().border,
-                                            format!(
-                                                "[{}] {}",
-                                                row.category,
-                                                end_truncate(&row.title, 60)
-                                            ),
-                                            Some(
-                                                format!(
-                                                    "{} · {}",
-                                                    end_truncate(&row.source, 32),
-                                                    end_truncate(&row.detail, 52)
-                                                )
-                                                .into(),
-                                            ),
-                                            right,
-                                            cx,
-                                        )
-                                        .into_any_element()
-                                    })
+                                    .map(|ix| render_activity_row(&rows[ix], ix, cx))
                                     .collect()
                             }),
                         )

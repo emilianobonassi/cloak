@@ -21,7 +21,9 @@ use cloak_core::models::{
     verify_rewording_model,
 };
 use cloak_core::security_profile::{DoorRoute, PlatformKind, SecurityProfile};
-use cloak_core::state::{CloakConfig, FreeMemory, ParanoidSavedPosture, ProofFreshness};
+use cloak_core::state::{
+    ActivityEntryDto, CloakConfig, FreeMemory, ParanoidSavedPosture, ProofFreshness,
+};
 use cloak_core::storage::{
     SecretStore, read_bounded_regular_file_if_present, reject_symlink_path, with_file_lock,
     write_owner_only_atomically,
@@ -55,7 +57,7 @@ pub use crate::domains::types::{
     DoorGatewayPolicy, DoorGatewaySnapshot, DoorParanoidSnapshot, DoorRewriteSnapshot,
     MAX_DOOR_PORT, MIN_DOOR_PORT,
 };
-use crate::domains::types::{ServiceEvent, ServiceEventKind};
+use crate::domains::types::{ServiceError, ServiceEvent, ServiceEventKind};
 use crate::service::{
     DesktopService, ServiceInner, broadcast_event, broadcast_workspace_update, profile_to_wire,
     wire_to_profile,
@@ -987,6 +989,16 @@ impl DoorGatewayRuntime {
         });
         *lock_unpoison(&composite_tor_holder) = Arc::downgrade(&rt);
         rt.install_reworder();
+        // Door requests do not advance the ledger cursor. Wake the UI without passing request data.
+        let mut activity = rt.door_state.watch_activity();
+        let weak = Arc::downgrade(&rt);
+        rt.runtime_handle.spawn(async move {
+            while activity.changed().await.is_ok()
+                && let Some(rt) = weak.upgrade()
+            {
+                rt.notify_ui();
+            }
+        });
         rt
     }
 
@@ -2322,6 +2334,26 @@ impl DesktopService {
         let rt = self.door_rt();
         let (local_ready, label) = self.local_model_readiness();
         rt.build_snapshot(local_ready, label)
+    }
+
+    /// Read the bounded Door history under the same lock as the session check.
+    pub fn door_recent_activity(
+        &self,
+        expected_generation: u64,
+    ) -> Result<Vec<ActivityEntryDto>, ServiceError> {
+        let g = self.inner.lock().expect("service lock");
+        if g.meta.locked {
+            return Err(ServiceError::Locked(
+                g.meta.lock_reason.clone().unwrap_or_default(),
+            ));
+        }
+        if g.meta.service_generation != expected_generation {
+            return Err(ServiceError::ExecutionBlocked(
+                "The session changed.".into(),
+            ));
+        }
+        let rt = g.door_gateway.get().expect("door gateway initialized");
+        Ok(rt.door_state.list_recent_activity())
     }
 
     /// Returns a cloned snapshot of the active `CloakDoor` spend policy.

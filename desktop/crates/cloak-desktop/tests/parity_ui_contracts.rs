@@ -10,7 +10,9 @@ extern crate gpui_kit as gpui;
 
 use cloak_core::hyperv_guest::zkapi_supported_on_platform;
 use cloak_core::security_profile::{PlatformKind, SecurityProfile};
+use cloak_core::state::{ConnectedAppRecord, generate_app_api_key};
 use cloak_desktop::{CloakSphere, WorkspaceWindow};
+use cloak_desktop_service::domains::door_gateway::DoorGatewayConfig;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::PrivateFundsRailId;
 use cloak_desktop_service::{DesktopService, LifecycleEvent, TrayMenuAction};
 use cloak_platform::chrome::{
@@ -989,6 +991,44 @@ fn cloud_and_work_route_contracts(cx: &mut TestAppContext) {
     assert_eq!(seen_work.len(), 17);
 }
 
+fn record_local_door_request(svc: &DesktopService) {
+    let key = generate_app_api_key();
+    let app = ConnectedAppRecord::new("Activity check", &key);
+    fs::write(
+        svc.data_dir().join("connected-apps.json"),
+        serde_json::to_vec(&[app]).unwrap(),
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let door = svc.door_gateway_apply_config(DoorGatewayConfig {
+        enabled: Some(true),
+        port: Some(port),
+        ..Default::default()
+    });
+    assert_eq!(door.bound_port, Some(port));
+    svc.runtime_bridge().block_on(async {
+        let client =
+            cloak_core::build_strict_loopback_client(None, std::time::Duration::from_secs(5))
+                .unwrap();
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/v1/decisions"))
+            .bearer_auth(key)
+            .json(&json!({"input": "A note", "predicate": "contains_proprietary_secrets"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+    });
+    svc.door_gateway_apply_config(DoorGatewayConfig {
+        enabled: Some(false),
+        ..Default::default()
+    });
+}
+
 #[gpui_kit::test]
 fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
     let dir = TempDir::new().unwrap();
@@ -1424,6 +1464,68 @@ fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
         Some("Wave 6C draft check")
     );
     stamp_win("mac.window.openLocalChatWithDraft");
+
+    let generation = svc.snapshot().unwrap().service_generation;
+    assert!(svc.door_recent_activity(generation).unwrap().is_empty());
+    record_local_door_request(&svc);
+    let recent = svc.door_recent_activity(generation).unwrap();
+    assert_eq!(recent.len(), 1);
+    let request = &recent[0];
+    let id = request.id;
+    vcx.update(|window, cx| {
+        let inspect = |target, window: &mut Window, cx: &mut gpui::App| {
+            view.update(cx, |v, cx| {
+                v.inspect_door_request(target, &recent, window, cx)
+            });
+            window.render_frame(cx);
+        };
+        inspect(uuid::Uuid::nil(), window, cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Apps);
+        assert_eq!(
+            view.read(cx).last_routed_destination(cx),
+            Some(CloakDestination::Apps {
+                sub: AppsSubRoute::LiveActivity
+            })
+        );
+        assert_eq!(
+            window.find("apps-missing-request").label(),
+            Some("Request not found in recent activity")
+        );
+        assert!(window.try_find("apps-inspected-request").is_none());
+        window.click("apps-show-all-activity", cx);
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.render_frame(cx);
+        let detail = window.find("apps-inspected-request");
+        assert!(detail.visible());
+        assert_eq!(detail.label(), Some(format!("Request {id}").as_str()));
+        let summary = format!(
+            "Activity check · POST /v1/decisions · answered · HTTP 200 · {} ms · {}",
+            request.duration_ms,
+            request.timestamp.to_rfc3339()
+        );
+        assert_eq!(detail.description(), Some(summary.as_str()));
+
+        // Keep the window on the old session until the next poll.
+        let locked = svc
+            .handle_lifecycle_event(LifecycleEvent::SessionLock)
+            .unwrap();
+        assert!(svc.door_recent_activity(locked.service_generation).is_err());
+        window.render_frame(cx);
+        assert!(window.try_find("apps-inspected-request").is_none());
+        inspect(id, window, cx);
+        assert!(window.try_find("apps-show-all-activity").is_none());
+        svc.handle_lifecycle_event(LifecycleEvent::UnlockWithFreshPresence)
+            .unwrap();
+        assert!(svc.door_recent_activity(generation).is_err());
+        inspect(id, window, cx);
+        assert!(window.try_find("apps-inspected-request").is_none());
+        assert!(window.try_find(id).is_none());
+        view.update(cx, |v, cx| v.poll_service_and_chat(cx));
+        window.render_frame(cx);
+        assert!(window.find(id).visible());
+    });
+    emit_pass("mac.window.inspectDoorRequest", tid);
 
     vcx.update(|window, cx| {
         view.update(cx, |v, cx| {
