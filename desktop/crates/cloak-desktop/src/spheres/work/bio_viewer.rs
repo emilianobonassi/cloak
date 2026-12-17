@@ -13,16 +13,15 @@
 //! - Strict honesty & isolation: zero fabricated files in `BreakUiMode::Normal`, zero disk
 //!   reads in `BreakUiMode != Normal`, and immediate wipe of loaded paths/atoms on lock or drop.
 
-use super::pick;
 use super::schema::WorkTabId;
 use super::state::{Cx, WorkWorkbenchView};
 use crate::spheres::local::reject_windows_reparse_points;
 use crate::state::{AbortSlot, AppSession, GuardToken, spawn_guarded};
 use cloak_core::storage::{read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, card_box, choice_strip, end_truncate,
-    format_thousands, human_plural, metrics_rows, middle_truncate, quiet_value, row_wrap,
-    section_heading_sm, selectable_mono, status_pill, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, banner, btn, card_box, choice_strip, end_truncate,
+    format_thousands, human_plural, metrics_rows, middle_truncate, pick, quiet_value, row_wrap,
+    section_heading_sm, selectable_mono, status_pill, v_btn, v_ghost, v_primary, wrap_bar,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -463,38 +462,20 @@ fn infer_pdb_element(col_elem: &str, atom_name: &str, res_name: &str, is_het: bo
     if let Some(el) = normalize_element(col_elem) {
         return el;
     }
-    let up = atom_name.trim().to_ascii_uppercase();
-    let two: String = up
-        .chars()
-        .filter(|c| c.is_ascii_alphabetic())
-        .take(2)
-        .collect();
-    if (is_het || res_name.eq_ignore_ascii_case("CA")) && two == "CA" {
-        return *b"Ca";
-    }
-    match two.as_str() {
-        "FE" => *b"Fe",
-        "MG" => *b"Mg",
-        "ZN" => *b"Zn",
-        "NA" => *b"Na",
-        "CL" => *b"Cl",
-        "BR" => *b"Br",
-        "SI" => *b"Si",
-        "SE" => *b"Se",
-        "MN" => *b"Mn",
-        "CU" => *b"Cu",
-        "CO" if is_het => *b"Co",
-        "NI" => *b"Ni",
-        "PT" => *b"Pt",
-        "AU" => *b"Au",
-        "AG" => *b"Ag",
-        "HG" => *b"Hg",
-        "LI" => *b"Li",
-        _ => match two.bytes().next() {
-            Some(b) => [b, b' '],
-            None => *b"C ",
-        },
-    }
+    let mut letters = atom_name.bytes().filter(u8::is_ascii_alphabetic);
+    let first = letters.next().unwrap_or(b'C').to_ascii_uppercase();
+    let second = letters.next().unwrap_or(b' ').to_ascii_lowercase();
+    let symbol = [first, second];
+    let two_letter = match &symbol {
+        b"Ca" => is_het || res_name.eq_ignore_ascii_case("CA"),
+        b"Co" => is_het,
+        _ => [
+            *b"Fe", *b"Mg", *b"Zn", *b"Na", *b"Cl", *b"Br", *b"Si", *b"Se", *b"Mn", *b"Cu", *b"Ni",
+            *b"Pt", *b"Au", *b"Ag", *b"Hg", *b"Li",
+        ]
+        .contains(&symbol),
+    };
+    if two_letter { symbol } else { [first, b' '] }
 }
 
 fn format_hill_formula(counts: &BTreeMap<[u8; 2], usize>) -> Option<String> {
@@ -527,81 +508,42 @@ fn format_hill_formula(counts: &BTreeMap<[u8; 2], usize>) -> Option<String> {
     Some(out)
 }
 
-fn covalent_radius(el: [u8; 2]) -> f32 {
-    match &el {
-        b"H " => 0.31,
-        b"B " => 0.84,
-        b"C " => 0.76,
-        b"N " => 0.71,
-        b"O " => 0.66,
-        b"F " => 0.57,
-        b"Si" => 1.11,
-        b"P " => 1.07,
-        b"S " => 1.05,
-        b"Cl" => 1.02,
-        b"Se" => 1.20,
-        b"Br" => 1.20,
-        b"I " => 1.39,
-        b"Na" => 1.66,
-        b"Mg" => 1.41,
-        b"K " => 2.03,
-        b"Ca" => 1.76,
-        b"Fe" => 1.32,
-        b"Cu" => 1.32,
-        b"Zn" => 1.22,
-        _ => 1.10,
-    }
+struct ElementStyle {
+    covalent: f32,
+    vdw: f32,
+    dark: u32,
+    light: u32,
 }
 
-fn vdw_radius(el: [u8; 2]) -> f32 {
-    match &el {
-        b"H " => 1.20,
-        b"C " => 1.70,
-        b"N " => 1.55,
-        b"O " => 1.52,
-        b"F " => 1.47,
-        b"P " => 1.80,
-        b"S " => 1.80,
-        b"Cl" => 1.75,
-        b"Br" => 1.85,
-        b"I " => 1.98,
-        b"Na" => 2.27,
-        b"Mg" => 1.73,
-        b"K " => 2.75,
-        b"Ca" => 2.31,
-        b"Fe" => 1.94,
-        b"Cu" => 1.40,
-        b"Zn" => 1.39,
-        b"Se" => 1.90,
-        b"Si" => 2.10,
-        b"B " => 1.92,
-        _ => 1.70,
-    }
-}
-
-fn cpk_rgb(el: [u8; 2], is_dark: bool) -> u32 {
-    match &el {
-        b"C " => pick(is_dark, 0x9CA3AF, 0x4B5563),
-        b"H " => pick(is_dark, 0xF3F4F6, 0xCBD5E1),
-        b"N " => pick(is_dark, 0x60A5FA, 0x2563EB),
-        b"O " => 0xEF4444,
-        b"S " => pick(is_dark, 0xFACC15, 0xCA8A04),
-        b"P " => 0xF97316,
-        b"F " => 0x22C55E,
-        b"Cl" => 0x16A34A,
-        b"Br" => 0xB91C1C,
-        b"I " => 0x9333EA,
-        b"Fe" => 0xEA580C,
-        b"Mg" => 0x65A30D,
-        b"Zn" => 0x818CF8,
-        b"Ca" => 0x4ADE80,
-        b"Na" => 0xA855F7,
-        b"K " => 0x7E22CE,
-        b"Cu" => 0xD97706,
-        b"Se" => 0xF59E0B,
-        b"Si" => 0xD6B48E,
-        b"B " => 0xFB7185,
-        _ => 0xE879F9,
+fn element_style(el: [u8; 2]) -> ElementStyle {
+    let (covalent, vdw, dark, light) = match &el {
+        b"H " => (0.31, 1.20, 0xF3F4F6, 0xCBD5E1),
+        b"B " => (0.84, 1.92, 0xFB7185, 0xFB7185),
+        b"C " => (0.76, 1.70, 0x9CA3AF, 0x4B5563),
+        b"N " => (0.71, 1.55, 0x60A5FA, 0x2563EB),
+        b"O " => (0.66, 1.52, 0xEF4444, 0xEF4444),
+        b"F " => (0.57, 1.47, 0x22C55E, 0x22C55E),
+        b"Si" => (1.11, 2.10, 0xD6B48E, 0xD6B48E),
+        b"P " => (1.07, 1.80, 0xF97316, 0xF97316),
+        b"S " => (1.05, 1.80, 0xFACC15, 0xCA8A04),
+        b"Cl" => (1.02, 1.75, 0x16A34A, 0x16A34A),
+        b"Se" => (1.20, 1.90, 0xF59E0B, 0xF59E0B),
+        b"Br" => (1.20, 1.85, 0xB91C1C, 0xB91C1C),
+        b"I " => (1.39, 1.98, 0x9333EA, 0x9333EA),
+        b"Na" => (1.66, 2.27, 0xA855F7, 0xA855F7),
+        b"Mg" => (1.41, 1.73, 0x65A30D, 0x65A30D),
+        b"K " => (2.03, 2.75, 0x7E22CE, 0x7E22CE),
+        b"Ca" => (1.76, 2.31, 0x4ADE80, 0x4ADE80),
+        b"Fe" => (1.32, 1.94, 0xEA580C, 0xEA580C),
+        b"Cu" => (1.32, 1.40, 0xD97706, 0xD97706),
+        b"Zn" => (1.22, 1.39, 0x818CF8, 0x818CF8),
+        _ => (1.10, 1.70, 0xE879F9, 0xE879F9),
+    };
+    ElementStyle {
+        covalent,
+        vdw,
+        dark,
+        light,
     }
 }
 
@@ -613,7 +555,7 @@ fn chain_rgb(chain: u8, is_dark: bool) -> u32 {
         0x0284C7, 0x059669, 0xD97706, 0xDB2777, 0x7C3AED, 0xEA580C, 0x0D9488, 0xDC2626,
     ];
     let idx = (chain.wrapping_sub(b'A') as usize) % 8;
-    pick(is_dark, DARK[idx], LIGHT[idx])
+    if is_dark { DARK[idx] } else { LIGHT[idx] }
 }
 
 fn spectrum_rgb(t: f32) -> u32 {
@@ -706,7 +648,7 @@ fn compute_bonds(
         if degree[i] >= max_i {
             continue;
         }
-        let ra = covalent_radius(a.element);
+        let ra = element_style(a.element).covalent;
         let (cx, cy, cz) = cell_of(a.pos);
         for dx in -1..=1 {
             let Some(nx) = cx.checked_add(dx) else {
@@ -732,7 +674,7 @@ fn compute_bonds(
                         if a.element == *b"H " && b.element == *b"H " {
                             continue;
                         }
-                        let max_d = (ra + covalent_radius(b.element) + 0.42).min(2.75);
+                        let max_d = (ra + element_style(b.element).covalent + 0.42).min(2.75);
                         let d2 = dist_sq(a.pos, b.pos);
                         if (0.16..=max_d * max_d).contains(&d2) && seen.insert((i as u32, j_u32)) {
                             degree[i] = degree[i].saturating_add(1);
@@ -1365,6 +1307,17 @@ pub(crate) fn parse_structure_text(
     finalize_molecule(parsed, file_name, format_label, source_path, source, cancel)
 }
 
+fn backbone_points<'a>(
+    model: &'a RawModelBuilder,
+    points: &'a [[f32; 3]],
+) -> impl Iterator<Item = [f32; 3]> + 'a {
+    model
+        .atoms
+        .iter()
+        .zip(points)
+        .filter_map(|(atom, &point)| atom.is_backbone.then_some(point))
+}
+
 fn finalize_molecule(
     parsed: ParsedRaw,
     file_name: &str,
@@ -1373,27 +1326,24 @@ fn finalize_molecule(
     source: StructureSource,
     cancel: &AtomicBool,
 ) -> Result<ParsedMolecule, String> {
-    let chain_count = parsed.models[0].chains.len().max(1);
-    let residue_count = parsed.models[0].residues.len();
-    let formula = if parsed.models[0].total_atoms <= 500 {
-        format_hill_formula(&parsed.models[0].element_counts)
+    let first = &parsed.models[0];
+    let chain_count = first.chains.len().max(1);
+    let residue_count = first.residues.len();
+    let formula = if first.total_atoms <= 500 {
+        format_hill_formula(&first.element_counts)
     } else {
         None
     };
 
     let mut min_p = [f32::INFINITY; 3];
     let mut max_p = [f32::NEG_INFINITY; 3];
-    for a in &parsed.models[0].atoms {
+    for a in &first.atoms {
         for k in 0..3 {
             min_p[k] = min_p[k].min(a.pos[k]);
             max_p[k] = max_p[k].max(a.pos[k]);
         }
     }
-    let span_angstrom = [
-        (max_p[0] - min_p[0]).max(0.0),
-        (max_p[1] - min_p[1]).max(0.0),
-        (max_p[2] - min_p[2]).max(0.0),
-    ];
+    let span_angstrom = std::array::from_fn(|i| (max_p[i] - min_p[i]).max(0.0));
 
     let mut centered_coords: Vec<Vec<[f32; 3]>> = Vec::with_capacity(parsed.models.len());
     let mut rgs: Vec<f32> = Vec::with_capacity(parsed.models.len());
@@ -1403,17 +1353,17 @@ fn finalize_molecule(
             return Err("Structure load cancelled.".into());
         }
         let n = m.atoms.len().max(1) as f64;
-        let (mut sx, mut sy, mut sz) = (0.0f64, 0.0f64, 0.0f64);
-        for a in &m.atoms {
-            sx += f64::from(a.pos[0]);
-            sy += f64::from(a.pos[1]);
-            sz += f64::from(a.pos[2]);
+        let mut sum = [0.0f64; 3];
+        for atom in &m.atoms {
+            for (total, coordinate) in sum.iter_mut().zip(atom.pos) {
+                *total += f64::from(coordinate);
+            }
         }
-        let (cx, cy, cz) = ((sx / n) as f32, (sy / n) as f32, (sz / n) as f32);
+        let center = sum.map(|v| (v / n) as f32);
         let mut pts = Vec::with_capacity(m.atoms.len());
         let mut sum_sq = 0.0f64;
         for a in &m.atoms {
-            let p = [a.pos[0] - cx, a.pos[1] - cy, a.pos[2] - cz];
+            let p: [f32; 3] = std::array::from_fn(|i| a.pos[i] - center[i]);
             let d2 = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
             max_radius = max_radius.max(d2.sqrt());
             sum_sq += f64::from(d2);
@@ -1423,38 +1373,25 @@ fn finalize_molecule(
         centered_coords.push(pts);
     }
 
-    let ref_bb: Vec<[f32; 3]> = parsed.models[0]
-        .atoms
-        .iter()
-        .zip(&centered_coords[0])
-        .filter(|(a, _)| a.is_backbone)
-        .map(|(_, &p)| p)
-        .collect();
+    let ref_bb: Vec<_> = backbone_points(first, &centered_coords[0]).collect();
     let inv_scale = 1.0 / max_radius.max(0.5);
     let mut models = Vec::with_capacity(parsed.models.len());
     for (mi, (raw, pts)) in parsed.models.into_iter().zip(centered_coords).enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err("Structure load cancelled.".into());
         }
-        let rmsd = if mi == 0 || ref_bb.is_empty() {
+        let mut count = 0;
+        let mut sq = 0.0;
+        if mi != 0 {
+            for (&reference, current) in ref_bb.iter().zip(backbone_points(&raw, &pts)) {
+                sq += f64::from(dist_sq(reference, current));
+                count += 1;
+            }
+        }
+        let rmsd = if count == 0 {
             0.0
         } else {
-            let cur_bb: Vec<[f32; 3]> = raw
-                .atoms
-                .iter()
-                .zip(&pts)
-                .filter(|(a, _)| a.is_backbone)
-                .map(|(_, &p)| p)
-                .collect();
-            let count = ref_bb.len().min(cur_bb.len());
-            if count == 0 {
-                0.0
-            } else {
-                let sq: f64 = (0..count)
-                    .map(|k| f64::from(dist_sq(ref_bb[k], cur_bb[k])))
-                    .sum();
-                (sq / count as f64).sqrt() as f32
-            }
+            (sq / f64::from(count)).sqrt() as f32
         };
         let bonds = compute_bonds(&raw.atoms, &parsed.conect, raw.backbone_only, cancel)?;
         let backbone_links = compute_backbone_links(&raw.atoms);
@@ -1463,7 +1400,7 @@ fn finalize_molecule(
             .into_iter()
             .zip(pts)
             .map(|(a, p)| Atom {
-                pos: [p[0] * inv_scale, p[1] * inv_scale, p[2] * inv_scale],
+                pos: p.map(|v| v * inv_scale),
                 element: a.element,
                 chain: a.chain,
             })
@@ -1643,10 +1580,14 @@ fn darken_hex(hex: u32, amount: f32) -> u32 {
     (dim(16) << 16) | (dim(8) << 8) | dim(0)
 }
 
-fn paint_segment(window: &mut Window, ax: f32, ay: f32, bx: f32, by: f32, width: f32, color: Hsla) {
+fn append_segment(path: &mut PathBuilder, a: Projected, b: Projected) {
+    path.move_to(point(px(a.sx), px(a.sy)));
+    path.line_to(point(px(b.sx), px(b.sy)));
+}
+
+fn paint_segment(window: &mut Window, a: Projected, b: Projected, width: f32, color: Hsla) {
     let mut pb = PathBuilder::stroke(px(width.max(0.75)));
-    pb.move_to(point(px(ax), px(ay)));
-    pb.line_to(point(px(bx), px(by)));
+    append_segment(&mut pb, a, b);
     if let Ok(path) = pb.build() {
         window.paint_path(path, color);
     }
@@ -1670,52 +1611,26 @@ fn paint_sphere_quads(window: &mut Window, geom: (f32, f32, f32), shade: (u32, u
         fog,
         1.0,
     );
-    let base_col = blend_hex(base_hex, bg_hex, fog, 1.0);
+    let disc = |offset: f32, radius: f32, color: Hsla| {
+        let origin = point(px(sx - offset - radius), px(sy - offset - radius));
+        let diameter = px(radius * 2.0);
+        fill(Bounds::new(origin, size(diameter, diameter)), color)
+            .corner_radii(Corners::all(px(radius)))
+    };
     let border_w = if r >= 4.0 { 0.9 } else { 0.0 };
-    window.paint_quad(quad(
-        Bounds::new(
-            point(px(sx - r), px(sy - r)),
-            size(px(r * 2.0), px(r * 2.0)),
-        ),
-        Corners::all(px(r)),
-        base_col,
-        Edges::all(px(border_w)),
-        rim_col,
-        BorderStyle::Solid,
-    ));
+    window.paint_quad(
+        disc(0.0, r, blend_hex(base_hex, bg_hex, fog, 1.0))
+            .border_widths(Edges::all(px(border_w)))
+            .border_color(rim_col),
+    );
     if r >= 4.0 {
-        let mr = r * 0.66;
-        let ox = sx - r * 0.16;
-        let oy = sy - r * 0.16;
-        let mid_col = blend_hex(lighten_hex(base_hex, 0.28), bg_hex, fog * 0.85, 0.78);
-        window.paint_quad(quad(
-            Bounds::new(
-                point(px(ox - mr), px(oy - mr)),
-                size(px(mr * 2.0), px(mr * 2.0)),
-            ),
-            Corners::all(px(mr)),
-            mid_col,
-            Edges::all(px(0.0)),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
+        let mid = blend_hex(lighten_hex(base_hex, 0.28), bg_hex, fog * 0.85, 0.78);
+        window.paint_quad(disc(r * 0.16, r * 0.66, mid));
     }
     if r >= 5.0 {
-        let sr = (r * 0.25).max(1.2);
-        let ox = sx - r * 0.33;
-        let oy = sy - r * 0.33;
-        let spec_alpha = (0.62 * (1.0 - fog * 0.75)).clamp(0.12, 0.65);
-        window.paint_quad(quad(
-            Bounds::new(
-                point(px(ox - sr), px(oy - sr)),
-                size(px(sr * 2.0), px(sr * 2.0)),
-            ),
-            Corners::all(px(sr)),
-            rgba(0xFFFFFF00 | ((spec_alpha * 255.0) as u32)),
-            Edges::all(px(0.0)),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
+        let alpha = (0.62 * (1.0 - fog * 0.75)).clamp(0.12, 0.65);
+        let specular = rgba(0xFFFFFF00 | ((alpha * 255.0) as u32));
+        window.paint_quad(disc(r * 0.33, (r * 0.25).max(1.2), specular.into()));
     }
 }
 
@@ -1732,7 +1647,7 @@ fn paint_molecule(
         backbone_color,
         is_dark,
     } = *view;
-    let bg_hex: u32 = pick(is_dark, 0x0F131A, 0xF3F5F9);
+    let bg_hex: u32 = if is_dark { 0x0F131A } else { 0xF3F5F9 };
     window.paint_quad(fill(bounds, rgb(bg_hex)));
     let w = f32::from(bounds.size.width);
     let h = f32::from(bounds.size.height);
@@ -1787,6 +1702,10 @@ fn paint_molecule(
         (1.0 - near) * 0.52
     };
 
+    let visible_link = |&(a, b): &(u32, u32)| {
+        let (pa, pb) = (proj[a as usize], proj[b as usize]);
+        (pa.visible && pb.visible).then_some(((pa.rz + pb.rz) * 0.5, a, b))
+    };
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         if style == RenderStyle::Backbone {
             let links: &[(u32, u32)] = if !model.backbone_links.is_empty() {
@@ -1794,13 +1713,7 @@ fn paint_molecule(
             } else {
                 &model.bonds
             };
-            let mut order: Vec<(f32, u32, u32)> = Vec::with_capacity(links.len());
-            for &(a, b) in links {
-                let (pa, pb) = (proj[a as usize], proj[b as usize]);
-                if pa.visible && pb.visible {
-                    order.push(((pa.rz + pb.rz) * 0.5, a, b));
-                }
-            }
+            let mut order: Vec<_> = links.iter().filter_map(visible_link).collect();
             order.sort_by(|x, y| x.0.total_cmp(&y.0));
             let denom = model.atoms.len().saturating_sub(1).max(1) as f32;
             let thick_base = (if links.len() > 2_000 { 1.8 } else { 3.2 }) * zoom.sqrt();
@@ -1814,15 +1727,8 @@ fn paint_molecule(
                         }
                     };
                     let width = (thick_base * ((pa.persp + pb.persp) * 0.5)).clamp(1.0, 7.0);
-                    paint_segment(
-                        window,
-                        pa.sx,
-                        pa.sy,
-                        pb.sx,
-                        pb.sy,
-                        width,
-                        blend_hex(hex, bg_hex, fog_of(zm), 0.96),
-                    );
+                    let color = blend_hex(hex, bg_hex, fog_of(zm), 0.96);
+                    paint_segment(window, pa, pb, width, color);
                 }
             } else {
                 const DEPTH_BANDS: usize = 8;
@@ -1846,8 +1752,7 @@ fn paint_molecule(
                         }
                     };
                     let bi = db * COLOR_BANDS + cb;
-                    paths[bi].move_to(point(px(pa.sx), px(pa.sy)));
-                    paths[bi].line_to(point(px(pb.sx), px(pb.sy)));
+                    append_segment(&mut paths[bi], pa, pb);
                     used[bi] = true;
                 }
                 for (bi, pb) in paths.into_iter().enumerate() {
@@ -1871,51 +1776,34 @@ fn paint_molecule(
             return;
         }
 
-        let bond_hex: u32 = pick(is_dark, 0x94A3B8, 0x64748B);
+        let bond_hex: u32 = if is_dark { 0x94A3B8 } else { 0x64748B };
         let draw_bonds_inline = style == RenderStyle::BallAndStick && model.bonds.len() <= 4_000;
         if style == RenderStyle::BallAndStick && !draw_bonds_inline {
             let mut pb = PathBuilder::stroke(px(1.1));
             let mut any_bond = false;
-            for &(a, b) in &model.bonds {
-                let (pa, pb_pt) = (proj[a as usize], proj[b as usize]);
-                if pa.visible && pb_pt.visible {
-                    pb.move_to(point(px(pa.sx), px(pa.sy)));
-                    pb.line_to(point(px(pb_pt.sx), px(pb_pt.sy)));
-                    any_bond = true;
-                }
+            for (_, a, b) in model.bonds.iter().filter_map(visible_link) {
+                append_segment(&mut pb, proj[a as usize], proj[b as usize]);
+                any_bond = true;
             }
             if any_bond && let Ok(path) = pb.build() {
                 window.paint_path(path, blend_hex(bond_hex, bg_hex, 0.25, 0.72));
             }
         }
 
-        let mut items = Vec::with_capacity(
-            model.atoms.len()
-                + if draw_bonds_inline {
-                    model.bonds.len()
-                } else {
-                    0
-                },
-        );
-        if draw_bonds_inline {
-            for &(a, b) in &model.bonds {
-                let (pa, pb) = (proj[a as usize], proj[b as usize]);
-                if pa.visible && pb.visible {
-                    items.push(DrawItem::Bond {
-                        z: (pa.rz + pb.rz) * 0.5,
-                        a,
-                        b,
-                    });
-                }
-            }
+        let bond_count = if draw_bonds_inline {
+            model.bonds.len()
+        } else {
+            0
+        };
+        let mut items = Vec::with_capacity(model.atoms.len() + bond_count);
+        for (z, a, b) in model.bonds[..bond_count].iter().filter_map(visible_link) {
+            items.push(DrawItem::Bond { z, a, b });
         }
-        for (i, p) in proj.iter().enumerate() {
-            if p.visible {
-                items.push(DrawItem::Atom {
-                    z: p.rz,
-                    idx: i as u32,
-                });
-            }
+        for (i, p) in proj.iter().enumerate().filter(|(_, p)| p.visible) {
+            items.push(DrawItem::Atom {
+                z: p.rz,
+                idx: i as u32,
+            });
         }
         items.sort_by(|x, y| x.z().total_cmp(&y.z()));
 
@@ -1930,30 +1818,37 @@ fn paint_molecule(
                 DrawItem::Bond { z, a, b } => {
                     let (pa, pb) = (proj[a as usize], proj[b as usize]);
                     let w_px = (bond_w_base * ((pa.persp + pb.persp) * 0.5)).clamp(1.0, 5.5);
-                    paint_segment(
-                        window,
-                        pa.sx,
-                        pa.sy,
-                        pb.sx,
-                        pb.sy,
-                        w_px,
-                        blend_hex(bond_hex, bg_hex, fog_of(z), 0.9),
-                    );
+                    let color = blend_hex(bond_hex, bg_hex, fog_of(z), 0.9);
+                    paint_segment(window, pa, pb, w_px, color);
                 }
                 DrawItem::Atom { z, idx } => {
                     let atom = &model.atoms[idx as usize];
                     let p = proj[idx as usize];
-                    let radius = (vdw_radius(atom.element) * r_mult * ang_to_px * p.persp)
-                        .clamp(r_min, r_max);
+                    let style = element_style(atom.element);
+                    let color = if is_dark { style.dark } else { style.light };
+                    let radius = (style.vdw * r_mult * ang_to_px * p.persp).clamp(r_min, r_max);
                     paint_sphere_quads(
                         window,
                         (p.sx, p.sy, radius),
-                        (cpk_rgb(atom.element, is_dark), bg_hex, fog_of(z), is_dark),
+                        (color, bg_hex, fog_of(z), is_dark),
                     );
                 }
             }
         }
     });
+}
+
+fn viewer_selection<T: 'static>(
+    cx: &Cx,
+    select: fn(&mut BioViewerState, T),
+) -> impl Fn(T, &mut Window, &mut App) + 'static {
+    let viewer = cx.weak_entity();
+    move |value, _, cx| {
+        let _ = viewer.update(cx, |this, cx| {
+            select(&mut this.local.bio_viewer, value);
+            cx.notify();
+        });
+    }
 }
 
 impl WorkWorkbenchView {
@@ -2122,27 +2017,29 @@ impl WorkWorkbenchView {
         let can_clear = is_normal && (has_mol || v.error.is_some() || loading.is_some());
 
         let header_btns = row_wrap()
-            .child(btn(
+            .child(v_primary(
                 "bio-viewer-browse-btn",
                 "Browse Structure (.pdb / .cif / .xyz)…",
-                Btn::Primary,
                 actions_disabled,
-                cx.listener(|this, _, _, cx| this.browse_bio_structure(cx)),
+                Self::browse_bio_structure,
+                cx,
             ))
-            .child(btn(
+            .child(v_btn(
                 "bio-viewer-sample-caffeine-btn",
                 "Load Built-In Sample (Caffeine)",
                 Btn::Ghost,
                 actions_disabled,
-                cx.listener(|this, _, _, cx| this.load_bio_sample_caffeine(cx)),
+                Self::load_bio_sample_caffeine,
+                cx,
             ))
             .when(can_clear, |bar| {
-                bar.child(btn(
+                bar.child(v_btn(
                     "bio-viewer-clear-btn",
                     "Clear",
                     Btn::Ghost,
                     s.locked,
-                    cx.listener(|this, _, _, cx| this.clear_bio_structure(cx)),
+                    Self::clear_bio_structure,
+                    cx,
                 ))
             });
 
@@ -2173,35 +2070,24 @@ impl WorkWorkbenchView {
         }
 
         if let Some(mol) = &v.molecule {
-            let model_ix = v.model_index.min(mol.models.len().saturating_sub(1));
+            let model_count = mol.models.len();
+            let model_ix = v.model_index.min(model_count.saturating_sub(1));
             let model = &mol.models[model_ix];
             let style = v.style;
             let bb_color = v.backbone_color;
             let is_dark = cx.theme().is_dark();
 
-            let weak_style = cx.weak_entity();
             let style_strip = choice_strip(
                 "bio-viewer-style",
                 RenderStyle::ITEMS,
                 style,
-                move |next, _, cx| {
-                    let _ = weak_style.update(cx, |this, cx| {
-                        this.local.bio_viewer.style = next;
-                        cx.notify();
-                    });
-                },
+                viewer_selection(cx, |v, next| v.style = next),
             );
-            let weak_bb = cx.weak_entity();
             let bb_strip = choice_strip(
                 "bio-viewer-bb-color",
                 BackboneColorMode::ITEMS,
                 bb_color,
-                move |next, _, cx| {
-                    let _ = weak_bb.update(cx, |this, cx| {
-                        this.local.bio_viewer.backbone_color = next;
-                        cx.notify();
-                    });
-                },
+                viewer_selection(cx, |v, next| v.backbone_color = next),
             );
 
             let (src_lbl, src_tone) = match mol.source {
@@ -2210,32 +2096,21 @@ impl WorkWorkbenchView {
                 StructureSource::BreakUiPreview => ("BreakUI Preview", NoticeTone::Neutral),
             };
 
-            let camera_button =
+            let mut camera =
                 |id: &'static str, label: &'static str, action: fn(&mut BioViewerState)| {
-                    act_btn(
-                        id,
-                        label,
-                        Btn::Ghost,
-                        cx.listener(move |this, _, _, cx| {
-                            action(&mut this.local.bio_viewer);
-                            cx.notify();
-                        }),
-                    )
+                    let update = move |this: &mut Self, cx: &mut Cx| {
+                        action(&mut this.local.bio_viewer);
+                        cx.notify();
+                    };
+                    v_ghost(id, label, update, cx)
                 };
+            let reset = BioViewerState::reset_camera;
             let zoom_controls = h_flex()
                 .gap_1()
                 .items_center()
-                .child(camera_button("bio-viewer-zoom-out", "−", |v| {
-                    v.zoom_by(0.8)
-                }))
-                .child(camera_button("bio-viewer-zoom-in", "+", |v| {
-                    v.zoom_by(1.25)
-                }))
-                .child(camera_button(
-                    "bio-viewer-reset-view",
-                    "Reset View",
-                    BioViewerState::reset_camera,
-                ));
+                .child(camera("bio-viewer-zoom-out", "−", |v| v.zoom_by(0.8)))
+                .child(camera("bio-viewer-zoom-in", "+", |v| v.zoom_by(1.25)))
+                .child(camera("bio-viewer-reset-view", "Reset View", reset));
 
             let controls = wrap_bar()
                 .justify_between()
@@ -2243,24 +2118,22 @@ impl WorkWorkbenchView {
                     row_wrap()
                         .child(style_strip)
                         .when(style == RenderStyle::Backbone, |r| r.child(bb_strip))
-                        .when(mol.models.len() > 1, |r| {
+                        .when(model_count > 1, |r| {
                             let plus = pick(mol.models_truncated, "+", "");
-                            let lbl = format!("Model {}/{}{plus}", model_ix + 1, mol.models.len());
-                            r.child(btn(
-                                "bio-viewer-model-prev",
-                                "Prev",
-                                Btn::Ghost,
-                                model_ix == 0,
-                                cx.listener(|this, _, _, cx| this.step_bio_model(-1, cx)),
-                            ))
-                            .child(quiet_value(lbl, cx))
-                            .child(btn(
-                                "bio-viewer-model-next",
-                                "Next",
-                                Btn::Ghost,
-                                model_ix + 1 >= mol.models.len(),
-                                cx.listener(|this, _, _, cx| this.step_bio_model(1, cx)),
-                            ))
+                            let lbl = format!("Model {}/{model_count}{plus}", model_ix + 1);
+                            let step = |id: &'static str, label: &'static str, delta, disabled| {
+                                let cb = cx
+                                    .listener(move |this, _, _, cx| this.step_bio_model(delta, cx));
+                                btn(id, label, Btn::Ghost, disabled, cb)
+                            };
+                            r.child(step("bio-viewer-model-prev", "Prev", -1, model_ix == 0))
+                                .child(quiet_value(lbl, cx))
+                                .child(step(
+                                    "bio-viewer-model-next",
+                                    "Next",
+                                    1,
+                                    model_ix + 1 >= model_count,
+                                ))
                         }),
                 )
                 .child(
@@ -2360,71 +2233,55 @@ impl WorkWorkbenchView {
                         .px_2()
                         .py_0p5()
                         .rounded(px(6.))
-                        .bg(rgba(pick(is_dark, 0x00000088, 0xFFFFFFCC)))
+                        .bg(rgba(if is_dark { 0x00000088 } else { 0xFFFFFFCC }))
                         .text_size(px(11.))
                         .text_color(cx.theme().foreground)
                         .child(caption),
                 );
             card = card.child(stage);
 
-            let mut atoms_val = format_thousands(model.atoms.len() as u64);
+            let count = |n: usize| format_thousands(n as u64);
+            let mut atoms_val = count(model.atoms.len());
             if model.atoms.len() != model.total_atoms_in_file {
-                let total = format_thousands(model.total_atoms_in_file as u64);
-                atoms_val.push_str(&format!(" / {total}"));
+                atoms_val.push_str(&format!(" / {}", count(model.total_atoms_in_file)));
             }
-            let span_val = format!(
-                "{:.1} × {:.1} × {:.1} Å",
-                mol.span_angstrom[0], mol.span_angstrom[1], mol.span_angstrom[2]
-            );
+            let [x, y, z] = mol.span_angstrom;
+            let span_val = format!("{x:.1} × {y:.1} × {z:.1} Å");
             let conf_val = if mol.models_truncated {
-                format!("{} / {}", mol.models.len(), mol.total_models_seen)
+                format!("{model_count} / {}", mol.total_models_seen)
             } else {
-                mol.models.len().to_string()
+                model_count.to_string()
             };
             let detail = if model_ix > 0 {
                 format!(
                     "Unaligned RMSD {:.2} Å vs M1 (centered, no rotation)",
                     model.rmsd_vs_first
                 )
-            } else if mol.models.len() == 1 && mol.source == StructureSource::BuiltInSample {
+            } else if model_count == 1 && mol.source == StructureSource::BuiltInSample {
                 "sample (not a disk file)".to_owned()
             } else {
                 mol.format_label.to_owned()
             };
             let conf_sub = format!("Rg {:.2} Å · {detail}", model.rg_angstrom);
-            let links_sub = if model.bonds.is_empty() && !model.backbone_links.is_empty() {
-                human_plural(
-                    model.backbone_links.len(),
-                    "backbone link",
-                    "backbone links",
-                )
+            let links = model.backbone_links.len();
+            let links_sub = if model.bonds.is_empty() && links > 0 {
+                human_plural(links, "backbone link", "backbone links")
             } else {
                 human_plural(model.bonds.len(), "bond", "bonds")
             };
+            let atom_detail = format!("{links_sub} · {}", mol.format_label);
+            let chains = format!("{} / {}", mol.chain_count, count(mol.residue_count));
+            let formula = mol
+                .formula
+                .as_ref()
+                .map(|f| format!("Est. formula: {f}"))
+                .unwrap_or_else(|| "Macromolecule (>500 atoms)".into());
+            let radius = format!("Radius {:.1} Å", mol.bounding_radius_angstrom);
             let tiles = [
-                (
-                    "Displayed / Total Atoms",
-                    atoms_val,
-                    format!("{links_sub} · {}", mol.format_label),
-                ),
-                (
-                    "Chains / Residues",
-                    format!(
-                        "{} / {}",
-                        mol.chain_count,
-                        format_thousands(mol.residue_count as u64)
-                    ),
-                    mol.formula
-                        .as_ref()
-                        .map(|f| format!("Est. formula: {f}"))
-                        .unwrap_or_else(|| "Macromolecule (>500 atoms)".into()),
-                ),
+                ("Displayed / Total Atoms", atoms_val, atom_detail),
+                ("Chains / Residues", chains, formula),
                 ("Conformations", conf_val, conf_sub),
-                (
-                    "Bounding Span",
-                    span_val,
-                    format!("Radius {:.1} Å", mol.bounding_radius_angstrom),
-                ),
+                ("Bounding Span", span_val, radius),
             ];
             card = card.child(metrics_rows(tiles, cx));
 
