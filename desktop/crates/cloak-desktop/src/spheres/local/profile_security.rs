@@ -1337,6 +1337,16 @@ impl WorkspaceWindow {
             });
         }
         let source = LegacyChatSource::detect_for_dir(dir_override, kind_override, false);
+        let service = self.service.clone();
+        let Some(expected_svc_gen) = service
+            .snapshot()
+            .ok()
+            .filter(|s| !s.locked)
+            .map(|s| s.service_generation)
+        else {
+            return;
+        };
+        let db_path = service.db_path().to_path_buf();
         let ent = local_ui_entity(&self.window_id, cx);
         let captured_gen = ent.update(cx, |s, cx| {
             s.legacy_import_gen = s.legacy_import_gen.saturating_add(1);
@@ -1351,11 +1361,28 @@ impl WorkspaceWindow {
             s.legacy_import_gen
         });
         cx.notify();
-        let service = self.service.clone();
-        self.spawn_local_bg_task(
-            ent,
-            move || service.import_legacy_chat_history(&source),
-            move |s, res| {
+        let weak_ent = ent.downgrade();
+        cx.spawn(async move |weak_self, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { service.import_legacy_chat_history(&source) })
+                .await;
+            if res.is_ok() {
+                cx.update(|cx| {
+                    crate::spheres::settings::reload_persisted_settings_if_healthy(&db_path, cx);
+                });
+            }
+            let allowed = weak_self
+                .update(cx, |this, _| {
+                    this.service
+                        .snapshot()
+                        .is_ok_and(|s| !s.locked && s.service_generation == expected_svc_gen)
+                })
+                .unwrap_or(false);
+            if !allowed {
+                return;
+            }
+            let _ = weak_ent.update(cx, |s, cx| {
                 if s.legacy_import_gen != captured_gen {
                     return;
                 }
@@ -1402,9 +1429,11 @@ impl WorkspaceWindow {
                         s.status_notice = Some(format!("Legacy chat import stopped: {err}"));
                     }
                 }
-            },
-            cx,
-        );
+                cx.notify();
+            });
+            let _ = weak_self.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     pub(crate) fn render_local_archive_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1479,8 +1508,8 @@ impl WorkspaceWindow {
                     action_row(
                         "Import Legacy Encrypted Chat History",
                         "Preserves message order, timestamps, roles, continued_from links, \
-                         attachments, and unsaved drafts. Records the legacy saving flag \
-                         separately without changing your active new-chat setting.",
+                         attachments, and unsaved drafts. On first clean import, seeds your \
+                         new-chat saving default only if no local choice is saved yet.",
                         (
                             "legacy-chat-import-run-btn",
                             pick(import_running, "Importing…", "Import Legacy Chats"),
@@ -1517,33 +1546,22 @@ impl WorkspaceWindow {
                     action_row(
                         "Export Encrypted Intelligence Archive v2",
                         format!(
-                            "Includes approved Library files, {}, {}, {}, Recipes, and optional Private Inbox.",
+                            "Coming soon — not yet wired. Will include approved Library files, {}, \
+                             {}, {}, Recipes, and optional Private Inbox.",
                             human_plural(prefs.items.len(), "AI Profile item", "AI Profile items"),
                             human_plural(prefs.guides.len(), "guide", "guides"),
                             human_plural(ws.grants.len(), "project grant", "project grants"),
                         ),
-                        ("archive-v2-export", "Export .cloaklibrary", Btn::Primary, false),
-                        cx.listener(|this, _, _, cx| {
-                            this.set_local_status_notice(
-                                "Prepared encrypted .cloaklibrary v2 archive manifest \
-                                 (PBKDF2 + AES-256-GCM; private keys and .env files excluded)."
-                                    .into(),
-                                cx,
-                            );
-                        }),
+                        ("archive-v2-export", "Coming soon", Btn::Primary, true),
+                        cx.listener(|_, _, _, _| {}),
                         cx,
                     ),
                     action_row(
                         "Restore from .cloaklibrary v1 / v2",
-                        "Validates AAD authenticity and previews path conflicts before touching any existing local files.",
-                        ("archive-v2-restore", "Verify & Restore…", Btn::Ghost, false),
-                        cx.listener(|this, _, _, cx| {
-                            this.set_local_status_notice(
-                                "Restore preview ready: verifies sh.regents.cloak.library/2 AAD and preserves existing local files."
-                                    .into(),
-                                cx,
-                            );
-                        }),
+                        "Coming soon — not yet wired. Will verify AAD authenticity and preview \
+                         path conflicts before touching any existing local files.",
+                        ("archive-v2-restore", "Coming soon", Btn::Ghost, true),
+                        cx.listener(|_, _, _, _| {}),
                         cx,
                     ),
                 ],
@@ -2140,8 +2158,8 @@ fn render_legacy_import_report(
         ));
     }
     let saving_lbl = match rep.chat_saving_preference {
-        Some(true) => "On (legacy metadata)",
-        Some(false) => "Off (legacy metadata)",
+        Some(true) => "On (seeded once when unset)",
+        Some(false) => "Off (seeded once when unset)",
         None => "Not specified",
     };
     let active_save_lbl = pick(active_save_history, "On", "Off");

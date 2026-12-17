@@ -25,6 +25,10 @@ pub(crate) fn is_recording_shortcut(window_id: &str, cx: &App) -> bool {
     SettingsGlobal::is_recording_shortcut(window_id, cx)
 }
 
+pub(crate) fn reload_persisted_settings_if_healthy(db_path: &Path, cx: &mut App) {
+    SettingsGlobal::reload_if_healthy(db_path, cx);
+}
+
 pub(crate) fn shortcut_display_for(
     window_id: &str,
     db_path: &Path,

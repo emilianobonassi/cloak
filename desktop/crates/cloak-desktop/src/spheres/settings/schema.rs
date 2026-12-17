@@ -1722,6 +1722,43 @@ impl SettingsGlobal {
             .is_some_and(|g| g.load_error_by_path.contains_key(&pkey))
     }
 
+    /// Reloads cached preferences from disk after an out-of-band update (such as legacy chat
+    /// import seeding `saveChatHistory`) when the cached entry is healthy.
+    pub fn reload_if_healthy(db_path: &Path, cx: &mut App) {
+        let pkey = Self::prefs_key(db_path);
+        let should_reload = cx.try_global::<Self>().is_some_and(|g| {
+            g.prefs_by_path.contains_key(&pkey) && !g.load_error_by_path.contains_key(&pkey)
+        });
+        if !should_reload {
+            return;
+        }
+        let reloaded = load_persisted_settings(&pkey);
+        let peers = cx.update_global::<Self, Vec<WeakEntity<WorkspaceWindow>>>(|g, _| {
+            if !g.prefs_by_path.contains_key(&pkey) || g.load_error_by_path.contains_key(&pkey) {
+                return Vec::new();
+            }
+            match reloaded {
+                Ok(mut loaded) => {
+                    ensure_canonical_shortcuts(&mut loaded.shortcuts);
+                    sync_shortcuts_mirror(&loaded.shortcuts);
+                    g.prefs_by_path.insert(pkey.clone(), loaded);
+                    g.windows
+                        .values()
+                        .filter(|w| w.prefs_path == pkey)
+                        .filter_map(|w| w.parent.clone())
+                        .collect()
+                }
+                Err(err) => {
+                    g.load_error_by_path.insert(pkey, err);
+                    Vec::new()
+                }
+            }
+        });
+        for peer in peers {
+            let _ = peer.update(cx, |_, cx| cx.notify());
+        }
+    }
+
     pub fn attach_parent_if_missing(
         window_id: &str,
         parent: WeakEntity<WorkspaceWindow>,
@@ -2419,9 +2456,23 @@ fn format_shortcut_display(mods: &[String], key: &str) -> String {
 
 fn load_persisted_settings(path: &Path) -> Result<PersistedSettings, String> {
     match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-            format!("Saved settings file could not be parsed ({e}); showing safe defaults.")
-        }),
+        Ok(bytes) => match serde_json::from_slice::<PersistedSettings>(&bytes) {
+            Ok(prefs) => Ok(prefs),
+            Err(err) => {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes)
+                    && map.len() == 1
+                    && let Some(serde_json::Value::Bool(saving)) = map.get("saveChatHistory")
+                {
+                    return Ok(PersistedSettings {
+                        save_chat_history: *saving,
+                        ..PersistedSettings::default()
+                    });
+                }
+                Err(format!(
+                    "Saved settings file could not be parsed ({err}); showing safe defaults."
+                ))
+            }
+        },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(PersistedSettings::default()),
         Err(err) => Err(format!(
             "Saved settings file could not be read ({err}); showing safe defaults."
