@@ -3,9 +3,9 @@
   "generatedBy": "scripts/generate_capability_manifest.py",
   "evidenceSource": "reference/verification-evidence.v1.json",
   "sourceTargets": {
-    "macos": "0.11.4",
-    "windows": "0.11.4",
-    "linux": "0.11.4"
+    "macos": "0.11.6",
+    "windows": "0.11.6",
+    "linux": "0.11.6"
   },
   "releases": {
     "macos": {
@@ -182,11 +182,11 @@
           "app/Sources/RegentsCloak/ConnectedApps/AgentHomeView.swift",
           "core/crates/cloak-core/src/agent_home.rs"
         ],
-        "liveFilesSha256": "sha256:c25c146fe40b9bcc1a759fd517f8b1594af5020f6c26dcf720708857af917930",
+        "liveFilesSha256": "sha256:3f9db9ebe48f1293690a09d76ecf992f48b2109cbee5d5c986da36538677309d",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:c25c146fe40b9bcc1a759fd517f8b1594af5020f6c26dcf720708857af917930",
+            "expectedFilesSha256": "sha256:3f9db9ebe48f1293690a09d76ecf992f48b2109cbee5d5c986da36538677309d",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -194,7 +194,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:c25c146fe40b9bcc1a759fd517f8b1594af5020f6c26dcf720708857af917930",
+            "expectedFilesSha256": "sha256:3f9db9ebe48f1293690a09d76ecf992f48b2109cbee5d5c986da36538677309d",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -245,11 +245,11 @@
           "core/crates/cloak-core/src/agent_home.rs",
           "core/crates/cloak-core/src/approval_contract.rs"
         ],
-        "liveFilesSha256": "sha256:36c0c9b9fd5e67ff1233091c5ca1fcf1e99664e4da5dafca2e425acfa10eea3d",
+        "liveFilesSha256": "sha256:ed34360fb3a018a8653fbed6fef75df61b01f5839a12a770dba528c514964057",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:36c0c9b9fd5e67ff1233091c5ca1fcf1e99664e4da5dafca2e425acfa10eea3d",
+            "expectedFilesSha256": "sha256:ed34360fb3a018a8653fbed6fef75df61b01f5839a12a770dba528c514964057",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -257,7 +257,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:36c0c9b9fd5e67ff1233091c5ca1fcf1e99664e4da5dafca2e425acfa10eea3d",
+            "expectedFilesSha256": "sha256:ed34360fb3a018a8653fbed6fef75df61b01f5839a12a770dba528c514964057",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -311,11 +311,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+        "liveFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+            "expectedFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -323,7 +323,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9a378898ad57a630559ebdb617ffa3fe30735a15a29eff045af0fc2a708ff671",
+            "expectedFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -565,11 +565,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:453b8638f73051aaddb87a6e68920731a9828a8a8e7677dd1a63e8a5ff30f79f",
+        "liveFilesSha256": "sha256:9c197fe6c5fba36343681880a27d2d514dd4ae2fa7b2752908675c1786987a43",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:453b8638f73051aaddb87a6e68920731a9828a8a8e7677dd1a63e8a5ff30f79f",
+            "expectedFilesSha256": "sha256:9c197fe6c5fba36343681880a27d2d514dd4ae2fa7b2752908675c1786987a43",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -577,7 +577,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:453b8638f73051aaddb87a6e68920731a9828a8a8e7677dd1a63e8a5ff30f79f",
+            "expectedFilesSha256": "sha256:9c197fe6c5fba36343681880a27d2d514dd4ae2fa7b2752908675c1786987a43",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -585,7 +585,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:453b8638f73051aaddb87a6e68920731a9828a8a8e7677dd1a63e8a5ff30f79f",
+            "expectedFilesSha256": "sha256:9c197fe6c5fba36343681880a27d2d514dd4ae2fa7b2752908675c1786987a43",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -593,7 +593,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:453b8638f73051aaddb87a6e68920731a9828a8a8e7677dd1a63e8a5ff30f79f",
+            "expectedFilesSha256": "sha256:9c197fe6c5fba36343681880a27d2d514dd4ae2fa7b2752908675c1786987a43",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -614,6 +614,94 @@
       ],
       "statusTier": "implemented",
       "releaseDeltaNote": "Shared local-first Paranoid Mode status, single abstract question consultation, quasi-identifier disclosure review with interactive fact removal, single-worker bounded cover traffic, ApprovalBindingV3 spend lifecycle, and ObservationReceiptV2 local receipts wired across Rust, macOS, Windows 11, and Linux. Anonymous zkAPI payments remain macOS-only with no weaker substitute on Windows or Linux."
+    },
+    {
+      "id": "visa_local_workspace",
+      "pillar": "Local Work & Agent Approvals",
+      "platform": "cross_platform_desktop",
+      "release": "source",
+      "featureGate": "none",
+      "runtimePackDependency": null,
+      "defaultState": "local_drafting_and_v3_zero_fee_approval_wired",
+      "enforcementSite": "core/crates/cloak-core/src/visa/tasks.rs:revalidate_free_submission_v3",
+      "sourceImplementation": "present",
+      "callerWiring": {
+        "rustCore": "wired",
+        "macos": "wired",
+        "windows": "wired",
+        "linux": "wired",
+        "ios": "pending",
+        "android": "pending"
+      },
+      "behavioralVerification": {
+        "overallStatus": "awaiting_behavioral_verification",
+        "requiredPlatforms": [
+          "rust_core",
+          "macos",
+          "windows",
+          "linux"
+        ],
+        "trackedFiles": [
+          "app/Sources/RegentsCloak/LocalWork/VisaTab.swift",
+          "app/Sources/RegentsCloak/LocalWork/VisaWorkspace.swift",
+          "core/crates/cloak-core/src/visa/files.rs",
+          "core/crates/cloak-core/src/visa/mcp.rs",
+          "core/crates/cloak-core/src/visa/mod.rs",
+          "core/crates/cloak-core/src/visa/runtime.rs",
+          "core/crates/cloak-core/src/visa/tasks.rs",
+          "core/crates/cloak-ffi/src/dispatch/visa.rs",
+          "windows/src-tauri/src/visa.rs",
+          "windows/src/views/VisaView.tsx"
+        ],
+        "liveFilesSha256": "sha256:0904cd49d931e30b6548f8893698c3d796f68cd973f2b54cdf3b8fbbd41e3b2d",
+        "platforms": {
+          "rust_core": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:0904cd49d931e30b6548f8893698c3d796f68cd973f2b54cdf3b8fbbd41e3b2d",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          },
+          "macos": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:0904cd49d931e30b6548f8893698c3d796f68cd973f2b54cdf3b8fbbd41e3b2d",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          },
+          "windows": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:0904cd49d931e30b6548f8893698c3d796f68cd973f2b54cdf3b8fbbd41e3b2d",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          },
+          "linux": {
+            "status": "awaiting_behavioral_verification",
+            "expectedFilesSha256": "sha256:0904cd49d931e30b6548f8893698c3d796f68cd973f2b54cdf3b8fbbd41e3b2d",
+            "command": null,
+            "suite": null,
+            "configuration": null,
+            "candidateCommitSha": null
+          }
+        }
+      },
+      "releasedArtifactAvailability": {
+        "released": false,
+        "artifact": null,
+        "note": "Not yet bound to a signed shipped release artifact; source-tree version strings do not establish release availability."
+      },
+      "verificationEvidence": [
+        "core/crates/cloak-core/src/visa/mod.rs#tests",
+        "core/crates/cloak-core/src/visa/mcp.rs#tests",
+        "windows/src-tauri/src/visa.rs#tests",
+        "windows/tests/visa.test.ts"
+      ],
+      "statusTier": "implemented",
+      "releaseDeltaNote": "Work supports Visa drafts and review on Mac, Windows and Linux. Live Visa CLI connection, screened task search and owner-reviewed free submissions require an Apple silicon Mac with a verified installation. Purchases are off."
     }
   ],
   "routes": [

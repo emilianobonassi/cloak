@@ -1,5 +1,7 @@
 //! Stateless domain dispatchers for `cloak_ffi_invoke`.
 
+mod visa;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,6 +58,9 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_params, parse_timestamp, val};
+
+#[path = "dispatch/agent.rs"]
+mod agent;
 
 fn ffi_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -572,7 +577,9 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "bio" | "molecule" | "science" => dispatch_science(op, params),
         "notebooks" => dispatch_notebooks(op, params),
         "agent_home" => dispatch_agent_home(op, params),
+        "agent" => agent::dispatch_agent(op, params),
         "imd" => dispatch_imd(op, params),
+        "visa" => visa::dispatch(op, params),
         "poidh" => dispatch_poidh(op, params),
         "zama" => dispatch_zama(op, params),
         "pqc" => crate::pqc::dispatch(op, params, effective_science_policy),
@@ -1023,6 +1030,9 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 st.synced = true;
                 st.policy_epoch
             };
+            if p.offline_session_enforced || p.security_profile != SecurityProfile::PrivateCloud {
+                cloak_core::visa::stop();
+            }
             let mut revoked_tasks = 0usize;
             if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly | SecurityProfile::AnonCloud) {
                 for entry in download_tasks().lock().unwrap_or_else(|e| e.into_inner()).values() {
@@ -1753,6 +1763,14 @@ fn dispatch_providers(op: &str, params: Value) -> FfiResult {
 }
 
 fn tm_err(e: cloak_core::taskmarket::TaskmarketError) -> FfiError { FfiError::failed("taskmarket_error", e) }
+fn open_tm_offline_checked(
+    data_dir: Option<PathBuf>,
+    params: &Value,
+    requested: Option<SecurityProfile>,
+) -> Result<(TaskmarketController, SecurityProfile), FfiError> {
+    let dir = data_dir.unwrap_or_else(default_data_dir);
+    cloak_core::taskmarket::open_offline_checked(dir, params, requested).map_err(tm_err)
+}
 fn open_tm(d: Option<PathBuf>) -> Result<TaskmarketController, FfiError> { TaskmarketController::open(d.unwrap_or_else(default_data_dir)).map_err(tm_err) }
 fn open_tm_with_ledger(d: Option<PathBuf>, lp: Option<PathBuf>) -> Result<TaskmarketController, FfiError> {
     let dir = d.unwrap_or_else(default_data_dir);
@@ -1796,6 +1814,7 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
         }
         let lp = params.get("spendLedgerPath").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(PathBuf::from);
         let mut c = open_tm_with_ledger(Some(dir.clone()), lp)?;
+        cloak_core::taskmarket::enforce_offline_posture(&mut c, &dir, &params);
         let ctx = TaskmarketDispatchCtx {
             include_raw_in_highlighted: true,
             require_export_output_path: true,
@@ -1811,32 +1830,77 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
     match action {
         "snapshot" => { let p = ffi_params!(default params; data_dir: Option<PathBuf>, spend_ledger_path: Option<PathBuf>); val(open_tm_with_ledger(p.data_dir, p.spend_ledger_path)?.snapshot()) }
         "export_wallet_entry" => val(open_tm(ffi_params!(default params; data_dir: Option<PathBuf>).data_dir)?.export_wallet_vault_entry().map_err(tm_err)?),
-        "update_config" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, #[serde(flatten)] patch: TaskmarketConfigPatch); let mut c = open_tm(p.data_dir)?; c.update_config(p.patch).map_err(tm_err)?; val(c.snapshot()) }
+        "update_config" => {
+            let p = ffi_params!(params.clone(); data_dir: Option<PathBuf>, #[serde(flatten)] patch: TaskmarketConfigPatch);
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let snap = cloak_core::taskmarket::update_config_offline_checked(dir, &params, p.patch)
+                .map_err(tm_err)?;
+            val(snap)
+        }
         "update_grant" => { let p = ffi_params!(params; data_dir: Option<PathBuf>, #[serde(flatten)] patch: DeviceGrantPatch); let mut c = open_tm(p.data_dir)?; c.update_grant(p.patch).map_err(tm_err)?; val(c.snapshot()) }
         "approve_op" => {
             let p = ffi_params!(params; data_dir: Option<PathBuf>, op_id: Uuid, artifact_id: Option<String>, #[serde(default)] biometric_verified: bool);
             val(open_tm(p.data_dir)?.approve_op_with_biometric(p.op_id, p.artifact_id.as_deref(), p.biometric_verified).map_err(tm_err)?)
         }
         "base_transfer_tor" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, chain_id: Option<u64>, to: String, asset: String, amount_atomic: String, private_key_hex: Option<String>, gas_sponsor_private_key_hex: Option<String>, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>, rpc_url: Option<String>);
-            let c = open_tm(p.data_dir)?;
+            let p = ffi_params!(params.clone();
+                data_dir: Option<PathBuf>, chain_id: Option<u64>, to: String, asset: String, amount_atomic: String,
+                private_key_hex: Option<String>, gas_sponsor_private_key_hex: Option<String>,
+                security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>,
+                tor_socks_unix_path: Option<String>, rpc_url: Option<String>
+            );
+            let (c, eff) = open_tm_offline_checked(p.data_dir, &params, p.security_profile)?;
             let signer = load_tm_signer(&c, p.private_key_hex, "No Taskmarket wallet sealed in vault.")?;
             if p.gas_sponsor_private_key_hex.as_deref().is_some_and(|k| !k.trim().is_empty()) {
                 return Err(FfiError::invalid("Cross-wallet gas sponsorship is disabled to prevent linking Work, Cloud, and Private Funds addresses on-chain. Use the gasless Tor permit bridge or fund this wallet directly."));
             }
-            val(ffi_runtime().block_on(cloak_core::send_base_transfer_over_tor_sponsored(&signer, None, p.chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID), &p.to, &p.asset, &p.amount_atomic, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), p.rpc_url.as_deref())).map_err(tm_err)?)
+            let (tor_port, tor_unix) =
+                c.tor_socks(p.tor_socks_port, p.tor_socks_unix_path.as_deref());
+            val(ffi_runtime()
+                .block_on(cloak_core::send_base_transfer_over_tor_sponsored(
+                    &signer,
+                    None,
+                    p.chain_id.unwrap_or(cloak_core::TASKMARKET_BASE_CHAIN_ID),
+                    &p.to,
+                    &p.asset,
+                    &p.amount_atomic,
+                    eff,
+                    tor_port,
+                    tor_unix,
+                    p.rpc_url.as_deref(),
+                ))
+                .map_err(tm_err)?)
         }
         "relay_base_permit_tor" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, to: String, destination_asset: Option<String>, amount_micro_usd: u64, private_key_hex: Option<String>, security_profile: Option<SecurityProfile>, tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>);
-            let c = open_tm(p.data_dir)?;
+            let p = ffi_params!(params.clone();
+                data_dir: Option<PathBuf>, to: String, destination_asset: Option<String>, amount_micro_usd: u64,
+                private_key_hex: Option<String>, security_profile: Option<SecurityProfile>,
+                tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>
+            );
+            let (c, eff) = open_tm_offline_checked(p.data_dir, &params, p.security_profile)?;
             let signer = load_tm_signer(&c, p.private_key_hex, "No Taskmarket wallet sealed in vault.")?;
-            val(ffi_runtime().block_on(cloak_core::relay_base_usdc_permit_over_tor(&signer, &p.to, p.destination_asset.as_deref().unwrap_or("ETH"), p.amount_micro_usd, p.security_profile.unwrap_or(c.config.security_profile), p.tor_socks_port.or(c.config.tor_socks_port), p.tor_socks_unix_path.as_deref().or(c.config.tor_socks_unix_path.as_deref()), None)).map_err(tm_err)?)
+            let (tor_port, tor_unix) =
+                c.tor_socks(p.tor_socks_port, p.tor_socks_unix_path.as_deref());
+            val(ffi_runtime()
+                .block_on(cloak_core::relay_base_usdc_permit_over_tor(
+                    &signer,
+                    &p.to,
+                    p.destination_asset.as_deref().unwrap_or("ETH"),
+                    p.amount_micro_usd,
+                    eff,
+                    tor_port,
+                    tor_unix,
+                    None,
+                ))
+                .map_err(tm_err)?)
         }
         "ack_notifications" => { let p = ffi_params!(default params; data_dir: Option<PathBuf>, #[serde(default)] ids: Vec<String>); let mut c = open_tm(p.data_dir)?; let cleared = c.acknowledge_notifications(&p.ids).map_err(tm_err)?; Ok(json!({ "cleared": cleared, "snapshot": c.snapshot() })) }
         "reset_corrupt_spend_ledger" => { let p = ffi_params!(default params; data_dir: Option<PathBuf>, spend_ledger_path: Option<PathBuf>, #[serde(default)] carry_forward_spent_today_micro_usd: u64); let mut c = open_tm_with_ledger(p.data_dir, p.spend_ledger_path)?; c.acknowledge_and_reset_corrupt_spend_ledger(p.carry_forward_spent_today_micro_usd).map_err(tm_err)?; val(c.snapshot()) }
         "poll_events" => {
-            let p = ffi_params!(default params; data_dir: Option<PathBuf>, #[serde(default)] tracked_task_ids: Vec<String>, caller_auth: Option<CallerAuth>);
-            let mut c = open_tm(p.data_dir)?;
+            let p = ffi_params!(default params.clone();
+                data_dir: Option<PathBuf>, #[serde(default)] tracked_task_ids: Vec<String>, caller_auth: Option<CallerAuth>
+            );
+            let (mut c, _) = open_tm_offline_checked(p.data_dir, &params, None)?;
             let adp = c.build_adapter(0).map_err(tm_err)?;
             let added = ffi_runtime().block_on(c.poll_events(adp.as_ref(), &p.tracked_task_ids, p.caller_auth.as_ref())).map_err(tm_err)?;
             Ok(json!({ "added": added, "snapshot": c.snapshot() }))
@@ -1887,9 +1951,28 @@ fn dispatch_taskmarket(op: &str, params: Value) -> FfiResult {
             val(open_tm(p.data_dir)?.companion_tasks_page(p.limit.unwrap_or(25), p.cursor.as_deref()))
         }
         "companion_resolve_approval" => {
-            let p = ffi_params!(params; data_dir: Option<PathBuf>, approval_id: String, decision: String, #[serde(default)] biometric_verified: bool, spend_policy: Option<SpendPolicy>);
-            let (dir, pol) = (p.data_dir.unwrap_or_else(default_data_dir), p.spend_policy.unwrap_or_default());
-            Ok(json!({ "resolved": ffi_runtime().block_on(cloak_core::companion_resolve_taskmarket_approval(&dir, &p.approval_id, &p.decision, p.biometric_verified, &pol)).map_err(tm_err)? }))
+            let p = ffi_params!(params.clone();
+                data_dir: Option<PathBuf>, approval_id: String, decision: String, #[serde(default)] biometric_verified: bool,
+                spend_policy: Option<SpendPolicy>, security_profile: Option<SecurityProfile>,
+                tor_socks_port: Option<u16>, tor_socks_unix_path: Option<String>
+            );
+            let dir = p.data_dir.unwrap_or_else(default_data_dir);
+            let pol = p.spend_policy.unwrap_or_default();
+            let rt = (p.security_profile, p.tor_socks_port, p.tor_socks_unix_path);
+            let resolved = ffi_runtime()
+                .block_on(
+                    cloak_core::taskmarket::companion_resolve_approval_offline_checked(
+                        &dir,
+                        &params,
+                        &p.approval_id,
+                        &p.decision,
+                        p.biometric_verified,
+                        &pol,
+                        rt,
+                    ),
+                )
+                .map_err(tm_err)?;
+            Ok(json!({ "resolved": resolved }))
         }
         _ => Err(FfiError::new("unknown_op", format!("unsupported cloak-ffi op: {op}"))),
     }

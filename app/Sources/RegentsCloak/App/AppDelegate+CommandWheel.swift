@@ -187,6 +187,7 @@ extension AppDelegate {
         case "antseed": .antseed
         case "malibu": .malibu
         case "taskmarket": .taskmarket
+        case "visa": .visa
         case "poidh": .poidh
         case "imd": .imd
         case "arkhai", "arkhai scm": .arkhai

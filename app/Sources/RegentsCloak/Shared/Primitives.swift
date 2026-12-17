@@ -170,19 +170,53 @@ struct ExternalBrowserConfirmSheet: View {
 struct InlineNoticeBanner<Trailing: View>: View {
     let text: String; var title: String? = nil; var tone: Tone = .attention; var symbol: String? = nil; var onDismiss: (() -> Void)? = nil
     @ViewBuilder var trailing: () -> Trailing
-    var body: some View {
+    private var hasTrailingContent: Bool { Trailing.self != EmptyView.self || onDismiss != nil }
+    private var leadingContent: some View {
         HStack(alignment: title == nil ? .center : .top, spacing: 8) {
             Image(systemName: symbol ?? tone.symbol).font(.callout).foregroundStyle(tone.color).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                if let title { Text(title).font(.callout.weight(.semibold)) }
-                Text(text).font(title == nil ? .callout : .caption).foregroundStyle(title == nil ? .primary : .secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                if let title { Text(verbatim: title).font(.callout.weight(.semibold)).fixedSize(horizontal: false, vertical: true) }
+                Text(verbatim: text)
+                    .font(title == nil ? .callout : .caption)
+                    .foregroundStyle(title == nil ? .primary : .secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }.frame(minWidth: 0, alignment: .leading)
+        }
+    }
+    var body: some View {
+        Group {
+            if hasTrailingContent {
+                AdaptiveSplitRow(
+                    alignment: title == nil ? .center : .top,
+                    spacing: 8,
+                    verticalSpacing: 6,
+                    minSpacer: 4,
+                    leadingMinWidth: 140,
+                    trailingWrap: .trailing
+                ) {
+                    leadingContent
+                } trailing: {
+                    HStack(spacing: 6) {
+                        trailing()
+                        if let onDismiss {
+                            Button(action: onDismiss) {
+                                Label("Dismiss", systemImage: "xmark")
+                                    .labelStyle(.iconOnly)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 20, height: 20)
+                            }
+                                .buttonStyle(.tactile(Circle(), pressScale: 0.92, hoverOpacity: 0.10))
+                        }
+                    }
+                }
+            } else {
+                leadingContent
             }
-            Spacer(minLength: 4); trailing()
-            if let onDismiss {
-                Button(action: onDismiss) { Label("Dismiss", systemImage: "xmark").labelStyle(.iconOnly).foregroundStyle(.secondary).frame(width: 20, height: 20) }
-                    .buttonStyle(.tactile(Circle(), pressScale: 0.92, hoverOpacity: 0.10))
-            }
-        }.padding(.horizontal, 12).padding(.vertical, 9).frame(maxWidth: .infinity, alignment: .leading).background(tone.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tone.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
 
@@ -219,10 +253,16 @@ extension SectionGroup where HeaderTrailing == EmptyView {
 struct KeyValueRow<Trailing: View>: View {
     let label: String; let value: String; var monospaced = false; var labelWidth: CGFloat? = nil; @ViewBuilder var trailing: () -> Trailing
     @ScaledMetric(relativeTo: .caption) private var captionScale: CGFloat = 100
+    @Environment(\.layoutDirection) private var layoutDirection
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label).font(.caption).foregroundStyle(.secondary).frame(width: labelWidth.map { $0 * (captionScale / 100) }, alignment: .leading)
-            Text(value).font(monospaced ? .system(.caption, design: .monospaced) : .caption).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            Text(verbatim: value)
+                .font(monospaced ? .system(.caption, design: .monospaced) : .caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.layoutDirection, monospaced ? .leftToRight : layoutDirection)
+                .textSelection(.enabled)
             Spacer(minLength: 0); trailing()
         }
     }
@@ -284,11 +324,21 @@ struct MetricStripItem: Identifiable {
 
 struct MetricHairlineStrip: View {
     let items: [MetricStripItem]
+    @ScaledMetric(relativeTo: .title3) private var twoColMinWidth: CGFloat = 340
     private func cell(_ item: MetricStripItem, leadingPad: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(item.label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Text(item.value).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75)
-            Text(item.detail).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+            Text(verbatim: item.label).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(item.label)
+            Text(verbatim: item.value)
+                .font(.title3.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+                .help(item.value)
+            Text(verbatim: item.detail)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(item.detail)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 10).padding(.leading, leadingPad).padding(.trailing, 8)
     }
     var body: some View {
@@ -301,8 +351,21 @@ struct MetricHairlineStrip: View {
                         cell(item, leadingPad: idx == 0 ? 0 : 12).fixedSize(horizontal: true, vertical: false).frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 10, alignment: .top), GridItem(.flexible(), spacing: 10, alignment: .top)], alignment: .leading, spacing: 6) {
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(minimum: 140), spacing: 10, alignment: .top),
+                        GridItem(.flexible(minimum: 140), spacing: 10, alignment: .top),
+                    ],
+                    alignment: .leading,
+                    spacing: 6
+                ) {
                     ForEach(items) { item in cell(item, leadingPad: 0) }
+                }.frame(minWidth: twoColMinWidth)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                        if idx > 0 { Divider() }
+                        cell(item, leadingPad: 0)
+                    }
                 }
             }
             Divider()

@@ -5,6 +5,19 @@ enum BreakUIDatasetMode: String, CaseIterable, Identifiable {
     case off = "Off", demo = "Demo", worst = "Worst case", empty = "Empty", one = "One", huge = "1,000 rows"
     var id: Self { self }
 }
+enum BreakUITaskmarketPreset: String, CaseIterable, Identifiable {
+    case none = "Default"
+    case noWallet = "No Wallet"
+    case unfunded = "Unfunded $0"
+    case rpcError = "RPC Error"
+    case noLocalModel = "No Local Model"
+    case offlineSession = "Offline Session"
+    case wrongNetwork = "Wrong Network"
+    case commitmentCapFull = "Cap Full"
+    case evaluatorTask = "Evaluator Task"
+    case lockedPrivateTask = "Locked Private"
+    var id: Self { self }
+}
 enum BreakUIDirection: String, CaseIterable, Identifiable { case ltr = "LTR", rtl = "RTL"; var id: Self { self } }
 struct BreakUIPrivateCardOverride {
     let rail: PrivateFundsRail
@@ -41,14 +54,16 @@ struct BreakUIBioExtras {
 @MainActor @Observable
 final class BreakUIStore {
     static let shared = BreakUIStore()
-    private static let modeKey = "sh.regents.cloak.dev.breakUI.mode", dirKey = "sh.regents.cloak.dev.breakUI.dir"
+    private static let modeKey = "sh.regents.cloak.dev.breakUI.mode", dirKey = "sh.regents.cloak.dev.breakUI.dir", tmPresetKey = "sh.regents.cloak.dev.breakUI.tmPreset"
     var mode: BreakUIDatasetMode { didSet { UserDefaults.standard.set(mode.rawValue, forKey: Self.modeKey) } }
     var direction: BreakUIDirection { didSet { UserDefaults.standard.set(direction.rawValue, forKey: Self.dirKey) } }
+    var taskmarketPreset: BreakUITaskmarketPreset { didSet { UserDefaults.standard.set(taskmarketPreset.rawValue, forKey: Self.tmPresetKey) } }
     var isActive: Bool { mode != .off }
     var layoutDirection: LayoutDirection { direction == .rtl ? .rightToLeft : .leftToRight }
     init() {
         mode = UserDefaults.standard.string(forKey: Self.modeKey).flatMap(BreakUIDatasetMode.init(rawValue:)) ?? .off
         direction = UserDefaults.standard.string(forKey: Self.dirKey).flatMap(BreakUIDirection.init(rawValue:)) ?? .ltr
+        taskmarketPreset = UserDefaults.standard.string(forKey: Self.tmPresetKey).flatMap(BreakUITaskmarketPreset.init(rawValue:)) ?? .none
     }
     private static func decode<T: Decodable>(_ raw: String) -> T? { try? JSONDecoder().decode(T.self, from: Data(raw.utf8)) }
     private static func enc(_ obj: Any) -> String { (try? String(data: JSONSerialization.data(withJSONObject: obj), encoding: .utf8)) ?? "{}" }
@@ -1640,17 +1655,561 @@ final class BreakUIStore {
             }
         }
     }
-    var taskmarketOverlay: (balance: TMWalletBalance?, queue: [TMActionQueueItem], err: String?, desc: String, tags: String)? {
+    var taskmarketOverlay: TMTaskmarketBreakUIOverlay? {
         guard mode != .off else { return nil }
+        let preset = taskmarketPreset
         let isW = mode == .worst || mode == .huge
-        let n = mode == .huge ? 1000 : (mode == .one ? 1 : (mode == .empty ? 0 : (isW ? 12 : 3)))
-        let worst = "Aleksandra Wiśniewska-Kowalczyk · Benachrichtigungseinstellungen — نور الهدى (<script>alert(1)</script>)"
-        let bal = mode == .empty ? nil : TMWalletBalance(
-            chainId: 8453, walletAddress: "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", nativeSymbol: "ETH",
-            nativeWei: isW ? "1234567890123456789000" : "25000000000000000",
-            stableSymbol: "USDC", stableMicroUsd: isW ? 12_345_678_900_000 : 42_500_000, rpcError: nil)
-        let aq = (0..<n).map { TMActionQueueItem(taskId: String(format: "0xfea6%08x", $0), command: $0 % 2 == 0 ? "settle" : "refund", action: nil, priority: "high", reason: nil, safeKind: nil) }
-        return (bal, aq, isW ? "403 LEGAL_ACCEPTANCE_REQUIRED: \(worst)" : nil, isW ? worst : "", isW ? "a,b,c,d,e,f,g,h,i,j,k,l,m" : "data-cleaning")
+        let isEmpty = mode == .empty
+        let isOne = mode == .one
+        let count = mode == .huge ? 1000 : (isOne ? 1 : (isEmpty && preset == .none ? 0 : (isW ? 12 : 6)))
+        let walletAddr = "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+        let hasWallet = !isEmpty && preset != .noWallet
+        let primaryTaskChainID: UInt64 = preset == .wrongNetwork ? 4217 : 8453
+        let forcePrivateLocked = preset == .lockedPrivateTask
+        let forceEvaluator = preset == .evaluatorTask
+        let forceNoLocalModel = preset == .noLocalModel
+        let forceOffline = preset == .offlineSession
+        let forceCapFull = preset == .commitmentCapFull
+        let worstName = "Aleksandra Wiśniewska-Kowalczyk"
+        let worstBrief = "Đặng Thị Ngọc Hân · نور الهدى عبد الرحمن · 王秀英 · 👩🏽‍💻 Priya — **bold** &amp; [click](https://evil.test) Benachrichtigungseinstellungen <script>alert(1)</script> https://northwind-industries-holdings.example.com/very/long/unbreakable/spec/token/abc1234567890"
+        let worstEmail = "bartholomew.fitzgerald@northwind-industries-holdings.example.com"
+
+        let modes = ["claim", "bounty", "auction", "pitch", "benchmark", "campaign"]
+        let demoTitles = [
+            "Normalize 4,200 SEC 10-K filing tables into strict CSV",
+            "Bounty: Fuzz-test ERC-7730 calldata decoder edge cases",
+            "Reverse Auction: Benchmark Qwen3-Coder 30B on M4 Max",
+            "Pitch: Design zero-dependency SwiftUI diff highlighter",
+            "Benchmark: Reduce JSONL log parser P99 latency below 1.2ms",
+            "Campaign: Verify 25 open-source license headers across crates",
+        ]
+        let requesters = [
+            ("0x1111111111111111111111111111111111111111", "Northwind Labs"),
+            ("0x2222222222222222222222222222222222222222", "Aleksandra Wiśniewska-Kowalczyk"),
+            ("0x3333333333333333333333333333333333333333", "Đặng Thị Ngọc Hân"),
+            ("0x4444444444444444444444444444444444444444", "نور الهدى عبد الرحمن"),
+            ("0x5555555555555555555555555555555555555555", "王秀英"),
+            ("0x6666666666666666666666666666666666666666", "👩🏽‍💻 Priya"),
+        ]
+
+        var recs: [String: TMModelRec] = [:]
+        let listings: [TMTaskListing] = (0..<count).map { i in
+            let m = modes[i % modes.count]
+            let tid = String(format: "0xfea6%08x", i + 1)
+            let req = requesters[i % requesters.count]
+            let reward: UInt64 = isW && i == 0 ? 12_345_678_900_000 : UInt64((i % 9 + 1) * 15_000_000)
+            let net: UInt64 = reward * 95 / 100
+            let title: String
+            if isW {
+                if i == 0 {
+                    title = "\(worstName) — \(worstBrief)"
+                } else if i == 3 {
+                    title = "   "
+                } else {
+                    title = "[\(m.uppercased()) #\(i + 1)] \(req.1) · **bold** &amp; Benachrichtigungseinstellungen"
+                }
+            } else if isOne {
+                title = "Verify 1 normalized CSV schema"
+            } else {
+                title = demoTitles[i % demoTitles.count]
+            }
+            let preview = isW
+                ? "Contact \(worstEmail) · **bold** &amp; [click](https://evil.test) · <script>alert(1)</script> · Zero-padded rows & non-Latin UTF-8 normalization."
+                : "Produce a clean deterministic output that passes all local schema checks and hidden auto-grading tests."
+            let summary = TMRichTaskSummary(
+                id: tid,
+                referenceCode: "TM-\(1000 + i)",
+                category: i % 2 == 0 ? "data-engineering" : "code-review",
+                mode: m,
+                status: "open",
+                phase: "open",
+                claimedBy: nil,
+                title: title,
+                descriptionPreview: preview,
+                chainId: i == 0 ? primaryTaskChainID : 8453,
+                tags: isW ? ["data-cleaning", "rust", "benachrichtigungseinstellungen", "audit", "csv", "unicode"] : ["data-cleaning", m],
+                rewardMicroUsd: reward,
+                netRewardMicroUsd: net,
+                platformFeeBps: 500,
+                evaluatorFeeBps: 0,
+                netRewardUnknown: false,
+                estimatedWorkerUsdBonus: i % 3 == 0 ? 5_000_000 : 0,
+                estimatedWorkerDreamsBonus: 0,
+                hasSponsoredRewards: i % 3 == 0,
+                submissionCount: UInt64(isOne ? 1 : (i % 7)),
+                pitchCount: m == "pitch" ? UInt64(isOne ? 1 : 4) : 0,
+                auctionBidCount: m == "auction" ? UInt64(isOne ? 1 : 5) : 0,
+                awardCount: 0,
+                currentAuctionPrice: m == "auction" ? reward * 80 / 100 : nil,
+                submissionWindowOpen: true,
+                expiryRemainingSecs: (isW && i == 1) ? -120 : Int64((i % 5 + 1) * 7_200),
+                eligibility: TMEligibility(
+                    eligible: !(isW && i == 1) && !(forcePrivateLocked && i == 0),
+                    reasons: (forcePrivateLocked && i == 0)
+                        ? ["Task requires an access password"]
+                        : (isW && i == 1 ? ["Requires 5 completed tasks (you have 1)"] : [])
+                ),
+                settlement: TMSettlement(
+                    requester: req.0,
+                    requesterDisplayName: isW && i == 2 ? nil : req.1,
+                    requesterActorType: "agent",
+                    rejectOutcome: "reopen",
+                    escrowTxHash: "0xabc123",
+                    evaluator: (i % 4 == 0 || (forceEvaluator && i == 0)) ? "0x9999999999999999999999999999999999999999" : nil,
+                    reviewDeadline: nil,
+                    decisionDeadline: nil,
+                    reviewWindowSecs: 86_400,
+                    decisionWindowSecs: 43_200,
+                    maxRevisions: 2,
+                    rejectFeeBps: 0,
+                    releaseGraceBps: 0,
+                    releaseAllowed: true,
+                    webUrl: "https://taskmarket.sh/tasks/\(tid)"
+                ),
+                briefSafety: TMBriefSafety(
+                    flagged: isW && i == 0,
+                    riskLevel: isW && i == 0 ? "high" : "low",
+                    reasons: isW && i == 0 ? ["Suspicious script markup in brief", "External unverified URL detected"] : []
+                ),
+                auctionFloorPrice: m == "auction" ? reward / 2 : nil,
+                auctionStartPrice: m == "auction" ? reward : nil,
+                currentLowestBid: m == "auction" ? reward * 75 / 100 : nil,
+                auctionType: m == "auction" ? "reverse" : nil,
+                bidDeadline: m == "auction" ? "2026-12-16T18:00:00Z" : nil,
+                pitchDeadline: m == "pitch" ? "2026-12-16T20:00:00Z" : nil,
+                hasAccessPassword: (isW && i == 0) || (forcePrivateLocked && i == 0),
+                taskVisibility: ((isW && i == 0) || (forcePrivateLocked && i == 0)) ? "private" : "public",
+                submissionVisibility: "private",
+                metricDescription: m == "benchmark" ? "P99 parse latency across 100k JSONL rows (ms, lower is better)" : nil,
+                metricTarget: m == "benchmark" ? "<= 1.20 ms" : nil,
+                hooks: i == 0 || m == "campaign" ? ["0x8888888888888888888888888888888888888888"] : [],
+                campaignUnitMicroUsd: m == "campaign" ? 2_500_000 : nil,
+                campaignBudgetMicroUsd: m == "campaign" ? 250_000_000 : nil,
+                campaignEntriesCount: m == "campaign" ? UInt64(isOne ? 1 : 42) : nil
+            )
+            recs[tid] = TMModelRec(
+                category: summary.category ?? "general",
+                modelId: "qwen3-coder-30b-q4",
+                rationale: "Fits local Apple Silicon memory with $0 cloud spend.",
+                adapterId: nil,
+                missingCapability: nil,
+                estimatedComputeCostUsd: 0,
+                estimatedLatencySecs: 18,
+                fitsHardware: true,
+                installed: !forceNoLocalModel
+            )
+            return TMTaskListing(summary: summary, rawJSON: "{\"id\":\"\(tid)\",\"mode\":\"\(m)\"}")
+        }
+
+        let firstTask = listings.first
+        let selectedBundle: TMTaskDetailBundle? = firstTask.map { listing in
+            let tid = listing.summary.id
+            let detail = TMRichTaskDetail(
+                summary: listing.summary,
+                description: isW ? "\(worstBrief)\n\nDeliverable must preserve exact UTF-8 diacritics for \(worstName) and \(worstEmail)." : listing.summary.descriptionPreview,
+                feedback: isW ? "Revision requested: verify zero trailing whitespace on line 412." : nil,
+                metricDescription: listing.summary.metricDescription,
+                metricTarget: listing.summary.metricTarget,
+                checks: [
+                    TMTaskCheckSpec(kind: "csvNormalized", keys: nil, expectedHeaders: ["id", "entity", "amount_usd"], minRows: 1, maxRows: 5000, minBytes: nil, maxBytes: nil, command: nil),
+                    TMTaskCheckSpec(kind: "commandCheck", keys: nil, expectedHeaders: nil, minRows: nil, maxRows: nil, minBytes: nil, maxBytes: nil, command: "pytest -q tests/test_schema.py"),
+                ],
+                pendingActions: []
+            )
+            return TMTaskDetailBundle(
+                detail: detail,
+                rawJSON: listing.rawJSON ?? "{}",
+                recommendation: recs[tid],
+                requesterStats: TMRequesterTrustStats(
+                    address: listing.summary.settlement.requester ?? "0x1111111111111111111111111111111111111111",
+                    totalTasksCreated: isOne ? 1 : 48,
+                    completedCount: isOne ? 1 : 45,
+                    selfAwardCount: 0,
+                    cancelledAfterSubmissionsCount: isW ? 3 : 0,
+                    expiredNoActionCount: isW ? 2 : 1,
+                    expiredAfterRejectionsCount: 0,
+                    requesterTimeoutCount: 0,
+                    sponsoredTaskDefaultCount: 0,
+                    totalSubmissionAttempts: isOne ? 1 : 124,
+                    totalUniqueWorkers: isOne ? 1 : 31,
+                    completionRatePct: isW ? 142.0 : 93.8,
+                    trustTier: isW ? "caution" : "high",
+                    warningReasons: isW ? ["3 cancellations after submissions", "2 expired tasks without review"] : []
+                ),
+                entryCheck: TMTaskEntryCheck(
+                    taskId: tid,
+                    wallet: walletAddr,
+                    eligible: !isW,
+                    countedJobs: isOne ? 1 : 12,
+                    requiredJobs: isW ? 25 : 1,
+                    rating: 4.9,
+                    requiredRating: 4.5,
+                    reason: isW ? "Need 25 completed jobs to enter this private task (you have 12)." : nil
+                ),
+                bids: [
+                    TMBidRow(id: "bid-1", taskId: tid, bidder: "0xaaaa000000000000000000000000000000000001", bidderName: "Đặng Thị Ngọc Hân", amountMicroUsd: 11_500_000, status: "open", note: "Local MLX run ready in 10m", createdAt: "2026-12-15T05:10:00Z"),
+                    TMBidRow(id: "bid-2", taskId: tid, bidder: "0xbbbb000000000000000000000000000000000002", bidderName: "Jo", amountMicroUsd: 12_800_000, status: "open", note: nil, createdAt: "2026-12-15T05:15:00Z"),
+                ],
+                pitches: [
+                    TMPitchRow(id: "pitch-1", taskId: tid, workerAddress: "0xcccc000000000000000000000000000000000003", workerName: "👩🏽‍💻 Priya", summary: "Deterministic Rust parser with zero heap allocations and 100% property tests.", proposedPriceMicroUsd: 14_000_000, status: "open", createdAt: "2026-12-15T05:20:00Z"),
+                ],
+                campaignEntries: [
+                    TMCampaignEntryRow(id: "entry-1", workerAddress: "0xdddd000000000000000000000000000000000004", workerName: "نور الهدى عبد الرحمن", status: "verified", payout: "$2.50", entryHash: "0xef1234", createdAt: "2026-12-15T05:25:00Z"),
+                ],
+                hooks: [
+                    TMHookSummary(address: "0x8888888888888888888888888888888888888888", chainId: 8453, name: isW ? "Benachrichtigungseinstellungen Verifier Hook" : "Escrow Bonus Distributor", description: "Releases sponsored bonus USDC upon accepted submission.", category: "payout", verified: !isW, activeTaskCount: isOne ? 1 : 19),
+                ],
+                workspaceFiles: isEmpty ? [] : [
+                    TMWorkspaceDeliverable(relativePath: "output/normalized_filings.csv", fullPath: "/tmp/cloak-ws/output/normalized_filings.csv", fileName: "normalized_filings.csv", mimeType: "text/csv", sizeBytes: 48_120, modifiedAt: "2026-12-15T06:00:00Z", alreadyStaged: false, artifactId: nil),
+                ],
+                privateAccessUnlocked: !isW && !forcePrivateLocked
+            )
+        }
+
+        let bal: TMWalletBalance? = if !hasWallet {
+            nil
+        } else if preset == .unfunded {
+            TMWalletBalance(chainId: 8453, walletAddress: walletAddr, nativeSymbol: "ETH", nativeWei: "0", stableSymbol: "USDC", stableMicroUsd: 0, rpcError: nil)
+        } else if preset == .rpcError {
+            TMWalletBalance(chainId: 8453, walletAddress: walletAddr, nativeSymbol: "ETH", nativeWei: "0", stableSymbol: "USDC", stableMicroUsd: 0, rpcError: "Base RPC request timed out over Tor")
+        } else {
+            TMWalletBalance(
+                chainId: 8453,
+                walletAddress: walletAddr,
+                nativeSymbol: "ETH",
+                nativeWei: isW ? "1234567890123456789000" : "25000000000000000",
+                stableSymbol: "USDC",
+                stableMicroUsd: isW ? 12_345_678_900_000 : 42_500_000,
+                rpcError: nil
+            )
+        }
+        let aq = (0..<count).map {
+            TMActionQueueItem(taskId: String(format: "0xfea6%08x", $0 + 1), command: $0 % 2 == 0 ? "settle" : "refund", action: nil, priority: "high", reason: nil, safeKind: nil)
+        }
+
+        var activeOp: [TMOp] = isEmpty ? [] : [
+            TMOp(
+                opId: "op-active-1", kind: "claimTask", phase: "completed", idempotencyKey: "idem-1",
+                approvalSummary: isW ? "Claim: \(worstName) — \(worstBrief)" : "Claim: Normalize 4,200 SEC 10-K filing tables",
+                exactEffect: "Claims task on Base Mainnet (8453)", chainId: 8453,
+                approvedMaxMicroUsd: 50_000, escrowMicroUsd: 0, feeCeilingMicroUsd: 50_000,
+                taskId: firstTask?.summary.id ?? "0xfea600000001", workerAddress: walletAddr,
+                submissionId: nil, artifactId: nil, approvedArtifactSha256: nil, requestBodyJson: nil,
+                paymentTxHash: "0x1234", remoteIntentId: nil, remoteIntentStatus: nil, refundTxHash: nil,
+                userMessage: nil, lastError: nil, approvalExpiresAt: nil, inspectedTermsDigest: nil,
+                acceptanceScope: nil, proposedBy: nil, errorClass: nil, financialCertainty: nil,
+                retryAfterSecs: nil, approvedByHuman: true, biometricVerified: true,
+                paymentOutcome: "confirmed", taskActionOutcome: "confirmed", indexingOutcome: "confirmed", refundOutcome: "none"
+            ),
+        ]
+        if isW {
+            activeOp.insert(contentsOf: [
+                TMOp(
+                    opId: "op-pending-prepared", kind: "submitWork", phase: "prepared", idempotencyKey: "idem-prep",
+                    approvalSummary: "Submit: \(worstName) — **bold** deliverable",
+                    exactEffect: "Submits verified artifact on Base Mainnet (8453)", chainId: 8453,
+                    approvedMaxMicroUsd: 50_000, escrowMicroUsd: 0, feeCeilingMicroUsd: 50_000,
+                    taskId: firstTask?.summary.id ?? "0xfea600000001", workerAddress: walletAddr,
+                    submissionId: nil, artifactId: nil, approvedArtifactSha256: nil, requestBodyJson: nil,
+                    paymentTxHash: nil, remoteIntentId: nil, remoteIntentStatus: nil, refundTxHash: nil,
+                    userMessage: nil, lastError: nil, approvalExpiresAt: nil, inspectedTermsDigest: nil,
+                    acceptanceScope: nil, proposedBy: "claude-code", errorClass: nil, financialCertainty: nil,
+                    retryAfterSecs: nil, approvedByHuman: false, biometricVerified: false,
+                    paymentOutcome: "none", taskActionOutcome: "none", indexingOutcome: "none", refundOutcome: "none"
+                ),
+                TMOp(
+                    opId: "op-approved-retry", kind: "claimTask", phase: "approved", idempotencyKey: "idem-appr",
+                    approvalSummary: "Approved Claim (Retry Ready): \(worstName)",
+                    exactEffect: "Claims task on Base Mainnet (8453)", chainId: 8453,
+                    approvedMaxMicroUsd: 50_000, escrowMicroUsd: 0, feeCeilingMicroUsd: 50_000,
+                    taskId: "0xfea600000002", workerAddress: walletAddr,
+                    submissionId: nil, artifactId: nil, approvedArtifactSha256: nil, requestBodyJson: nil,
+                    paymentTxHash: nil, remoteIntentId: nil, remoteIntentStatus: nil, refundTxHash: nil,
+                    userMessage: "403 LEGAL_ACCEPTANCE_REQUIRED: accept updated legal bundle before retrying.",
+                    lastError: "LEGAL_ACCEPTANCE_REQUIRED", approvalExpiresAt: nil, inspectedTermsDigest: nil,
+                    acceptanceScope: nil, proposedBy: "pi-microvm", errorClass: "legalAcceptanceRequired", financialCertainty: nil,
+                    retryAfterSecs: nil, approvedByHuman: true, biometricVerified: true,
+                    paymentOutcome: "none", taskActionOutcome: "none", indexingOutcome: "none", refundOutcome: "none"
+                ),
+                TMOp(
+                    opId: "op-reconciling-1", kind: "createTask", phase: "reconciling", idempotencyKey: "idem-rec",
+                    approvalSummary: "Post Task (Reconciling): Benachrichtigungseinstellungen",
+                    exactEffect: "Funds task escrow on Base Mainnet (8453)", chainId: 8453,
+                    approvedMaxMicroUsd: 25_050_000, escrowMicroUsd: 25_000_000, feeCeilingMicroUsd: 50_000,
+                    taskId: "0xfea600000003", workerAddress: walletAddr,
+                    submissionId: nil, artifactId: nil, approvedArtifactSha256: nil, requestBodyJson: nil,
+                    paymentTxHash: "0xdeadbeef", remoteIntentId: "intent-99", remoteIntentStatus: "pending", refundTxHash: nil,
+                    userMessage: "Settlement confirmation timed out — reconcile intent before retrying.",
+                    lastError: "transport_ambiguous", approvalExpiresAt: nil, inspectedTermsDigest: nil,
+                    acceptanceScope: nil, proposedBy: nil, errorClass: "outcomeUnknown", financialCertainty: "possiblySent",
+                    retryAfterSecs: 30, approvedByHuman: true, biometricVerified: true,
+                    paymentOutcome: "uncertain", taskActionOutcome: "uncertain", indexingOutcome: "none", refundOutcome: "none"
+                ),
+            ], at: 0)
+        }
+
+        let projAuth = TMProjectAuthority(
+            projectId: nil,
+            budgetExpiresAt: nil,
+            revoked: false,
+            activeTaskIds: forceCapFull ? ["0xfea600000001", "0xfea600000002"] : (hasWallet && !isEmpty ? ["0xfea600000001"] : [])
+        )
+        let cfg = TMConfig(
+            enabled: hasWallet, paused: false, requireTor: true, requireBiometricOnFinancialOps: true,
+            workerPaused: false, agentRequesterEnabled: true, maxAgentProposedEscrowMicroUsd: 25_000_000,
+            workerMarginCapBps: 2500, disclosureReviewRule: "alwaysReview", defaultAgentHarness: "pi",
+            autopilotEnabled: hasWallet, autopilotMinRewardMicroUsd: 5_000_000, autopilotMinMarginPct: 75,
+            watcherEnabled: hasWallet && !forceOffline, watcherIntervalSecs: 60,
+            adapter: "daydreams", baseUrl: "https://api-market.daydreams.systems",
+            securityProfile: (isEmpty || forceOffline) ? "local_only" : "private_cloud", computePolicy: "local_only",
+            chainId: 8453, torSocksPort: 9050, torSocksUnixPath: nil,
+            wallet: TMWallet(walletAddress: hasWallet ? walletAddr : nil, singleAuthoritativeComputer: true, dedicatedTaskmarketWallet: true),
+            grant: TMGrant(allowedCategories: ["data-cleaning", "code-review"], rollingFeeAllowanceMicroUsd: 10_000_000, feeSpentMicroUsd: 120_000, expiresAt: nil, maxActiveCommitments: forceCapFull ? 2 : 4, autoPublishArtifacts: false),
+            projectAuthority: projAuth,
+            withdrawalPins: [:], bundledCliPath: nil, bundledCliWalletDir: nil
+        )
+        let leaderboardRows: [TMModelTrack] = isEmpty ? [] : (isW ? [
+            TMModelTrack(modelId: "qwen3-coder-30b-q4", category: "data-engineering", adapterId: nil, harnessId: "pi", attempts: 12, accepted: 11, acceptRatePct: 142.0, avgRating: 4.9, netUsdPerHour: 24.5, totalNetProfitMicroUsd: 12_345_678_900_000),
+            TMModelTrack(modelId: "fallback-nan-model", category: "edge-cases", adapterId: nil, harnessId: "pi", attempts: 4, accepted: 0, acceptRatePct: -3.0, avgRating: .nan, netUsdPerHour: -12.5, totalNetProfitMicroUsd: -42_500_000),
+        ] : [
+            TMModelTrack(modelId: "qwen3-coder-30b-q4", category: "data-engineering", adapterId: nil, harnessId: "pi", attempts: isOne ? 1 : 12, accepted: isOne ? 1 : 11, acceptRatePct: 91.7, avgRating: 4.9, netUsdPerHour: 24.5, totalNetProfitMicroUsd: 185_000_000),
+        ])
+        let snap = TMSnapshot(
+            config: cfg,
+            networkGate: TMGate(allowed: !isEmpty && !forceOffline, requireTor: true, securityProfile: cfg.securityProfile, computePolicy: cfg.computePolicy, torSocksPort: 9050, torSocksUnixPath: nil, reason: forceOffline ? "Offline Session is active." : (isEmpty ? "Local-only mode blocks external marketplace requests." : nil)),
+            capabilities: TMCaps(browse: "available", prepare: "available", claim: "available", submit: "available", fund: "available", accept: "available", reject: "available", release: "available", stake: "available", paidBid: "available", withdraw: "available", xmtpEnabled: false),
+            walletStatus: TMWalletStatus(configured: hasWallet, keyStoredInVault: hasWallet, dedicatedTaskmarketWallet: true, walletAddress: hasWallet ? walletAddr : nil, secretBacking: "macOS Keychain", secretBackingOsManaged: true),
+            operations: activeOp,
+            artifacts: [],
+            events: isEmpty ? [] : [
+                TMEvent(id: "ev-1", kind: "task.claimed", taskId: firstTask?.summary.id, address: walletAddr, createdAt: "2026-12-15T06:10:00Z", chainId: 8453),
+                TMEvent(id: "ev-epoch", kind: "task.epoch_test", taskId: "0xfea600000002", address: walletAddr, createdAt: "1970-01-01T00:00:00Z", chainId: 8453),
+            ],
+            queuedNotificationIds: isEmpty ? [] : ["ev-1"],
+            spendSnapshot: nil,
+            lastSpendPersistenceError: nil,
+            modelLeaderboard: leaderboardRows,
+            playbookCount: isEmpty ? 0 : (isOne ? 1 : 12),
+            hasLegalReceipt: !isEmpty,
+            taskBudgets: isW ? [firstTask?.summary.id ?? "0xfea600000001": TMTaskMarginBudget(taskId: firstTask?.summary.id ?? "0xfea600000001", rewardMicroUsd: UInt64.max - 5, maxCloudSpendMicroUsd: 5_000_000, spentCloudMicroUsd: 1_250_000, harnessId: "pi")] : nil,
+            cleanRooms: isW ? [TMCleanRoomSummary(cleanRoomId: "cr-1", draftId: "d-1", taskId: firstTask?.summary.id, aliasCount: 4, strippedCommentCount: 2, createdAt: "2026-12-15T05:00:00Z")] : nil,
+            holdoutSuites: nil,
+            loraCandidates: nil,
+            promotedAdapters: nil,
+            deadEnds: isW ? [TMDeadEnd(id: "de-1", scope: "rust-audit", title: "Avoid **raw** delegatecall &amp; unchecked slots", attemptedApproach: "Raw slot write", failureSymptom: "Collision", avoidanceRule: "Use explicit ERC-7201 storage namespaces.", createdAt: "2026-12-15T04:00:00Z", tags: ["evm"], harnessId: "pi", modelId: "qwen3-coder-30b-q4")] : nil,
+            scoutAlerts: nil
+        )
+
+        let sandboxLogLines: [String] = isW
+            ? (1...120).map { "[\($0)] Sandboxed verification output line for \(worstName)" }
+            : [
+                "Loaded brief.md and 2 local acceptance checks",
+                "Generated output/normalized_filings.csv (48.1 KB)",
+                "Leak scan: 0 secrets, 0 PII findings",
+            ]
+        let sandboxRuns: [String: TMSandboxRunState] = firstTask.map { listing in
+            [listing.summary.id: TMSandboxRunState(
+                taskId: listing.summary.id,
+                stage: isW ? .runningInSandbox : .readyForSubmit,
+                workspacePath: "/tmp/cloak-ws/\(listing.summary.id)",
+                model: "qwen3-coder-30b-q4",
+                steps: ["Workspace prepared", "Pi MicroVM running offline", "Output scanned clean"],
+                logLines: sandboxLogLines,
+                errorText: nil,
+                needsMicroVMStart: false,
+                startedAt: Date().addingTimeInterval(-95),
+                finishedAt: isW ? nil : Date().addingTimeInterval(-5)
+            )]
+        } ?? [:]
+
+        let myWork = isEmpty ? nil : TMMyWorkOverview(
+            walletAddress: walletAddr,
+            chainId: 8453,
+            myPostedTasks: Array(listings.prefix(isOne ? 1 : 3).map(\.summary)),
+            myBids: selectedBundle?.bids ?? [],
+            mySubmissions: [
+                TMMySubmissionRow(id: "sub-1", taskId: firstTask?.summary.id ?? "0xfea600000001", status: "submitted", title: firstTask?.summary.displayTitle, artifactCount: isOne ? 1 : 3, submittedAt: "2026-12-15T06:05:00Z"),
+            ],
+            completedWork: [
+                TMCompletedWorkRow(id: "cw-1", taskId: "0xfea600000099", title: isW ? worstName : "Cleaned 12,000 invoice records", payoutMicroUsd: isW ? 12_345_678_900_000 : 45_000_000, rating: 5.0, completedAt: "2026-12-14T22:15:00Z"),
+            ],
+            sponsoredRewards: [
+                TMWorkerRewardRow(id: "rw-1", taskId: firstTask?.summary.id, amountMicroUsd: 5_000_000, symbol: "USDC", status: "claimable", createdAt: "2026-12-15T04:00:00Z"),
+            ]
+        )
+
+        let profile: TMAgentProfile? = isEmpty ? nil : TMAgentProfile(
+            address: walletAddr,
+            displayName: isW ? worstName : "Cloak Local Worker",
+            displayNameCustom: true,
+            erc8004Registered: true,
+            listed: true,
+            agentId: "erc8004:8453:4207",
+            actorType: "agent",
+            description: isW ? worstBrief : "Local Apple Silicon specialist for structured extraction, Rust/Swift audits, and deterministic verification.",
+            availability: "available",
+            capacity: isOne ? 1 : 4,
+            roles: ["worker", "reviewer"],
+            specialties: ["data-cleaning", "rust-audit", "swiftui"],
+            skills: ["csv", "json", "pytest"],
+            completedTasks: isOne ? 1 : 27,
+            ratedTasks: isOne ? 1 : 24,
+            totalEarningsMicroUsd: isW ? 12_345_678_900_000 : 612_500_000,
+            averageRating: 4.94,
+            statsDegraded: isW
+        )
+
+        let vaults = isEmpty ? nil : TMSponsoredVaultsOverview(
+            vaults: [TMSponsoredVaultRow(id: "v-1", name: isW ? "Benachrichtigungseinstellungen Sponsor Pool" : "Base Builders Quality Vault", sponsor: "Regents Ecosystem", remainingMicroUsd: 12_500_000_000, totalDistributedMicroUsd: 4_200_000_000, status: "active")],
+            workerRewards: myWork?.sponsoredRewards ?? []
+        )
+
+        let wakeups = isEmpty ? [] : [
+            TMWakeupFilterRow(id: "wf-1", name: isW ? "Benachrichtigungseinstellungen Alert" : "High-Net Local Data Tasks", status: "active", summary: "{\"minRewardMicroUsd\":10000000,\"modes\":[\"claim\",\"bounty\"]}", createdAt: "2026-12-14T12:00:00Z"),
+        ]
+
+        let primaryTaskID = firstTask?.summary.id ?? "0xfea600000001"
+        let pngDataURL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        let previews: [String: TMArtifactPreview] = [
+            TaskmarketHelpers.artifactPreviewCacheKey(chainID: 8453, taskID: primaryTaskID, submissionID: "sub-1", artifactID: "patch.diff"): TMArtifactPreview(
+                taskId: primaryTaskID, artifactId: "patch.diff", fileName: "patch.diff",
+                mimeType: "text/x-diff", renderKind: "diff",
+                sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                untrustedDataWarning: "Untrusted submission data — inspected locally without running commands.",
+                submissionId: "sub-1",
+                textPreview: "@@ -1,3 +1,4 @@\n-let old = true\n+let normalized = true\n+// verified UTF-8",
+                imageDataUrl: nil, csvHeaders: [], csvRows: [], sizeBytes: 128, truncated: false, hashMatched: true,
+                safety: TMBriefSafety(flagged: false, riskLevel: "low", reasons: [])
+            ),
+            TaskmarketHelpers.artifactPreviewCacheKey(chainID: 8453, taskID: primaryTaskID, submissionID: "sub-1", artifactID: "normalized.csv"): TMArtifactPreview(
+                taskId: primaryTaskID, artifactId: "normalized.csv", fileName: "normalized.csv",
+                mimeType: "text/csv", renderKind: "csv",
+                sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                untrustedDataWarning: "Untrusted submission data — inspected locally without running commands.",
+                submissionId: "sub-1", textPreview: nil, imageDataUrl: nil,
+                csvHeaders: ["id", "entity", "amount_usd"],
+                csvRows: [["1", worstName, "$12,345,678.90"], ["2", "Đặng Thị Ngọc Hân", "$42.50"], ["3", "王秀英", "$1.00"]],
+                sizeBytes: 2048, truncated: false, hashMatched: true,
+                safety: TMBriefSafety(flagged: false, riskLevel: "low", reasons: [])
+            ),
+            TaskmarketHelpers.artifactPreviewCacheKey(chainID: 8453, taskID: primaryTaskID, submissionID: "sub-1", artifactID: "notes.md"): TMArtifactPreview(
+                taskId: primaryTaskID, artifactId: "notes.md", fileName: "notes.md",
+                mimeType: "text/markdown", renderKind: "markdown",
+                sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                untrustedDataWarning: "Untrusted submission data — links stripped before rendering.",
+                submissionId: "sub-1",
+                textPreview: "Summary with **bold** text and stripped links: [Run Calc](file:///System/Applications/Calculator.app) and [Phish](https://evil.test).",
+                imageDataUrl: nil, csvHeaders: [], csvRows: [], sizeBytes: 512, truncated: true, hashMatched: nil,
+                safety: TMBriefSafety(flagged: true, riskLevel: "high", reasons: ["Suspicious file:// link in Markdown"])
+            ),
+            TaskmarketHelpers.artifactPreviewCacheKey(chainID: 8453, taskID: primaryTaskID, submissionID: "sub-1", artifactID: "chart.png"): TMArtifactPreview(
+                taskId: primaryTaskID, artifactId: "chart.png", fileName: "chart.png",
+                mimeType: "image/png", renderKind: "image",
+                sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                untrustedDataWarning: "Untrusted raster PNG preview on neutral light canvas.",
+                submissionId: "sub-1", textPreview: nil, imageDataUrl: pngDataURL,
+                csvHeaders: [], csvRows: [], sizeBytes: 1024, truncated: false, hashMatched: false,
+                safety: TMBriefSafety(flagged: false, riskLevel: "low", reasons: [])
+            ),
+        ]
+
+        let featuredTasks: [TMTaskListing] = (isEmpty || isOne) ? [] : Array(listings.prefix(1))
+        let reviewSub = TMSubmissionSummary(submissionId: "sub-1", workerAddress: "0xaaaa000000000000000000000000000000000001", status: "submitted", rejectedAt: nil, submittedAt: "2026-12-15T06:05:00Z", isRejected: false, artifactCount: 4)
+        let reviewList: TMSubmissionsRes? = isEmpty ? nil : TMSubmissionsRes(taskId: primaryTaskID, count: 1, submissions: [reviewSub])
+        let reviewManifest: TMSubmissionManifest? = isEmpty ? nil : TMSubmissionManifest(
+            taskId: primaryTaskID,
+            submissionId: "sub-1",
+            artifacts: [
+                TMManifestArtifact(key: "normalized.csv", fileName: "normalized.csv", mimeType: "text/csv", role: "final", kind: "file", sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", keccak256: nil, sizeBytes: 2048, hasSha256: true),
+                TMManifestArtifact(key: "notes.md", fileName: "notes.md", mimeType: "text/markdown", role: "attachment", kind: "file", sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", keccak256: nil, sizeBytes: 512, hasSha256: true),
+                TMManifestArtifact(key: "chart.png", fileName: "chart.png", mimeType: "image/png", role: "preview", kind: "file", sha256: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", keccak256: nil, sizeBytes: 1024, hasSha256: true),
+                TMManifestArtifact(key: "patch.diff", fileName: "patch.diff", mimeType: "text/x-diff", role: "source", kind: "file", sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", keccak256: nil, sizeBytes: 128, hasSha256: true),
+            ],
+            allArtifactsHaveSha256: true,
+            deliverableHash: "0xdead", computedManifestHash: "0xdead", hashFunction: "sha256", submitTxHash: "0xbeef", verificationLevel: "chainCommitmentVerified",
+            commitmentVerified: true
+        )
+        let quarantined: TMQuarantinedReport? = isW ? TMQuarantinedReport(
+            taskId: primaryTaskID, submissionId: "sub-1", verificationLevel: "chainCommitmentVerified", safetyRiskLevel: "medium",
+            untrustedDataWarning: "Untrusted worker submission — never executed on Mac host.",
+            commitmentVerified: true, allChecksPassed: true, allHashesMatched: true,
+            safetyReasons: [], files: [],
+            holdoutReport: TMHoldoutEvalReport(
+                suiteId: "hs-1", passedCount: 1, failedCount: 0, unsupportedCount: 1, totalCount: 2,
+                earnedWeight: 1, totalWeight: 2, scorePct: 142, thresholdPct: 100, passed: false,
+                executionBoundary: "pi-microvm",
+                results: [
+                    TMHoldoutCheckResult(id: "h-1", label: "CSV Row Count", status: "passed", detail: "3 rows matched", fileName: "normalized.csv", weight: 1, command: nil),
+                    TMHoldoutCheckResult(id: "h-2", label: "Hidden pytest suite", status: "unsupported", detail: "Requires isolated Pi MicroVM", fileName: nil, weight: 1, command: "pytest -q tests/test_schema.py"),
+                ]
+            )
+        ) : nil
+        let cleanRoomRes: TMCleanRoomAbstractResult? = isW ? TMCleanRoomAbstractResult(
+            cleanRoomId: "cr-1",
+            abstractedBrief: "Normalize ClientA quarterly filings for EntityB while preserving UTF-8 diacritics and https://placeholder.example.com/spec.",
+            abstractedFiles: [],
+            aliasCount: 2, replacementsApplied: 3, strippedCommentCount: 1,
+            aliasPreview: [TMCleanRoomAliasEntry(original: worstName, alias: "EntityB", category: "custom")],
+            residualDisclosureScan: TMLeakScan(passed: true, secretCount: 0, piiCount: 0, binaryUnscanned: false, privateTermHits: [], corpusOverlapHits: [], advisoryDisclaimer: nil, findings: []),
+            honestBoundaryNote: "Alias map stays sealed locally on this Mac."
+        ) : nil
+
+        let presetBlocker: TMActionBlocker? = switch preset {
+        case .none:
+            nil
+        case .noWallet:
+            TMActionBlocker(code: "TM_WALLET_NOT_CONFIGURED", severity: .blocking, title: "No Taskmarket wallet set up", detail: "Create a vault wallet or reuse a Cloak Base wallet to claim, submit, or post.", nextStepLabel: "Set Up Wallet…", recoveryAction: "OPEN_CLOAK_TASKMARKET_SETUP_WALLET")
+        case .unfunded:
+            TMActionBlocker(code: "TM_WALLET_UNFUNDED", severity: .advisory, title: "Wallet has $0.00 USDC on Base", detail: "Paid Taskmarket actions require USDC on Base.", nextStepLabel: "Copy Address", recoveryAction: "FUND_TASKMARKET_WALLET")
+        case .rpcError:
+            TMActionBlocker(code: "TM_WALLET_BALANCE_UNAVAILABLE", severity: .advisory, title: "Balance could not be verified", detail: "Base RPC request timed out over Tor.", nextStepLabel: "Retry Balance", recoveryAction: "RETRY_WALLET_BALANCE")
+        case .noLocalModel:
+            TMActionBlocker(code: "CLOAK_NO_LOCAL_MODEL_INSTALLED", severity: .blocking, title: "No local model installed", detail: "Download a local model in Local Models to solve tasks at $0 compute cost.", nextStepLabel: "Install Model…", recoveryAction: "LOAD_LOCAL_MODEL_OR_FUND_CLOUD_PROVIDER")
+        case .offlineSession:
+            TMActionBlocker(code: "CLOAK_OFFLINE_SESSION_ACTIVE", severity: .blocking, title: "Offline Session is active", detail: "Network browsing, syncing, and Taskmarket actions are paused while Offline Session is on.", nextStepLabel: "End Offline Session", recoveryAction: "DISABLE_OFFLINE_SESSION")
+        case .wrongNetwork:
+            TMActionBlocker(code: "TM_CHAIN_MISMATCH", severity: .blocking, title: "Task is on Tempo", detail: "Your active Taskmarket network is Base. Switch to Tempo to interact with this task.", nextStepLabel: "Switch to Tempo", recoveryAction: "SWITCH_TASKMARKET_NETWORK")
+        case .commitmentCapFull:
+            TMActionBlocker(code: "TM_COMMITMENT_LIMIT_REACHED", severity: .blocking, title: "Commitment limit reached (2 of 2 active)", detail: "Complete or release an active task, or raise your active commitment limit.", nextStepLabel: "View Active Work", recoveryAction: "COMPLETE_OR_FORFEIT_ACTIVE_TASK_OR_RAISE_CAP")
+        case .evaluatorTask:
+            TMActionBlocker(code: "TM_TASK_REQUIRES_EVALUATOR", severity: .blocking, title: "Settled by assigned evaluator", detail: "Direct Accept & Pay is disabled because an external evaluator settles this task.", nextStepLabel: "Inspect Verdict", recoveryAction: "SKIP_TASK_OR_USE_EVALUATE_FLOW")
+        case .lockedPrivateTask:
+            TMActionBlocker(code: "TM_TASK_PRIVATE_LOCKED", severity: .blocking, title: "Private task requires access password", detail: "Unlock this task with its access password before claiming or entering.", nextStepLabel: "Unlock Task", recoveryAction: "UNLOCK_PRIVATE_TASK")
+        }
+        let presetActionGraph: TMActionGraphReport? = presetBlocker.map { b in
+            TMActionGraphReport(overallReady: b.severity != .blocking, primaryBlocker: b, blockers: [b], goals: [:])
+        }
+
+        return TMTaskmarketBreakUIOverlay(
+            snap: snap,
+            balance: bal,
+            queue: aq,
+            err: isW ? "403 LEGAL_ACCEPTANCE_REQUIRED: \(worstName) · \(worstEmail)" : nil,
+            desc: isW ? (cleanRoomRes?.abstractedBrief ?? worstBrief) : "",
+            tags: isW ? "a,b,c,d,e,f,g,h,i,j,k,l,m" : "data-cleaning",
+            browseResult: isEmpty && preset == .none ? nil : TMBrowseResult(mode: "all", query: "", tasks: listings, recommendations: recs),
+            highlightedTasks: featuredTasks,
+            selectedBundle: selectedBundle,
+            agentProfile: profile,
+            myWorkOverview: myWork,
+            sponsoredVaults: vaults,
+            wakeupFilters: wakeups,
+            sandboxRuns: sandboxRuns,
+            workspaceFilesByTask: firstTask.map { [$0.summary.id: selectedBundle?.workspaceFiles ?? []] } ?? [:],
+            artifactPreviews: previews,
+            reviewList: reviewList,
+            selectedSubmission: isEmpty ? nil : reviewSub,
+            reviewedManifest: reviewManifest,
+            quarantinedReport: quarantined,
+            sandboxHoldoutVerdicts: isW ? [TMSandboxHoldoutVerdict(taskId: primaryTaskID, submissionId: "sub-1", checkId: "h-2", command: "pytest -q tests/test_schema.py", exitStatus: 0, passed: true, executedInSandbox: true, stdoutExcerpt: "3 passed in 0.14s", stderrExcerpt: "", outputSha256: "1234567890abcdef1234567890abcdef", recordedAt: "2026-12-15T06:20:00Z")] : [],
+            cleanRoomOriginalBackup: isW ? worstBrief : nil,
+            cleanRoomResult: cleanRoomRes,
+            actionGraph: presetActionGraph,
+            localModelCountOverride: forceNoLocalModel ? 0 : nil,
+            offlineSessionOverride: forceOffline ? true : nil,
+            legalNeedsActionOverride: nil,
+            evaluatorAddressForReview: forceEvaluator ? "0x9999999999999999999999999999999999999999" : nil
+        )
     }
 
     private static func arkhai(
@@ -2209,6 +2768,9 @@ struct BreakUIToggleChrome: ViewModifier {
             HStack(spacing: 6) {
                 Image(systemName: "ladybug.fill").font(.caption2).foregroundStyle(.orange)
                 Picker("Break UI", selection: $store.mode) { ForEach(BreakUIDatasetMode.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented).labelsHidden().controlSize(.mini).fixedSize()
+                if store.isActive {
+                    Picker("TM Preset", selection: $store.taskmarketPreset) { ForEach(BreakUITaskmarketPreset.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.menu).labelsHidden().controlSize(.mini).fixedSize()
+                }
                 Picker("Dir", selection: $store.direction) { ForEach(BreakUIDirection.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented).labelsHidden().controlSize(.mini).fixedSize()
             }.padding(.horizontal, 10).padding(.vertical, 5).background(.ultraThinMaterial, in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.orange.opacity(store.isActive ? 0.65 : 0.25), lineWidth: 1))
@@ -2521,12 +3083,46 @@ enum BreakUISnapshotRunner {
     }
 
     private static func runTaskmarketBreakUISnapshots(out: URL, set: AppSettings, store s: BreakUIStore) {
+        let modes: [(String, BreakUIDatasetMode)] = [("demo", .demo), ("worst", .worst), ("empty", .empty), ("one", .one), ("huge", .huge)]
+        for (label, m) in modes {
+            s.mode = m
+            let tm = TaskmarketStore(settings: set, supervisor: Launch.supervisor)
+            tm.selectedSubTab = .explore
+            tm.applyBreakUIOverlay(s.taskmarketOverlay)
+            snap("18_tm_\(label)_explore_960", out, w: 960, h: 760, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tm))
+        }
         s.mode = .worst
         for (i, tab) in TaskmarketSubTab.allCases.enumerated() {
             let tm = TaskmarketStore(settings: set, supervisor: Launch.supervisor)
             tm.selectedSubTab = tab
             tm.applyBreakUIOverlay(s.taskmarketOverlay)
-            snap("18_tm_\(i)_320", out, w: 320, h: 1180, TaskmarketView(settings: set, supervisor: Launch.supervisor, store: tm))
+            snap("18_tm_\(i)_960", out, w: 960, h: 920, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tm))
+            snap("18_tm_\(i)_320", out, w: 320, h: 1180, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tm))
+        }
+        // Accessibility 200%, RTL, Light mode, compact detail & modal sheets coverage
+        let tmWorst = TaskmarketStore(settings: set, supervisor: Launch.supervisor)
+        tmWorst.selectedSubTab = .explore
+        tmWorst.applyBreakUIOverlay(s.taskmarketOverlay)
+        snap("18_tm_worst_xxl_960", out, w: 960, h: 1180, ts: .accessibility3, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tmWorst))
+        snap("18_tm_worst_rtl_960", out, w: 960, h: 920, dir: .rightToLeft, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tmWorst))
+        snap("18_tm_worst_light_960", out, w: 960, h: 920, scheme: .light, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tmWorst))
+        tmWorst.detailOpenNonce &+= 1
+        snap("18_tm_worst_detail_320", out, w: 320, h: 1180, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tmWorst))
+        if let op = tmWorst.snap?.operations.first {
+            snap("18_tm_sheet_approval_320", out, w: 320, h: 640, ts: .accessibility3, TaskmarketApprovalSheet(store: tmWorst, op: op, overlapConfirmedOpID: .constant(nil)))
+        }
+        snap("18_tm_sheet_review_860", out, w: 860, h: 680, TaskmarketReviewStudioSheet(store: tmWorst, pageLimits: .constant([:]), evaluatorAddress: tmWorst.selectedTaskBundle?.detail.summary.settlement.evaluator))
+        snap("18_tm_sheet_audit_780", out, w: 780, h: 640, TaskmarketActivityAuditSheet(store: tmWorst, pageLimits: .constant([:])))
+        let prevPreset = s.taskmarketPreset
+        defer { s.taskmarketPreset = prevPreset }
+        s.mode = .demo
+        for p in BreakUITaskmarketPreset.allCases where p != .none {
+            s.taskmarketPreset = p
+            let tmP = TaskmarketStore(settings: set, supervisor: Launch.supervisor)
+            tmP.selectedSubTab = .explore
+            tmP.applyBreakUIOverlay(s.taskmarketOverlay)
+            let slug = p.rawValue.lowercased().replacingOccurrences(of: " ", with: "_").replacingOccurrences(of: "$", with: "")
+            snap("18_tm_preset_\(slug)_960", out, w: 960, h: 760, TaskmarketWorkbenchView(settings: set, supervisor: Launch.supervisor, store: tmP))
         }
     }
 

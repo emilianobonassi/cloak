@@ -180,8 +180,7 @@ struct DownloadSection: View {
                     HStack {
                         CalmStatusLabel(Self.status(download.state), Self.tone(download.state))
                         Spacer()
-                        Text(Self.progress(download)).monospacedDigit().contentTransition(.numericText())
-                            .animation(reduceMotion ? nil : Motion.settle, value: Self.progress(download)).accessibilityHidden(true)
+                        Text(Self.progress(download)).monospacedDigit().accessibilityHidden(true)
                     }
                     .font(.callout).foregroundStyle(.secondary)
                 }

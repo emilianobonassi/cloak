@@ -81,7 +81,7 @@ public enum MCPFirewallDecision: Equatable, Sendable {
 public final class MCPFirewallEngine: Sendable {
     public let policy: MCPFirewallPolicy
     public let serverName: String
-    private let handle: CloakFFIHandle
+    private let handle: CloakFFIHandle?
 
     private struct OpenCfg: Encodable { let policy: MCPFirewallPolicy; let serverName: String }
     private struct LineReq: Encodable { let lineBase64: String }
@@ -98,7 +98,7 @@ public final class MCPFirewallEngine: Sendable {
         let base = URL(fileURLWithPath: serverName).lastPathComponent
         let clean = base.isEmpty ? "mcp-server" : base
         self.serverName = clean
-        self.handle = try! CloakFFIHandle(kind: "mcp_firewall", config: OpenCfg(policy: policy, serverName: clean))
+        self.handle = try? CloakFFIHandle(kind: "mcp_firewall", config: OpenCfg(policy: policy, serverName: clean))
     }
 
     public func inspectClientMessage(_ line: Data) -> MCPFirewallDecision {
@@ -109,6 +109,75 @@ public final class MCPFirewallEngine: Sendable {
         inspect(op: "inspect_server_message", line: line, direction: "response")
     }
 
+    public func dropOversized(direction: String) -> MCPFirewallDecision {
+        .drop(audit: MCPAuditEntry(
+            timestamp: Date.now.formatted(.iso8601),
+            serverName: serverName,
+            direction: direction,
+            method: "oversized",
+            toolName: nil,
+            verdict: "blocked_invalid",
+            secretKinds: [],
+            redactionCount: 0,
+            payloadSHA256Prefix: "",
+            durationMicros: 0
+        ))
+    }
+
+    /// Reads newline-delimited frames up to `maxBytes` each. Any line exceeding `maxBytes`
+    /// is drained in full through its terminating newline (never forwarding a truncated tail).
+    public static func pumpBoundedLines(
+        from handle: FileHandle,
+        maxBytes: Int,
+        shouldStop: () -> Bool = { false },
+        onLine: (Data) -> Void,
+        onOversized: () -> Void
+    ) {
+        var buffer = Data()
+        var discardingOversized = false
+        while !shouldStop(), let chunk = (try? handle.read(upToCount: 64 * 1024)), !chunk.isEmpty {
+            var offset = chunk.startIndex
+            while offset < chunk.endIndex {
+                if discardingOversized {
+                    if let nl = chunk[offset...].firstIndex(of: 0x0A) {
+                        discardingOversized = false
+                        offset = chunk.index(after: nl)
+                    } else {
+                        offset = chunk.endIndex
+                    }
+                    continue
+                }
+                if let nl = chunk[offset...].firstIndex(of: 0x0A) {
+                    let segLen = chunk.distance(from: offset, to: nl)
+                    if buffer.count + segLen > maxBytes {
+                        buffer.removeAll(keepingCapacity: false)
+                        onOversized()
+                    } else {
+                        buffer.append(chunk[offset..<nl])
+                        if buffer.last == 0x0D { buffer.removeLast() }
+                        if !buffer.isEmpty { onLine(buffer) }
+                        buffer.removeAll(keepingCapacity: true)
+                    }
+                    offset = chunk.index(after: nl)
+                } else {
+                    let segLen = chunk.distance(from: offset, to: chunk.endIndex)
+                    if buffer.count + segLen > maxBytes {
+                        buffer.removeAll(keepingCapacity: false)
+                        discardingOversized = true
+                        onOversized()
+                    } else {
+                        buffer.append(chunk[offset..<chunk.endIndex])
+                    }
+                    offset = chunk.endIndex
+                }
+            }
+        }
+        if !shouldStop(), !discardingOversized, !buffer.isEmpty {
+            if buffer.last == 0x0D { buffer.removeLast() }
+            if !buffer.isEmpty { onLine(buffer) }
+        }
+    }
+
     private func inspect(op: String, line: Data, direction: String) -> MCPFirewallDecision {
         func makeFallbackAudit() -> MCPAuditEntry {
             MCPAuditEntry(
@@ -117,7 +186,8 @@ public final class MCPFirewallEngine: Sendable {
                 redactionCount: 0, payloadSHA256Prefix: "", durationMicros: 0
             )
         }
-        guard let wire: WireDecision = try? handle.call(op, params: LineReq(lineBase64: line.base64EncodedString())) else {
+        guard let handle,
+              let wire: WireDecision = try? handle.call(op, params: LineReq(lineBase64: line.base64EncodedString())) else {
             return .drop(audit: makeFallbackAudit())
         }
         switch wire.kind {
@@ -175,5 +245,288 @@ public final class MCPAuditLogger: Sendable {
                 }
             }
         }
+    }
+}
+
+public enum MCPBridgeError: Error, LocalizedError, Equatable, Sendable {
+    case refused(String)
+    case transport(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .refused(let message), .transport(let message):
+            return message
+        }
+    }
+}
+
+/// Policy and HTTP transport helpers for `cloak mcp-bridge` (stdio JSON-RPC 2.0 to Streamable HTTP MCP).
+public enum MCPBridgePolicy {
+    public static let maxLineBytes = 5 * 1024 * 1024
+    public static let maxResponseBytes = 4 * 1024 * 1024
+
+    private struct WiredKeyReq: Encodable {
+        let toolId: String
+        let home: String
+    }
+
+    private struct WiredKeyRes: Decodable {
+        let apiKey: String?
+    }
+
+    private struct FileConfigSnapshot: Decodable {
+        struct FirewallSnapshot: Decodable {
+            let securityProfile: String?
+            let security_profile: String?
+        }
+
+        let firewallSnapshot: FirewallSnapshot?
+        let firewall_snapshot: FirewallSnapshot?
+        let securityProfile: String?
+        let security_profile: String?
+        let offlineSessionEnforced: Bool?
+        let offline_session_enforced: Bool?
+
+        var resolvedProfile: String? {
+            firewallSnapshot?.securityProfile
+                ?? firewallSnapshot?.security_profile
+                ?? firewall_snapshot?.securityProfile
+                ?? firewall_snapshot?.security_profile
+                ?? securityProfile
+                ?? security_profile
+        }
+
+        var resolvedOffline: Bool {
+            offlineSessionEnforced ?? offline_session_enforced ?? false
+        }
+    }
+
+    public static func isLoopbackHTTPURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased() else {
+            return false
+        }
+        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
+    public static func resolvedAppSettingsDomain(
+        bundleIdentifier: String? = Bundle.main.bundleIdentifier,
+        executablePath: String? = CommandLine.arguments.first,
+        isDev: Bool = Places.isDev
+    ) -> String {
+        if let id = bundleIdentifier, id == "sh.regents.cloak" || id.hasPrefix("sh.regents.cloak.") {
+            return id
+        }
+        if let exe = executablePath, !exe.isEmpty {
+            let plistURL = URL(fileURLWithPath: exe)
+                .resolvingSymlinksInPath()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Info.plist")
+            if let data = try? Data(contentsOf: plistURL),
+               let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+               let id = dict["CFBundleIdentifier"] as? String,
+               id == "sh.regents.cloak" || id.hasPrefix("sh.regents.cloak.") {
+                return id
+            }
+        }
+        return isDev ? "sh.regents.cloak.dev" : "sh.regents.cloak"
+    }
+
+    public static func readPolicyState(
+        configPath: String? = nil,
+        suiteName: String? = nil
+    ) -> Result<(securityProfile: String, offlineSessionEnforced: Bool), MCPBridgeError> {
+        if let path = configPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            do {
+                let data = try Data(contentsOf: URL(fileURLWithPath: path))
+                let parsed = try JSONDecoder().decode(FileConfigSnapshot.self, from: data)
+                let profile = parsed.resolvedProfile?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .success((
+                    securityProfile: (profile?.isEmpty == false ? profile! : "privateCloud"),
+                    offlineSessionEnforced: parsed.resolvedOffline
+                ))
+            } catch {
+                return .failure(.refused("cloak mcp-bridge: could not read config '\(path)': \(error.localizedDescription)"))
+            }
+        }
+        let domain = suiteName ?? resolvedAppSettingsDomain()
+        let defaults = UserDefaults(suiteName: domain) ?? .standard
+        let defaultProfile = Places.isWalletPreview ? "localOnly" : "privateCloud"
+        let profile = defaults.string(forKey: "securityProfile") ?? defaultProfile
+        let offline = defaults.bool(forKey: "offlineSessionEnforced")
+        return .success((securityProfile: profile, offlineSessionEnforced: offline))
+    }
+
+    public static func validateTarget(
+        url: String,
+        allowRemoteURL: Bool,
+        securityProfile: String,
+        offlineSessionEnforced: Bool
+    ) -> Result<Bool, MCPBridgeError> {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = URL(string: trimmed),
+              let scheme = parsed.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              parsed.host != nil else {
+            return .failure(.refused("cloak mcp-bridge: invalid MCP bridge URL '\(trimmed)'."))
+        }
+        if isLoopbackHTTPURL(trimmed) {
+            return .success(true)
+        }
+        if !allowRemoteURL {
+            return .failure(.refused("cloak mcp-bridge: refusing non-loopback MCP URL '\(trimmed)' without --allow-remote-url."))
+        }
+        guard scheme == "https" else {
+            return .failure(.refused(
+                "cloak mcp-bridge: refusing non-HTTPS remote MCP URL '\(trimmed)'. Remote targets require https://."
+            ))
+        }
+        if offlineSessionEnforced {
+            return .failure(.refused("cloak mcp-bridge: Offline Session is active — remote MCP forwarding is blocked."))
+        }
+        let normalized = securityProfile.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard normalized == "privatecloud" || normalized == "private_cloud" else {
+            return .failure(.refused(
+                "cloak mcp-bridge: remote MCP forwarding requires PrivateCloud (All modes); blocked under \(securityProfile)."
+            ))
+        }
+        return .success(false)
+    }
+
+    public static func resolveToken(
+        isLoopback: Bool,
+        explicitAPIKey: String?,
+        apiKeyEnvName: String?,
+        appID: String?,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        lookupWiredKey: (String) -> String? = { wiredAPIKey(for: $0) }
+    ) -> Result<String, MCPBridgeError> {
+        let candidates: [String?] = [
+            explicitAPIKey,
+            apiKeyEnvName.flatMap { environment[$0] },
+            environment["CLOAK_API_KEY"],
+            isLoopback ? appID.flatMap(lookupWiredKey) : nil,
+        ]
+        for candidate in candidates {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                return .success(trimmed)
+            }
+        }
+        if isLoopback {
+            return .failure(.refused(
+                "cloak mcp-bridge: no Cloak API key found. Wire the agent in Cloak → Connected Apps or set CLOAK_API_KEY."
+            ))
+        }
+        return .failure(.refused(
+            "cloak mcp-bridge: remote MCP URLs require an explicit remote lease token via "
+            + "--api-key-env, CLOAK_API_KEY, or --api-key (local app keys are never forwarded off-device)."
+        ))
+    }
+
+    public static func wiredAPIKey(
+        for toolID: String,
+        homePath: String = FileManager.default.homeDirectoryForCurrentUser.path
+    ) -> String? {
+        let trimmed = toolID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let res: WiredKeyRes? = try? CloakFFI.invoke("agents.wired_api_key", params: WiredKeyReq(toolId: trimmed, home: homePath))
+        return res?.apiKey
+    }
+
+    public static func forwardJSONRPC(
+        url: URL,
+        bearerToken: String,
+        line: Data,
+        taskID: String?,
+        grantID: String?,
+        session: URLSession
+    ) throws -> Data? {
+        let isNotification: Bool = {
+            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return false }
+            return obj["id"] == nil
+        }()
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(bearerToken.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
+        if let tid = taskID?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+            request.setValue(tid, forHTTPHeaderField: "X-Cloak-Task-Id")
+        }
+        if let gid = grantID?.trimmingCharacters(in: .whitespacesAndNewlines), !gid.isEmpty {
+            request.setValue(gid, forHTTPHeaderField: "X-Cloak-Grant-Id")
+        }
+        request.httpBody = line
+        let finalRequest = request
+
+        let box = Mutex<Result<(Data, HTTPURLResponse), any Error>?>(nil)
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            do {
+                let result = try await session.cloakBoundedData(
+                    for: finalRequest,
+                    maxBytes: maxResponseBytes,
+                    validateResponse: { http in
+                        if (300..<400).contains(http.statusCode) {
+                            throw MCPBridgeError.transport(
+                                "Refusing HTTP redirect (\(http.statusCode)) from MCP bridge endpoint."
+                            )
+                        }
+                    }
+                )
+                box.withLock { $0 = .success(result) }
+            } catch {
+                box.withLock { $0 = .failure(error) }
+            }
+            semaphore.signal()
+        }
+        semaphore.wait()
+
+        let outcome = box.withLock { $0 }
+        guard let outcome else {
+            throw MCPBridgeError.transport("bridge POST failed: empty outcome")
+        }
+        let (body, http): (Data, HTTPURLResponse)
+        do {
+            (body, http) = try outcome.get()
+        } catch let bridgeErr as MCPBridgeError {
+            throw bridgeErr
+        } catch let urlErr as URLError where urlErr.code == .dataLengthExceedsMaximum {
+            throw MCPBridgeError.transport("MCP bridge response exceeded 4 MiB limit.")
+        } catch {
+            throw MCPBridgeError.transport("bridge POST failed: \(error.localizedDescription)")
+        }
+
+        if isNotification && (http.statusCode == 202 || body.isEmpty) {
+            return nil
+        }
+        if !(200..<300).contains(http.statusCode) && body.isEmpty {
+            throw MCPBridgeError.transport("Cloak Incognito MCP endpoint returned HTTP \(http.statusCode)")
+        }
+        return body
+    }
+
+    public static func jsonRPCErrorLine(forRequestLine line: Data?, code: Int, message: String) -> Data {
+        let requestID: Any = {
+            guard let line,
+                  let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let id = obj["id"] else {
+                return NSNull()
+            }
+            return id
+        }()
+        let payload: [String: Any] = [
+            "jsonrpc": "2.0",
+            "id": requestID,
+            "error": [
+                "code": code,
+                "message": message,
+            ],
+        ]
+        return (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]))
+            ?? Data(#"{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"MCP bridge error"}}"#.utf8)
     }
 }

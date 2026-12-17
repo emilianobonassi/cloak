@@ -508,7 +508,11 @@ extension AppDelegate {
                 await Task.detached(priority: .userInitiated) {
                     struct StopReq: Encodable { let dataDir: String; let id: String? }
                     struct Ignored: Decodable {}
-                    let _: Ignored? = try? CloakFFI.invoke("models.share_stop", params: StopReq(dataDir: shareDir, id: nil))
+                    let _: Ignored? = try? CloakFFI.invoke(
+                        "models.share_stop",
+                        params: StopReq(dataDir: shareDir, id: nil)
+                    )
+                    let _: Ignored? = try? CloakFFI.invoke("agent.clear")
                 }.value
                 await pendingDoor?.value
                 await door.close()

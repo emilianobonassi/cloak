@@ -20,6 +20,7 @@ OPTIONAL_AZTEC_BASE_PARTS = [("aztec_helper", "anon_funds_aztec/cloak-aztec-help
 OPTIONAL_AZTEC_PROVER_PARTS = [("aztec_prover", "anon_funds_aztec/bb")]
 OPTIONAL_AZTEC_CRS_PARTS = [("aztec_crs", "anon_funds_aztec/crs/bn254_g1_compressed.dat")]
 OPTIONAL_MLX_SERVE_PARTS = [("mlx_serve_bin", "mlx_serve/mlx-serve"), ("mlx_serve_metallib", "mlx_serve/lib/mlx.metallib")]
+OPTIONAL_AGENT_PARTS = [("agent_worker", "../Helpers/cloak-agent")]
 
 
 def digest(path: Path) -> str:
@@ -81,13 +82,14 @@ def main() -> None:
     has_aztec_prover = has_aztec and all(part_file(p, path).is_file() for p, path in OPTIONAL_AZTEC_PROVER_PARTS)
     has_aztec_crs = has_aztec and all(part_file(p, path).is_file() for p, path in OPTIONAL_AZTEC_CRS_PARTS)
     has_mlx_serve = all(part_file(p, path).is_file() for p, path in OPTIONAL_MLX_SERVE_PARTS)
+    has_agent_worker = all(part_file(p, path).is_file() for p, path in OPTIONAL_AGENT_PARTS)
     answer_models = sorted(
         (answer_model(m) for m in models.values() if "answers" in m and (has_vmlx or m.get("engine", "llama") != "vmlx") and (has_nano or m.get("engine", "llama") != "nano")),
         key=lambda m: m["memory"],
     )
     if release["model"] not in [m["name"] for m in answer_models]:
         raise SystemExit(f"{release['model']}, the model that rewords, is not a model that answers in reference/models.json")
-    parts = list(PARTS) + (list(OPTIONAL_VMLX_PARTS) if has_vmlx else []) + (list(OPTIONAL_NANO_PARTS) if has_nano else []) + (list(OPTIONAL_PPV2_PARTS) if has_ppv2 else []) + (list(OPTIONAL_ORBIO_PARTS) if has_orbio else []) + (list(OPTIONAL_ZCASH_BASE_PARTS) if has_zcash else []) + (list(OPTIONAL_ZCASH_SAPLING_PARTS) if has_zcash_sapling else []) + (list(OPTIONAL_AZTEC_BASE_PARTS) if has_aztec else []) + (list(OPTIONAL_AZTEC_PROVER_PARTS) if has_aztec_prover else []) + (list(OPTIONAL_AZTEC_CRS_PARTS) if has_aztec_crs else []) + (list(OPTIONAL_MLX_SERVE_PARTS) if has_mlx_serve else [])
+    parts = list(PARTS) + (list(OPTIONAL_VMLX_PARTS) if has_vmlx else []) + (list(OPTIONAL_NANO_PARTS) if has_nano else []) + (list(OPTIONAL_PPV2_PARTS) if has_ppv2 else []) + (list(OPTIONAL_ORBIO_PARTS) if has_orbio else []) + (list(OPTIONAL_ZCASH_BASE_PARTS) if has_zcash else []) + (list(OPTIONAL_ZCASH_SAPLING_PARTS) if has_zcash_sapling else []) + (list(OPTIONAL_AZTEC_BASE_PARTS) if has_aztec else []) + (list(OPTIONAL_AZTEC_PROVER_PARTS) if has_aztec_prover else []) + (list(OPTIONAL_AZTEC_CRS_PARTS) if has_aztec_crs else []) + (list(OPTIONAL_MLX_SERVE_PARTS) if has_mlx_serve else []) + (list(OPTIONAL_AGENT_PARTS) if has_agent_worker else [])
     manifest = {
         "release": release["release"], "build": build, "cloak_memory": round(release["cloak_memory_gib"] * 2**30),
         "model": release["model"], "answer_models": answer_models,
