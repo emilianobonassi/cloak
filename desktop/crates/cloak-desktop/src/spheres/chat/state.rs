@@ -6,7 +6,7 @@ use super::saved_work::SavedWork;
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::domains::voice::VoiceDomainSnapshot;
-use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot};
+use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot, WorkspaceMessage};
 use cloak_ui_kit::{INPUT_MAX_NAME, INPUT_MAX_PATH, capped_input, ensure_global_window_eviction};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
@@ -191,13 +191,105 @@ impl DetailsTab {
     }
 }
 
+/// Following the latest message and reading at a fixed offset are distinct positions.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum TranscriptPosition {
+    #[default]
+    Latest,
+    Reading {
+        message_id: Option<u64>,
+        top: ListOffset,
+    },
+}
+
+/// Keep only IDs for restoring a reading position after compaction or a window change.
+/// The 10k preview has stable virtual indices and needs no materialized messages.
+pub(super) struct TranscriptScroller {
+    pub state: Entity<MessageScrollerState>,
+    message_ids: Vec<u64>,
+    tail_size: Option<(usize, bool)>,
+}
+
+impl TranscriptScroller {
+    pub fn new(cx: &mut App) -> Self {
+        Self {
+            state: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            message_ids: Vec::new(),
+            tail_size: None,
+        }
+    }
+
+    pub fn position(&self, cx: &App) -> TranscriptPosition {
+        let sc = self.state.read(cx);
+        if sc.is_following_tail() {
+            return TranscriptPosition::Latest;
+        }
+        let top = sc.logical_scroll_top();
+        TranscriptPosition::Reading {
+            message_id: self.message_ids.get(top.item_ix).copied(),
+            top,
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        messages: &[WorkspaceMessage],
+        count: usize,
+        restore: Option<TranscriptPosition>,
+        cx: &mut App,
+    ) {
+        let prev = self.state.read(cx).item_count();
+        let position = restore.unwrap_or_else(|| self.position(cx));
+        let moved = match position {
+            TranscriptPosition::Reading {
+                message_id: Some(id),
+                top,
+            } => messages.get(top.item_ix).map(|m| m.id) != Some(id),
+            _ => false,
+        };
+        let tail_size = messages.last().map(|m| (m.content.len(), m.streaming));
+        let resized = self.tail_size != tail_size;
+        self.tail_size = tail_size;
+
+        // Append and remeasure preserve GPUI's follow mode and pixel anchor. Reset
+        // only for a new position or a changed history, since reset resumes following.
+        let previous_tail = messages.get(..prev).and_then(|rows| rows.last());
+        let replaced = self.message_ids.last().copied() != previous_tail.map(|m| m.id);
+        if restore.is_some() || moved || count < prev || replaced {
+            self.message_ids.clear();
+            self.message_ids.extend(messages.iter().map(|m| m.id));
+            self.state.update(cx, |sc, cx| {
+                sc.reset(count, cx);
+                if let TranscriptPosition::Reading { message_id, top } = position {
+                    let offset = match message_id {
+                        Some(id) if moved => self
+                            .message_ids
+                            .iter()
+                            .position(|&mid| mid == id)
+                            .map(|item_ix| ListOffset { item_ix, ..top })
+                            .unwrap_or_default(),
+                        _ => top,
+                    };
+                    sc.scroll_to_offset(offset, cx);
+                }
+            });
+        } else if count > prev {
+            self.message_ids
+                .extend(messages.iter().skip(prev).map(|m| m.id));
+            self.state.update(cx, |sc, cx| sc.append(count - prev, cx));
+        } else if resized && count > 0 {
+            self.state
+                .update(cx, |sc, cx| sc.remeasure_items(count - 1..count, cx));
+        }
+    }
+}
+
 /// Window-local interactive state for the unified Chat & Agent sphere.
 /// Created via `window.use_keyed_state`, so dropping the window releases 100% of entities.
 pub(crate) struct ChatUiState {
-    pub scroller: Entity<MessageScrollerState>,
-    pub scroller_thread_key: String,
-    pub scroller_count: usize,
-    pub saved_scroll_tops: BTreeMap<String, ListOffset>,
+    pub(super) scroller: TranscriptScroller,
+    scroller_thread_key: String,
+    saved_scroll_tops: BTreeMap<String, TranscriptPosition>,
 
     pub diff_state: Entity<DiffState>,
     pub diff_cache_key: Option<(String, String)>,
@@ -243,8 +335,7 @@ pub(crate) struct ChatUiState {
 
 impl ChatUiState {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let scroller =
-            cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(84.)));
+        let scroller = TranscriptScroller::new(cx);
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
         let search_input =
             cx.new(|cx| capped_input(window, cx, "Search conversations...", INPUT_MAX_NAME));
@@ -271,7 +362,6 @@ impl ChatUiState {
         Self {
             scroller,
             scroller_thread_key: String::new(),
-            scroller_count: 0,
             saved_scroll_tops: BTreeMap::new(),
             diff_state,
             diff_cache_key: None,
@@ -354,6 +444,7 @@ impl ChatUiState {
         self.search_cache_matched_ids = None;
         self.search_cache_gen = self.search_cache_gen.saturating_add(1);
         self.saved_scroll_tops.clear();
+        self.scroller_thread_key.clear();
         self.before_after_path = None;
         self.renaming_thread_id = None;
         self.folder_picker_open = false;
@@ -383,57 +474,31 @@ impl ChatUiState {
         next_gen
     }
 
-    /// Synchronizes the virtualized `MessageScrollerState` across thread switches,
-    /// pop-out dock returns, and `/break-ui` modes while saving & restoring per-thread scroll offsets.
-    pub fn sync_scroller(
+    pub(super) fn sync_scroller(
         &mut self,
-        thread_key: &str,
-        item_count: usize,
-        returned_scroll: Option<ListOffset>,
+        data: &super::ChatRenderData,
+        returned: Option<TranscriptPosition>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(off) = returned_scroll {
-            self.saved_scroll_tops.insert(thread_key.to_owned(), off);
-        }
-        if self.scroller_thread_key != thread_key {
+        let mut restore = returned;
+        if self.scroller_thread_key != data.thread_key {
             if !self.scroller_thread_key.is_empty() {
-                let prev_top = self.scroller.read(cx).logical_scroll_top();
-                self.saved_scroll_tops
-                    .insert(self.scroller_thread_key.clone(), prev_top);
+                self.saved_scroll_tops.insert(
+                    std::mem::take(&mut self.scroller_thread_key),
+                    self.scroller.position(cx),
+                );
             }
-            self.scroller_thread_key = thread_key.to_owned();
-            self.scroller_count = item_count;
-            let saved = self.saved_scroll_tops.get(thread_key).copied();
-            self.scroller.update(cx, |sc, cx| {
-                sc.reset(item_count, cx);
-                if let Some(off) = saved
-                    && off.item_ix < item_count
-                {
-                    sc.scroll_to_offset(off, cx);
-                } else if item_count > 0 {
-                    sc.scroll_to_end(cx);
-                }
-            });
-        } else {
-            if self.scroller_count != item_count {
-                let prev = self.scroller_count;
-                self.scroller_count = item_count;
-                self.scroller.update(cx, |sc, cx| {
-                    if item_count > prev && item_count - prev <= 16 {
-                        sc.append(item_count - prev, cx);
-                    } else {
-                        sc.reset(item_count, cx);
-                    }
-                });
-            }
-            if let Some(off) = returned_scroll
-                && off.item_ix < item_count
-            {
-                self.scroller.update(cx, |sc, cx| {
-                    sc.scroll_to_offset(off, cx);
-                });
-            }
+            self.scroller_thread_key.clone_from(&data.thread_key);
+            let saved = self.saved_scroll_tops.remove(&data.thread_key);
+            restore = Some(returned.or(saved).unwrap_or_default());
         }
+        let messages = data
+            .active_thread
+            .as_deref()
+            .filter(|_| !data.is_huge_virtual_10k)
+            .map_or(&[][..], |t| t.messages.as_ref());
+        self.scroller
+            .sync(messages, data.virtual_message_count, restore, cx);
     }
 
     /// Returns true only when `(patch_id, candidate_digest)` differs from the cached `DiffState`.

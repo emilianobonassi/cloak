@@ -57,7 +57,7 @@ use gpui_kit::component::{
     input::{Input, InputState, TextareaState},
     live_region::LiveRegion,
     message_scroller::MessageScroller,
-    text::TextView,
+    text::{SelectionFormat, TextView},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -257,8 +257,6 @@ impl RenderOnce for ChatSphereSurface {
                 .as_deref()
                 .and_then(|t| t.staged_patch.as_ref())
         });
-        let scroller_key = render_data.thread_key.clone();
-        let scroller_count = render_data.virtual_message_count;
         let diff_sync_args = active_patch_for_sync.and_then(|p| {
             ui.read(cx)
                 .needs_diff_sync(&p.patch_id, &p.candidate_digest)
@@ -423,15 +421,17 @@ impl RenderOnce for ChatSphereSurface {
                 }
             }
         }
+        let live_thread = (break_mode == BreakUiMode::Normal && !ws.active_thread_id.is_empty())
+            .then_some(ws.active_thread_id.as_str());
+        let returned = live_thread.and_then(|id| popout::take_returned_scroll(id, cx));
         ui.update(cx, |u, cx| {
-            u.sync_scroller(&scroller_key, scroller_count, None, cx);
+            u.sync_scroller(&render_data, returned, cx);
             if let Some((pid, dig, diff_txt)) = diff_sync_args {
                 u.sync_diff(&pid, &dig, &diff_txt, cx);
             }
         });
-        if break_mode == BreakUiMode::Normal && !ws.active_thread_id.is_empty() {
-            let live_top = ui.read(cx).scroller.read(cx).logical_scroll_top();
-            popout::record_main_scroll_top(&ws.active_thread_id, live_top, cx);
+        if let Some(id) = live_thread {
+            popout::record_main_scroll_top(id, ui.read(cx).scroller.position(cx), cx);
         }
 
         let active_thread_arc = render_data.active_thread.clone();
@@ -1783,13 +1783,41 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
         )
 }
 
+fn render_message_text(
+    prefix: &str,
+    mid: u64,
+    is_user: bool,
+    content: SharedString,
+    cx: &App,
+) -> AnyElement {
+    if is_user {
+        TextView::markdown(format!("{prefix}-msg-md-{mid}"), content)
+            .w_full()
+            .min_w_0()
+            .selectable(true)
+            .selection_format(SelectionFormat::SourceAcrossStyles)
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .min_w_0()
+            .text_sm()
+            .text_color(cx.theme().foreground)
+            .child(
+                SelectableText::new(format!("{prefix}-msg-selectable-{mid}"), content)
+                    .document_order(mid),
+            )
+            .into_any_element()
+    }
+}
+
 fn render_virtualized_transcript(
     data: &ChatRenderData,
     thread: Option<&ConversationThread>,
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
-    let scroller_state = view_ctx.ui.read(cx).scroller.clone();
+    let scroller_state = view_ctx.ui.read(cx).scroller.state.clone();
     let is_huge = data.is_huge_virtual_10k;
     let total = data.virtual_message_count;
     let messages: Arc<[WorkspaceMessage]> = thread
@@ -1832,11 +1860,8 @@ fn render_virtualized_transcript(
                 "chat-message-scroller",
                 scroller_state,
                 move |index, _, cx| {
-                    let msg = if is_huge {
-                        synth_huge_message(index)
-                    } else if let Some(m) = messages.get(index) {
-                        m.clone()
-                    } else {
+                    let preview = is_huge.then(|| synth_huge_message(index));
+                    let Some(msg) = preview.as_ref().or_else(|| messages.get(index)) else {
                         return div().into_any_element();
                     };
                     let is_user = msg.role == "user";
@@ -1855,7 +1880,8 @@ fn render_virtualized_transcript(
                     );
                     let pack_downloading =
                         matches!(pack_state, VoicePackState::Downloading { .. });
-                    let msg_for_tts = msg.content.clone();
+                    let content = SharedString::from(&msg.content);
+                    let msg_for_tts = content.clone();
                     let svc_tts = svc_row.clone();
                     let par_tts = par_row.clone();
                     let ui_tts = ui_row.clone();
@@ -2002,30 +2028,14 @@ fn render_virtualized_transcript(
                                 .w_full()
                                 .min_w_0()
                                 .text_sm()
-                                .child(msg.content)
-                                .into_any_element()
-                        } else if !is_user {
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_sm()
-                                .text_color(cx.theme().foreground)
-                                .child(
-                                    SelectableText::new(
-                                        format!("chat-msg-selectable-{mid}"),
-                                        msg.content,
-                                    )
-                                    .document_order(mid),
-                                )
+                                .child(content)
                                 .into_any_element()
                         } else {
-                            TextView::markdown(format!("chat-msg-md-{mid}"), msg.content)
-                                .selectable(true)
-                                .into_any_element()
+                            render_message_text("chat", mid, is_user, content, cx)
                         })
                         .when(!msg.citations.is_empty(), |card| {
                             card.child(h_flex().w_full().gap_1().flex_wrap().children(
-                                msg.citations.into_iter().map(|c| {
+                                msg.citations.iter().map(|c| {
                                     div()
                                         .px_1p5()
                                         .py_0p5()
@@ -2035,7 +2045,7 @@ fn render_virtualized_transcript(
                                         .border_color(cx.theme().border)
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(middle_truncate(&c, 34))
+                                        .child(middle_truncate(c, 34))
                                 }),
                             ))
                         })

@@ -18,11 +18,19 @@ use cloak_desktop_service::domains::benchmarks::{
     StoredBenchReceipt, is_strict_loopback_bench_url, verify_envelope,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, btn, btn_pair, end_truncate,
-    format_bytes, grouped_rows, human_plural, inset_text_box, middle_truncate, page_header, pick,
-    quiet_value, row_sub, row_wrap, section_card, section_sub,
+    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, banner, btn, btn_pair, col,
+    end_truncate, format_bytes, grouped_rows, human_plural, inset_text_box, page_header, pick,
+    quiet_value, row_divider, row_sub, row_wrap, section_card, section_sub, selectable_mono,
+    selectable_text,
 };
-use gpui_kit::component::{h_flex, input::Input, v_flex};
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::Input,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -656,6 +664,98 @@ impl WorkspaceWindow {
         )
     }
 
+    fn open_bench_receipt_details(
+        &self,
+        r: BenchmarkReceiptRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.entity();
+        let ui = local_ui_entity(&self.window_id, cx);
+        window.open_sheet(cx, move |sheet, window, cx| {
+            let ws = workspace.read(cx);
+            let session = ws.session.read(cx);
+            let ui = ui.read(cx);
+            let live = ui
+                .bench_receipts
+                .iter()
+                .find(|item| item.envelope.payload_sha256 == r.id);
+            let submitted = r.submitted || live.is_some_and(|item| item.submission.is_some());
+            let read_only = !r.is_live
+                || live.is_none()
+                || ws.is_any_break_ui_active(cx)
+                || session.locked
+                || ui.active_bench_submit.is_some();
+            let allowed = direct_downloads_allowed(
+                session.security_profile,
+                session.offline_session_enforced,
+            );
+            let submit_id = r.id.clone();
+            let delete_id = r.id.clone();
+            let name = r.model_name.clone();
+            let submit = btn(
+                format!("bench-submit-{}", r.id),
+                pick(submitted, "Submitted", "Submit (Opt-in)"),
+                Btn::Primary,
+                read_only || submitted || !allowed || !r.verified_signature,
+                window.listener_for(&workspace, move |this, _, window, cx| {
+                    window.close_sheet(cx);
+                    this.preview_benchmark_submit(&submit_id, cx);
+                }),
+            );
+            let delete = btn(
+                format!("bench-delete-{}", r.id),
+                "Delete",
+                Btn::Danger,
+                read_only,
+                window.listener_for(&workspace, move |_, _, window, cx| {
+                    confirm_receipt_delete(&delete_id, &name, window, cx);
+                }),
+            );
+            let note = if submitted {
+                "This receipt was submitted."
+            } else if !r.verified_signature {
+                "Only verified receipts can be submitted."
+            } else if !allowed {
+                "Submission requires Private cloud with Offline Session off."
+            } else {
+                "Review the signed receipt before sending it to Regents."
+            };
+            let details = col()
+                .child(selectable_text(
+                    "bench-detail-model",
+                    r.model_name.clone(),
+                    cx,
+                ))
+                .child(quiet_value(r.suite.clone(), cx))
+                .child(selectable_mono(
+                    "bench-detail-metrics",
+                    r.headline.clone(),
+                    cx,
+                ))
+                .child(receipt_badge(&r, cx))
+                .child(selectable_mono(
+                    "bench-detail-sha",
+                    r.sha256_short.clone(),
+                    cx,
+                ))
+                .when_some(r.signer_key_short.clone(), |el, signer| {
+                    el.child(selectable_mono("bench-detail-signer", signer, cx))
+                })
+                .when_some(receipt_link(&r), |el, url| {
+                    el.child(selectable_text("bench-detail-link", url, cx))
+                })
+                .child(row_divider(cx))
+                .child(quiet_value(note, cx))
+                .child(submit);
+            sheet
+                .title("Benchmark receipt")
+                .size(window.viewport_size().width.min(px(384.)))
+                .child(details)
+                .footer(delete)
+        });
+    }
+
     /// Pillar 1, Page 2: `Local -> Benchmarks`.
     pub(crate) fn render_local_benchmarks_page(
         &self,
@@ -689,6 +789,7 @@ impl WorkspaceWindow {
         let receipts = benchmark_receipts_for_mode(&live_rows, break_mode);
         let (ep_for_run, model_for_run) = (endpoint_input.clone(), model_input.clone());
         let sess_locked = sess.locked;
+        let read_only = sess_locked || break_mode != BreakUiMode::Normal;
 
         let header_actions = btn_pair(
             act_btn(
@@ -877,15 +978,8 @@ impl WorkspaceWindow {
                 (if narrow_320 { 156.0 } else { 92.0 }, 360.0),
                 &bench_scroll,
                 cx,
-                move |_this, r, _ix, _win, cx| {
-                    render_bench_receipt_row(
-                        r,
-                        narrow_320,
-                        submit_allowed,
-                        sess_locked,
-                        submitting,
-                        cx,
-                    )
+                move |_this, r, _ix, window, cx| {
+                    render_bench_receipt_row(r, narrow_320, read_only, window, cx)
                 },
             ))
             .when(live_rows.is_empty() && break_mode == BreakUiMode::Normal, |el| {
@@ -897,48 +991,69 @@ impl WorkspaceWindow {
     }
 }
 
+fn receipt_link(r: &BenchmarkReceiptRow) -> Option<&str> {
+    r.permalink
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| is_safe_https_permalink(url))
+}
+
+fn receipt_badge(r: &BenchmarkReceiptRow, cx: &App) -> Div {
+    let (label, tone) = if r.verified_signature {
+        ("Ed25519 Verified", PrivacyBadgeTone::LocalOnly)
+    } else if r.evidence_tier == "self_reported" {
+        ("Unsigned", PrivacyBadgeTone::Caution)
+    } else {
+        ("Signature invalid", PrivacyBadgeTone::Caution)
+    };
+    local_boundary_pill(label, tone, cx)
+}
+
 fn render_bench_receipt_row(
     r: &BenchmarkReceiptRow,
     narrow_320: bool,
-    submit_allowed: bool,
-    sess_locked: bool,
-    submitting: bool,
+    read_only: bool,
+    window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
-    let (rid, submitted, is_live, verified_sig) =
-        (r.id.clone(), r.submitted, r.is_live, r.verified_signature);
-    let (rid_export, rid_delete, rid_submit) = (rid.clone(), rid.clone(), rid.clone());
-    let permalink_opt = r
-        .permalink
-        .as_deref()
-        .filter(|u| is_safe_https_permalink(u))
-        .map(|u| u.trim().to_owned());
-    let badge_label = if verified_sig {
-        "Ed25519 Verified"
-    } else if r.evidence_tier == "self_reported" {
-        "Unsigned"
-    } else {
-        "Signature invalid"
-    };
-    let badge_tone = if verified_sig {
-        PrivacyBadgeTone::LocalOnly
-    } else {
-        PrivacyBadgeTone::Caution
-    };
-    let mut sub = format!(
-        "{} · {}",
-        end_truncate(&r.headline, if narrow_320 { 26 } else { usize::MAX }),
-        middle_truncate(&r.sha256_short, if narrow_320 { 14 } else { 24 })
-    );
-    if let Some(ref signer) = r.signer_key_short {
-        sub.push_str(&format!(" · {signer}"));
-    }
-    if let Some(ref url) = permalink_opt {
-        sub.push_str(&format!(
-            " · {}",
-            middle_truncate(url, if narrow_320 { 24 } else { usize::MAX })
-        ));
-    }
+    let rid = &r.id;
+    let focus = window.use_keyed_state(format!("bench-more-focus-{rid}"), cx, |_, cx| {
+        cx.focus_handle()
+    });
+    let focus = focus.read(cx).clone();
+    let workspace = cx.entity();
+    let export_id = rid.clone();
+    let export_disabled = read_only || !r.is_live;
+    let link = receipt_link(r).map(str::to_owned);
+    let more = Button::new(format!("bench-more-{rid}"))
+        .xsmall()
+        .ghost()
+        .label("More")
+        .track_focus(&focus)
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, _| {
+            let id = export_id.clone();
+            menu.action_context(focus.clone())
+                .when_some(link.clone(), |menu, url| {
+                    menu.item(
+                        PopupMenuItem::new("Copy Link").on_click(window.listener_for(
+                            &workspace,
+                            move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                                this.set_local_status_notice("Copied benchmark link.".into(), cx);
+                            },
+                        )),
+                    )
+                })
+                .item(
+                    PopupMenuItem::new("Export JSON")
+                        .disabled(export_disabled)
+                        .on_click(window.listener_for(&workspace, move |this, _, _, cx| {
+                            this.export_benchmark_receipt(&id, cx);
+                        })),
+                )
+        });
+
+    let receipt = r.clone();
     vrow_line(
         format!("bench-row-{rid}"),
         format!(
@@ -946,45 +1061,56 @@ fn render_bench_receipt_row(
             end_truncate(&r.model_name, if narrow_320 { 24 } else { 52 }),
             r.suite
         ),
-        sub,
+        end_truncate(&r.headline, if narrow_320 { 32 } else { 72 }),
         row_wrap()
-            .gap_1()
-            .child(local_boundary_pill(badge_label, badge_tone, cx))
-            .when_some(permalink_opt, |row, url| {
-                row.child(act_btn(
-                    format!("bench-copy-link-{rid}"),
-                    "Copy Link",
-                    Btn::Ghost,
-                    cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                        this.set_local_status_notice(
-                            format!("Copied benchmark permalink: {url}"),
-                            cx,
-                        );
-                    }),
-                ))
-            })
-            .child(btn(
-                format!("bench-export-{rid}"),
-                "Export JSON",
-                Btn::Ghost,
-                !is_live || sess_locked,
-                cx.listener(move |this, _, _, cx| this.export_benchmark_receipt(&rid_export, cx)),
+            .child(receipt_badge(r, cx))
+            .child(act_btn(
+                format!("bench-details-{rid}"),
+                "Details",
+                Btn::Primary,
+                cx.listener(move |this, _, window, cx| {
+                    this.open_bench_receipt_details(receipt.clone(), window, cx);
+                }),
             ))
-            .child(btn(
-                format!("bench-delete-{rid}"),
-                "Delete",
-                Btn::Danger,
-                !is_live || sess_locked || submitting,
-                cx.listener(move |this, _, _, cx| this.delete_benchmark_receipt(&rid_delete, cx)),
-            ))
-            .child(btn(
-                format!("bench-submit-{rid}"),
-                pick(submitted, "Submitted", "Submit (Opt-in)"),
-                Btn::Ghost,
-                !is_live || submitted || !submit_allowed || !verified_sig || submitting,
-                cx.listener(move |this, _, _, cx| this.preview_benchmark_submit(&rid_submit, cx)),
-            )),
+            .child(more),
         cx,
     )
+}
+
+fn confirm_receipt_delete(
+    rid: &str,
+    model_name: &str,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceWindow>,
+) {
+    let workspace = cx.entity();
+    let id = rid.to_owned();
+    let title = format!("Delete the receipt for {}?", end_truncate(model_name, 48));
+    window.open_dialog(cx, move |dialog, window, _| {
+        let id = id.clone();
+        dialog
+            .title(title.clone())
+            .close_button(false)
+            .child("This permanently deletes the local receipt. It won’t remove any submitted results.")
+            .footer(btn_pair(
+                act_btn(
+                    "bench-delete-cancel",
+                    "Cancel",
+                    Btn::Primary,
+                    |_, window, cx| {
+                        window.close_dialog(cx);
+                    },
+                ),
+                act_btn(
+                    "bench-delete-confirm",
+                    "Delete receipt",
+                    Btn::Danger,
+                    window.listener_for(&workspace, move |this, _, window, cx| {
+                        window.close_dialog(cx);
+                        window.close_sheet(cx);
+                        this.delete_benchmark_receipt(&id, cx);
+                    }),
+                ),
+            ))
+    });
 }
