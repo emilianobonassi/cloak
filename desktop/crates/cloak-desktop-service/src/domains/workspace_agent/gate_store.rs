@@ -118,6 +118,10 @@ pub struct HostGateStore {
     secret_store: SecretStore,
     sessions: BTreeMap<String, GateSessionBucket>,
     tombstoned_sessions: BTreeSet<String>,
+    tombstones_loaded_ok: bool,
+    legacy_meta_loaded_ok: bool,
+    session_scan_failed: bool,
+    unreadable_session_ids: BTreeSet<String>,
     shared_blobs: BTreeMap<String, (Vec<u8>, usize)>,
     load_errors: Vec<String>,
     legacy_chat_saving: Option<bool>,
@@ -132,6 +136,10 @@ impl HostGateStore {
             secret_store: SecretStore::new(workspace_root),
             sessions: BTreeMap::new(),
             tombstoned_sessions: BTreeSet::new(),
+            tombstones_loaded_ok: true,
+            legacy_meta_loaded_ok: true,
+            session_scan_failed: false,
+            unreadable_session_ids: BTreeSet::new(),
             shared_blobs: BTreeMap::new(),
             load_errors: Vec::new(),
             legacy_chat_saving: None,
@@ -160,6 +168,11 @@ impl HostGateStore {
         &mut self,
         enabled: bool,
     ) -> Result<bool, GateStoreError> {
+        if !self.legacy_meta_loaded_ok {
+            return Err(GateStoreError::Storage(
+                "Could not read previous import preferences. The saved preference was left untouched.".into(),
+            ));
+        }
         if self.legacy_chat_saving_imported || self.legacy_chat_saving.is_some() {
             return Ok(false);
         }
@@ -192,6 +205,7 @@ impl HostGateStore {
         snapshot_json: String,
         attachment_records_json: Vec<String>,
     ) -> Result<ImportedSessionOutcome, GateStoreError> {
+        self.checked_session_id(session_id)?;
         if self.tombstoned_sessions.contains(session_id) {
             return Ok(ImportedSessionOutcome::SkippedTombstoned);
         }
@@ -254,55 +268,68 @@ impl HostGateStore {
     }
 
     fn reload_sealed_sessions(&mut self) {
-        let meta_path = self.legacy_meta_path();
-        if meta_path.is_file() {
-            match self.secret_store.load_sealed_json::<LegacyGateMetaPayload>(
-                &meta_path,
-                Self::legacy_meta_aad().as_bytes(),
-            ) {
-                Ok(Some(meta)) => {
-                    self.legacy_chat_saving = meta.chat_saving_enabled;
-                    self.legacy_chat_saving_imported =
-                        meta.chat_saving_imported || meta.chat_saving_enabled.is_some();
-                }
-                Ok(None) => {}
-                Err(e) => self.load_errors.push(format!(
-                    "Could not decrypt saved legacy import preferences: {e}"
-                )),
+        // The loader distinguishes a missing file from inaccessible or corrupt data.
+        match self.secret_store.load_sealed_json::<LegacyGateMetaPayload>(
+            &self.legacy_meta_path(),
+            Self::legacy_meta_aad().as_bytes(),
+        ) {
+            Ok(Some(meta)) => {
+                self.legacy_chat_saving = meta.chat_saving_enabled;
+                self.legacy_chat_saving_imported =
+                    meta.chat_saving_imported || meta.chat_saving_enabled.is_some();
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.legacy_meta_loaded_ok = false;
+                self.load_errors.push(format!(
+                    "Could not read saved legacy import preferences: {e}"
+                ));
             }
         }
-        let tombstones_path = self.tombstones_path();
-        if tombstones_path.is_file() {
-            match self.secret_store.load_sealed_json::<BTreeSet<String>>(
-                &tombstones_path,
-                Self::tombstones_aad().as_bytes(),
-            ) {
-                Ok(Some(ids)) => {
-                    self.tombstoned_sessions = ids;
-                }
-                Ok(None) => {}
-                Err(e) => self
-                    .load_errors
-                    .push(format!("Could not decrypt deleted-chat tombstones: {e}")),
+        match self.secret_store.load_sealed_json::<BTreeSet<String>>(
+            &self.tombstones_path(),
+            Self::tombstones_aad().as_bytes(),
+        ) {
+            Ok(Some(ids)) => self.tombstoned_sessions = ids,
+            Ok(None) => {}
+            Err(e) => {
+                self.tombstones_loaded_ok = false;
+                self.load_errors
+                    .push(format!("Could not read deleted-chat history: {e}"));
+                // A deleted chat may still have files on disk pending cleanup.
+                return;
             }
         }
         let entries = match fs::read_dir(&self.root_dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
+                self.session_scan_failed = true;
                 self.load_errors
                     .push(format!("Could not read encrypted chat store: {e}"));
                 return;
             }
         };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|entry| entry.path()))
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".gatestore.sealed"))
-            })
-            .collect();
+        let mut paths = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    if entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .ends_with(b".gatestore.sealed")
+                    {
+                        paths.push(entry.path());
+                    }
+                }
+                Err(e) => {
+                    self.session_scan_failed = true;
+                    self.load_errors
+                        .push(format!("Could not list encrypted chats: {e}"));
+                    return;
+                }
+            }
+        }
         paths.sort();
 
         for path in paths {
@@ -324,6 +351,7 @@ impl HostGateStore {
                         continue;
                     }
                     if Self::sanitize_session_id(&payload.session_id) != safe_id {
+                        self.unreadable_session_ids.insert(safe_id.to_owned());
                         self.load_errors.push(format!(
                             "Ignored sealed chat '{safe_id}': session ID mismatch."
                         ));
@@ -336,6 +364,7 @@ impl HostGateStore {
                         ok
                     });
                     if !valid || prev_seq > payload.last_seq {
+                        self.unreadable_session_ids.insert(safe_id.to_owned());
                         self.load_errors.push(format!(
                             "Ignored sealed chat '{safe_id}': corrupted sequence order."
                         ));
@@ -364,6 +393,7 @@ impl HostGateStore {
                 }
                 Ok(None) => {}
                 Err(e) => {
+                    self.unreadable_session_ids.insert(safe_id.to_owned());
                     self.load_errors
                         .push(format!("Could not decrypt saved chat '{safe_id}': {e}"));
                 }
@@ -391,6 +421,26 @@ impl HostGateStore {
 
     pub fn load_errors(&self) -> &[String] {
         &self.load_errors
+    }
+
+    fn checked_session_id(&self, session_id: &str) -> Result<String, GateStoreError> {
+        if !self.tombstones_loaded_ok {
+            return Err(GateStoreError::Storage(
+                "Could not read the list of deleted chats. Saved history is unavailable.".into(),
+            ));
+        }
+        if self.session_scan_failed {
+            return Err(GateStoreError::Storage(
+                "Could not list saved chats. Saved history is unavailable.".into(),
+            ));
+        }
+        let safe_id = Self::sanitize_session_id(session_id);
+        if self.unreadable_session_ids.contains(&safe_id) {
+            return Err(GateStoreError::Storage(format!(
+                "Could not read saved chat '{safe_id}'. Its files were left untouched."
+            )));
+        }
+        Ok(safe_id)
     }
 
     pub(crate) fn backing_label(&self, retention: GateSessionRetention) -> String {
@@ -435,6 +485,7 @@ impl HostGateStore {
         session_id: &str,
         retention: GateSessionRetention,
     ) -> Result<(), GateStoreError> {
+        self.checked_session_id(session_id)?;
         self.ensure_session(session_id, retention)?;
         if retention == GateSessionRetention::UnsavedRamOnly {
             match fs::remove_file(self.sealed_path(session_id)) {
@@ -557,24 +608,9 @@ impl HostGateStore {
         &mut self,
         session_id: &str,
     ) -> Result<(), GateStoreError> {
-        match fs::remove_file(self.sealed_path(session_id)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                let msg = format!("Could not delete encrypted chat file: {e}");
-                if let Some(b) = self.sessions.get_mut(session_id) {
-                    b.last_error = Some(msg.clone());
-                }
-                return Err(GateStoreError::Storage(msg));
-            }
-        }
-        if let Err(err) = self.remove_sealed_sidecar(session_id, "draft") {
-            let msg = err.to_string();
-            if let Some(b) = self.sessions.get_mut(session_id) {
-                b.last_error = Some(msg);
-            }
-            return Err(err);
-        }
+        self.checked_session_id(session_id)?;
+        // Record deletion before removing either file. A failed cleanup can be retried
+        // without letting a restart or legacy import restore the conversation.
         let mut next_tombstones = self.tombstoned_sessions.clone();
         next_tombstones.insert(session_id.to_owned());
         let tombstones_path = self.tombstones_path();
@@ -596,6 +632,24 @@ impl HostGateStore {
             return Err(GateStoreError::Storage(err));
         }
         self.tombstoned_sessions = next_tombstones;
+        match fs::remove_file(self.sealed_path(session_id)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let msg = format!("Could not delete encrypted chat file: {e}");
+                if let Some(b) = self.sessions.get_mut(session_id) {
+                    b.last_error = Some(msg.clone());
+                }
+                return Err(GateStoreError::Storage(msg));
+            }
+        }
+        if let Err(err) = self.remove_sealed_sidecar(session_id, "draft") {
+            let msg = err.to_string();
+            if let Some(b) = self.sessions.get_mut(session_id) {
+                b.last_error = Some(msg);
+            }
+            return Err(err);
+        }
         if let Some(removed) = self.sessions.remove(session_id) {
             for rec in removed.records {
                 for blob_id in rec.blob_refs {
@@ -629,7 +683,10 @@ impl HostGateStore {
         suffix: &str,
         value: &T,
     ) -> Result<(), GateStoreError> {
-        let safe_id = Self::sanitize_session_id(session_id);
+        let safe_id = self.checked_session_id(session_id)?;
+        if self.is_tombstoned(session_id) {
+            return Err(GateStoreError::SessionTombstoned(session_id.to_owned()));
+        }
         if safe_id.is_empty() {
             return Err(GateStoreError::Storage("Invalid empty session ID.".into()));
         }
@@ -647,14 +704,11 @@ impl HostGateStore {
         session_id: &str,
         suffix: &str,
     ) -> Result<Option<T>, GateStoreError> {
-        let safe_id = Self::sanitize_session_id(session_id);
-        if safe_id.is_empty() {
+        let safe_id = self.checked_session_id(session_id)?;
+        if safe_id.is_empty() || self.is_tombstoned(session_id) {
             return Ok(None);
         }
         let path = self.sidecar_path(&safe_id, suffix);
-        if !path.is_file() {
-            return Ok(None);
-        }
         let aad = Self::sidecar_aad(&safe_id, suffix);
         self.secret_store
             .load_sealed_json(&path, aad.as_bytes())
@@ -666,7 +720,7 @@ impl HostGateStore {
         session_id: &str,
         suffix: &str,
     ) -> Result<(), GateStoreError> {
-        let safe_id = Self::sanitize_session_id(session_id);
+        let safe_id = self.checked_session_id(session_id)?;
         if safe_id.is_empty() {
             return Ok(());
         }
@@ -793,7 +847,7 @@ impl HostGateStore {
         if bucket.retention != GateSessionRetention::SavedEncrypted {
             return Ok(());
         }
-        let safe_id = Self::sanitize_session_id(session_id);
+        let safe_id = self.checked_session_id(session_id)?;
         if safe_id.is_empty() {
             return Err(GateStoreError::Storage("Invalid empty session ID.".into()));
         }
