@@ -388,9 +388,16 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
     (
         "search.tooltips",
         "Show Agent Tooltips",
-        "Opt-in copyable Element IDs and MCP tool metadata bars for coding agents",
+        "Opt-in hover popovers, Element IDs, CLI commands, endpoints, and MCP tools for agents",
         SettingsTab::Advanced,
-        "agent tooltip mcp element copy",
+        "agent tooltip mcp element copy hover cli endpoint",
+    ),
+    (
+        "search.onboarding",
+        "Replay Onboarding & Tour",
+        "Reopen the Welcome to Cloak walkthrough and inline Route Tour examples",
+        SettingsTab::Advanced,
+        "onboarding welcome tour walkthrough first run guide",
     ),
     (
         "search.packs",
@@ -613,20 +620,47 @@ impl RuntimePackGroup {
             ),
             Self::PrivateCloudSandbox => (
                 "Private Cloud & Sealed Sandbox (Optional)",
-                if cloak_desktop_service::domains::workspace_agent::execution_guest::current_host_supports_isolated_checks() {
-                    "Optional isolation runtimes for Sealed Agent Box, zkAPI, or Orbio."
-                } else {
-                    concat!(
-                        "Orbio runs on all hosts; Execution-Only Linux Guest Pack requires ",
-                        "Apple Silicon macOS (file review, apply, and undo stay available everywhere)."
-                    )
-                },
+                private_cloud_sandbox_settings_subtitle(),
             ),
             Self::PrivateMoney => (
                 "Private Money (Opt-in · Over Tor)",
                 "Downloads strictly over Tor so your opt-in is not linked to your home IP.",
             ),
         }
+    }
+}
+
+fn private_cloud_sandbox_settings_subtitle() -> &'static str {
+    use cloak_desktop_service::domains::workspace_agent::execution_guest::{
+        ExecutionBackendDescriptor, ExecutionHostBackendKind, current_host_has_execution_backend,
+    };
+    if !current_host_has_execution_backend() {
+        if cfg!(target_os = "macos") {
+            return concat!(
+                "Orbio runs on all hosts; isolated Linux guest checks are not supported on ",
+                "Intel macOS (file review, apply, and undo stay available everywhere)."
+            );
+        }
+        return concat!(
+            "Orbio runs on all hosts; isolated Linux guest checks are not supported on this ",
+            "architecture (file review, apply, and undo stay available everywhere)."
+        );
+    }
+    match ExecutionBackendDescriptor::current().kind {
+        ExecutionHostBackendKind::MacOsVirtualizationFramework => concat!(
+            "Optional isolation runtimes for Sealed Agent Box, zkAPI, or Orbio ",
+            "(Apple Silicon macOS uses Virtualization.framework)."
+        ),
+        ExecutionHostBackendKind::LinuxKvmFirecracker => concat!(
+            "Orbio runs on all hosts; Linux x86_64/aarch64 isolated checks use KVM/Firecracker ",
+            "once a matching pinned guest pack is staged (file review, apply, and undo stay ",
+            "available everywhere)."
+        ),
+        ExecutionHostBackendKind::WindowsHyperVHcs => concat!(
+            "Orbio runs on all hosts; Windows 11 x64 isolated checks use Hyper-V HCS once a ",
+            "matching pinned guest pack and helper are staged (file review, apply, and undo ",
+            "stay available everywhere)."
+        ),
     }
 }
 
@@ -754,6 +788,10 @@ pub struct PersistedSettings {
     pub free_memory_minutes: u16,
     pub remote_hosts: Vec<RemoteHostEntry>,
     pub shortcuts: Vec<GlobalHotkeySpec>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub tour_dismissed: bool,
 }
 
 impl Default for PersistedSettings {
@@ -794,6 +832,8 @@ impl Default for PersistedSettings {
                 GlobalHotkeySpec::default_command_wheel(),
                 GlobalHotkeySpec::default_pop_out_chat(),
             ],
+            onboarding_completed: false,
+            tour_dismissed: false,
         }
     }
 }
@@ -1372,7 +1412,13 @@ impl SettingsUiState {
     }
 
     pub fn restore_defaults(&mut self, prefs: &mut PersistedSettings) -> bool {
-        *prefs = PersistedSettings::default();
+        let (onboarding_completed, tour_dismissed) =
+            (prefs.onboarding_completed, prefs.tour_dismissed);
+        *prefs = PersistedSettings {
+            onboarding_completed,
+            tour_dismissed,
+            ..PersistedSettings::default()
+        };
         self.sync_drafts_from_prefs(prefs, true);
         self.d.door_port_error = None;
         self.d.spend_error = None;
@@ -1751,6 +1797,38 @@ impl SettingsGlobal {
                 .get(&pkey)
                 .expect("settings prefs initialized"),
         )
+    }
+
+    pub fn has_load_error(db_path: &Path, cx: &App) -> bool {
+        let pkey = Self::prefs_key(db_path);
+        cx.try_global::<Self>()
+            .is_some_and(|g| g.load_error_by_path.contains_key(&pkey))
+    }
+
+    pub fn is_break_ui_active_for(window_id: &str, cx: &App) -> bool {
+        cx.try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .is_some_and(|st| st.break_ui_mode != BreakUiMode::Normal)
+    }
+
+    pub fn attach_parent_if_missing(
+        window_id: &str,
+        parent: WeakEntity<WorkspaceWindow>,
+        cx: &mut App,
+    ) {
+        if cx
+            .try_global::<Self>()
+            .and_then(|g| g.windows.get(window_id))
+            .is_some_and(|st| st.parent.is_none())
+        {
+            cx.update_global::<Self, _>(|g, _| {
+                if let Some(st) = g.windows.get_mut(window_id)
+                    && st.parent.is_none()
+                {
+                    st.parent = Some(parent);
+                }
+            });
+        }
     }
 
     /// Binds `cx.on_window_closed` eviction for `window_id` even before Settings renders.

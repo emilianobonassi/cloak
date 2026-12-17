@@ -6,7 +6,9 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::domains::voice::VoiceDomainSnapshot;
 use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot};
-use cloak_ui_kit::BreakUiMode;
+use cloak_ui_kit::{
+    BreakUiMode, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -16,6 +18,48 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Per-window persisted Chat sidebar visibility that survives sphere unmount/remount
+/// (`Chat -> Work -> Chat`) and is evicted automatically when the window closes.
+#[derive(Debug, Clone, Copy)]
+struct ChatSidebarPref {
+    open: bool,
+}
+
+impl Default for ChatSidebarPref {
+    fn default() -> Self {
+        Self { open: true }
+    }
+}
+
+#[derive(Default)]
+struct ChatSidebarPrefGlobal(WindowStateStore<ChatSidebarPref>);
+
+impl Global for ChatSidebarPrefGlobal {}
+
+impl WindowStoreGlobal<ChatSidebarPref> for ChatSidebarPrefGlobal {
+    fn store(&self) -> &WindowStateStore<ChatSidebarPref> {
+        &self.0
+    }
+
+    fn store_mut(&mut self) -> &mut WindowStateStore<ChatSidebarPref> {
+        &mut self.0
+    }
+}
+
+pub(crate) fn load_sidebar_open(window_id: &str, window: &mut Window, cx: &mut App) -> bool {
+    ensure_global_window_eviction::<ChatSidebarPref, ChatSidebarPrefGlobal>(window_id, window, cx);
+    cx.try_global::<ChatSidebarPrefGlobal>()
+        .is_none_or(|g| g.0.read_for(window_id).open)
+}
+
+pub(crate) fn set_sidebar_open(window_id: &str, open: bool, window: &mut Window, cx: &mut App) {
+    ensure_global_window_eviction::<ChatSidebarPref, ChatSidebarPrefGlobal>(window_id, window, cx);
+    cx.default_global::<ChatSidebarPrefGlobal>()
+        .0
+        .entry_mut(window_id)
+        .open = open;
+}
 
 /// Reusable small muted helper label across Chat submodules.
 pub(crate) fn muted_xs(text: impl Into<SharedString>, cx: &App) -> Div {

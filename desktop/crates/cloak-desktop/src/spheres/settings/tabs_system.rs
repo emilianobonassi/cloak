@@ -178,7 +178,10 @@ const WORST_CASE_FEEDBACK: &str = concat!(
 const ADV_PRIVACY_TOGGLES: &[BoolPrefRow] = &[BoolPrefRow {
     id: "settings-show-agent-tooltips",
     title: "Show Agent Tooltips",
-    subtitle: "Reveals copyable Element IDs, safety boundaries, and MCP tools for coding agents (off by default).",
+    subtitle: concat!(
+        "Reveals hover tooltips and copyable Element IDs, MCP tools, CLI commands, and ",
+        "endpoints for coding agents (off by default)."
+    ),
     a11y: "Show Agent Tooltips",
     get: |p| p.show_agent_tooltips,
     set: |p, v| p.show_agent_tooltips = v,
@@ -237,6 +240,91 @@ fn run_dev_helper_probe() -> Vec<(&'static str, &'static str, Option<String>)> {
 }
 
 impl WorkspaceWindow {
+    pub(crate) fn bind_settings_window_eviction(
+        window_id: &str,
+        db_path: &std::path::Path,
+        parent: WeakEntity<WorkspaceWindow>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        SettingsGlobal::bind_window_close_eviction(window_id, db_path, window, cx);
+        SettingsGlobal::attach_parent_if_missing(window_id, parent, cx);
+    }
+
+    pub(crate) fn is_settings_break_ui_active_readonly(window_id: &str, cx: &App) -> bool {
+        SettingsGlobal::is_break_ui_active_for(window_id, cx)
+    }
+
+    pub(crate) fn settings_show_agent_tooltips_for(
+        window_id: &str,
+        db_path: &std::path::Path,
+        cx: &mut App,
+    ) -> bool {
+        SettingsGlobal::ensure(window_id, db_path, cx)
+            .1
+            .show_agent_tooltips
+    }
+
+    pub(crate) fn settings_show_agent_tooltips(&self, cx: &mut App) -> bool {
+        let db_path = self.service.db_path();
+        Self::settings_show_agent_tooltips_for(&self.window_id, &db_path, cx)
+    }
+
+    pub(crate) fn settings_onboarding_state_for(
+        window_id: &str,
+        db_path: &std::path::Path,
+        cx: &mut App,
+    ) -> (bool, bool, bool, bool) {
+        let (st, prefs) = SettingsGlobal::ensure(window_id, db_path, cx);
+        let completed = prefs.onboarding_completed;
+        let dismissed = prefs.tour_dismissed;
+        let break_ui = st.break_ui_mode != BreakUiMode::Normal;
+        let load_err = SettingsGlobal::has_load_error(db_path, cx);
+        (completed, dismissed, break_ui, load_err)
+    }
+
+    pub(crate) fn persist_onboarding_flags(
+        &self,
+        completed: Option<bool>,
+        tour_dismissed: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.persist_onboarding_flags_inner(completed, tour_dismissed, false, cx);
+    }
+
+    pub(crate) fn persist_onboarding_flags_inner(
+        &self,
+        completed: Option<bool>,
+        tour_dismissed: Option<bool>,
+        allow_post_profile_lock: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let db_path = self.service.db_path();
+        if self.service.has_external_readonly_host()
+            || self.is_any_break_ui_active(cx)
+            || (!allow_post_profile_lock && self.session.read(cx).locked)
+            || SettingsGlobal::has_load_error(&db_path, cx)
+        {
+            return;
+        }
+        let _ = SettingsGlobal::mutate_both_checked(&self.window_id, &db_path, cx, |_, prefs| {
+            let mut dirty = false;
+            if let Some(done) = completed
+                && prefs.onboarding_completed != done
+            {
+                prefs.onboarding_completed = done;
+                dirty = true;
+            }
+            if let Some(dismissed) = tour_dismissed
+                && prefs.tour_dismissed != dismissed
+            {
+                prefs.tour_dismissed = dismissed;
+                dirty = true;
+            }
+            ((), dirty)
+        });
+    }
+
     pub(crate) const fn runtime_pack_catalog() -> &'static [SharedPackSpec] {
         &SHARED_RUNTIME_PACK_CATALOG
     }
@@ -1159,6 +1247,31 @@ impl WorkspaceWindow {
                 "Agent Inspection & Privacy Controls",
                 None,
                 privacy_rows,
+                cx,
+            ))
+            .child(settings_section(
+                "settings-group-onboarding",
+                "Onboarding & Guided Tour",
+                None,
+                vec![row(
+                    narrow,
+                    "Welcome Walkthrough & Route Tour",
+                    "Reopen the 3-step Welcome to Cloak guide and interactive sphere tour strip.",
+                    self.action_btn(
+                        "settings-replay-onboarding",
+                        "Replay Onboarding & Tour",
+                        BtnStyle::Default,
+                        sess.locked,
+                        |this, window, cx| this.replay_onboarding_and_tour(window, cx),
+                        cx,
+                    )
+                    .tooltip(if sess.locked {
+                        "Unlock Cloak to replay onboarding"
+                    } else {
+                        "Reopen the Welcome to Cloak guide and Route Tour"
+                    }),
+                    cx,
+                )],
                 cx,
             ))
             .when_some(pack_notice, |el, msg| {

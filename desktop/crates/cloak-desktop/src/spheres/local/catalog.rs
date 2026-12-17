@@ -9,7 +9,9 @@ use cloak_core::models::{
     DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, OFFLINE_DATASETS_JSON,
     TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
 };
-use cloak_desktop_service::domains::workspace_agent::execution_guest::current_host_supports_isolated_checks;
+use cloak_desktop_service::domains::workspace_agent::execution_guest::{
+    ExecutionBackendDescriptor, ExecutionHostBackendKind, current_host_has_execution_backend,
+};
 use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry, OfflinePackStatus};
 use cloak_ui_kit::{format_bytes, human_plural};
 use serde::Deserialize;
@@ -411,21 +413,47 @@ impl OfflinePackGroup {
         }
     }
 
-    pub const fn subtitle(self) -> &'static str {
+    pub fn subtitle(self) -> &'static str {
         match self {
             Self::LocalAi => {
                 "Optional on-device engines and offline reference libraries searchable in Local chats."
             }
             Self::PrivateCloudSandbox => {
-                if current_host_supports_isolated_checks() {
-                    "Optional Linux guest and isolation runtimes. Execution-only Linux checks run offline once installed."
+                if !current_host_has_execution_backend() {
+                    if cfg!(target_os = "macos") {
+                        concat!(
+                            "Isolated Linux checks are not supported on Intel macOS. ",
+                            "File review, apply, and undo stay available everywhere."
+                        )
+                    } else {
+                        concat!(
+                            "Isolated Linux checks are not supported on this architecture. ",
+                            "File review, apply, and undo stay available everywhere."
+                        )
+                    }
                 } else {
-                    "Isolated Linux checks require Apple Silicon macOS. File review, apply, and undo stay available everywhere."
+                    match ExecutionBackendDescriptor::current().kind {
+                        ExecutionHostBackendKind::MacOsVirtualizationFramework => concat!(
+                            "Optional Linux guest and isolation runtimes. Execution-only Linux ",
+                            "checks run offline via Virtualization.framework once installed."
+                        ),
+                        ExecutionHostBackendKind::LinuxKvmFirecracker => concat!(
+                            "Optional Linux guest and isolation runtimes. Linux x86_64/aarch64 ",
+                            "uses KVM/Firecracker once a matching pinned guest pack is staged; ",
+                            "file review, apply, and undo stay available everywhere."
+                        ),
+                        ExecutionHostBackendKind::WindowsHyperVHcs => concat!(
+                            "Optional Linux guest and isolation runtimes. Windows 11 x64 uses ",
+                            "Hyper-V HCS once a matching pinned guest pack and helper are ",
+                            "staged; file review, apply, and undo stay available everywhere."
+                        ),
+                    }
                 }
             }
-            Self::PrivateMoneyTor => {
-                "Opt-in — only needed if you use Private Funds. Downloads strictly over Tor so GitHub and your ISP do not log opt-in."
-            }
+            Self::PrivateMoneyTor => concat!(
+                "Opt-in — only needed if you use Private Funds. Downloads strictly over Tor ",
+                "so GitHub and your ISP do not log opt-in."
+            ),
         }
     }
 }

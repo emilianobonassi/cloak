@@ -8,7 +8,9 @@ use cloak_desktop_service::{
     AgentRunState, ConversationThread, LocalPickerModel,
     domains::workspace_agent::catalog::ROUTE_CATALOG,
 };
-use cloak_ui_kit::{NoticeTone, end_truncate, format_bytes, format_usd_micros, notice_banner};
+use cloak_ui_kit::{
+    BreakUiMode, NoticeTone, end_truncate, format_bytes, format_usd_micros, notice_banner,
+};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -577,16 +579,59 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
             let par = parent.clone();
             let ui_c = ui.clone();
             let inp_c = import_inp.clone();
+            let par_browse = parent.clone();
+            let ui_browse = ui.clone();
+            let inp_browse = import_inp.clone();
+            let pick_disabled = view_ctx.sess.locked
+                || ui.read(cx).break_ui_mode != BreakUiMode::Normal
+                || crate::workspace::WorkspaceWindow::is_settings_break_ui_active_readonly(
+                    &parent.read(cx).window_id,
+                    cx,
+                );
             el.child(
                 h_flex()
                     .w_full()
                     .min_w_0()
                     .gap_2()
                     .items_center()
+                    .flex_wrap()
                     .child(
                         Input::new(&import_inp)
                             .id("chat-model-import-input")
-                            .flex_1(),
+                            .flex_1()
+                            .min_w(px(140.)),
+                    )
+                    .child(
+                        Button::new("chat-model-import-browse-btn")
+                            .xsmall()
+                            .ghost()
+                            .disabled(pick_disabled)
+                            .label("Browse…")
+                            .accessibility_label("Browse for a .gguf model file or MLX folder")
+                            .tooltip(if view_ctx.sess.locked {
+                                "Unlock Cloak to browse for a model"
+                            } else if pick_disabled {
+                                "Disabled while BreakUI preview is active"
+                            } else {
+                                "Choose a local .gguf file or MLX folder"
+                            })
+                            .on_click(move |_, window, cx| {
+                                super::prompt_chat_path_into_input(
+                                    PathPromptOptions {
+                                        files: true,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some(
+                                            "Choose a .gguf model file or MLX folder".into(),
+                                        ),
+                                    },
+                                    inp_browse.clone(),
+                                    ui_browse.clone(),
+                                    par_browse.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
                     )
                     .child(
                         Button::new("chat-model-import-submit")

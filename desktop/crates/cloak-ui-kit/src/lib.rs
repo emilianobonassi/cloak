@@ -35,7 +35,9 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
-    h_flex, v_flex,
+    h_flex,
+    tooltip::Tooltip,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -379,6 +381,134 @@ pub fn metric_tile(
         .when_some(sub, |t, s| t.child(quiet_value(s, cx)))
 }
 
+/// Formats a plain-text / Markdown Agent Details summary with optional CLI command and endpoint.
+pub fn agent_details_tooltip_text(
+    spec: &AgentDetailsSpec,
+    cli: Option<&str>,
+    endpoint: Option<&str>,
+) -> String {
+    let mut out = spec.markdown_summary();
+    if let Some(cmd) = cli.filter(|s| !s.trim().is_empty()) {
+        out.push_str("\nCLI: `");
+        out.push_str(cmd.trim());
+        out.push('`');
+    }
+    if let Some(url) = endpoint.filter(|s| !s.trim().is_empty()) {
+        out.push_str("\nEndpoint: `");
+        out.push_str(url.trim());
+        out.push('`');
+    }
+    out
+}
+
+/// Builds a structured hover tooltip view displaying Agent Details, MCP tools, CLI, and endpoint.
+pub fn agent_details_tooltip_view(
+    spec: &AgentDetailsSpec,
+    cli: Option<&str>,
+    endpoint: Option<&str>,
+    copy_hint: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let header = format!("{} · {}", spec.element_id, spec.tier.label());
+    let boundary = spec.boundary.to_owned();
+    let tools = if spec.mcp_tools.is_empty() {
+        "MCP: none".to_owned()
+    } else {
+        format!("MCP: {}", spec.mcp_tools.join(", "))
+    };
+    let cli_line = cli
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("CLI: {s}"));
+    let endpoint_line = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Endpoint: {s}"));
+
+    Tooltip::element(move |_, cx| {
+        v_flex()
+            .max_w(px(340.))
+            .py_0p5()
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Icon::new(IconName::Bot).xsmall())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().popover_foreground)
+                            .child(header.clone()),
+                    ),
+            )
+            .child(quiet_value(boundary.clone(), cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().popover_foreground)
+                    .child(tools.clone()),
+            )
+            .when_some(cli_line.clone(), |el, line| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().popover_foreground)
+                        .child(line),
+                )
+            })
+            .when_some(endpoint_line.clone(), |el, line| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().popover_foreground)
+                        .child(line),
+                )
+            })
+            .when(copy_hint, |el| {
+                el.child(quiet_value("Click to copy for agent", cx))
+            })
+    })
+    .build(window, cx)
+}
+
+/// Renders a compact opt-in hover/copy Agent Details button when `enabled` is true.
+/// Returns `None` when disabled so zero extra elements are mounted.
+pub fn agent_details_badge(
+    id: impl Into<ElementId>,
+    spec: &AgentDetailsSpec,
+    cli: Option<&str>,
+    endpoint: Option<&str>,
+    enabled: bool,
+    cx: &App,
+) -> Option<Button> {
+    if !enabled {
+        return None;
+    }
+    let copy_md = agent_details_tooltip_text(spec, cli, endpoint);
+    let tip_text = format!("{copy_md}\nClick to copy for agent");
+    let a11y_label = format!("Agent Details: {} — click to copy", spec.element_id);
+    Some(
+        Button::new(id)
+            .xsmall()
+            .outline()
+            .h_auto()
+            .px(px(5.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
+            .accessibility_label(a11y_label)
+            .tooltip(tip_text)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
+            })
+            .child(Icon::new(IconName::Bot).xsmall()),
+    )
+}
+
 /// Renders an opt-in Agent Details bar when `show_agent_tooltips` is enabled in Advanced settings.
 pub fn agent_details_strip(
     spec: &AgentDetailsSpec,
@@ -390,6 +520,7 @@ pub fn agent_details_strip(
     } else {
         format!("MCP: {}", spec.mcp_tools.join(", "))
     };
+    let tip_spec = spec.clone();
     h_flex()
         .w_full()
         .min_w_0()
@@ -405,11 +536,15 @@ pub fn agent_details_strip(
         .border_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
         .child(
             h_flex()
+                .id(format!("agent-details-info-{}", spec.element_id))
                 .flex_1()
                 .min_w_0()
                 .gap_2()
                 .items_center()
                 .flex_wrap()
+                .tooltip(move |window, cx| {
+                    agent_details_tooltip_view(&tip_spec, None, None, false, window, cx)
+                })
                 .child(Icon::new(IconName::Bot).xsmall())
                 .child(div().text_xs().font_semibold().child(format!(
                     "{} · {}",
@@ -423,6 +558,7 @@ pub fn agent_details_strip(
                 .xsmall()
                 .ghost()
                 .label("Copy for Agent")
+                .tooltip("Copy Agent Details as Markdown")
                 .on_click(on_copy),
         )
 }

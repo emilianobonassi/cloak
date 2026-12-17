@@ -16,7 +16,7 @@ use self::picker::{
 use self::popout::PopOutCommand;
 use self::review::render_review_card;
 use self::sidebar::render_thread_sidebar;
-use self::state::{ChatUiState, ChatViewCtx};
+use self::state::{ChatUiState, ChatViewCtx, load_sidebar_open, set_sidebar_open};
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
@@ -36,7 +36,8 @@ use cloak_desktop_service::{
 };
 use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
 use cloak_ui_kit::{
-    BrandLogo, BreakUiMode, LucideIcon, NoticeTone, PrivacyBadgeTone, brand_logo, end_truncate,
+    AgentDetailsSpec, BrandLogo, BreakUiMode, ElementTier, LucideIcon, NoticeTone,
+    PrivacyBadgeTone, agent_details_badge, agent_details_tooltip_text, brand_logo, end_truncate,
     format_bytes, format_thousands, format_usd_micros, lucide_icon, middle_truncate, notice_banner,
     privacy_pill, zk_api_circle_mark,
 };
@@ -55,6 +56,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
 use std::time::Instant;
+
+const CHAT_POSTURE_AGENT_SPEC: AgentDetailsSpec = AgentDetailsSpec {
+    element_id: "chat.posture_pill",
+    tier: ElementTier::Notice,
+    boundary: "Effective thread privacy posture and active project grant scope",
+    mcp_tools: &["cloak_get_profile", "cloak_get_projects"],
+};
+
+const CHAT_MODEL_PICKER_AGENT_SPEC: AgentDetailsSpec = AgentDetailsSpec {
+    element_id: "chat.model_picker",
+    tier: ElementTier::Action,
+    boundary: "First-turn route lock; local models run on-device, cloud obeys SecurityProfile",
+    mcp_tools: &["cloak_models_matrix", "cloak_models_adopt_scan"],
+};
 
 fn prompt_chat_path_into_input(
     options: PathPromptOptions,
@@ -136,17 +151,23 @@ struct ChatSphereSurface {
 
 impl RenderOnce for ChatSphereSurface {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let win_id = self.parent.read(cx).window_id.clone();
+        let saved_sidebar_open = load_sidebar_open(&win_id, window, cx);
         let ui = window.use_keyed_state("cloak-chat-ui-state", cx, |window, cx| {
-            ChatUiState::new(window, cx)
+            let mut st = ChatUiState::new(window, cx);
+            st.sidebar_open = saved_sidebar_open;
+            st
         });
         let live_toggle_seq = self.parent.read(cx).chat_sidebar_toggle_seq;
         let last_toggle_seq =
             window.use_keyed_state("cloak-chat-sidebar-toggle-seq", cx, |_, _| live_toggle_seq);
         if *last_toggle_seq.read(cx) != live_toggle_seq {
             last_toggle_seq.update(cx, |seq, _| *seq = live_toggle_seq);
-            ui.update(cx, |u, _| {
+            let next = ui.update(cx, |u, _| {
                 u.sidebar_open = !u.sidebar_open;
+                u.sidebar_open
             });
+            set_sidebar_open(&win_id, next, window, cx);
         }
         let find_input = window.use_keyed_state("cloak-chat-guest-find-input", cx, |window, cx| {
             InputState::new(window, cx).placeholder("Text to find inside selected files...")
@@ -701,12 +722,13 @@ fn render_top_workspace_bar(
     let active_tid = thread.map(|t| t.id.clone()).unwrap_or_default();
     let is_popped_out = !active_tid.is_empty() && popout::is_thread_popped_out(&active_tid, cx);
     let win_id = parent.read(cx).window_id.clone();
-    let popout_hotkey = crate::spheres::settings::shortcut_display_for(
-        &win_id,
-        &service.db_path(),
-        "pop_out_chat",
-        cx,
-    );
+    let db_path = service.db_path();
+    let show_agent_tooltips =
+        WorkspaceWindow::settings_show_agent_tooltips_for(&win_id, &db_path, cx);
+    let door_port = door_snap.bound_port.unwrap_or(door_snap.configured_port);
+    let models_endpoint = format!("http://127.0.0.1:{door_port}/v1/models");
+    let popout_hotkey =
+        crate::spheres::settings::shortcut_display_for(&win_id, &db_path, "pop_out_chat", cx);
     let effective_route = thread
         .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
         .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
@@ -740,15 +762,18 @@ fn render_top_workspace_bar(
                 .min_w_0()
                 .child({
                     let ui_c = ui.clone();
+                    let win_id_sb = win_id.clone();
                     Button::new("chat-toggle-sidebar")
                         .xsmall()
                         .ghost()
                         .label(if sidebar_open { "Hide chats" } else { "Chats" })
-                        .on_click(move |_, _, cx| {
-                            ui_c.update(cx, |u, cx| {
+                        .on_click(move |_, window, cx| {
+                            let next = ui_c.update(cx, |u, cx| {
                                 u.sidebar_open = !u.sidebar_open;
                                 cx.notify();
+                                u.sidebar_open
                             });
+                            set_sidebar_open(&win_id_sb, next, window, cx);
                         })
                 })
                 .child({
@@ -771,6 +796,17 @@ fn render_top_workspace_bar(
                         })
                 })
                 .child(privacy_pill(posture_text, posture_tone, cx))
+                .when_some(
+                    agent_details_badge(
+                        "agent-badge-chat-posture",
+                        &CHAT_POSTURE_AGENT_SPEC,
+                        Some("cloak capabilities --json"),
+                        Some(&format!("http://127.0.0.1:{door_port}/v1/context/capabilities")),
+                        show_agent_tooltips,
+                        cx,
+                    ),
+                    |el, badge| el.child(badge),
+                )
                 .child({
                     let ui_c = ui.clone();
                     let svc_p = service.clone();
@@ -779,6 +815,13 @@ fn render_top_workspace_bar(
                         .xsmall()
                         .ghost()
                         .accessibility_label(picker_label.clone())
+                        .when(show_agent_tooltips, |b| {
+                            b.tooltip(agent_details_tooltip_text(
+                                &CHAT_MODEL_PICKER_AGENT_SPEC,
+                                Some("cloak mcp-bridge"),
+                                Some(&models_endpoint),
+                            ))
+                        })
                         .on_click(move |_, _, cx| {
                             let opening = !ui_c.read(cx).picker_open;
                             if opening {
@@ -796,7 +839,18 @@ fn render_top_workspace_bar(
                                 .child(chat_route_brand_mark(&effective_route, 14.0, cx))
                                 .child(div().text_xs().child(picker_label)),
                         )
-                }),
+                })
+                .when_some(
+                    agent_details_badge(
+                        "agent-badge-chat-model-picker",
+                        &CHAT_MODEL_PICKER_AGENT_SPEC,
+                        Some("cloak mcp-bridge"),
+                        Some(&models_endpoint),
+                        show_agent_tooltips,
+                        cx,
+                    ),
+                    |el, badge| el.child(badge),
+                ),
         )
         .child(
             h_flex()
@@ -936,16 +990,27 @@ fn render_top_workspace_bar(
                 })
                 .child({
                     let par = parent.clone();
-                    let in_break = break_mode != BreakUiMode::Normal;
+                    let in_break = break_mode != BreakUiMode::Normal
+                        || WorkspaceWindow::is_settings_break_ui_active_readonly(&win_id, cx);
+                    let is_locked = sess.locked;
                     let mut btn = Button::new("chat-paranoid-toggle")
                         .xsmall()
-                        .disabled(in_break)
+                        .disabled(in_break || is_locked)
                         .label(if paranoid_on {
                             "Paranoid: ON"
                         } else {
                             "Paranoid Mode"
                         })
-                        .tooltip(if in_break {
+                        .accessibility_label(if is_locked {
+                            "Unlock Cloak to change Paranoid Mode"
+                        } else if paranoid_on {
+                            "Paranoid: ON"
+                        } else {
+                            "Paranoid Mode"
+                        })
+                        .tooltip(if is_locked {
+                            "Unlock Cloak to change Paranoid Mode"
+                        } else if in_break {
                             "Disabled while BreakUI preview is active"
                         } else if paranoid_on {
                             "Turn off Paranoid Mode and restore previous posture"
@@ -953,7 +1018,7 @@ fn render_top_workspace_bar(
                             "Enable 1-click Paranoid Mode (Anonymous cloud, Tor cover traffic, prompt rewriting)"
                         })
                         .on_click(move |_, _, cx| {
-                            if in_break {
+                            if in_break || is_locked {
                                 return;
                             }
                             par.update(cx, |v, cx| {
@@ -1525,53 +1590,7 @@ fn render_center_column(
         // Missing-model inline guidance (when local route has no local model ready yet)
         .when(
             ws.missing_local_model && thread.is_none_or(|t| t.selected_route_id == "local"),
-            |el| {
-                let ui_ref = view_ctx.ui.read(cx);
-                let show_import = ui_ref.show_model_import;
-                let import_inp = ui_ref.model_import_input.clone();
-                let pick_disabled =
-                    view_ctx.sess.locked || ui_ref.break_ui_mode != BreakUiMode::Normal;
-                let par = view_ctx.parent.clone();
-                let ui_c = view_ctx.ui.clone();
-                el.child(render_missing_model_card(view_ctx, cx).when(show_import, |card| {
-                    card.child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("chat-model-import-browse-btn")
-                                    .xsmall()
-                                    .ghost()
-                                    .disabled(pick_disabled)
-                                    .label("Browse…")
-                                    .on_click(move |_, window, cx| {
-                                        prompt_chat_path_into_input(
-                                            PathPromptOptions {
-                                                files: true,
-                                                directories: true,
-                                                multiple: false,
-                                                prompt: Some(
-                                                    "Choose a .gguf model file or MLX folder".into(),
-                                                ),
-                                            },
-                                            import_inp.clone(),
-                                            ui_c.clone(),
-                                            par.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Pick a local .gguf file or MLX folder with the OS picker."),
-                            ),
-                    )
-                }))
-            },
+            |el| el.child(render_missing_model_card(view_ctx, cx)),
         )
         // Main Transcript Area: Empty state OR Virtualized `MessageScroller` (handles 10k rows!)
         .child(
