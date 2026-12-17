@@ -40,6 +40,7 @@ const CONTINUE_DETAILS: Record<CloudRoute, string> = {
   deepinfra: "Direct DeepInfra server with no gateway middleman.",
   akashml: "Direct AkashML server (temporary processing with up to 30-day error-log exception).",
   malibu: "Malibu Client — Apple Silicon inference pool with your API key (1M free tokens/day; hosts see plaintext, no compute proofs).",
+  gray: "MegaETH Gray.ai — Intel TDX gateway strips identity/IP; serving hosts see plaintext. Verify x-receipt-id with gray-lane-verify.",
   antseed: "Antseed P2P Buyer — local loopback proxy (127.0.0.1:8377) paid from your Base USDC buyer deposit; serving peers read prompt plaintext.",
   chutes: "Chutes — standard HTTPS is not end-to-end encrypted; encrypted mode is currently blocked.",
   orbio_incognito: "Encrypted single-prompt private text verified offline via your Orbio account (key custody not independently verified).",
@@ -125,6 +126,12 @@ function paranoidBoundaryNoteForRoute(route: string): string {
   }
   if (lower.includes("near")) {
     return "NEAR TEE encrypts requests to attested enclave hardware; Cloak reports only locally observed signatures and cannot independently audit host retention.";
+  }
+  if (lower.includes("gray")) {
+    return (
+      "Routed through Gray's Intel TDX gateway (strips account and IP). Serving hosts still see prompt " +
+      "plaintext; verify x-receipt-id locally with gray-lane-verify within 30 days."
+    );
   }
   if (lower.includes("phala") || lower.includes("orbio") || lower.includes("opengradient")) {
     return "Routed to a TEE or gateway provider; Cloak reports only locally observed checks and cannot certify provider hardware or non-logging behavior.";

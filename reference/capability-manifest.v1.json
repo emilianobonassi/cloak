@@ -29,16 +29,17 @@
   "providerSummary": {
     "catalogSchemaVersion": 1,
     "catalogRevision": "2026-12-09.1",
-    "totalRouteDefinitions": 20,
+    "totalRouteDefinitions": 21,
     "localRouteCount": 1,
-    "cloudRouteCount": 19,
-    "cloudProviderGroupCount": 18,
+    "cloudRouteCount": 20,
+    "cloudProviderGroupCount": 19,
     "cloudProviderGroups": [
       "akashml",
       "antseed",
       "chutes",
       "deepinfra",
       "engy",
+      "gray",
       "malibu",
       "near",
       "opengradient_private",
@@ -311,11 +312,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
+        "liveFilesSha256": "sha256:8a20ce2ad7ef72900d09dc7965816ff914b5c8dd6776b9c963768b2ef6640d18",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
+            "expectedFilesSha256": "sha256:8a20ce2ad7ef72900d09dc7965816ff914b5c8dd6776b9c963768b2ef6640d18",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -323,7 +324,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
+            "expectedFilesSha256": "sha256:8a20ce2ad7ef72900d09dc7965816ff914b5c8dd6776b9c963768b2ef6640d18",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -565,11 +566,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+        "liveFilesSha256": "sha256:262eca4e20ecf0aa168288f2ca19c6f0e5abb3cad646e5c02964b46272cb5928",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:262eca4e20ecf0aa168288f2ca19c6f0e5abb3cad646e5c02964b46272cb5928",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -577,7 +578,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:262eca4e20ecf0aa168288f2ca19c6f0e5abb3cad646e5c02964b46272cb5928",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -585,7 +586,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:262eca4e20ecf0aa168288f2ca19c6f0e5abb3cad646e5c02964b46272cb5928",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -593,7 +594,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:262eca4e20ecf0aa168288f2ca19c6f0e5abb3cad646e5c02964b46272cb5928",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -1083,6 +1084,25 @@
       "accountLinkage": "singleWallet",
       "retentionKind": "providerStandard",
       "cancellationSemantics": "nonCancellableOnceAccepted",
+      "supportedPlatforms": {
+        "macos": true,
+        "linux": true,
+        "windows": true
+      }
+    },
+    {
+      "id": "gray",
+      "displayName": "MegaETH Gray.ai",
+      "doorRoute": "gray",
+      "protocol": "openAiCompat",
+      "requiredProfile": "privateCloud",
+      "torSupport": "optInExperimental",
+      "plaintextAccess": "servingHostOnly",
+      "verificationStatus": "proofReceivedUnverified",
+      "executionLocation": "routedGatewayAndHost",
+      "accountLinkage": "accountApiKey",
+      "retentionKind": "zeroRetentionContract",
+      "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {
         "macos": true,
         "linux": true,

@@ -186,6 +186,7 @@ extension AppDelegate {
         case "darkbloom": .darkbloom
         case "antseed": .antseed
         case "malibu": .malibu
+        case "gray", "gray.ai", "megaeth gray.ai": .gray
         case "taskmarket": .taskmarket
         case "visa": .visa
         case "poidh": .poidh

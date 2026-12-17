@@ -155,6 +155,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_pearl_status", "cloak_pearl_list_models", "cloak_pearl_validate_json",
             "cloak_pearl_check_tool_call", "cloak_pearl_propose_run", "cloak_pearl_audit_receipts",
             "cloak_malibu_describe", "cloak_malibu_host_status",
+            "cloak_gray_describe", "cloak_gray_catalog_status",
+            "cloak_gray_validate_provider_endpoint", "cloak_gray_agent_route_plan",
             "cloak_yukon_describe", "cloak_yukon_inspect_checkout", "cloak_yukon_preflight_scan", "cloak_yukon_ledger", "cloak_yukon_stage_candidate", "cloak_yukon_propose_submission",
             "cloak_poidh_status", "cloak_poidh_list_bounties", "cloak_poidh_verify_bounty",
             "cloak_poidh_list_claims", "cloak_poidh_account_summary", "cloak_poidh_pending_withdrawals",

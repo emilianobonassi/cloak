@@ -75,7 +75,11 @@ struct WalletsPane: View {
         default: return .state("Not connected", .off)
         }
     }
-    private static let compatKeychains: [(SettingsView.CloudProviderTab, ProviderKeychain)] = [(.pearl, .pearl), (.chutes, .chutes), (.primeInference, .prime), (.openRouter, .openrouter), (.engy, .engy), (.deepInfra, .deepinfra), (.akashMl, .akashml), (.malibu, .malibu), (.phala, .phala)]
+    private static let compatKeychains: [(SettingsView.CloudProviderTab, ProviderKeychain)] = [
+        (.pearl, .pearl), (.gray, .gray), (.chutes, .chutes), (.primeInference, .prime),
+        (.openRouter, .openrouter), (.engy, .engy), (.deepInfra, .deepinfra), (.akashMl, .akashml),
+        (.malibu, .malibu), (.phala, .phala),
+    ]
     private func compatStatus(_ tab: SettingsView.CloudProviderTab) -> OverviewStatus { switch compatKeys[tab] { case true: .state("Key saved", .ready); case false: .state("Not set", .off); case nil: .state("Checking", .working) } }
     private func refreshCompatKeys() async { var next: [SettingsView.CloudProviderTab: Bool] = [:]; for (tab, kc) in Self.compatKeychains { next[tab] = (try? await kc.has()) ?? false }; compatKeys = next }
     private static func walletState(_ p: WalletPresence) -> OverviewStatus { switch p { case .held: .state("Ready", .ready); case .absent: .state("Not created", .off); case .creating: .state("Creating", .working); case .looking: .state("Checking", .working); case .unreadable: .state("Unavailable", .attention) } }
@@ -316,6 +320,7 @@ struct WalletsPane: View {
         case .engy: settings.engyRequireZDR ? "Certified ZDR · API key" : "Worker pool · API key"
         case .deepInfra: "Direct OpenAI-compatible host"; case .akashMl: "Direct AkashML host · API key"; case .malibu: "Apple Silicon pool · 1M free tokens/day"
         case .pearl: "Prepaid USD · Dynamic /models · Global/EU"
+        case .gray: "Intel TDX gateway · gCREDIT on MegaETH"
         }
     }
 
@@ -337,7 +342,8 @@ struct WalletsPane: View {
             if AppDelegate.current?.phalaMode.proof != nil { return .state("Verified", .ready) }
             if AppDelegate.current?.phalaMode.checkStop != nil { return .state("Check failed", .attention) }
             return compatStatus(.phala)
-        case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu: return compatStatus(provider)
+        case .pearl, .gray, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu:
+            return compatStatus(provider)
         }
     }
 

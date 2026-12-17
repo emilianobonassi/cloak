@@ -3,7 +3,7 @@ import type { DoorRoute, SecurityProfile } from "../types/cloak";
 
 export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "regents" | "settings";
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
-export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl" | "visa";
+export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl" | "visa" | "gray";
 export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = [
   "darkbloom",
   "antseed",
@@ -12,13 +12,14 @@ export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = [
   "yukon",
   "pearl",
   "visa",
+  "gray",
 ];
 export type LocalPillar = "models" | "swarm" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
 export type LocalPage = "models" | "swarm" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
 export type CloudProviderTab =
   | "wallets" | "near" | "phala" | "boundless" | "venice" | "surplus" | "pearl"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
-  | "malibu" | "chutes" | "orbio" | "opengradient" | "zkapi";
+  | "malibu" | "gray" | "chutes" | "orbio" | "opengradient" | "zkapi";
 export type SettingsTab = "preferences" | "status" | "advanced" | "feedback";
 export const REGENTS_SLUGS = [
   "gallery",
@@ -107,6 +108,7 @@ export const PROVIDER_CATALOG_REGISTRY: readonly ProviderCatalogBinding[] = [
   { catalogId: "deepinfra", doorRoute: "deepinfra", cloudTab: "deepinfra", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "akashml", doorRoute: "akashml", cloudTab: "akashml", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "malibu", doorRoute: "malibu", cloudTab: "malibu", clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "active" },
+  { catalogId: "gray", doorRoute: "gray", cloudTab: "gray", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "antseed", doorRoute: "antseed", cloudTab: null, clientPlatforms: ALL_OS, hostingPlatforms: MAC_ONLY, desktopUiStatus: "pending_workspace" },
   { catalogId: "chutes", doorRoute: "chutes", cloudTab: "chutes", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
   { catalogId: "phala", doorRoute: "phala", cloudTab: "phala", clientPlatforms: ALL_OS, desktopUiStatus: "active" },
@@ -123,7 +125,7 @@ const CLOUD_PROVIDERS: ReadonlyArray<readonly [CloudProviderId, string, string]>
   ["prime_inference", "Prime", "https://www.primeintellect.ai"],
   ["openrouter", "OpenRouter", "https://openrouter.ai"], ["engy", "Engy", "https://engy.ai"],
   ["deepinfra", "DeepInfra", "https://deepinfra.com"], ["akashml", "AkashML", "https://akashml.com"],
-  ["malibu", "Malibu", "https://malibu.tech"], ["chutes", "Chutes", "https://chutes.ai"],
+  ["malibu", "Malibu", "https://malibu.tech"], ["gray", "Gray.ai", "https://gray.ai"], ["chutes", "Chutes", "https://chutes.ai"],
   ["orbio", "Orbio", "https://www.orbio.so"], ["opengradient", "OpenGradient", "https://opengradient.ai"],
   ["zkapi", "Anon Inference", "https://zkapi.openanonymity.ai"],
 ];
@@ -135,7 +137,11 @@ export const CLOUD_PROVIDER_GROUPS: ReadonlyArray<{ id: string; label: string; p
   { id: "anonymous", label: "Anonymous & Unlinkable", providers: ["zkapi"] },
   { id: "attested", label: "Encrypted & Attested", providers: ["near", "phala", "orbio"] },
   { id: "zdr", label: "Zero-Retention & Oblivious", providers: ["opengradient", "venice", "surplus"] },
-  { id: "direct", label: "Direct & Gateway", providers: ["pearl", "boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml", "malibu"] },
+  {
+    id: "direct",
+    label: "Direct & Gateway",
+    providers: ["pearl", "boundless", "engy", "openrouter", "prime_inference", "deepinfra", "chutes", "akashml", "malibu", "gray"],
+  },
 ];
 export const CLOUD_PROVIDER_URLS = Object.fromEntries(CLOUD_PROVIDERS.map(([id, , url]) => [id, url])) as Record<CloudProviderId, string>;
 export const isCloudTabAllowed = (tab: CloudProviderTab, profile: SecurityProfile): boolean =>
@@ -172,6 +178,7 @@ const SCREEN_ROUTES = {
   taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" },
   yukon: { sphere: "localWork", localWorkTab: "yukon" },
   pearl: { sphere: "localWork", localWorkTab: "pearl" },
+  gray: { sphere: "localWork", localWorkTab: "gray" },
   visa: { sphere: "localWork", localWorkTab: "visa" },
   regents: { sphere: "regents", regentsSlug: "gallery" },
   general: PREFS, settings: PREFS, updates: { sphere: "settings", settingsTab: "preferences", checkUpdates: true },

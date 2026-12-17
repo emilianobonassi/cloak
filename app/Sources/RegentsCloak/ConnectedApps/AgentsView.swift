@@ -70,6 +70,7 @@ struct AgentsView: View {
             case .local: true; case .near: !settings.nearTor
             case .orbioIncognito, .orbioGateway: !settings.orbioTor
             case .pearl: !settings.pearlTor
+            case .gray: !settings.grayViaTor
             case .primeInference: !settings.primeTor
             case .venice, .surplus, .phala, .openGradientPrivate, .openGradientVerified: !settings.tokenTor
             case .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes:

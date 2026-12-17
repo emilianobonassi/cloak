@@ -54,6 +54,7 @@ final class AppSettings {
         case engyRequireZDR, engyAllowedRegions, engyRequestTOPLOC, chutesE2EEEnabled
         case lastIMDSection
         case pearlResidency, pearlCustomBaseURL, pearlStorePrompts, pearlTor
+        case grayRoutingMode, grayTrustedHosts, grayExcludeRelayChanges, grayViaTor, grayPinRef
         case preferredMlxEngine, configuredCloudModels
         case showAgentTooltips
         case paranoidModeEnabled, paranoidSavedProfile, paranoidSavedTokenTor, paranoidSavedCover
@@ -268,7 +269,7 @@ final class AppSettings {
         case .surplus: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Surplus")
         case .tempo: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Boundless")
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl:
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl, .gray:
             profile.allowsTokenInference ? nil : profile.refusalMessage(for: route.providerName)
         }
     }
@@ -323,6 +324,29 @@ final class AppSettings {
     var pearlCustomBaseURL: String { get { string(\.pearlCustomBaseURL, .pearlCustomBaseURL) } set { write(\.pearlCustomBaseURL, .pearlCustomBaseURL, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) } }
     var pearlStorePrompts: String { get { string(\.pearlStorePrompts, .pearlStorePrompts, default: PearlStorePromptsPosture.unknownUserDeclared.rawValue) } set { write(\.pearlStorePrompts, .pearlStorePrompts, newValue) } }
     var pearlTor: Bool { get { bool(\.pearlTor, .pearlTor) } set { write(\.pearlTor, .pearlTor, newValue) } }
+    var grayRoutingMode: String {
+        get { string(\.grayRoutingMode, .grayRoutingMode, default: "standard") }
+        set { write(\.grayRoutingMode, .grayRoutingMode, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+    var grayTrustedHosts: Bool {
+        get { bool(\.grayTrustedHosts, .grayTrustedHosts, default: true) }
+        set { write(\.grayTrustedHosts, .grayTrustedHosts, newValue) }
+    }
+    var grayExcludeRelayChanges: Bool {
+        get { bool(\.grayExcludeRelayChanges, .grayExcludeRelayChanges) }
+        set { write(\.grayExcludeRelayChanges, .grayExcludeRelayChanges, newValue) }
+    }
+    var grayViaTor: Bool {
+        get { bool(\.grayViaTor, .grayViaTor) }
+        set { write(\.grayViaTor, .grayViaTor, newValue) }
+    }
+    var grayPinRef: String {
+        get { string(\.grayPinRef, .grayPinRef) }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            write(\.grayPinRef, .grayPinRef, trimmed)
+        }
+    }
     var boundlessAttribution: Bool {
         get { read(\.boundlessAttribution, Self.boundlessAttribution(in:)) }
         set { write(\.boundlessAttribution, .boundlessAttribution, securityProfile.allowsBoundlessAttribution ? newValue : false) }
@@ -856,7 +880,24 @@ final class AppSettings {
             case .primeTor: reset(key, \.primeTor); case .primeTeamID: reset(key, \.primeTeamID); case .primeShowGatewayModels: reset(key, \.primeShowGatewayModels)
             case .openrouterRequireZDR: reset(key, \.openrouterRequireZDR); case .openrouterAllowedHosts: reset(key, \.openrouterAllowedHosts); case .openrouterAttribution: reset(key, \.openrouterAttribution); case .malibuAttribution: reset(key, \.malibuAttribution)
             case .engyRequireZDR: reset(key, \.engyRequireZDR); case .engyAllowedRegions: reset(key, \.engyAllowedRegions); case .engyRequestTOPLOC: reset(key, \.engyRequestTOPLOC); case .chutesE2EEEnabled: reset(key, \.chutesE2EEEnabled)
-            case .pearlResidency: reset(key, \.pearlResidency); case .pearlCustomBaseURL: reset(key, \.pearlCustomBaseURL); case .pearlStorePrompts: reset(key, \.pearlStorePrompts); case .pearlTor: reset(key, \.pearlTor)
+            case .pearlResidency:
+                reset(key, \.pearlResidency)
+            case .pearlCustomBaseURL:
+                reset(key, \.pearlCustomBaseURL)
+            case .pearlStorePrompts:
+                reset(key, \.pearlStorePrompts)
+            case .pearlTor:
+                reset(key, \.pearlTor)
+            case .grayRoutingMode:
+                reset(key, \.grayRoutingMode)
+            case .grayTrustedHosts:
+                reset(key, \.grayTrustedHosts)
+            case .grayExcludeRelayChanges:
+                reset(key, \.grayExcludeRelayChanges)
+            case .grayViaTor:
+                reset(key, \.grayViaTor)
+            case .grayPinRef:
+                reset(key, \.grayPinRef)
             case .configuredCloudModels: reset(key, \.configuredCloudModels)
             case .paranoidModeEnabled: reset(key, \.paranoidModeEnabled)
             case .paranoidSavedProfile, .paranoidSavedTokenTor, .paranoidSavedCover, .paranoidSavedNeverReword, .paranoidSavedReview, .paranoidSavedBoundlessAttribution, .paranoidSavedDoorPayment:
@@ -886,11 +927,12 @@ enum DoorPayment: String, CaseIterable, Identifiable, Sendable {
 enum PayProvider: String, CaseIterable, Identifiable, Sendable {
     case venice, surplus, boundless, phala
     case orbioIncognito, orbioGateway, openGradientPrivate, openGradientVerified
-    case primeInference, openRouter, engy, deepInfra, akashMl, malibu, chutes, pearl
+    case primeInference, openRouter, engy, deepInfra, akashMl, malibu, gray, chutes, pearl
     var id: Self { self }
     var isCompat: Bool { ![.venice, .surplus, .boundless, .phala].contains(self) }
     var usesOrbioTor: Bool { self == .orbioIncognito || self == .orbioGateway }
     var usesPearlTor: Bool { self == .pearl }
+    var usesGrayTor: Bool { self == .gray }
     var usesTokenTor: Bool { !isCompat || self == .openGradientPrivate || self == .openGradientVerified }
     private typealias Meta = (route: Door.MacRoute, tab: SettingsView.CloudProviderTab, kc: ProviderKeychain?, model: String, title: String, short: String, sub: String)
     private var meta: Meta {
@@ -909,6 +951,16 @@ enum PayProvider: String, CaseIterable, Identifiable, Sendable {
         case .deepInfra: (.deepInfra, .deepInfra, .deepinfra, "deepseek-ai/DeepSeek-V3", "DeepInfra", "DeepInfra", "Direct OpenAI host · API key")
         case .akashMl: (.akashMl, .akashMl, .akashml, "Meta-Llama-3-3-70B-Instruct", "AkashML", "AkashML", "Direct AkashML host · API key")
         case .malibu: (.malibu, .malibu, .malibu, "glm-5.3-flash-uncensored", "Malibu", "Malibu", "1M free tokens/day · API key")
+        case .gray:
+            (
+                .gray,
+                .gray,
+                .gray,
+                "deepseek/deepseek-v4.1-flash",
+                "MegaETH Gray.ai",
+                "Gray.ai",
+                "TDX gateway · gCREDIT on MegaETH"
+            )
         case .chutes: (.chutes, .chutes, .chutes, "deepseek-ai/DeepSeek-V3-0324", "Chutes", "Chutes", "HTTPS serving · API key")
         case .pearl: (.pearl, .pearl, .pearl, "", "Pearl Inference", "Pearl", "Prepaid USD · Dynamic /models")
         }

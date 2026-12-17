@@ -27,6 +27,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     case darkbloom = "Darkbloom"
     case antseed = "Antseed"
     case malibu = "Malibu"
+    case gray = "Gray.ai"
     case taskmarket = "Taskmarket"
     case visa = "Visa"
     case poidh = "POIDH"
@@ -37,7 +38,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     case pearl = "Pearl"
     var id: Self { self }
     static let integrations: [LocalWorkTab] = [
-        .darkbloom, .antseed, .malibu, .taskmarket, .visa, .poidh, .arkhai, .yukon, .bio, .pearl, .imd,
+        .darkbloom, .antseed, .malibu, .gray, .taskmarket, .visa, .poidh, .arkhai, .yukon, .bio, .pearl, .imd,
     ]
     var button: (symbol: String, accessibilityID: String) {
         switch self {
@@ -45,6 +46,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .darkbloom: ("bolt.fill", "cloak.localWork.tab.darkbloom")
         case .antseed: ("leaf.fill", "cloak.localWork.tab.antseed")
         case .malibu: ("water.waves", "cloak.localWork.tab.malibu")
+        case .gray: ("shield.lefthalf.filled", "cloak.localWork.tab.gray")
         case .taskmarket: ("briefcase.fill", "cloak.localWork.tab.taskmarket")
         case .visa: ("creditcard", "cloak.localWork.tab.visa")
         case .poidh: ("photo.badge.checkmark", "cloak.localWork.tab.poidh")
@@ -61,6 +63,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .darkbloom: .darkbloom
         case .antseed: .antseed
         case .malibu: .malibu
+        case .gray: .gray
         case .taskmarket: .taskmarket
         case .visa: .visa
         case .poidh: .poidh
@@ -73,7 +76,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     }
     var category: LocalWorkCategory {
         switch self {
-        case .overview, .darkbloom, .antseed, .malibu, .pearl: .earnCompute
+        case .overview, .darkbloom, .antseed, .malibu, .gray, .pearl: .earnCompute
         case .taskmarket, .visa, .poidh, .arkhai, .yukon: .marketsBounties
         case .bio: .scienceBio
         case .imd: .monitoring
@@ -85,6 +88,8 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .darkbloom: "Serve idle Apple Silicon compute privately and earn rewards."
         case .antseed: "Peer-to-peer Colony inference marketplace for buying and selling compute."
         case .malibu: "Host Apple Silicon MLX inference on Malibu and monitor live pool capacity."
+        case .gray:
+            "Supply HTTPS Direct API (Standard v2.9) or BYOC inference on Gray and earn gCREDIT on MegaETH."
         case .taskmarket: "Claim, execute, and post verifiable USDC agent tasks via Daydreams."
         case .visa: "Connect Visa CLI, review screened Tempo tasks, save local drafts, and supervise free submissions."
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
@@ -102,6 +107,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .darkbloom: URL(string: "https://darkbloom.ai")
         case .antseed: URL(string: "https://antseed.ai")
         case .malibu: URL(string: "https://malibu.tech/host")
+        case .gray: URL(string: "https://gray.ai/docs/api-provider-guide")
         case .taskmarket: URL(string: "https://daydreams.systems")
         case .visa: URL(string: "https://app.visacli.sh")
         case .poidh: URL(string: "https://poidh.xyz")
@@ -115,7 +121,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview, .bio: .localFirst
         case .yukon, .imd, .arkhai: .torSupported
-        case .darkbloom, .antseed, .malibu, .taskmarket, .visa, .poidh, .pearl: .privateCloudOnly
+        case .darkbloom, .antseed, .malibu, .gray, .taskmarket, .visa, .poidh, .pearl: .privateCloudOnly
         }
     }
     var mcpToolCount: Int {
@@ -128,6 +134,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .visa: 5
         case .yukon: 6
         case .malibu: 2
+        case .gray: 4
         default: 0
         }
     }
@@ -150,6 +157,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .darkbloom: ["darkbloom", "earn", "idle", "compute", "gpu"]
         case .antseed: ["antseed", "colony", "p2p", "seller", "compute"]
         case .malibu: ["malibu", "macprovider", "mlx", "host", "earn", "compute", "glm"]
+        case .gray: ["gray", "megaeth", "usdm", "gcredit", "direct-api", "byoc", "bedrock", "provide", "earn"]
         case .taskmarket: ["taskmarket", "daydreams", "bounties", "usdc", "agents"]
         case .visa: ["visa", "cli", "taskmarket", "ousd", "tempo", "earn", "receipts", "mcp"]
         case .poidh: ["poidh", "bounty", "bounties", "proof"]

@@ -70,6 +70,14 @@ struct PrivateCloudPane: View {
                         #endif
                         case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
                             if let spec = Self.compatMeta[activeProvider] { compatSections(providerID: spec.id, keychain: spec.kc, route: spec.route, running: running, note: spec.note) }
+                        case .gray:
+                            GrayPane(
+                                mode: .cloud,
+                                settings: settings,
+                                supervisor: supervisor,
+                                isVisible: activeProvider == .gray,
+                                showFunds: showFunds
+                            )
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         case .orbio: if let orb = BreakUIStore.shared.cloudOrbioMode ?? AppDelegate.current?.orbioMode { OrbioPane(orbio: orb, settings: settings, supervisor: supervisor) }
                         case .openGradient: if let og = BreakUIStore.shared.cloudOpenGradientMode ?? AppDelegate.current?.openGradientMode { OpenGradientPane(og: og, settings: settings) }
@@ -283,7 +291,8 @@ struct PrivateCloudPane: View {
         guard settings.effectiveSecurityProfile.allowsAnyCloud else { return }
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         switch activeProvider {
-        case .wallets, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes: break
+        case .wallets, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .gray, .chutes:
+            break
         case .boundless: guard settings.walletTermsAccepted else { return }; Task { await wallet.ensureLoaded(); if tokenReady { await wallet.refresh() } }
         case .near: nearMode.traces.refreshAsync(); Task { await nearMode.refreshModels() }
         case .phala: if let phala = AppDelegate.current?.phalaMode { Task { await phala.refreshModels() } }
@@ -478,7 +487,7 @@ struct PrivateCloudPane: View {
 extension NearMode: KeyMode {}
 extension PhalaMode: KeyMode {}
 
-private struct CloudAPIKeyRow: View {
+struct CloudAPIKeyRow: View {
     @MainActor
     struct Ops {
         let id: String
@@ -493,7 +502,7 @@ private struct CloudAPIKeyRow: View {
         let save: @MainActor (String) async throws -> Void
         let remove: @MainActor () async throws -> Void
 
-        static func forMode<M: KeyMode>(_ mode: M, id: String, label: String) -> Ops {
+        fileprivate static func forMode<M: KeyMode>(_ mode: M, id: String, label: String) -> Ops {
             Ops(
                 id: id,
                 label: label,

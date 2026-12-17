@@ -31,6 +31,7 @@ export const CLOUD_PROVIDERS: readonly CloudProviderMeta[] = [
   { route: "deepinfra", title: "DeepInfra", subtitle: () => "Direct host · API key", tab: "deepinfra", group: "other" },
   { route: "akashml", title: "AkashML", subtitle: () => "Direct host · API key", tab: "akashml", group: "other" },
   { route: "malibu", title: "Malibu", subtitle: () => "Apple Silicon pool · 1M free tokens/day", tab: "malibu", group: "other" },
+  { route: "gray", title: "MegaETH Gray.ai", subtitle: () => "Intel TDX gateway · gCREDIT on MegaETH", tab: "gray", group: "other" },
 ];
 
 export const cloudTabForRoute = (route: CloudRoute): Exclude<CloudProviderTab, "wallets"> =>
@@ -208,6 +209,12 @@ export function evaluateCloudProviderState(
     }
     case "antseed":
       return mk(true, "Configure", "Local proxy", "Routes through local Antseed P2P buyer (127.0.0.1:8377)");
+    case "gray": {
+      const hasKey = Boolean(creds?.configuredProviders?.includes("gray"));
+      return hasKey
+        ? mk(true, "Configure", "TDX gateway", "MegaETH Gray.ai key saved · serving hosts see plaintext")
+        : mk(false, "Add key", "No key", "Add a MegaETH Gray.ai API key in Cloud AI -> Gray.ai");
+    }
     default:
       if (route === "chutes" && state.chutesE2eeEnabled) {
         return mk(false, "Configure", "E2EE blocked", "Chutes encrypted mode isn't ready yet — chat is blocked (501) until supported");

@@ -178,6 +178,7 @@ struct CloudActivityView: View {
         switch id.lowercased() {
         case "venice": .purple; case "boundless": .blue; case "near": .teal; case "phala": .green
         case "pearl": .mint; case "zkapi": .indigo; case "surplus": .orange; case "orbio", "orbio_incognito", "orbio_gateway": .cyan
+        case "gray": .primary
         case "opengradient", "open_gradient", "opengradient_private", "opengradient_verified": .pink
         default: .secondary
         }

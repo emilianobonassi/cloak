@@ -680,6 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let orbioTor = d.bool(forKey: AppSettings.Key.orbioTor.rawValue)
                     let primeTor = d.bool(forKey: AppSettings.Key.primeTor.rawValue)
                     let pearlTor = d.bool(forKey: AppSettings.Key.pearlTor.rawValue)
+                    let grayTor = d.bool(forKey: AppSettings.Key.grayViaTor.rawValue)
                     let pearlRes = PearlResidency(rawValue: d.string(forKey: AppSettings.Key.pearlResidency.rawValue) ?? "") ?? .global
                     return switch route {
                     case .local: AppSettings.externalLocalSelection(in: d).map { "Another app on this Mac · \($0.serverName)" } ?? "On this Mac"
@@ -688,6 +689,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     case .surplus: "\(tokenTor ? "Tor" : "Direct HTTPS") · Surplus Intelligence"
                     case .phala: "\(tokenTor ? "Tor" : "Direct HTTPS") · hardware-checked Phala gateway"
                     case .pearl: "\(pearlTor ? "Tor" : "Direct HTTPS") · Pearl Inference (\(pearlRes.shortBadge))"
+                    case .gray:
+                        "\(grayTor ? "Tor" : "Direct HTTPS") · MegaETH Gray.ai (Intel TDX gateway)"
                     case .tempo: "\(tokenTor ? "Tor" : "Direct HTTPS") · Boundless (Tempo USDC.e)\(AppSettings.boundlessAttribution(in: d) ? " · User-Agent: Cloak" : "")"
                     case .zkapi: "Tor · fresh circuit · unlinkable zkAPI"
                     case .orbioIncognito:
@@ -1174,6 +1177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) async throws -> PreparedCompatURLRequest {
         let spec: (doorRoute: String, kc: ProviderKeychain?)? = switch route {
         case .pearl: ("pearl", .pearl)
+        case .gray: ("gray", .gray)
         case .antseed: ("antseed", nil)
         case .primeInference: ("primeInference", .prime); case .openRouter: ("openRouter", .openrouter); case .engy: ("engy", .engy)
         case .deepInfra: ("deepInfra", .deepinfra); case .akashMl: ("akashMl", .akashml); case .malibu: ("malibu", .malibu); case .chutes: ("chutes", .chutes); default: nil
@@ -1186,6 +1190,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         struct CompatCfg: Sendable {
             let primeTeamId, pearlResidency: String?; let pearlCustomBaseUrl: String?
             let primeTor, primeShowGatewayModels, openrouterRequireZdr, openrouterAttribution, malibuAttribution, engyRequireZdr, engyRequestToploc, chutesE2eeEnabled, pearlTor: Bool
+            let grayRoutingMode: String
+            let grayTrustedHosts, grayExcludeRelayChanges, grayViaTor: Bool
+            let grayPinRef: String?
             let openrouterAllowedHosts, engyAllowedRegions: [String]; let torSocket: String?
             var dict: [String: Any] {
                 [
@@ -1202,6 +1209,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     "pearlResidency": pearlResidency ?? PearlResidency.global.rawValue,
                     "pearlCustomBaseUrl": pearlCustomBaseUrl ?? NSNull(),
                     "pearlTor": pearlTor,
+                    "grayRoutingMode": grayRoutingMode,
+                    "grayTrustedHosts": grayTrustedHosts,
+                    "grayExcludeRelayChanges": grayExcludeRelayChanges,
+                    "grayViaTor": grayViaTor,
+                    "grayPinRef": grayPinRef ?? NSNull(),
                 ]
             }
         }
@@ -1218,12 +1230,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 malibuAttribution: s.malibuAttribution,
                 engyRequireZdr: s.engyRequireZDR, engyRequestToploc: s.engyRequestTOPLOC,
                 chutesE2eeEnabled: s.chutesE2EEEnabled, pearlTor: s.pearlTor,
+                grayRoutingMode: s.grayRoutingMode,
+                grayTrustedHosts: s.grayTrustedHosts,
+                grayExcludeRelayChanges: s.grayExcludeRelayChanges,
+                grayViaTor: s.grayViaTor,
+                grayPinRef: s.grayPinRef.isEmpty ? nil : s.grayPinRef,
                 openrouterAllowedHosts: s.openrouterAllowedHosts, engyAllowedRegions: s.engyAllowedRegions,
                 torSocket: Launch.supervisor.torSocket
             )
         }
         let cfg = compatState.dict
-        let useTor = (route == .primeInference && compatState.primeTor) || (route == .pearl && compatState.pearlTor)
+        let useTor = (route == .primeInference && compatState.primeTor)
+            || (route == .pearl && compatState.pearlTor)
+            || (route == .gray && compatState.grayViaTor)
         let session: URLSession
         if useTor {
             guard let sock = compatState.torSocket, !sock.isEmpty else {

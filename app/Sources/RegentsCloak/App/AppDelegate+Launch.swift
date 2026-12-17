@@ -339,6 +339,7 @@ extension AppDelegate {
                     self.madeChat?.surplusMode.clearSensitiveState()
                     self.madeChat?.wallet.clearSensitiveState()
                     self.madeChat?.phalaMode.clearSensitiveState()
+                    GrayStore.shared.clearSensitiveState()
                 }
                 if !effective.allowsNear { self.madeChat?.nearMode.clearSensitiveState(); self.near.stop() }
                 if effective != .privateCloud {

@@ -229,6 +229,7 @@ public enum CloudSpendAnalytics {
         ("deepinfra", "DeepInfra", ["deepinfra"]),
         ("akashml", "AkashML", ["akashml"]),
         ("malibu", "Malibu", ["malibu"]),
+        ("gray", "MegaETH Gray.ai", ["gray", "gray.ai", "gray_ai", "megaeth gray", "gcredit"]),
         ("chutes", "Chutes", ["chutes"]),
         ("pearl", "Pearl", ["pearl"]),
     ]

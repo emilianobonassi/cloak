@@ -212,6 +212,13 @@ enum SettingsSearchIndex {
         }
         let cloudExtras: [SettingsSearchEntry] = [
             .init(id: "cloud.dstack", title: "Dstack Hardware Enclaves", subtitle: "Verify NEAR AI and Phala Intel TDX gateway attestation and signed receipts", destination: .cloud(.phala), keywords: ["dstack", "tdx", "tee", "enclave", "attestation", "phala", "near", "hardware"]),
+            .init(
+                id: "cloud.gray",
+                title: "MegaETH Gray.ai",
+                subtitle: "Intel TDX zero-retention gateway settled in MegaETH gCREDIT with verifiable x-receipt-id",
+                destination: .cloud(.gray),
+                keywords: ["gray", "gray.ai", "megaeth", "usdm", "gcredit", "tdx", "tee", "lane-verify", "market"]
+            ),
             .init(id: "cloud.trace_commons", title: "Trace Commons (Local Export)", subtitle: "Opt-in local Letta Trajectory v1 JSON export for NEAR AI Gateway", destination: .cloud(.near), keywords: ["trace", "commons", "letta", "trajectory", "export", "near", "gateway"]),
             .init(id: "cloud.circle_arc", title: "Circle · Arc, Gateway & CCTP V2", subtitle: "Arc USDC wallet, Circle Gateway fast bridge, and CCTP V2 burn-and-mint to Base", destination: .cloud(.wallets), keywords: ["circle", "arc", "gateway", "cctp", "usdc", "bridge", "base"]),
             .init(id: "cloud.relay_bridge", title: "Relay Cross-Rail Bridge", subtitle: "Bridge between Arc USDC, Venice Base USDC, Boundless Tempo USDC.e, and Ethereum ETH", destination: .cloud(.wallets), keywords: ["relay", "bridge", "arc", "base", "tempo", "mpp", "x402", "permit2", "usdc"]),

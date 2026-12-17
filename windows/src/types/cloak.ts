@@ -5,7 +5,7 @@ export type FirewallRewriteMode = "review" | "automatic" | "off";
 export type DoorRoute =
   | "local" | "near" | "venice" | "tempo" | "surplus" | "zkapi"
   | "prime_inference" | "openrouter" | "engy" | "deepinfra" | "akashml"
-  | "malibu" | "antseed" | "chutes" | "phala" | "pearl"
+  | "malibu" | "gray" | "antseed" | "chutes" | "phala" | "pearl"
   | "orbio_incognito" | "orbio_gateway"
   | "opengradient_private" | "opengradient_verified";
 export type TripwireDecision = "block" | "scrubAndSend" | "rerouteLocal";
@@ -149,6 +149,102 @@ export interface ProviderCredentialsStatusDto { hasNearKey: boolean; hasVeniceKe
 export interface SmartPrivateSuggestionDto { preset: SmartPrivatePreset; route: Exclude<DoorRoute, "local">; ready: boolean; }
 export interface NearAttestationResultDto { ok: boolean; model: string; modelServers: number; gpus: number; modelKeyFingerprint: string | null; tlsProtocol: string | null; tlsKeyExchange: string | null; hybridPqc: boolean; summary: string; }
 export interface PhalaCheckResultDto { ok: boolean; summary: string; proof: PhalaProof | null; }
+export interface GrayConfigDto {
+  routingMode: string;
+  trustedHosts: boolean;
+  excludeRelayChanges: boolean;
+  viaTor: boolean;
+  pinRef: string | null;
+  selectedModel: string;
+}
+export interface GrayModelPricingDto {
+  inputMicrousdPerMillion?: number;
+  outputMicrousdPerMillion?: number;
+}
+export interface GrayCatalogModelDto {
+  id: string;
+  displayName: string;
+  providerCount: number;
+  protocols: string[];
+  pricing: GrayModelPricingDto;
+}
+export interface GrayIncidentSummaryDto {
+  id: string;
+  title: string;
+  status: string;
+  updatedAt?: string;
+}
+export interface GrayDisclosureFactsDto {
+  gatewayTeeBoundary: string;
+  modelHostBoundary: string;
+  receiptVerificationNote: string;
+  megaethSettlementNote: string;
+  providerEconomicsNote: string;
+  providerHoldbackAndChecksNote: string;
+}
+export interface GrayCatalogSnapshotDto {
+  models: GrayCatalogModelDto[];
+  incidents: GrayIncidentSummaryDto[];
+  disclosures: GrayDisclosureFactsDto;
+  warnings: string[];
+  fetchedAt: string;
+}
+export interface GrayKeyStatusDto {
+  name: string;
+  balanceMicroUsd?: number;
+  limitRemainingMicroUsd?: number;
+  trustedHostsOnly: boolean;
+  allowedModels: string[];
+  fetchedAt: string;
+}
+export interface GrayClauseCheckDto {
+  clause: string;
+  passed: boolean;
+  level: string;
+  message: string;
+}
+export interface GrayValidationReportDto {
+  readyToConnect: boolean;
+  isBedrock: boolean;
+  derivedRequestPath?: string;
+  derivedModelsListUrl?: string;
+  checks: GrayClauseCheckDto[];
+  blockingIssues: string[];
+  advisories: string[];
+}
+export interface GrayProbeResultDto {
+  urlProbed: string;
+  httpStatus: number;
+  latencyMs: number;
+  redirectFree: boolean;
+  modelsDiscovered: number;
+  sampleModels: string[];
+  summary: string;
+}
+export interface GrayMatchedRouteDto {
+  modelId: string;
+  providerRef: string;
+  supplierRef: string;
+  supplierLabel: string;
+  protocol: string;
+  verificationStatus: string;
+}
+export interface GrayRoutePlanDto {
+  cloakBaseUrl: string;
+  routingHeaderJson: string;
+  envSnippet: string;
+  laneVerifySnippet: string;
+}
+export interface GrayStatusSnapshotDto {
+  config: GrayConfigDto;
+  catalog: GrayCatalogSnapshotDto | null;
+  disclosures: GrayDisclosureFactsDto;
+  defaultModel: string;
+  routePlan: GrayRoutePlanDto;
+  hasApiKey: boolean;
+  doorPort: number;
+  mcpToolCount: number;
+}
 export interface VeniceConnectionCheckDto { ok: boolean; modelCount: number; sampleModels: string[]; viaTor: boolean; latencyMs: number; summary: string; }
 export interface VaultWalletDto { id: string; kind: VaultWalletKind; address: string; label: string; createdAt: string; }
 export interface VaultExportResultDto { path: string; entryCount: number; sha256Prefix: string; summary: string; }
@@ -810,6 +906,7 @@ export const DOOR_ROUTE_META: Record<DoorRoute, { label: string; shortLabel: str
   engy: { label: "Engy (SN53)", shortLabel: "Engy" }, deepinfra: { label: "DeepInfra", shortLabel: "DeepInfra" },
   akashml: { label: "AkashML", shortLabel: "AkashML" },
   malibu: { label: "Malibu", shortLabel: "Malibu" },
+  gray: { label: "MegaETH Gray.ai", shortLabel: "Gray.ai" },
   antseed: { label: "Antseed P2P", shortLabel: "Antseed" },
   chutes: { label: "Chutes (SN64)", shortLabel: "Chutes" },
   phala: { label: "Phala", shortLabel: "Phala" }, pearl: { label: "Pearl Inference", shortLabel: "Pearl" },

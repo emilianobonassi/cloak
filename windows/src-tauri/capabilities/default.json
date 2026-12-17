@@ -63,6 +63,8 @@
         { "url": "https://boundless.computer" },
         { "url": "https://cloud.near.ai" },
         { "url": "https://phala.com" },
+        { "url": "https://gray.ai" },
+        { "url": "https://gray.ai/*" },
         { "url": "https://zkapi.openanonymity.ai" },
         { "url": "https://chutes.ai" },
         { "url": "https://opengradient.ai" },

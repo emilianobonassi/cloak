@@ -115,11 +115,12 @@ public final class Door {
         case akashMl = "akashml", malibu, antseed, chutes
         case orbioIncognito = "orbio_incognito", orbioGateway = "orbio_gateway"
         case openGradientPrivate = "opengradient_private", openGradientVerified = "opengradient_verified", phala, pearl
+        case gray
         public var id: Self { self }; public var isCloud: Bool { self != .local }
         public var isCompatCloud: Bool {
             switch self {
             case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-                 .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl:
+                 .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl, .gray:
                 true
             default:
                 false
@@ -133,6 +134,7 @@ public final class Door {
         case .deepInfra: "DeepInfra"
         case .akashMl: "AkashML"
         case .malibu: "Malibu"
+        case .gray: "MegaETH Gray.ai"
         case .antseed: "Antseed"
         case .chutes: "Chutes"
         case .orbioIncognito: "Orbio Incognito"; case .orbioGateway: "Orbio Gateway"
@@ -145,6 +147,7 @@ public final class Door {
         case .engy: "Engy (SN53) · API Key"; case .deepInfra: "DeepInfra · Direct API Key"
         case .akashMl: "AkashML · Direct API Key"
         case .malibu: "Malibu · Apple Silicon Pool"
+        case .gray: "MegaETH Gray.ai · TDX Gateway Market"
         case .antseed: "Antseed · Local P2P Buyer (Base USDC)"
         case .chutes: "Chutes (SN64) · API Key"
         case .orbioIncognito: "Orbio Incognito · Attested Private Text"; case .orbioGateway: "Orbio Gateway · Standard Cloud"
@@ -294,6 +297,7 @@ public final class Door {
             case .openGradientPrivate: "Confidential OHTTP · OpenGradient TEE"; case .openGradientVerified: "Pinned TLS + Base $OPG x402 · OpenGradient TEE"
             case .phala: "Hardware-checked Phala gateway"
             case .pearl: "HTTPS · Pearl Inference"
+            case .gray: "HTTPS · MegaETH Gray.ai (Intel TDX gateway)"
             } }
             self.boundlessAttribution = boundlessAttribution; self.neuralDetector = neuralDetector
             self.autoFailoverRoutes = autoFailoverRoutes; self.onRailOutcome = onRailOutcome; self.contextProvider = contextProvider
@@ -1038,7 +1042,7 @@ public final class Door {
         case .surplus: fresh = try await fetch("surplus_unavailable", parts.surplusModels)
         case .phala: fresh = try await fetch("phala_unavailable", parts.phalaModels)
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl:
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl, .gray:
             fresh = try await fetch("provider_unavailable") { try await parts.compatModels(route) }
         }
         if route != .local { modelsCache[route] = (fresh, .now) }; return fresh
@@ -1071,7 +1075,7 @@ public final class Door {
             throw Failure(404, "pearl_model_not_found", "Model '\(askedModel)' is not in Pearl's live /models catalog. Refresh models and choose an available model explicitly.")
         case .local, .near, .venice, .surplus, .phala, .primeInference, .openRouter, .engy, .deepInfra,
              .akashMl, .malibu, .antseed, .chutes, .orbioIncognito, .orbioGateway,
-             .openGradientPrivate, .openGradientVerified:
+             .openGradientPrivate, .openGradientVerified, .gray:
             let pref: String? = route == .venice ? parts.preferredVeniceModel() : (route == .surplus ? parts.preferredSurplusModel() : nil)
             if let forced, ids.contains(forced) { return forced }; if ids.contains(askedModel) { return askedModel }
             if let pref, ids.contains(pref) { return pref }; if let first = ordered.first { return first }
@@ -1266,7 +1270,7 @@ public final class Door {
         switch route {
         case .local: way = .local; case .near: way = .near; case .venice: way = .venice(parts.venicePays()); case .surplus: way = .surplus; case .zkapi: way = .payer; case .phala: way = .phala
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl:
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .pearl, .gray:
             way = .compat(route)
         case .tempo:
             let key = try await sealing()
@@ -1391,7 +1395,7 @@ public final class Door {
         case .venice: venicePays == .key ? nil : .base
         case .surplus, .openGradientVerified, .antseed: .base
         case .near, .phala, .pearl, .primeInference, .openRouter, .engy, .deepInfra,
-             .akashMl, .malibu, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate:
+             .akashMl, .malibu, .chutes, .orbioIncognito, .orbioGateway, .openGradientPrivate, .gray:
             nil
         case .tempo, .local: .tempo
         }
@@ -1419,6 +1423,13 @@ public final class Door {
             )
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
             (route.rawValue, "\(route.providerName) credits", "\(route.providerName) account (API key)", "Reserved up to \(estStr) local spend budget (\(route.providerName) account).")
+        case .gray:
+            (
+                "gray",
+                "Gray gCREDIT",
+                "MegaETH Gray.ai account (API key)",
+                "Reserved up to \(estStr) local spend budget (prepaid gCREDIT on MegaETH)."
+            )
         case .tempo, .local: ("boundless", spec?.stableAsset ?? "USDC.e", "Tempo USDC.e wallet (Boundless)", "Reserved up to \(estStr) (pending settlement).")
         }
         let leaves = (route == .near || route == .orbioIncognito || route == .openGradientPrivate) ? (effectivePolicy.maskEntities ? "Encrypted & alias-shielded prompt" : (route == .orbioIncognito ? "E2EE attested prompt (Orbio Incognito)" : (route == .openGradientPrivate ? "OHTTP HPKE-sealed prompt (OpenGradient TEE)" : "E2EE prompt (\(Near.encryptionLabel))"))) : (effectivePolicy.maskEntities ? "Rewritten & alias-shielded prompt" : "Rewritten prompt only")

@@ -17,6 +17,7 @@ import { OutsideLink } from "../components/Feedback";
 import { SendToPrivateModal } from "../components/SendToPrivateModal";
 import { IntegrationLogo } from "../components/ProviderLogos";
 import { TaskmarketWorkbench } from "../components/TaskmarketWorkbench";
+import { GrayPanel } from "../components/GrayPanel";
 import { AlertBanner, SectionCard } from "../components/primitives";
 
 const Row = ({ cls = "", children }: { cls?: string; children: ReactNode }) => <div className={`flex flex-wrap items-center justify-between gap-2 ${cls}`}>{children}</div>;
@@ -150,7 +151,7 @@ export function LocalWorkView({
         <div role="tablist" onKeyDown={moveTabFocus} aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
           {tabBtn("darkbloom", "Darkbloom")}{tabBtn("antseed", "Antseed")}{tabBtn("taskmarket", "Taskmarket")}
           {tabBtn("arkhai", "Arkhai SCM")}{tabBtn("yukon", "Yukon")}{tabBtn("pearl", "Pearl")}
-          {tabBtn("visa", "Visa")}
+          {tabBtn("visa", "Visa")}{tabBtn("gray", "Gray.ai")}
         </div>
       </Row>
 
@@ -261,6 +262,17 @@ export function LocalWorkView({
 
       {tab === "pearl" && (
         <PearlView state={state} phase3Status={phase3Status} onOpenGeneral={onOpenGeneral} onStartTor={onStartTor} onAnnounce={onAnnounce} />
+      )}
+
+      {tab === "gray" && (
+        <GrayPanel
+          mode="work"
+          state={state}
+          torRunning={phase3Status?.torState === "running"}
+          isVisible={tab === "gray"}
+          onOpenCloud={onOpenCloud}
+          onAnnounce={onAnnounce}
+        />
       )}
 
       {tab === "visa" && (

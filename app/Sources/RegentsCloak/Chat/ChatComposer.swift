@@ -220,7 +220,9 @@ struct Compose: View {
     private func bottomControls(mode: Chat.Kind, agent: Bool, near: Bool, llama: Bool, neverReword: Bool, conversation: Conversation?) -> some View {
         let showModeControls = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id && chat.autoStarting?.conversation != $0.id } ?? false
         let activePay = chat.activePayProvider(for: conversation)
-        let showTokenTor = mode == .token && !agent && (activePay.usesTokenTor || activePay.usesPearlTor || activePay == .primeInference)
+        let showTokenTor = mode == .token && !agent
+            && (activePay.usesTokenTor || activePay.usesPearlTor || activePay.usesGrayTor
+                || activePay == .primeInference)
         let activeTorOn = chat.tokenUsesTor(for: conversation)
         let showCoverToggle = mode == .v || (mode == .token && (agent || activeTorOn))
         let emptySetupShown = conversation.map { $0.turns.isEmpty && chat.rewording?.conversation != $0.id } ?? false
@@ -264,6 +266,9 @@ struct Compose: View {
                         if activePay.usesPearlTor {
                             chat.settings.pearlTor = next
                             PearlStore.syncViaTor(next)
+                        } else if activePay.usesGrayTor {
+                            chat.settings.grayViaTor = next
+                            GrayStore.syncViaTor(next)
                         } else if activePay == .primeInference {
                             chat.settings.primeTor = next
                         } else {
@@ -324,6 +329,7 @@ struct Compose: View {
             case .deepInfra: return "deepInfra"
             case .akashMl: return "akashMl"
             case .malibu: return "malibu"
+            case .gray: return "gray"
             case .chutes: return "chutes"
             case .pearl: return "pearl"
             }

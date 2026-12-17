@@ -6,7 +6,7 @@ import Testing
 struct BrandLogoAssetsTests {
     private static let prodLogos: [String] = [
         "akashml", "antseed", "arkhai", "aztec", "base", "bio", "boundless", "chutes",
-        "darkbloom", "darkbloom-wordmark", "deepinfra", "engy", "imd", "malibu",
+        "darkbloom", "darkbloom-wordmark", "deepinfra", "engy", "gray", "imd", "malibu",
         "molecule", "near", "opengradient-dark", "opengradient-light",
         "openrouter-dark", "openrouter-light", "orbio", "pearl", "phala", "poidh",
         "prime", "privacy-pools", "qwen", "railgun", "seal", "surplus", "tacit",

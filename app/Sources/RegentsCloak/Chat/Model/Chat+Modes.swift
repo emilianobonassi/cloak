@@ -193,6 +193,7 @@ extension Chat {
         if p == .primeInference { return settings.primeTor }
         if p.usesOrbioTor { return settings.orbioTor }
         if p.usesPearlTor { return settings.pearlTor }
+        if p.usesGrayTor { return settings.grayViaTor }
         return p.usesTokenTor ? settings.tokenTor : false
     }
 

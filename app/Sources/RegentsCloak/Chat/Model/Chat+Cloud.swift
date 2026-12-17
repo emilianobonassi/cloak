@@ -55,6 +55,8 @@ extension Chat {
                     + (settings.surplusRequireZDR ? "ZDR required"
                         : (settings.surplusPrivacyLevel == .default ? "Trusted sellers" : settings.surplusPrivacyLevel.shortName))
             case .phala: "\(tokenRoute) · hardware-checked Phala gateway"
+            case .gray:
+                "\(settings.grayViaTor ? "Tor" : "Direct HTTPS") · MegaETH Gray.ai (Intel TDX gateway)"
             case .boundless: "\(tokenRoute) · Boundless\(settings.boundlessAttribution ? " · User-Agent: Cloak" : "")"
             default:
                 "\((activePay == .primeInference ? settings.primeTor : tokenUsesTor(for: conversation)) ? "Tor" : "Direct HTTPS") · \(activePay.title)"
@@ -79,6 +81,11 @@ extension Chat {
                 case .wallet: CloudSpendingSummary(method: "Base USDC x402 wallet (Surplus)", detail: "Paid per request via gasless EIP-3009 Base USDC (capped at \(Money.dollars(microUSD: surplusMode.effectiveTurnCapMicroUSD()))/turn).")
                 }
             case .phala: CloudSpendingSummary(method: "Phala API key", detail: "Billed to your Phala account.")
+            case .gray:
+                CloudSpendingSummary(
+                    method: "MegaETH Gray.ai API key (gCREDIT)",
+                    detail: "Prepaid gCREDIT on MegaETH chain 4326 (1 gCREDIT = $1.00 USD; verify x-receipt-id via gray-lane-verify)."
+                )
             case .boundless: CloudSpendingSummary(method: "Tempo USDC.e wallet (Boundless)", detail: "Paid per request from your local Tempo deposit.")
             default: CloudSpendingSummary(method: activePay.title, detail: activePay.pickerSubtitle)
             }
