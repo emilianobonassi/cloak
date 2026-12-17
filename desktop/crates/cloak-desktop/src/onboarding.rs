@@ -9,7 +9,10 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::door_gateway::DoorGatewaySnapshot;
 use cloak_platform::chrome::{CloakDestination, RegentsSubRoute};
-use cloak_ui_kit::{LucideIcon, NoticeTone, clamped_sheet, lucide_icon, quiet_value};
+use cloak_ui_kit::{
+    LucideIcon, NoticeTone, clamped_sheet, col, lucide_icon, pick, quiet_value, row_wrap,
+    section_heading_sm, section_heading_xs, wrap_bar,
+};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -18,8 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-
-const TOTAL_STEPS: usize = 3;
+use std::collections::BTreeSet;
 
 /// Inputs deciding whether a newly opened window should auto-open onboarding or the tour strip.
 #[derive(Debug, Clone, Copy)]
@@ -55,30 +57,35 @@ impl OnboardingState {
             && !init.locked
             && !init.break_ui_active
             && !init.prefs_load_error;
-        let modal_open = allow_auto && !init.completed;
-        let tour_open = allow_auto && init.completed && !init.tour_dismissed;
         Self {
-            modal_open,
-            tour_open,
+            modal_open: allow_auto && !init.completed,
+            tour_open: allow_auto && init.completed && !init.tour_dismissed,
             ..Self::default()
         }
     }
 
     pub(crate) fn open_replay(&mut self) {
-        self.modal_open = true;
-        self.step = 0;
-        self.tour_open = false;
+        *self = Self {
+            modal_open: true,
+            tour_index: self.tour_index,
+            ..Self::default()
+        };
+    }
+
+    fn staged_profile(&self, current: SecurityProfile) -> Option<SecurityProfile> {
+        self.selected_profile.filter(|&profile| profile != current)
+    }
+
+    fn close_modal(&mut self) {
+        self.modal_open = false;
         self.selected_profile = None;
         self.mode_error = None;
         self.backdrop_press_started = false;
     }
 
     pub(crate) fn close_for_lock(&mut self) {
-        self.modal_open = false;
+        self.close_modal();
         self.tour_open = false;
-        self.selected_profile = None;
-        self.mode_error = None;
-        self.backdrop_press_started = false;
     }
 
     pub(crate) fn sync_active_sphere(&mut self, sphere: CloakSphere) {
@@ -94,119 +101,83 @@ impl OnboardingState {
 
 struct TourRouteSpec {
     sphere: CloakSphere,
-    id: &'static str,
     name: &'static str,
-    shortcut_digit: &'static str,
     headline: &'static str,
     example: &'static str,
 }
 
 impl TourRouteSpec {
-    fn destination(&self) -> CloakDestination {
-        WorkspaceWindow::default_destination_for_sphere(self.sphere)
-    }
-
-    fn example_for_port(&self, door_port: u16) -> String {
+    fn example_for_port(&self, door_port: u16) -> SharedString {
         if self.example.contains("{port}") {
-            self.example.replace("{port}", &door_port.to_string())
+            self.example
+                .replace("{port}", &door_port.to_string())
+                .into()
         } else {
-            self.example.to_owned()
+            self.example.into()
         }
     }
 
-    fn shortcut_label(&self) -> String {
-        if cfg!(target_os = "macos") {
-            format!("⌘⌥{}", self.shortcut_digit)
-        } else {
-            format!("Ctrl+Alt+{}", self.shortcut_digit)
-        }
+    fn visible(&self, hidden: &BTreeSet<String>) -> bool {
+        self.sphere == CloakSphere::Chat || !hidden.contains(self.sphere.id())
     }
 }
 
 const TOUR_ROUTES: &[TourRouteSpec] = &[
     TourRouteSpec {
         sphere: CloakSphere::Chat,
-        id: "chat",
         name: "Chat",
-        shortcut_digit: "1",
         headline: "Private Chat & Project Agent",
-        example: concat!(
-            "Ask a model to review a project folder — staged edits wait in a diff for your ",
-            "approval before writing to disk, and your first message locks the route so history ",
-            "stays isolated."
-        ),
+        example: "Ask a model to review a project folder — staged edits wait in a diff for your \
+                  approval before writing to disk, and your first message locks the route so history \
+                  stays isolated.",
     },
     TourRouteSpec {
         sphere: CloakSphere::Local,
-        id: "local",
         name: "Local",
-        shortcut_digit: "2",
         headline: "Models, Files, Voice & Offline Packs",
-        example: concat!(
-            "Download a hardware-matched GGUF or MLX model, sync verified Model Swarm snapshots, ",
-            "or import an offline model file to run chats and voice at $0 without internet."
-        ),
+        example: "Download a hardware-matched GGUF or MLX model, sync verified Model Swarm snapshots, \
+                  or import an offline model file to run chats and voice at $0 without internet.",
     },
     TourRouteSpec {
         sphere: CloakSphere::Cloud,
-        id: "cloud",
         name: "Cloud",
-        shortcut_digit: "3",
         headline: "Cloud Providers & Credits",
-        example: concat!(
-            "Compare NEAR AI, Venice, Phala, zkAPI, Orbio, and other routes side by side, check ",
-            "exact spend caps, and add keys or credits only when you choose to step beyond local."
-        ),
+        example: "Compare NEAR AI, Venice, Phala, zkAPI, Orbio, and other routes side by side, check \
+                  exact spend caps, and add keys or credits only when you choose to step beyond local.",
     },
     TourRouteSpec {
         sphere: CloakSphere::Apps,
-        id: "apps",
         name: "Apps",
-        shortcut_digit: "4",
         headline: "Connected Apps & Agent Home",
-        example: concat!(
-            "Route Claude Code, Codex, or other coding tools through CloakDoor on ",
-            "127.0.0.1:{port}. Secrets are blocked before sending, and agent proposals wait in ",
-            "one inbox."
-        ),
+        example: "Route Claude Code, Codex, or other coding tools through CloakDoor on \
+                  127.0.0.1:{port}. Secrets are blocked before sending, and agent proposals wait in \
+                  one inbox.",
     },
     TourRouteSpec {
         sphere: CloakSphere::PrivateFunds,
-        id: "private-funds",
         name: "Private Funds",
-        shortcut_digit: "5",
         headline: "Shielded Balances & Clear Signing",
-        example: concat!(
-            "Inspect opt-in shielded wallets and confirm exact human-readable amounts before ",
-            "signing. Optional prover packs download over Tor, and leaving clears active QR slots."
-        ),
+        example: "Inspect opt-in shielded wallets and confirm exact human-readable amounts before \
+                  signing. Optional prover packs download over Tor, and leaving clears active QR slots.",
     },
     TourRouteSpec {
         sphere: CloakSphere::Work,
-        id: "work",
         name: "Work",
-        shortcut_digit: "6",
         headline: "Supervised Work & Research",
-        example: concat!(
-            "Track Taskmarket tasks, Yukon research runs, or other supported work surfaces where ",
-            "agents prepare drafts and every external action stays gated behind your review."
-        ),
+        example: "Track Taskmarket tasks, Yukon research runs, or other supported work surfaces where \
+                  agents prepare drafts and every external action stays gated behind your review.",
     },
     TourRouteSpec {
         sphere: CloakSphere::Regents,
-        id: "regents",
         name: "Regents",
-        shortcut_digit: "7",
         headline: "All Apps, Identities & Mobile Pairing",
-        example: concat!(
-            "Browse Regents apps, check agent identities, and pair Regents Mobile to monitor ",
-            "active runs or approve sensitive actions from your phone."
-        ),
+        example: "Browse Regents apps, check agent identities, and pair Regents Mobile to monitor \
+                  active runs or approve sensitive actions from your phone.",
     },
 ];
 
 fn tour_index_for_sphere(sphere: CloakSphere) -> Option<usize> {
-    TOUR_ROUTES.iter().position(|r| r.sphere == sphere)
+    TOUR_ROUTES.iter().position(|route| route.sphere == sphere)
 }
 
 struct ModeChoice {
@@ -223,68 +194,136 @@ const MODE_CHOICES: &[ModeChoice] = &[
         id: "onboarding-mode-local",
         title: "Local only",
         badge: "Default",
-        summary: concat!(
-            "Zero external egress. Local models, files, and voice stay on this computer, and ",
-            "CloakDoor only accepts loopback traffic on 127.0.0.1."
-        ),
+        summary: "Zero external egress. Local models, files, and voice stay on this computer, and \
+                  CloakDoor only accepts loopback traffic on 127.0.0.1.",
     },
     ModeChoice {
         profile: SecurityProfile::AnonCloud,
         id: "onboarding-mode-anon",
         title: "Anon only",
         badge: "Tor",
-        summary: concat!(
-            "Tor-routed anonymous cloud with optional prompt rewriting and bounded cover traffic ",
-            "(turned on automatically by Paranoid Mode). Requires Tor to be running (and ",
-            "supported routes) before cloud requests can send."
-        ),
+        summary: "Tor-routed anonymous cloud with optional prompt rewriting and bounded cover traffic \
+                  (turned on automatically by Paranoid Mode). Requires Tor to be running (and \
+                  supported routes) before cloud requests can send.",
     },
     ModeChoice {
         profile: SecurityProfile::PrivateCloud,
         id: "onboarding-mode-all",
         title: "All modes",
         badge: "Cloud + Local",
-        summary: concat!(
-            "Allows local AI, configured private cloud providers, and opt-in private funds. ",
-            "Nothing bills or connects automatically until you pick a route or add keys."
-        ),
+        summary: "Allows local AI, configured private cloud providers, and opt-in private funds. \
+                  Nothing bills or connects automatically until you pick a route or add keys.",
     },
 ];
 
 fn mode_title(profile: SecurityProfile) -> &'static str {
     MODE_CHOICES
         .iter()
-        .find(|c| c.profile == profile)
-        .map_or("Local only", |c| c.title)
+        .find(|choice| choice.profile == profile)
+        .map_or("Local only", |choice| choice.title)
 }
 
-fn step_eyebrow_and_title(step: usize) -> (&'static str, &'static str, &'static str) {
-    match step {
-        0 => (
-            "STEP 1 OF 3 · WELCOME & SECURITY",
-            "Choose your allowed connections",
-            concat!(
-                "One switch governs Chat, connected coding tools, and background checks. ",
-                "You can change it anytime from the sidebar pill or Settings."
-            ),
-        ),
-        1 => (
-            "STEP 2 OF 3 · ROUTE TOUR",
-            "Seven spheres, one calm workspace",
-            concat!(
-                "Pick any sphere below to jump straight there with a non-blocking tour bar, ",
-                "or press Next for keyboard shortcuts."
-            ),
-        ),
-        _ => (
-            "STEP 3 OF 3 · READY TO GO",
-            "Quick keyboard shortcuts",
-            concat!(
-                "Move around Cloak without leaving the keyboard. Replay this walkthrough anytime ",
-                "from Settings → Advanced or the Cloak Guide header."
-            ),
-        ),
+const STEPS: &[(&str, &str, &str)] = &[
+    (
+        "STEP 1 OF 3 · WELCOME & SECURITY",
+        "Choose your allowed connections",
+        "One switch governs Chat, connected coding tools, and background checks. \
+         You can change it anytime from the sidebar pill or Settings.",
+    ),
+    (
+        "STEP 2 OF 3 · ROUTE TOUR",
+        "Seven spheres, one calm workspace",
+        "Pick any sphere below to jump straight there with a non-blocking tour bar, \
+         or press Next for keyboard shortcuts.",
+    ),
+    (
+        "STEP 3 OF 3 · READY TO GO",
+        "Quick keyboard shortcuts",
+        "Move around Cloak without leaving the keyboard. Replay this walkthrough anytime \
+         from Settings → Advanced or the Cloak Guide header.",
+    ),
+];
+const TOTAL_STEPS: usize = STEPS.len();
+
+#[derive(Clone, Copy)]
+enum Finish {
+    Tour(usize),
+    PairPhone,
+    GetStarted,
+}
+
+fn guide_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    cx: &Context<WorkspaceWindow>,
+    action: impl Fn(&mut WorkspaceWindow, &mut Window, &mut Context<WorkspaceWindow>) + 'static,
+) -> Button {
+    Button::new(id)
+        .xsmall()
+        .label(label)
+        .on_click(cx.listener(move |this, _, window, cx| action(this, window, cx)))
+}
+
+fn finish_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    finish: Finish,
+    cx: &Context<WorkspaceWindow>,
+) -> Button {
+    let button = guide_button(id, label, cx, move |this, window, cx| {
+        this.finish_onboarding(finish, window, cx);
+    });
+    match finish {
+        Finish::GetStarted => button.primary(),
+        _ => button.ghost(),
     }
+}
+
+fn finish_actions(phone_id: Option<&'static str>, cx: &Context<WorkspaceWindow>) -> Div {
+    row_wrap().when_some(phone_id, |row, id| {
+        row.child(finish_button(id, "Pair Phone", Finish::PairPhone, cx))
+    })
+}
+
+fn guide_row(
+    heading: Div,
+    description: impl Into<SharedString>,
+    action: impl IntoElement,
+    cx: &App,
+) -> Div {
+    wrap_bar()
+        .justify_between()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(160.))
+                .max_w_full()
+                .gap_0p5()
+                .child(heading)
+                .child(quiet_value(description, cx)),
+        )
+        .child(action)
+}
+
+fn choice_row(
+    title: impl Into<SharedString>,
+    badge: impl Into<SharedString>,
+    summary: impl Into<SharedString>,
+    action: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let heading = h_flex()
+        .gap_1p5()
+        .flex_wrap()
+        .child(section_heading_xs(title).text_color(cx.theme().foreground))
+        .child(quiet_value(badge, cx));
+    guide_row(heading, summary, action, cx)
+        .p_2p5()
+        .items_start()
 }
 
 impl WorkspaceWindow {
@@ -332,10 +371,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.onboarding.modal_open = false;
-        self.onboarding.selected_profile = None;
-        self.onboarding.mode_error = None;
-        self.onboarding.backdrop_press_started = false;
+        self.onboarding.close_modal();
         if dismiss_tour {
             self.onboarding.tour_open = false;
         }
@@ -347,100 +383,81 @@ impl WorkspaceWindow {
     /// Commits any staged Step 1 security profile change once on finish (since switching
     /// profiles triggers the service's intentional hard-lock teardown to refresh session epoch),
     /// then persists onboarding flags and optionally launches the inline Route Tour.
-    fn finish_onboarding(
-        &mut self,
-        dismiss_tour: bool,
-        start_tour_idx: Option<usize>,
-        dest_override: Option<CloakDestination>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn finish_onboarding(&mut self, finish: Finish, window: &mut Window, cx: &mut Context<Self>) {
         let sess = self.session.read(cx).clone();
         if sess.locked || self.is_any_break_ui_active(cx) {
             self.onboarding.close_for_lock();
             cx.notify();
             return;
         }
-        let staged = self
-            .onboarding
-            .selected_profile
-            .filter(|&p| p != sess.security_profile);
-        if let Some(prof) = staged {
+        let staged = self.onboarding.staged_profile(sess.security_profile);
+        if let Some(profile) = staged {
             let door = self.service.door_gateway_snapshot();
-            if let Some(reason) = self.onboarding_mode_disabled_reason(&sess, &door, cx) {
-                self.onboarding.mode_error = Some(reason.to_owned());
-                self.onboarding.step = 0;
-                cx.notify();
-                return;
-            }
-            if let Err(err) = self.set_security_profile_from_ui_checked(prof, cx) {
+            let result = match self.onboarding_mode_disabled_reason(&sess, &door, cx) {
+                Some(reason) => Err(reason.to_owned()),
+                None => self.set_security_profile_from_ui_checked(profile, cx),
+            };
+            if let Err(err) = result {
                 self.onboarding.mode_error = Some(err);
                 self.onboarding.step = 0;
                 cx.notify();
                 return;
             }
         }
-        self.onboarding.modal_open = false;
-        self.onboarding.selected_profile = None;
-        self.onboarding.mode_error = None;
-        self.onboarding.backdrop_press_started = false;
+        self.onboarding.close_modal();
         let locked_now = self.session.read(cx).locked;
-        if let Some(idx) = start_tour_idx {
-            let clamped = idx.min(TOUR_ROUTES.len() - 1);
-            self.onboarding.tour_index = clamped;
-            self.onboarding.tour_open = !locked_now;
-            self.return_link = None;
-            self.close_transient_popovers();
-        } else if dismiss_tour {
-            self.onboarding.tour_open = false;
+        let dismiss_tour = !matches!(finish, Finish::Tour(_));
+        self.onboarding.tour_open = !dismiss_tour && !locked_now;
+        if let Finish::Tour(index) = finish {
+            self.select_tour_route(index);
         }
         self.persist_onboarding_flags_inner(Some(true), Some(dismiss_tour), staged.is_some(), cx);
-        if !locked_now && let Some(dest) = dest_override {
-            self.return_link = None;
-            self.close_transient_popovers();
-            let _ = self.navigate_destination(dest, window, cx);
-        } else if !locked_now && let Some(idx) = start_tour_idx {
-            let clamped = idx.min(TOUR_ROUTES.len() - 1);
-            let _ = self.navigate_destination(TOUR_ROUTES[clamped].destination(), window, cx);
-        } else {
-            window.focus(&self.window_focus, cx);
+        match finish {
+            Finish::PairPhone if !locked_now => {
+                self.return_link = None;
+                self.close_transient_popovers();
+                let dest = CloakDestination::regents(RegentsSubRoute::Companion);
+                let _ = self.navigate_destination(dest, window, cx);
+            }
+            Finish::Tour(_) if !locked_now => self.navigate_tour_route(window, cx),
+            _ => window.focus(&self.window_focus, cx),
         }
         cx.notify();
+    }
+
+    fn select_tour_route(&mut self, index: usize) {
+        self.onboarding.tour_index = index.min(TOUR_ROUTES.len() - 1);
+        self.return_link = None;
+        self.close_transient_popovers();
+    }
+
+    fn navigate_tour_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sphere = TOUR_ROUTES[self.onboarding.tour_index].sphere;
+        let dest = Self::default_destination_for_sphere(sphere);
+        let _ = self.navigate_destination(dest, window, cx);
     }
 
     fn start_tour_at_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let clamped = idx.min(TOUR_ROUTES.len() - 1);
-        let dest = TOUR_ROUTES[clamped].destination();
         self.onboarding.modal_open = false;
         self.onboarding.tour_open = true;
-        self.onboarding.tour_index = clamped;
-        self.return_link = None;
-        self.close_transient_popovers();
-        let _ = self.navigate_destination(dest, window, cx);
+        self.select_tour_route(idx);
+        self.navigate_tour_route(window, cx);
         cx.notify();
     }
 
-    fn step_route_tour(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let len = TOUR_ROUTES.len();
+    fn step_route_tour(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let hidden = self.settings_hidden_spheres(cx);
-        let current = self.onboarding.active_index(self.active_sphere);
-        let mut next = current;
-        for offset in 1..=len {
-            let candidate = if delta >= 0 {
-                (current + offset) % len
-            } else {
-                (current + len - (offset % len)) % len
-            };
-            let sphere = TOUR_ROUTES[candidate].sphere;
-            if sphere == CloakSphere::Chat || !hidden.contains(sphere.id()) {
-                next = candidate;
+        let mut index = self.onboarding.active_index(self.active_sphere);
+        let len = TOUR_ROUTES.len();
+        let stride = if forward { 1 } else { len - 1 };
+        for _ in 0..len {
+            index = (index + stride) % len;
+            if TOUR_ROUTES[index].visible(&hidden) {
                 break;
             }
         }
-        self.onboarding.tour_index = next;
-        self.return_link = None;
-        self.close_transient_popovers();
-        let _ = self.navigate_destination(TOUR_ROUTES[next].destination(), window, cx);
+        self.select_tour_route(index);
+        self.navigate_tour_route(window, cx);
         cx.notify();
     }
 
@@ -464,21 +481,63 @@ impl WorkspaceWindow {
         }
         let idx = self.onboarding.active_index(self.active_sphere);
         let spec = &TOUR_ROUTES[idx];
-        let example_text = spec.example_for_port(door_port);
-        let on_settings = self.active_sphere == CloakSphere::Settings;
         let accent = rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark()));
+        let badge = div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py(px(1.))
+            .rounded_sm()
+            .border_1()
+            .border_color(accent)
+            .text_size(px(10.))
+            .font_semibold()
+            .child(format!(
+                "Tour {}/{} · {}",
+                idx + 1,
+                TOUR_ROUTES.len(),
+                spec.name
+            ));
+        let example = div()
+            .flex_1()
+            .min_w(px(140.))
+            .text_xs()
+            .text_color(cx.theme().foreground)
+            .child(spec.example_for_port(door_port));
+        let directions = [
+            ("route-tour-prev", "Previous", false),
+            ("route-tour-next", "Next", true),
+        ];
+        let actions = h_flex()
+            .flex_shrink_0()
+            .gap_1()
+            .when(self.active_sphere == CloakSphere::Settings, |row| {
+                let label = format!("Open {}", spec.name);
+                row.child(
+                    guide_button("route-tour-resume", label, cx, move |this, window, cx| {
+                        this.start_tour_at_index(idx, window, cx);
+                    })
+                    .ghost(),
+                )
+            })
+            .children(directions.map(|(id, label, forward)| {
+                guide_button(id, label, cx, move |this, window, cx| {
+                    this.step_route_tour(forward, window, cx);
+                })
+                .ghost()
+            }))
+            .child(
+                guide_button("route-tour-done", "Done", cx, |this, _, cx| {
+                    this.dismiss_route_tour(cx);
+                })
+                .primary(),
+            );
 
         Some(
-            h_flex()
+            wrap_bar()
                 .id("route-tour-strip")
-                .w_full()
-                .min_w_0()
                 .px_3()
                 .py_1p5()
-                .gap_2()
-                .items_center()
                 .justify_between()
-                .flex_wrap()
                 .bg(cx.theme().secondary)
                 .border_b_1()
                 .border_color(accent)
@@ -487,80 +546,66 @@ impl WorkspaceWindow {
                         .flex_1()
                         .min_w_0()
                         .gap_2()
-                        .items_center()
                         .flex_wrap()
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py(px(1.))
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(accent)
-                                .text_size(px(10.))
-                                .font_semibold()
-                                .child(format!(
-                                    "Tour {}/{} · {}",
-                                    idx + 1,
-                                    TOUR_ROUTES.len(),
-                                    spec.name
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(140.))
-                                .text_xs()
-                                .text_color(cx.theme().foreground)
-                                .child(example_text),
-                        ),
+                        .child(badge)
+                        .child(example),
                 )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .items_center()
-                        .when(on_settings, |el| {
-                            el.child(
-                                Button::new("route-tour-resume")
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("Open {}", spec.name))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.start_tour_at_index(idx, window, cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("route-tour-prev")
-                                .xsmall()
-                                .ghost()
-                                .label("Previous")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.step_route_tour(-1, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("route-tour-next")
-                                .xsmall()
-                                .ghost()
-                                .label("Next")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.step_route_tour(1, window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("route-tour-done")
-                                .xsmall()
-                                .primary()
-                                .label("Done")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.dismiss_route_tour(cx);
-                                })),
-                        ),
-                )
+                .child(actions)
                 .into_any_element(),
         )
+    }
+
+    fn onboarding_footer(&self, step: usize, dots: Div, cx: &mut Context<Self>) -> Div {
+        let back = h_flex()
+            .gap_1()
+            .when(step > 0, |row| {
+                row.child(
+                    guide_button("onboarding-back", "Back", cx, |this, _, cx| {
+                        this.onboarding.step = this.onboarding.step.saturating_sub(1);
+                        cx.notify();
+                    })
+                    .ghost(),
+                )
+            })
+            .child(
+                guide_button("onboarding-skip", "Skip", cx, |this, window, cx| {
+                    this.dismiss_onboarding_modal(true, window, cx);
+                })
+                .ghost(),
+            );
+        let next = if step + 1 < TOTAL_STEPS {
+            h_flex().child(
+                guide_button("onboarding-next", "Next", cx, |this, _, cx| {
+                    this.onboarding.step = (this.onboarding.step + 1).min(TOTAL_STEPS - 1);
+                    cx.notify();
+                })
+                .primary(),
+            )
+        } else {
+            let show_phone = !self
+                .settings_hidden_spheres(cx)
+                .contains(CloakSphere::Regents.id());
+            let actions = [
+                ("onboarding-start-tour", "Start Tour", Finish::Tour(0)),
+                ("onboarding-get-started", "Get Started", Finish::GetStarted),
+            ];
+            finish_actions(show_phone.then_some("onboarding-pair-phone"), cx)
+                .children(actions.map(|(id, label, finish)| finish_button(id, label, finish, cx)))
+        };
+        wrap_bar()
+            .px_5()
+            .py_3()
+            .justify_between()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(back)
+            .child(dots)
+            .child(next)
+    }
+
+    fn clear_onboarding_press<Event>(&mut self, _: &Event, _: &mut Window, cx: &mut Context<Self>) {
+        self.onboarding.backdrop_press_started = false;
+        cx.stop_propagation();
     }
 
     pub(crate) fn render_onboarding_modal(
@@ -573,41 +618,37 @@ impl WorkspaceWindow {
             return None;
         }
         let step = self.onboarding.step.min(TOTAL_STEPS - 1);
-        let (eyebrow, step_title, step_sub) = step_eyebrow_and_title(step);
+        let (eyebrow, step_title, step_sub) = STEPS[step];
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let body = match step {
             0 => self.render_onboarding_step_modes(door, cx),
             1 => self.render_onboarding_step_routes(door_port, cx),
             _ => self.render_onboarding_step_shortcuts(cx),
         };
-        let dots = h_flex()
-            .gap_1p5()
-            .items_center()
-            .children((0..TOTAL_STEPS).map(|i| {
-                let active = i == step;
-                let color = if active {
-                    cx.theme().primary
-                } else {
-                    cx.theme().muted_foreground.opacity(0.35)
-                };
-                Button::new(("onboarding-step-dot", i))
-                    .xsmall()
-                    .ghost()
-                    .px(px(3.))
-                    .py(px(3.))
-                    .accessibility_label(format!("Step {} of {TOTAL_STEPS}", i + 1))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.onboarding.step = i;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(if active { 14. } else { 7. }))
-                            .h(px(7.))
-                            .rounded_full()
-                            .bg(color),
-                    )
-            }));
+        let dots = h_flex().gap_1p5().children((0..TOTAL_STEPS).map(|index| {
+            let active = index == step;
+            let color = if active {
+                cx.theme().primary
+            } else {
+                cx.theme().muted_foreground.opacity(0.35)
+            };
+            Button::new(("onboarding-step-dot", index))
+                .xsmall()
+                .ghost()
+                .p(px(3.))
+                .accessibility_label(format!("Step {} of {TOTAL_STEPS}", index + 1))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.onboarding.step = index;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .w(px(if active { 14. } else { 7. }))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(color),
+                )
+        }));
 
         let card = v_flex()
             .id("onboarding-modal-card")
@@ -621,20 +662,8 @@ impl WorkspaceWindow {
             .border_color(cx.theme().border)
             .shadow_lg()
             .overflow_hidden()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.onboarding.backdrop_press_started = false;
-                    cx.stop_propagation();
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.onboarding.backdrop_press_started = false;
-                    cx.stop_propagation();
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::clear_onboarding_press))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::clear_onboarding_press))
             .child(
                 h_flex()
                     .w_full()
@@ -689,118 +718,12 @@ impl WorkspaceWindow {
                     .child(
                         v_flex()
                             .gap_0p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child(step_title),
-                            )
+                            .child(section_heading_sm(step_title).text_color(cx.theme().foreground))
                             .child(quiet_value(step_sub, cx)),
                     )
                     .child(body),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .px_5()
-                    .py_3()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .when(step > 0, |el| {
-                                el.child(
-                                    Button::new("onboarding-back")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Back")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.onboarding.step =
-                                                this.onboarding.step.saturating_sub(1);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("onboarding-skip")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Skip")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dismiss_onboarding_modal(true, window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(dots)
-                    .child(if step + 1 < TOTAL_STEPS {
-                        h_flex().child(
-                            Button::new("onboarding-next")
-                                .xsmall()
-                                .primary()
-                                .label("Next")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.onboarding.step =
-                                        (this.onboarding.step + 1).min(TOTAL_STEPS - 1);
-                                    cx.notify();
-                                })),
-                        )
-                    } else {
-                        let show_pair_phone = !self
-                            .settings_hidden_spheres(cx)
-                            .contains(CloakSphere::Regents.id());
-                        h_flex()
-                            .min_w_0()
-                            .max_w_full()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_wrap()
-                            .when(show_pair_phone, |el| {
-                                el.child(
-                                    Button::new("onboarding-pair-phone")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Pair Phone")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.finish_onboarding(
-                                                true,
-                                                None,
-                                                Some(CloakDestination::regents(
-                                                    RegentsSubRoute::Companion,
-                                                )),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new("onboarding-start-tour")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Start Tour")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.finish_onboarding(false, Some(0), None, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("onboarding-get-started")
-                                    .xsmall()
-                                    .primary()
-                                    .label("Get Started")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.finish_onboarding(true, None, None, window, cx);
-                                    })),
-                            )
-                    }),
-            );
+            .child(self.onboarding_footer(step, dots, cx));
 
         Some(
             div()
@@ -843,215 +766,90 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let disabled_note = self.onboarding_mode_disabled_reason(&sess, door, cx);
         let disabled = disabled_note.is_some();
-        let chosen = self
+        let staged = self
             .onboarding
-            .selected_profile
-            .filter(|_| !disabled)
-            .unwrap_or(sess.security_profile);
-        let pending_note = (chosen != sess.security_profile && !disabled).then(|| {
+            .staged_profile(sess.security_profile)
+            .filter(|_| !disabled);
+        let chosen = staged.unwrap_or(sess.security_profile);
+        let pending_note = staged.map(|profile| {
             format!(
-                concat!(
-                    "Switching to {} applies when you finish setup and locks Cloak once ",
-                    "to refresh session security."
-                ),
-                mode_title(chosen)
+                "Switching to {} applies when you finish setup and locks Cloak once \
+                 to refresh session security.",
+                mode_title(profile)
             )
         });
-        let tor_note = if chosen == SecurityProfile::AnonCloud {
-            if door.cover_traffic.tor_available {
-                Some("Tor status: SOCKS5 connected.")
-            } else {
-                Some(concat!(
-                    "Tor status: not running — Tor-routed cloud requests are blocked ",
-                    "until Tor is running."
-                ))
-            }
-        } else {
-            None
-        };
-        let mode_error = self.onboarding.mode_error.clone();
+        let tor_note = (chosen == SecurityProfile::AnonCloud).then_some(pick(
+            door.cover_traffic.tor_available,
+            "Tor status: SOCKS5 connected.",
+            "Tor status: not running — Tor-routed cloud requests are blocked until Tor is running.",
+        ));
 
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_2()
+        col()
             .children(MODE_CHOICES.iter().map(|choice| {
-                let selected = chosen == choice.profile;
-                let prof = choice.profile;
-                let border = if selected {
-                    cx.theme().primary
+                let profile = choice.profile;
+                let selected = chosen == profile;
+                let label = pick(selected, "Selected", "Use");
+                let button = guide_button(choice.id, label, cx, move |this, _, cx| {
+                    if disabled {
+                        return;
+                    }
+                    this.onboarding.selected_profile = Some(profile);
+                    this.onboarding.mode_error = None;
+                    cx.notify();
+                })
+                .disabled(disabled);
+                let button = if selected {
+                    button.primary()
                 } else {
-                    cx.theme().border
+                    button.ghost()
                 };
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .p_2p5()
-                    .gap_2()
-                    .items_start()
-                    .justify_between()
-                    .flex_wrap()
-                    .rounded(px(10.))
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .max_w_full()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(choice.title),
-                                    )
-                                    .child(quiet_value(choice.badge, cx)),
-                            )
-                            .child(quiet_value(choice.summary, cx)),
-                    )
-                    .child({
-                        let mut b = Button::new(choice.id)
-                            .xsmall()
-                            .disabled(disabled)
-                            .label(if selected { "Selected" } else { "Use" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if disabled {
-                                    return;
-                                }
-                                this.onboarding.selected_profile = Some(prof);
-                                this.onboarding.mode_error = None;
-                                cx.notify();
-                            }));
-                        b = if selected { b.primary() } else { b.ghost() };
-                        b
-                    })
+                choice_row(choice.title, choice.badge, choice.summary, button, cx)
+                    .when(selected, |row| row.border_color(cx.theme().primary))
             }))
             .when_some(disabled_note, |el, note| el.child(quiet_value(note, cx)))
             .when_some(tor_note, |el, note| el.child(quiet_value(note, cx)))
             .when_some(pending_note, |el, note| el.child(quiet_value(note, cx)))
-            .when_some(mode_error, |el, err| {
+            .when_some(self.onboarding.mode_error.clone(), |el, err| {
                 el.child(div().text_xs().text_color(cx.theme().danger).child(err))
             })
     }
 
     fn render_onboarding_step_routes(&self, door_port: u16, cx: &mut Context<Self>) -> Div {
         let hidden = self.settings_hidden_spheres(cx);
-        let mut visible: Vec<(usize, &TourRouteSpec)> = TOUR_ROUTES
+        let modifiers = pick(cfg!(target_os = "macos"), "⌘⌥", "Ctrl+Alt+");
+        // Keep original shortcut numbers when hidden spheres are skipped. Chat is always visible.
+        let routes = TOUR_ROUTES
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.sphere == CloakSphere::Chat || !hidden.contains(r.sphere.id()))
-            .collect();
-        if visible.is_empty() {
-            visible = TOUR_ROUTES.iter().enumerate().collect();
-        }
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .gap_1p5()
-            .children(visible.into_iter().map(|(idx, route)| {
-                let shortcut = route.shortcut_label();
-                let example_text = route.example_for_port(door_port);
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .p_2p5()
-                    .gap_2()
-                    .items_start()
-                    .justify_between()
-                    .flex_wrap()
-                    .rounded(px(10.))
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .max_w_full()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(cx.theme().foreground)
-                                            .child(format!("{} · {}", route.name, route.headline)),
-                                    )
-                                    .child(quiet_value(shortcut, cx)),
-                            )
-                            .child(quiet_value(example_text, cx)),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .max_w_full()
-                            .gap_1p5()
-                            .items_center()
-                            .flex_wrap()
-                            .when(route.sphere == CloakSphere::Regents, |el| {
-                                el.child(
-                                    Button::new("onboarding-pair-phone-step2")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Pair Phone")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.finish_onboarding(
-                                                true,
-                                                None,
-                                                Some(CloakDestination::regents(
-                                                    RegentsSubRoute::Companion,
-                                                )),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                            })
-                            .child(
-                                Button::new(format!("onboarding-go-{}", route.id))
-                                    .xsmall()
-                                    .ghost()
-                                    .label(format!("Go to {}", route.name))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.finish_onboarding(false, Some(idx), None, window, cx);
-                                    })),
-                            ),
-                    )
-            }))
+            .filter(|(_, route)| route.visible(&hidden));
+        col().gap_1p5().children(routes.map(|(index, route)| {
+            let phone_id =
+                (route.sphere == CloakSphere::Regents).then_some("onboarding-pair-phone-step2");
+            let slug = route.sphere.id().trim_start_matches("sphere-");
+            let actions = finish_actions(phone_id, cx).child(finish_button(
+                format!("onboarding-go-{slug}"),
+                format!("Go to {}", route.name),
+                Finish::Tour(index),
+                cx,
+            ));
+            choice_row(
+                format!("{} · {}", route.name, route.headline),
+                format!("{modifiers}{}", index + 1),
+                route.example_for_port(door_port),
+                actions,
+                cx,
+            )
+        }))
     }
 
     fn render_onboarding_step_shortcuts(&self, cx: &mut Context<Self>) -> Div {
         let db_path = self.service.db_path();
-        let popout_key = crate::spheres::settings::shortcut_display_for(
-            &self.window_id,
-            &db_path,
-            "pop_out_chat",
-            cx,
-        );
-        let quick_bar_key = crate::spheres::settings::shortcut_display_for(
-            &self.window_id,
-            &db_path,
-            "quick_bar",
-            cx,
-        );
-        let wheel_key = crate::spheres::settings::shortcut_display_for(
-            &self.window_id,
-            &db_path,
-            "command_wheel",
-            cx,
-        );
+        let mut shortcut = |action: &str| {
+            crate::spheres::settings::shortcut_display_for(&self.window_id, &db_path, action, cx)
+        };
+        let popout_key = shortcut("pop_out_chat");
+        let quick_bar_key = shortcut("quick_bar");
+        let wheel_key = shortcut("command_wheel");
         let (spheres_key, nav_key) = if cfg!(target_os = "macos") {
             ("⌘⌥1–7", "⌘[ · ⌘, · Esc")
         } else {
@@ -1085,60 +883,31 @@ impl WorkspaceWindow {
             ),
         ];
         let live_profile = self.session.read(cx).security_profile;
-        let pending_note = self
-            .onboarding
-            .selected_profile
-            .filter(|&p| p != live_profile)
-            .map(|p| {
-                format!(
-                    concat!(
-                        "Finishing applies {} (locking Cloak once to refresh session security). ",
-                        "Skip keeps {}."
-                    ),
-                    mode_title(p),
-                    mode_title(live_profile)
-                )
-            });
-        v_flex()
-            .w_full()
-            .min_w_0()
+        let pending_note = self.onboarding.staged_profile(live_profile).map(|profile| {
+            format!(
+                "Finishing applies {} (locking Cloak once to refresh session security). Skip keeps {}.",
+                mode_title(profile),
+                mode_title(live_profile)
+            )
+        });
+        col()
             .gap_1p5()
             .children(rows.into_iter().map(|(keys, title, desc)| {
-                h_flex()
-                    .w_full()
-                    .min_w_0()
+                let keycap = div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .font_medium()
+                    .child(keys);
+                guide_row(section_heading_xs(title), desc, keycap, cx)
                     .px_3()
                     .py_2()
                     .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .rounded(px(10.))
-                    .bg(cx.theme().secondary)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(160.))
-                            .max_w_full()
-                            .gap_0p5()
-                            .child(div().text_xs().font_semibold().child(title))
-                            .child(quiet_value(desc, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(cx.theme().background)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .text_xs()
-                            .font_medium()
-                            .child(keys),
-                    )
             }))
             .when_some(pending_note, |el, note| el.child(quiet_value(note, cx)))
     }

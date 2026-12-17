@@ -16,65 +16,62 @@ use cloak_ui_kit::{
     padded_notice, pick, qr_code_card, quiet_value, row_sub, row_wrap, section_heading_xs,
     section_sub, switch_row, v_btn, v_choice, v_ghost, v_primary, v_row_btn,
 };
-use gpui_kit::component::{ActiveTheme as _, button::Button, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
 
 fn format_countdown_secs(rem: i64) -> String {
-    let c = rem.max(0);
-    format!("{}m {:02}s", c / 60, c % 60)
+    let seconds = rem.max(0);
+    format!("{}m {:02}s", seconds / 60, seconds % 60)
 }
 
 fn qr_detail_row(
-    row_id: Option<&'static str>,
-    qr: (impl Into<ElementId>, Option<Arc<QrMatrix>>, f32),
-    text: (impl Into<SharedString>, Option<SharedString>, &str),
+    (id, matrix, size): (impl Into<ElementId>, Option<Arc<QrMatrix>>, f32),
+    title: impl Into<SharedString>,
+    detail: Option<SharedString>,
+    url: &str,
     actions: impl IntoElement,
     cx: &App,
-) -> AnyElement {
-    let row = h_flex()
+) -> Div {
+    h_flex()
         .px_3()
         .py_2()
         .gap_3()
-        .items_center()
         .flex_wrap()
-        .child(qr_code_card(qr.0, qr.1, qr.2, cx))
+        .child(qr_code_card(id, matrix, size, cx))
         .child(
             v_flex()
                 .flex_1()
                 .min_w(px(160.))
                 .gap_1p5()
-                .child(section_heading_xs(text.0))
-                .when_some(text.1, |c, m| c.child(quiet_value(m, cx)))
-                .child(quiet_value(middle_truncate(text.2, 56), cx))
+                .child(section_heading_xs(title))
+                .when_some(detail, |col, note| col.child(quiet_value(note, cx)))
+                .child(quiet_value(middle_truncate(url, 56), cx))
                 .child(actions),
-        );
-    match row_id {
-        Some(id) => row.id(id).py_2p5().into_any_element(),
-        None => row.into_any_element(),
-    }
+        )
 }
 
 impl RegentsWorkbenchView {
-    fn copy_link_btn(
-        &self,
-        id: impl Into<ElementId>,
-        label: &'static str,
-        url: String,
-        notice: &'static str,
+    fn copy_qr_row(
+        qr: (impl Into<ElementId>, Option<Arc<QrMatrix>>, f32),
+        title: &'static str,
+        url: &str,
+        (id, label, notice): (impl Into<ElementId>, &'static str, &'static str),
         cx: &mut Context<Self>,
-    ) -> Button {
-        v_ghost(
+    ) -> AnyElement {
+        let link = url.to_owned();
+        let copy = v_ghost(
             id,
             label,
-            move |t, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
-                t.status_notice = Some(notice.into());
+            move |this, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+                this.status_notice = Some(notice.into());
                 cx.notify();
             },
             cx,
-        )
+        );
+        qr_detail_row(qr, title, None, url, copy, cx).into_any_element()
     }
 
     pub(crate) fn render_regents_account_card(
@@ -85,22 +82,38 @@ impl RegentsWorkbenchView {
         let allowed = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         let now = chrono::Utc::now().timestamp();
         let connected = matches!(self.account_state, PkceDeviceLinkState::Connected { .. });
-        let mut acct_rows: Vec<AnyElement> = vec![switch_row(
+        let network_blocked = !allowed || sess.locked || self.regents_via_tor;
+        let orders_disabled = network_blocked || self.orders_busy;
+        let sync_orders = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            v_btn(
+                id,
+                pick(self.orders_busy, "Syncing…", label),
+                Btn::Ghost,
+                orders_disabled || !connected,
+                Self::refresh_techtree_orders,
+                cx,
+            )
+        };
+        let mut acct_rows = vec![switch_row(
             "Route Regents lookups & SIWA over Tor",
             "Optional Tor circuit for regents.sh public reads & SIWA RFC 9421 checks. \
              While on, direct-HTTPS Regents Account / Techtree order sync is blocked \
              (zero clearnet bypass).",
             ("regents-tor-switch", self.regents_via_tor, sess.locked),
-            cx.listener(|this, v: &bool, _, cx| {
-                if !this.service.snapshot().is_ok_and(|s| !s.locked) {
+            cx.listener(|this, enabled: &bool, _, cx| {
+                if !this
+                    .service
+                    .snapshot()
+                    .is_ok_and(|snapshot| !snapshot.locked)
+                {
                     return;
                 }
-                this.regents_via_tor = *v;
+                this.regents_via_tor = *enabled;
                 this.invalidate_in_flight();
                 this.siwa_abort.abort_now();
                 this.siwa_gen = this.siwa_gen.saturating_add(1);
                 this.siwa_busy = false;
-                if *v {
+                if *enabled {
                     this.cancel_account_and_order_ops_for_tor();
                 }
                 cx.notify();
@@ -119,9 +132,9 @@ impl RegentsWorkbenchView {
                         "Connect Regents Account…",
                     ),
                     Btn::Primary,
-                    !allowed || sess.locked || self.account_busy || self.regents_via_tor,
+                    network_blocked || self.account_busy,
                 ),
-                |t, cx| t.start_pkce_device_link(cx),
+                Self::start_pkce_device_link,
                 cx,
             )),
             PkceDeviceLinkState::Pending {
@@ -145,22 +158,19 @@ impl RegentsWorkbenchView {
                     format!("Approve Regents Link ({short_code})"),
                     sub,
                     ("regents-cancel-pkce", "Cancel", Btn::Ghost, false),
-                    |t, cx| t.cancel_pkce_device_link(cx),
+                    Self::cancel_pkce_device_link,
                     cx,
                 ));
                 if rem > 0 {
-                    let copy = self.copy_link_btn(
-                        "regents-copy-pkce-url",
-                        "Copy Link",
-                        qr_url.clone(),
-                        "Copied PKCE device link to clipboard.",
-                        cx,
-                    );
-                    acct_rows.push(qr_detail_row(
-                        None,
+                    acct_rows.push(Self::copy_qr_row(
                         ("regents-pkce-qr-card", self.pkce_qr_matrix.clone(), 148.0),
-                        ("Scan with Regents Mobile or open in browser", None, qr_url),
-                        copy,
+                        "Scan with Regents Mobile or open in browser",
+                        qr_url,
+                        (
+                            "regents-copy-pkce-url",
+                            "Copy Link",
+                            "Copied PKCE device link to clipboard.",
+                        ),
                         cx,
                     ));
                 }
@@ -181,20 +191,13 @@ impl RegentsWorkbenchView {
                         human_plural(*linked_wallet_count, "linked wallet", "linked wallets"),
                     ),
                     btn_pair(
-                        v_btn(
-                            "regents-refresh-orders-acct",
-                            pick(self.orders_busy, "Syncing…", "Refresh Orders"),
-                            Btn::Ghost,
-                            !allowed || sess.locked || self.orders_busy || self.regents_via_tor,
-                            |t, cx| t.refresh_techtree_orders(cx),
-                            cx,
-                        ),
+                        sync_orders("regents-refresh-orders-acct", "Refresh Orders", cx),
                         v_btn(
                             "regents-disconnect-acct",
                             pick(self.account_busy, "Disconnecting…", "Disconnect"),
                             Btn::Danger,
                             sess.locked || self.account_busy,
-                            |t, cx| t.disconnect_regents_account(cx),
+                            Self::disconnect_regents_account,
                             cx,
                         ),
                     ),
@@ -211,39 +214,23 @@ impl RegentsWorkbenchView {
                     human_plural(self.techtree_orders.len(), "order", "orders"),
                     cx,
                 ),
-                v_btn(
-                    "regents-refresh-orders",
-                    pick(self.orders_busy, "Syncing…", "Sync Live Orders"),
-                    Btn::Ghost,
-                    !allowed
-                        || sess.locked
-                        || !connected
-                        || self.orders_busy
-                        || self.regents_via_tor,
-                    |t, cx| t.refresh_techtree_orders(cx),
-                    cx,
-                ),
+                sync_orders("regents-refresh-orders", "Sync Live Orders", cx),
             ),
             cx,
         )];
         for order in &self.techtree_orders {
-            let oid = order.id.clone();
-            let sub = match (&order.verified_saved_path, &order.package_sha256) {
-                (Some(path), Some(sha)) => format!(
-                    "{} · {} · Verified {}… -> {}",
-                    order.payment_rail,
-                    order.verdict,
-                    sha.chars().take(10).collect::<String>(),
-                    middle_truncate(path, 34)
-                ),
-                _ => format!("{} · {}", order.payment_rail, order.verdict),
-            };
+            let mut sub = format!("{} · {}", order.payment_rail, order.verdict);
+            if let (Some(path), Some(sha)) = (&order.verified_saved_path, &order.package_sha256) {
+                let saved = middle_truncate(path, 34);
+                sub.push_str(&format!(" · Verified {sha:.10}… -> {saved}"));
+            }
             let right = if order.package_ready {
+                let order_id = order.id.clone();
                 v_primary(
-                    format!("tt-download-{}", order.id),
+                    format!("tt-download-{order_id}"),
                     pick(self.orders_busy, "Downloading…", "Download & Verify"),
-                    !allowed || sess.locked || self.orders_busy || self.regents_via_tor,
-                    move |t, cx| t.verify_and_download_techtree_order(&oid, cx),
+                    orders_disabled,
+                    move |this, cx| this.verify_and_download_techtree_order(&order_id, cx),
                     cx,
                 )
                 .into_any_element()
@@ -287,17 +274,17 @@ impl RegentsWorkbenchView {
 
         let title = if !has_bin {
             "Phone Companion sidecar not installed".to_owned()
-        } else if let Some(b) = comp.busy {
-            b.to_owned()
-        } else if let Some(p) = &comp.pending_device {
-            format!("Pairing request waiting: {p}")
+        } else if let Some(busy) = comp.busy {
+            busy.to_owned()
+        } else if let Some(pending) = &comp.pending_device {
+            format!("Pairing request waiting: {pending}")
         } else if !comp.devices.is_empty() {
             format!(
                 "Paired ({})",
                 human_plural(comp.devices.len(), "device", "devices")
             )
-        } else if let Some(d) = &comp.paired_device {
-            format!("Paired: {d}")
+        } else if let Some(device) = &comp.paired_device {
+            format!("Paired: {device}")
         } else if persisted {
             "Saved phone pairing on disk (click Refresh to connect)".to_owned()
         } else {
@@ -317,24 +304,22 @@ impl RegentsWorkbenchView {
                 end_truncate(CLOAK_HANDOFF_CAPABILITIES, 42)
             )
         };
-        let hdr_btns = row_wrap()
-            .gap_1()
-            .child(v_btn(
-                "phone-refresh-status",
-                "Refresh",
-                Btn::Ghost,
-                !can_pair,
-                |t, cx| t.refresh_companion_status(false, cx),
-                cx,
-            ))
-            .child(v_primary(
-                "phone-create-qr",
-                pick(comp.invite.is_some(), "Regenerate QR", "Prepare 5m QR"),
-                !can_pair,
-                |t, cx| t.start_companion_pairing_invite(cx),
-                cx,
-            ));
-        let mut rows: Vec<AnyElement> = vec![row_sub(title, sub, hdr_btns, cx)];
+        let refresh = v_btn(
+            "phone-refresh-status",
+            "Refresh",
+            Btn::Ghost,
+            !can_pair,
+            |this, cx| this.refresh_companion_status(false, cx),
+            cx,
+        );
+        let create = v_primary(
+            "phone-create-qr",
+            pick(comp.invite.is_some(), "Regenerate QR", "Prepare 5m QR"),
+            !can_pair,
+            Self::start_companion_pairing_invite,
+            cx,
+        );
+        let mut rows = vec![row_sub(title, sub, btn_pair(refresh, create).gap_1(), cx)];
 
         if let Some(err) = &comp.error {
             rows.push(padded_notice(
@@ -347,76 +332,60 @@ impl RegentsWorkbenchView {
 
         if let Some(inv) = &comp.invite {
             let rem = inv.expires_at_unix - now;
-            if rem <= 0 {
-                let acts = btn_pair(
-                    v_primary(
-                        "phone-regen-expired-qr",
-                        "Regenerate",
-                        !can_pair,
-                        |t, cx| t.start_companion_pairing_invite(cx),
-                        cx,
-                    ),
-                    v_ghost(
-                        "phone-clear-qr",
-                        "Cancel",
-                        |t, cx| t.cancel_companion_invite(cx),
-                        cx,
-                    ),
-                );
+            let expired = rem <= 0;
+            let regenerate = v_btn(
+                pick(expired, "phone-regen-expired-qr", "phone-regen-qr"),
+                "Regenerate",
+                if expired { Btn::Primary } else { Btn::Ghost },
+                !can_pair,
+                Self::start_companion_pairing_invite,
+                cx,
+            );
+            let cancel = v_ghost(
+                "phone-clear-qr",
+                "Cancel",
+                Self::cancel_companion_invite,
+                cx,
+            );
+            if expired {
                 rows.push(row_sub(
                     "Pairing QR Expired",
-                    "This 5-minute pairing invitation expired. Generate a fresh QR to pair your \
-                     phone.",
-                    acts,
+                    "This 5-minute pairing invitation expired. Generate a fresh QR to pair your phone.",
+                    btn_pair(regenerate, cancel),
                     cx,
                 ));
             } else {
                 let pin = inv
                     .spki_pin
                     .as_deref()
-                    .map(|p| format!(" · TLS pin {}…", p.chars().take(12).collect::<String>()))
+                    .map(|pin| format!(" · TLS pin {pin:.12}…"))
                     .unwrap_or_default();
                 let addr = inv
                     .lan_origin
                     .as_deref()
                     .or(inv.tailscale_origin.as_deref())
                     .unwrap_or("LAN");
-                let qr_acts = row_wrap()
-                    .gap_1()
-                    .child(v_ghost(
-                        "phone-copy-qr-link",
-                        "Copy Pairing Link",
-                        |t, cx| t.copy_companion_invite_url(cx),
-                        cx,
-                    ))
-                    .child(v_btn(
-                        "phone-regen-qr",
-                        "Regenerate",
-                        Btn::Ghost,
-                        !can_pair,
-                        |t, cx| t.start_companion_pairing_invite(cx),
-                        cx,
-                    ))
-                    .child(v_ghost(
-                        "phone-clear-qr",
-                        "Cancel",
-                        |t, cx| t.cancel_companion_invite(cx),
-                        cx,
-                    ));
-                rows.push(qr_detail_row(
-                    Some("phone-companion-qr-panel"),
-                    ("phone-companion-qr-canvas", inv.qr_matrix.clone(), 196.0),
-                    (
-                        format!(
-                            "5-Minute Pairing QR · Expires in {}",
-                            format_countdown_secs(rem)
-                        ),
-                        Some(format!("{addr}{pin} · Single-use invitation").into()),
-                        &inv.url,
-                    ),
-                    qr_acts,
+                let copy = v_ghost(
+                    "phone-copy-qr-link",
+                    "Copy Pairing Link",
+                    Self::copy_companion_invite_url,
                     cx,
-                ));
+                );
+                let countdown = format_countdown_secs(rem);
+                let panel = qr_detail_row(
+                    ("phone-companion-qr-canvas", inv.qr_matrix.clone(), 196.0),
+                    format!("5-Minute Pairing QR · Expires in {countdown}"),
+                    Some(format!("{addr}{pin} · Single-use invitation").into()),
+                    &inv.url,
+                    btn_pair(copy, regenerate).gap_1().child(cancel),
+                    cx,
+                );
+                rows.push(
+                    panel
+                        .id("phone-companion-qr-panel")
+                        .py_2p5()
+                        .into_any_element(),
+                );
             }
         }
 
@@ -424,44 +393,41 @@ impl RegentsWorkbenchView {
             let req = comp
                 .pending_request_id
                 .as_deref()
-                .map(|r| middle_truncate(r, 18))
+                .map(|id| middle_truncate(id, 18))
                 .unwrap_or_else(|| "pending".into());
-            let acts = btn_pair(
-                v_primary(
-                    "phone-approve-pending",
-                    "Allow",
-                    !can_pair,
-                    |t, cx| t.resolve_pending_companion_device(true, cx),
-                    cx,
-                ),
+            let decisions = [
+                ("phone-approve-pending", "Allow", Btn::Primary, true),
+                ("phone-deny-pending", "Deny", Btn::Ghost, false),
+            ];
+            let actions = decisions.map(|(id, label, kind, allow)| {
                 v_btn(
-                    "phone-deny-pending",
-                    "Deny",
-                    Btn::Ghost,
+                    id,
+                    label,
+                    kind,
                     !can_pair,
-                    |t, cx| t.resolve_pending_companion_device(false, cx),
+                    move |this, cx| this.resolve_pending_companion_device(allow, cx),
                     cx,
-                ),
-            );
+                )
+            });
             rows.push(row_sub(
                 format!("Pending Phone Request: {pending}"),
                 format!(
                     "Request ID {req} · Verify device name matches your phone before allowing."
                 ),
-                acts,
+                row_wrap().children(actions),
                 cx,
             ));
         }
 
-        let unpair_dis = sess.locked || comp.busy.is_some();
+        let unpair_disabled = sess.locked || comp.busy.is_some();
         for dev in &comp.devices {
-            let did = dev.id.clone();
+            let device_id = dev.id.clone();
             let caps_txt = if dev.capabilities.is_empty() {
                 "standard".to_owned()
             } else {
                 end_truncate(&dev.capabilities.join(", "), 44)
             };
-            let short_id: String = dev.id.chars().take(8).collect();
+            let unpair_id = format!("phone-unpair-{device_id:.8}");
             let kind = pick(dev.device_kind.is_empty(), "phone", &dev.device_kind);
             rows.push(v_row_btn(
                 format!("{} ({kind})", dev.name),
@@ -470,13 +436,8 @@ impl RegentsWorkbenchView {
                     middle_truncate(&dev.id, 16),
                     pick(dev.has_public_key, "pinned", "token")
                 ),
-                (
-                    format!("phone-unpair-{short_id}"),
-                    "Unpair",
-                    Btn::Ghost,
-                    unpair_dis,
-                ),
-                move |t, cx| t.unpair_companion_device(Some(did.clone()), cx),
+                (unpair_id, "Unpair", Btn::Ghost, unpair_disabled),
+                move |this, cx| this.unpair_companion_device(Some(device_id.clone()), cx),
                 cx,
             ));
         }
@@ -484,8 +445,8 @@ impl RegentsWorkbenchView {
             rows.push(v_row_btn(
                 "Paired Companion Session",
                 "Disconnect removes the paired phone token from the encrypted companion store.",
-                ("phone-unpair-all", "Unpair", Btn::Ghost, unpair_dis),
-                |t, cx| t.unpair_companion_device(None, cx),
+                ("phone-unpair-all", "Unpair", Btn::Ghost, unpair_disabled),
+                |this, cx| this.unpair_companion_device(None, cx),
                 cx,
             ));
         }
@@ -540,7 +501,8 @@ impl RegentsWorkbenchView {
             cx,
         ));
         for peer in &self.mesh_peers {
-            let pid = peer.id.clone();
+            let peer_id = peer.id.clone();
+            let remove_id = format!("mesh-unpair-{peer_id}");
             let state = pick(!online, "Paused", pick(peer.enabled, "Ready", "Disabled"));
             rows.push(v_row_btn(
                 format!("{} ({})", peer.name, peer.id),
@@ -550,13 +512,8 @@ impl RegentsWorkbenchView {
                     &peer.spki_sha256_pin[..12.min(peer.spki_sha256_pin.len())],
                     &peer.ed25519_pubkey_hex[..12.min(peer.ed25519_pubkey_hex.len())]
                 ),
-                (
-                    format!("mesh-unpair-{}", peer.id),
-                    "Remove",
-                    Btn::Ghost,
-                    sess.locked,
-                ),
-                move |t, cx| t.unpair_mesh_peer(&pid, cx),
+                (remove_id, "Remove", Btn::Ghost, sess.locked),
+                move |this, cx| this.unpair_mesh_peer(&peer_id, cx),
                 cx,
             ));
         }
@@ -575,25 +532,20 @@ impl RegentsWorkbenchView {
             && !sess.offline_session_enforced
             && sess.security_profile != SecurityProfile::LocalOnly
             && sess.tor_available;
-        let hdr_right = row_wrap()
-            .gap_1()
-            .child(quiet_value(
-                human_plural(
-                    sum.pending_handoff_count,
-                    "active handoff",
-                    "active handoffs",
-                ),
-                cx,
-            ))
-            .child(v_btn(
-                "aztec-create-handoff",
-                "New Intent",
-                Btn::Ghost,
-                !can_net,
-                |t, cx| t.create_aztec_zktls_handoff(cx),
-                cx,
-            ));
-        let mut rows: Vec<AnyElement> = vec![row_sub(
+        let count = human_plural(
+            sum.pending_handoff_count,
+            "active handoff",
+            "active handoffs",
+        );
+        let new_intent = v_btn(
+            "aztec-create-handoff",
+            "New Intent",
+            Btn::Ghost,
+            !can_net,
+            Self::create_aztec_zktls_handoff,
+            cx,
+        );
+        let mut rows = vec![row_sub(
             format!(
                 "aztec-zktls Revolut Handoff Queue ({}{})",
                 sum.network,
@@ -609,118 +561,115 @@ impl RegentsWorkbenchView {
                     .as_deref()
                     .unwrap_or("No active shielded balance")
             ),
-            hdr_right,
+            btn_pair(quiet_value(count, cx), new_intent).gap_1(),
             cx,
         )];
 
-        for h in &self.aztec_handoffs {
-            let eff = h.effective_status(now);
-            let (sid, sid_p, sid_d, sid_q) = (
-                h.session_id.clone(),
-                h.session_id.clone(),
-                h.session_id.clone(),
-                h.session_id.clone(),
-            );
-            let valid_url = h
+        for handoff in &self.aztec_handoffs {
+            let status = handoff.effective_status(now);
+            let session_id = &handoff.session_id;
+            let valid_url = handoff
                 .qr_url
                 .as_deref()
-                .filter(|u| AztecHandoffQRCodec::parse_url(u).is_some())
-                .map(str::to_owned);
+                .filter(|url| AztecHandoffQRCodec::parse_url(url).is_some());
             let cached_qr = self
                 .expanded_aztec_qr
                 .as_ref()
-                .filter(|(id, _)| id == &h.session_id)
-                .map(|(_, m)| Arc::clone(m));
-            let staged = self.staged_aztec_ids.contains(&h.session_id);
+                .filter(|(id, _)| id == session_id)
+                .map(|(_, matrix)| matrix);
+            let staged = self.staged_aztec_ids.contains(session_id);
             let can_proof =
-                eff == AztecZkTlsStatus::IntentReady && !h.local_proof_verified && can_net;
-            let can_approve = eff == AztecZkTlsStatus::AwaitingDesktopApproval
-                && h.local_proof_verified
+                status == AztecZkTlsStatus::IntentReady && !handoff.local_proof_verified && can_net;
+            let can_approve = status == AztecZkTlsStatus::AwaitingDesktopApproval
+                && handoff.local_proof_verified
                 && !staged
                 && can_net
                 && is_macos;
-            let proof_note = h
+            let proof_note = handoff
                 .proof_commitment
                 .as_deref()
-                .map(|p| format!("proof {}", middle_truncate(p, 18)))
+                .map(|proof| format!("proof {}", middle_truncate(proof, 18)))
                 .unwrap_or_else(|| "awaiting mobile zkTLS proof".into());
-            let actions = if !eff.is_terminal() {
-                let qr_open = cached_qr.is_some();
+            let actions = if !status.is_terminal() {
+                let label = pick(staged, "Staged", "Stage Settlement");
+                let decisions = [
+                    ("aztec-approve", label, Btn::Primary, !can_approve, true),
+                    ("aztec-decline", "Decline", Btn::Ghost, sess.locked, false),
+                ];
                 row_wrap()
                     .gap_1()
-                    .when_some(valid_url.clone(), |r, u| {
-                        r.child(v_ghost(
-                            format!("aztec-qr-toggle-{}", h.session_id),
-                            pick(qr_open, "Hide QR", "Show QR"),
-                            move |t, cx| t.toggle_aztec_qr(sid_q.clone(), &u, cx),
+                    .when_some(valid_url, |row, url| {
+                        let id = session_id.clone();
+                        let url = url.to_owned();
+                        row.child(v_ghost(
+                            format!("aztec-qr-toggle-{session_id}"),
+                            pick(cached_qr.is_some(), "Hide QR", "Show QR"),
+                            move |this, cx| this.toggle_aztec_qr(id.clone(), &url, cx),
                             cx,
                         ))
                     })
-                    .when(!h.local_proof_verified, |r| {
-                        r.child(v_btn(
-                            format!("aztec-proof-{}", h.session_id),
+                    .when(!handoff.local_proof_verified, |row| {
+                        let id = session_id.clone();
+                        row.child(v_btn(
+                            format!("aztec-proof-{session_id}"),
                             "Stage Proof",
                             Btn::Ghost,
                             !can_proof,
-                            move |t, cx| t.submit_aztec_zktls_proof(&sid_p, cx),
+                            move |this, cx| this.submit_aztec_zktls_proof(&id, cx),
                             cx,
                         ))
                     })
-                    .child(v_primary(
-                        format!("aztec-approve-{}", h.session_id),
-                        pick(staged, "Staged", "Stage Settlement"),
-                        !can_approve,
-                        move |t, cx| t.reconcile_aztec_handoff(&sid, true, cx),
-                        cx,
-                    ))
-                    .child(v_btn(
-                        format!("aztec-decline-{}", h.session_id),
-                        "Decline",
-                        Btn::Ghost,
-                        sess.locked,
-                        move |t, cx| t.reconcile_aztec_handoff(&sid_d, false, cx),
-                        cx,
-                    ))
+                    .children(decisions.map(|(prefix, label, kind, disabled, approve)| {
+                        let id = session_id.clone();
+                        v_btn(
+                            format!("{prefix}-{id}"),
+                            label,
+                            kind,
+                            disabled,
+                            move |this, cx| this.reconcile_aztec_handoff(&id, approve, cx),
+                            cx,
+                        )
+                    }))
                     .into_any_element()
             } else {
-                quiet_value(eff.display_label(), cx).into_any_element()
+                quiet_value(status.display_label(), cx).into_any_element()
             };
             rows.push(row_sub(
                 format!(
                     "{} ({})",
-                    h.expected_amount_display,
-                    h.revolut_revtag.as_deref().unwrap_or("Revolut")
+                    handoff.expected_amount_display,
+                    handoff.revolut_revtag.as_deref().unwrap_or("Revolut")
                 ),
                 format!(
                     "{} · {} · rev {} · {proof_note} · {}",
-                    h.zk_tls_scheme.display_label(),
-                    pick(staged, "Preview Staged", eff.display_label()),
-                    h.revision,
-                    h.aztec_recipient_short.as_deref().unwrap_or("no recipient")
+                    handoff.zk_tls_scheme.display_label(),
+                    pick(staged, "Preview Staged", status.display_label()),
+                    handoff.revision,
+                    handoff
+                        .aztec_recipient_short
+                        .as_deref()
+                        .unwrap_or("no recipient")
                 ),
                 actions,
                 cx,
             ));
             if let Some(qr_matrix) = cached_qr
-                && !eff.is_terminal()
+                && !status.is_terminal()
                 && let Some(qr_url) = valid_url
             {
-                let copy = self.copy_link_btn(
-                    format!("aztec-copy-qr-{}", h.session_id),
-                    "Copy Handoff Link",
-                    qr_url.clone(),
-                    "Copied aztec-zktls handoff link.",
-                    cx,
-                );
-                rows.push(qr_detail_row(
-                    None,
+                rows.push(Self::copy_qr_row(
                     (
-                        format!("aztec-qr-canvas-{}", h.session_id),
-                        Some(qr_matrix),
+                        format!("aztec-qr-canvas-{session_id}"),
+                        Some(Arc::clone(qr_matrix)),
                         156.0,
                     ),
-                    ("aztec-zktls Mobile Handoff QR", None, &qr_url),
-                    copy,
+                    "aztec-zktls Mobile Handoff QR",
+                    qr_url,
+                    (
+                        format!("aztec-copy-qr-{session_id}"),
+                        "Copy Handoff Link",
+                        "Copied aztec-zktls handoff link.",
+                    ),
                     cx,
                 ));
             }
@@ -773,19 +722,31 @@ impl RegentsWorkbenchView {
         let has_code = self
             .siwa_code_input
             .as_ref()
-            .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+            .is_some_and(|input| !input.read(cx).value().trim().is_empty());
         let selected = self
             .selected_siwa_id
             .as_deref()
-            .and_then(|id| self.siwa_agents.iter().find(|a| a.agent_id == id));
+            .and_then(|id| self.siwa_agents.iter().find(|agent| agent.agent_id == id));
 
+        let links = [
+            (
+                "agents-open-incognito",
+                "Open Cloak Incognito",
+                CloakSphere::Apps,
+            ),
+            (
+                "agents-open-private-funds",
+                "Open Private Funds",
+                CloakSphere::PrivateFunds,
+            ),
+        ];
         modal_frame(
             "regents-agents-modal",
             "Regents Agents (SIWA)",
             Some("Create local identities offline or pair with your Regents account.".into()),
             "agents-modal-done",
-            cx.listener(|this, _, w, cx| {
-                this.close_agents_modal(w, cx);
+            cx.listener(|this, _, window, cx| {
+                this.close_agents_modal(window, cx);
                 cx.notify();
             }),
             cx,
@@ -797,20 +758,18 @@ impl RegentsWorkbenchView {
         } else {
             row_wrap()
                 .w_full()
-                .children(self.siwa_agents.iter().map(|a| {
-                    let aid = a.agent_id.clone();
-                    let short = end_truncate(&a.name, 32);
-                    let lbl = if a.paired {
-                        format!("{short} · Paired")
-                    } else {
-                        short
-                    };
+                .children(self.siwa_agents.iter().map(|agent| {
+                    let agent_id = agent.agent_id.clone();
+                    let mut label = end_truncate(&agent.name, 32);
+                    if agent.paired {
+                        label.push_str(" · Paired");
+                    }
                     v_choice(
-                        format!("siwa-select-{}", a.agent_id),
-                        lbl,
-                        self.selected_siwa_id.as_deref() == Some(a.agent_id.as_str()),
-                        move |t, cx| {
-                            t.selected_siwa_id = Some(aid.clone());
+                        format!("siwa-select-{agent_id}"),
+                        label,
+                        self.selected_siwa_id.as_ref() == Some(&agent_id),
+                        move |this, cx| {
+                            this.selected_siwa_id = Some(agent_id.clone());
                             cx.notify();
                         },
                         cx,
@@ -818,22 +777,22 @@ impl RegentsWorkbenchView {
                 }))
                 .into_any_element()
         })
-        .when_some(selected, |el, a| {
+        .when_some(selected, |el, agent| {
             el.child(
                 muted_card_box("siwa-selected-agent-panel", cx)
                     .p_2p5()
                     .gap_1()
                     .child(section_heading_xs(format!(
                         "{} · {} · {}",
-                        a.name,
-                        a.status,
-                        pick(a.paired, "Pairing recorded", "On this device")
+                        agent.name,
+                        agent.status,
+                        pick(agent.paired, "Pairing recorded", "On this device")
                     )))
                     .child(quiet_value(
                         format!(
                             "{} · {}",
-                            middle_truncate(&a.address, 18),
-                            a.active_grants_summary
+                            middle_truncate(&agent.address, 18),
+                            agent.active_grants_summary
                         ),
                         cx,
                     ))
@@ -842,7 +801,7 @@ impl RegentsWorkbenchView {
                         pick(self.siwa_busy, "Checking…", "Check Remote SIWA Status"),
                         Btn::Ghost,
                         !online || sess.locked || self.siwa_busy,
-                        |t, cx| t.check_selected_siwa_status(cx),
+                        Self::check_selected_siwa_status,
                         cx,
                     )),
             )
@@ -855,7 +814,7 @@ impl RegentsWorkbenchView {
                 pick(self.siwa_busy, "Working…", "Create Local Agent"),
                 Btn::Ghost,
                 sess.locked || self.siwa_busy,
-                cx.listener(|t, _, w, cx| t.create_local_siwa_agent(w, cx)),
+                cx.listener(|this, _, window, cx| this.create_local_siwa_agent(window, cx)),
             ),
         ))
         .child(input_bar(
@@ -866,28 +825,19 @@ impl RegentsWorkbenchView {
                 pick(self.siwa_busy, "Pairing…", "Pair Agent"),
                 Btn::Primary,
                 !online || sess.locked || !has_code || selected.is_none() || self.siwa_busy,
-                cx.listener(|t, _, w, cx| t.pair_selected_siwa_agent(w, cx)),
+                cx.listener(|this, _, window, cx| this.pair_selected_siwa_agent(window, cx)),
             ),
         ))
-        .child(btn_pair(
+        .child(row_wrap().children(links.map(|(id, label, sphere)| {
             act_btn(
-                "agents-open-incognito",
-                "Open Cloak Incognito",
+                id,
+                label,
                 Btn::Ghost,
-                cx.listener(|t, _, w, cx| {
-                    t.close_agents_modal(w, cx);
-                    t.open_sphere(CloakSphere::Apps, w, cx);
+                cx.listener(move |this, _, window, cx| {
+                    this.close_agents_modal(window, cx);
+                    this.open_sphere(sphere, window, cx);
                 }),
-            ),
-            act_btn(
-                "agents-open-private-funds",
-                "Open Private Funds",
-                Btn::Ghost,
-                cx.listener(|t, _, w, cx| {
-                    t.close_agents_modal(w, cx);
-                    t.open_sphere(CloakSphere::PrivateFunds, w, cx);
-                }),
-            ),
-        ))
+            )
+        })))
     }
 }

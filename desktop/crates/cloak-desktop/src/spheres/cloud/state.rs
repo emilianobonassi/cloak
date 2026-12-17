@@ -68,6 +68,20 @@ pub struct CloudPostureStamp {
     pub tor_available: bool,
 }
 
+impl CloudPostureStamp {
+    fn cloud_blocked(self) -> bool {
+        self.offline || self.effective_profile == SecurityProfile::LocalOnly
+    }
+
+    fn invalidates(self, saved: Self) -> bool {
+        self.cloud_blocked() || self != saved
+    }
+
+    fn stale_proof(self, saved: Option<Self>, via_tor: bool) -> bool {
+        saved.is_some_and(|old| self.invalidates(old) || (via_tor && !self.tor_available))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StampedNote {
     pub text: String,
@@ -120,12 +134,7 @@ impl OpenRouterPendingPkce {
     }
 
     pub fn clear(&self) {
-        drop(
-            self.verifier
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
+        *self.verifier.lock().unwrap_or_else(|err| err.into_inner()) = None;
     }
 }
 
@@ -199,14 +208,7 @@ pub(super) fn mask_secret_hint(raw: &str) -> String {
         return "•••••• (saved)".into();
     }
     let prefix: String = trimmed.chars().take(3).collect();
-    let suffix: String = trimmed
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let suffix: String = trimmed.chars().skip(count - 4).collect();
     format!("{prefix}••••{suffix}")
 }
 
@@ -425,45 +427,37 @@ impl CloudUiState {
     /// Typed sub-route entry selecting the exact Cloud tab/provider & sub-mode while preserving
     /// case-sensitive `item_id`.
     pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {
-        use CloudProviderKey as P;
-        let norm = sub.map(|s| s.trim().to_ascii_lowercase());
-        match norm.as_deref() {
+        use CloudProviderKey as Key;
+        use CloudTab::Provider;
+        let route = sub.map(|slug| slug.trim().to_ascii_lowercase());
+        match route.as_deref() {
             Some("orbio_incognito") => self.orbio_mode = OrbioModeTab::Incognito,
             Some("orbio_gateway") => self.orbio_mode = OrbioModeTab::Gateway,
             Some("opengradient_private") => self.og_mode = OpenGradientTab::PrivateOhttp,
             Some("opengradient_verified") => self.og_mode = OpenGradientTab::VerifiedX402,
             _ => {}
         }
-        let target = match norm.as_deref() {
+        let target = match route.as_deref() {
+            None => self.active_tab,
             Some("overview" | "wallets" | "") => CloudTab::Overview,
             Some("activity" | "usage" | "ledger") => CloudTab::Activity,
-            Some("zkapi") => CloudTab::Provider(P::Zkapi),
-            Some("near" | "near-ai") => CloudTab::Provider(P::Near),
-            Some("phala") => CloudTab::Provider(P::Phala),
-            Some("orbio" | "orbio_incognito" | "orbio_gateway") => CloudTab::Provider(P::Orbio),
-            Some("opengradient" | "opengradient_private" | "opengradient_verified" | "og") => {
-                CloudTab::Provider(P::OpenGradient)
-            }
-            Some("venice") => CloudTab::Provider(P::Venice),
-            Some("surplus") => CloudTab::Provider(P::Surplus),
-            Some("pearl" | "pearl-enterprise") => CloudTab::Provider(P::Pearl),
-            Some("boundless" | "tempo") => CloudTab::Provider(P::Boundless),
-            Some("prime" | "prime_inference" | "prime-inference") => {
-                CloudTab::Provider(P::PrimeInference)
-            }
-            Some("openrouter") => CloudTab::Provider(P::OpenRouter),
-            Some("engy" | "sn53") => CloudTab::Provider(P::Engy),
-            Some("deepinfra") => CloudTab::Provider(P::DeepInfra),
-            Some("akash" | "akashml" | "akash_ml") => CloudTab::Provider(P::AkashMl),
-            Some("malibu") => CloudTab::Provider(P::Malibu),
-            Some("antseed" | "antseed_buyer") => CloudTab::Provider(P::Antseed),
-            Some("chutes") => CloudTab::Provider(P::Chutes),
-            Some("blackthorn" | "arcium") => CloudTab::Provider(P::Blackthorn),
+            Some("near-ai") => Provider(Key::Near),
+            Some("og") => Provider(Key::OpenGradient),
+            Some("pearl-enterprise") => Provider(Key::Pearl),
+            Some("boundless") => Provider(Key::Boundless),
+            Some("prime" | "prime-inference") => Provider(Key::PrimeInference),
+            Some("sn53") => Provider(Key::Engy),
+            Some("akash" | "akash_ml") => Provider(Key::AkashMl),
+            Some("antseed_buyer") => Provider(Key::Antseed),
+            Some("arcium") => Provider(Key::Blackthorn),
             Some(
-                "gray" | "gray.ai" | "grayai" | "gray_ai" | "gray-ai" | "megaeth_gray"
-                | "megaeth-gray",
-            ) => CloudTab::Provider(P::Gray),
-            _ => self.active_tab,
+                "gray.ai" | "grayai" | "gray_ai" | "gray-ai" | "megaeth_gray" | "megaeth-gray",
+            ) => Provider(Key::Gray),
+            Some(id) => Key::ALL
+                .iter()
+                .copied()
+                .find(|key| key.id() == id || key.catalog_ids().contains(&id))
+                .map_or(self.active_tab, Provider),
         };
         let tab_changed = self.active_tab != target;
         self.active_tab = target;
@@ -524,9 +518,6 @@ impl CloudUiState {
         }
         match key {
             CloudProviderKey::Near => self.near_via_tor,
-            CloudProviderKey::Venice | CloudProviderKey::Surplus | CloudProviderKey::Boundless => {
-                self.token_tor
-            }
             CloudProviderKey::Orbio => self.orbio_tor,
             CloudProviderKey::PrimeInference => self.prime_tor,
             CloudProviderKey::Pearl => self.pearl_via_tor,
@@ -607,17 +598,6 @@ impl CloudUiState {
         self.bridge_journal_note = None;
     }
 
-    fn note_slots(&self) -> [&Option<StampedNote>; 6] {
-        [
-            &self.orbio_pkce_status,
-            &self.orbio_auth_url,
-            &self.openrouter_pkce_status,
-            &self.bridge_status_note,
-            &self.malibu_agent_route_note,
-            &self.status_notice,
-        ]
-    }
-
     pub fn needs_reconcile(
         &self,
         epoch: u64,
@@ -632,46 +612,48 @@ impl CloudUiState {
             return true;
         }
         let stamp = self.live_stamp(epoch, gen_id, profile, offline, tor);
-        let clear = offline || profile == SecurityProfile::LocalOnly;
-        let stale = |s: Option<CloudPostureStamp>, via_tor: bool| {
-            s.is_some() && (clear || s != Some(stamp) || (via_tor && !tor))
-        };
-        if (clear && self.active_tab != CloudTab::Overview)
-            || (!clear && !is_cloud_tab_allowed(self.active_tab, profile, offline))
-        {
+        if stamp.cloud_blocked() {
+            if self.active_tab != CloudTab::Overview
+                || self.provider_health_busy.is_some()
+                || self.bridge_quote_busy
+                || self.openrouter_pending_pkce.is_some()
+            {
+                return true;
+            }
+        } else if !is_cloud_tab_allowed(self.active_tab, profile, offline) {
             return true;
         }
-        let has_stale_health = self
-            .provider_health
+        let notes = [
+            &self.orbio_pkce_status,
+            &self.orbio_auth_url,
+            &self.openrouter_pkce_status,
+            &self.bridge_status_note,
+            &self.malibu_agent_route_note,
+            &self.status_notice,
+        ];
+        self.provider_health
             .values()
-            .any(|r| clear || r.stamp != stamp);
-        let has_stale_bridge = self
-            .bridge_live_quote
-            .as_ref()
-            .is_some_and(|q| clear || q.stamp != stamp);
-        let has_stale_venice = self
-            .venice_live
-            .as_ref()
-            .is_some_and(|v| clear || v.stamp != stamp);
-        has_stale_health
-            || has_stale_bridge
-            || has_stale_venice
-            || (clear && (self.provider_health_busy.is_some() || self.bridge_quote_busy))
-            || (clear && self.openrouter_pending_pkce.is_some())
-            || stale(self.near_proof_verified_stamp, self.near_via_tor)
-            || stale(self.pearl_residency_verified_stamp, self.pearl_via_tor)
+            .any(|report| stamp.invalidates(report.stamp))
+            || self
+                .bridge_live_quote
+                .as_ref()
+                .is_some_and(|quote| stamp.invalidates(quote.stamp))
+            || self
+                .venice_live
+                .as_ref()
+                .is_some_and(|live| stamp.invalidates(live.stamp))
+            || stamp.stale_proof(self.near_proof_verified_stamp, self.near_via_tor)
+            || stamp.stale_proof(self.pearl_residency_verified_stamp, self.pearl_via_tor)
             || (self.pearl_residency_verified_host.is_some()
-                && (clear
-                    || self.pearl_residency_verified_stamp != Some(stamp)
-                    || (self.pearl_via_tor && !tor)))
-            || stale(
+                && self.pearl_residency_verified_stamp.is_none())
+            || stamp.stale_proof(
                 self.blackthorn_policy_verified_stamp,
                 self.blackthorn_via_tor,
             )
-            || self
-                .note_slots()
-                .iter()
-                .any(|n| n.as_ref().is_some_and(|s| clear || s.stamp != stamp))
+            || notes
+                .into_iter()
+                .flatten()
+                .any(|note| stamp.invalidates(note.stamp))
     }
 
     pub fn reconcile_posture_persistent(
@@ -692,7 +674,7 @@ impl CloudUiState {
         self.last_observed_tor = Some(tor);
         self.last_observed_posture = Some(posture_tuple);
         let stamp = self.live_stamp(epoch, gen_id, profile, offline, tor);
-        let clear = offline || profile == SecurityProfile::LocalOnly;
+        let clear = stamp.cloud_blocked();
         if clear || posture_changed {
             self.abort_in_flight_network_ops();
         }
@@ -701,41 +683,29 @@ impl CloudUiState {
             self.providers_menu_open = false;
             self.selected_item_id = None;
         }
-        if clear {
-            self.provider_health.clear();
-            self.venice_live = None;
-            self.bridge_live_quote = None;
-            if let Some(pkce) = self.openrouter_pending_pkce.take() {
-                pkce.clear();
-            }
-        } else {
-            self.provider_health.retain(|_, r| r.stamp == stamp);
-            if self.venice_live.as_ref().is_some_and(|v| v.stamp != stamp) {
-                self.venice_live = None;
-            }
-            if self
-                .bridge_live_quote
-                .as_ref()
-                .is_some_and(|q| q.stamp != stamp)
-            {
-                self.bridge_live_quote = None;
+        self.provider_health
+            .retain(|_, report| !stamp.invalidates(report.stamp));
+        self.venice_live
+            .take_if(|live| stamp.invalidates(live.stamp));
+        self.bridge_live_quote
+            .take_if(|quote| stamp.invalidates(quote.stamp));
+        if clear && let Some(pkce) = self.openrouter_pending_pkce.take() {
+            pkce.clear();
+        }
+        for (proof, via_tor) in [
+            (&mut self.near_proof_verified_stamp, self.near_via_tor),
+            (&mut self.pearl_residency_verified_stamp, self.pearl_via_tor),
+            (
+                &mut self.blackthorn_policy_verified_stamp,
+                self.blackthorn_via_tor,
+            ),
+        ] {
+            if stamp.stale_proof(*proof, via_tor) {
+                *proof = None;
             }
         }
-        if clear || self.near_proof_verified_stamp != Some(stamp) || (self.near_via_tor && !tor) {
-            self.near_proof_verified_stamp = None;
-        }
-        if clear
-            || self.pearl_residency_verified_stamp != Some(stamp)
-            || (self.pearl_via_tor && !tor)
-        {
+        if self.pearl_residency_verified_stamp.is_none() {
             self.pearl_residency_verified_host = None;
-            self.pearl_residency_verified_stamp = None;
-        }
-        if clear
-            || self.blackthorn_policy_verified_stamp != Some(stamp)
-            || (self.blackthorn_via_tor && !tor)
-        {
-            self.blackthorn_policy_verified_stamp = None;
         }
         for slot in [
             &mut self.orbio_pkce_status,
@@ -745,9 +715,7 @@ impl CloudUiState {
             &mut self.malibu_agent_route_note,
             &mut self.status_notice,
         ] {
-            if clear || slot.as_ref().is_some_and(|n| n.stamp != stamp) {
-                *slot = None;
-            }
+            slot.take_if(|note| stamp.invalidates(note.stamp));
         }
         stamp
     }
