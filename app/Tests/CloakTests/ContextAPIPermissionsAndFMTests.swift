@@ -134,6 +134,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_tm_stage_and_check", "cloak_tm_propose_action", "cloak_tm_list_ops", "cloak_tm_get_op",
             "cloak_tm_action_queue", "cloak_tm_poll_events", "cloak_tm_reconcile_op",
             "cloak_tm_search_playbooks", "cloak_tm_record_dead_end", "cloak_tm_notify_match",
+            "cloak_tm_entry_check", "cloak_tm_requester_stats", "cloak_tm_agent_profile",
+            "cloak_tm_list_bids", "cloak_tm_list_pitches", "cloak_tm_my_work", "cloak_tm_scan_workspace",
             "cloak_bio_search_research", "cloak_bio_get_project", "cloak_bio_research", "cloak_bio_get_research_result",
             "cloak_bio_stage_openlabs_post", "cloak_bio_propose_openlabs_post", "cloak_bio_list_launches", "cloak_bio_propose_launch_action",
             "cloak_mol_list_labs", "cloak_mol_get_lab", "cloak_mol_list_files",
@@ -167,6 +169,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_tacit_review", "cloak_tacit_registry", "cloak_starfish_verify_archive",
             "cloak_zama_status", "cloak_zama_list_activity",
             "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
+            "cloak_visa_status", "cloak_visa_list_tasks", "cloak_visa_draft_save",
+            "cloak_visa_review_draft", "cloak_visa_propose_submission",
             "cloak_monerium_status", "cloak_monerium_list_ibans",
             "cloak_monerium_list_orders", "cloak_monerium_draft_sepa_order",
         ]
