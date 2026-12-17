@@ -229,7 +229,23 @@ pub struct HostLedger {
 impl HostLedger {
     pub fn open(path: &Path) -> Result<Self, LedgerError> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            cloak_core::storage::make_owner_only_dir(parent)
+                .map_err(|e| LedgerError::Corrupt(format!("ledger dir: {e}")))?;
+        }
+        let sidecars = [
+            path.to_path_buf(),
+            path.with_file_name(format!(
+                "{}-wal",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+            )),
+            path.with_file_name(format!(
+                "{}-shm",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+            )),
+        ];
+        for p in &sidecars {
+            cloak_core::storage::reject_symlink_path(p)
+                .map_err(|e| LedgerError::Corrupt(format!("unsafe ledger path: {e}")))?;
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
@@ -239,6 +255,11 @@ impl HostLedger {
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
+        for p in &sidecars {
+            if std::fs::symlink_metadata(p).is_ok() {
+                let _ = cloak_core::storage::set_owner_only_file_permissions(p);
+            }
+        }
         let ledger = Self { conn };
         ledger.init_schema()?;
         Ok(ledger)

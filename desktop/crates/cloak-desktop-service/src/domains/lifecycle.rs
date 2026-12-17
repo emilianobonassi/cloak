@@ -323,6 +323,7 @@ impl DesktopService {
                 g.pending_presence_nonces.clear();
                 let live_gen = g.meta.service_generation;
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
                 let _ = g
                     .ledger
@@ -360,6 +361,7 @@ impl DesktopService {
                 g.pending_presence_nonces.clear();
                 let live_gen = g.meta.service_generation;
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
                 let _ = g
                     .ledger
@@ -376,6 +378,7 @@ impl DesktopService {
                 g.meta.apps_paused = paused;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 door_action = Some(DoorLifecycleAction::DoorPaused(paused));
                 message = if paused {
                     "Connected Apps paused.".into()
@@ -386,6 +389,7 @@ impl DesktopService {
             LifecycleEvent::TorAvailabilityChanged(avail) => {
                 g.meta.tor_available = avail;
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 door_action = Some(DoorLifecycleAction::TorChanged(avail));
                 if !avail {
                     custody_teardown_reason = Some("Tor route unavailable");
@@ -403,6 +407,7 @@ impl DesktopService {
                 g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
                 g.pending_presence_nonces.clear();
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 let _ = g.ledger.record_audit(
                     "system",
                     0,
@@ -416,6 +421,7 @@ impl DesktopService {
                 cancelled_unclaimed = affected;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 message = format!("Revoked grant {grant_id}.");
             }
             LifecycleEvent::RpcCallerDisconnected { proposal_id } => {
@@ -492,6 +498,7 @@ impl DesktopService {
                     _ => "Locked when window closed or hid".into(),
                 });
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 for att in g.ledger.list_attempts()? {
                     if matches!(
                         att.stage.as_str(),
@@ -593,6 +600,7 @@ impl DesktopService {
                 g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
                 g.pending_presence_nonces.clear();
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 #[cfg(any(test, feature = "fixture-pilot"))]
                 {
                     let new_gen = g.meta.service_generation;
@@ -634,6 +642,7 @@ impl DesktopService {
                 g.meta.offline_session_enforced = false;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
                 g.ledger.save_meta(&g.meta)?;
+                g.ledger_was_fresh = false;
                 door_action = Some(DoorLifecycleAction::OfflineChanged(false));
                 message = "Offline Session disabled.".into();
             }

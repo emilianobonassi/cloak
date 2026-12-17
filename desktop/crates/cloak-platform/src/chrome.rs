@@ -118,12 +118,7 @@ impl ShellCommand {
     pub const fn is_allowed_from_deep_link(&self) -> bool {
         matches!(
             self,
-            Self::Navigate(_)
-                | Self::ToggleCommandWheel
-                | Self::ToggleQuickBar
-                | Self::NewLocalChat
-                | Self::NewCloudChat
-                | Self::ScrubClipboard
+            Self::Navigate(_) | Self::ToggleCommandWheel | Self::ToggleQuickBar
         )
     }
 

@@ -354,16 +354,24 @@ impl ProjectRoot {
     }
 
     pub fn resolve(&self, path: &str) -> Result<(Dir, String), String> {
-        if self.excluded.iter().any(|f| alias(f) == alias(path)) {
-            return Err(format!("'{path}' is excluded from project access."));
-        }
         let trimmed = path.strip_prefix("./").unwrap_or(path);
         if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.contains('\\') {
             return Err(format!(
                 "Use a relative visible path inside the project ('{path}')."
             ));
         }
+        let is_excluded = |candidate: &str| {
+            let norm_c = candidate.trim_start_matches("./").trim_end_matches('/');
+            self.excluded.iter().any(|f| {
+                let norm_f = f.trim_start_matches("./").trim_end_matches('/');
+                alias(norm_f) == alias(norm_c)
+            })
+        };
+        if is_excluded(trimmed) {
+            return Err(format!("'{path}' is excluded from project access."));
+        }
         let mut parts = trimmed.split('/').peekable();
+        let mut prefix = String::new();
         let mut dir = self
             .root()?
             .try_clone()
@@ -373,6 +381,13 @@ impl ProjectRoot {
                 return Err(format!(
                     "Secret or protected path '{path}' is excluded from project access."
                 ));
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if is_excluded(&prefix) {
+                return Err(format!("'{path}' is excluded from project access."));
             }
             if parts.peek().is_none() {
                 return Ok((dir, part.to_owned()));
@@ -936,7 +951,7 @@ impl ProjectCommit {
     pub fn commit_with_gate(
         &self,
         store: &CommitIntentStore,
-        still_valid: impl Fn() -> Result<(), String>,
+        mut still_valid: impl FnMut() -> Result<(), String>,
     ) -> ReviewState {
         if self.changes.is_empty() {
             return ReviewState::Conflict("No file changes were selected.".into());
@@ -952,11 +967,22 @@ impl ProjectCommit {
             ));
         }
         if let Err(reason) = still_valid() {
-            let _ = store.clear_intent(&self.operation);
-            return ReviewState::Conflict(reason);
+            if store.clear_intent(&self.operation).is_ok() {
+                return ReviewState::Conflict(format!("{reason} No files were written."));
+            }
+            let _ = store.mark_uncertain(&self.operation);
+            return self.outcome();
         }
         for (ix, change) in self.changes.iter().enumerate() {
+            if ix > 0 && still_valid().is_err() {
+                let _ = store.mark_uncertain(&self.operation);
+                return self.outcome();
+            }
             if let Err(err) = self.project.apply_one(change) {
+                if ix > 0 && still_valid().is_err() {
+                    let _ = store.mark_uncertain(&self.operation);
+                    return self.outcome();
+                }
                 for saved in self.changes[..ix].iter().rev() {
                     let _ = self.project.apply_one(&saved.reversed());
                 }
@@ -979,7 +1005,12 @@ impl ProjectCommit {
             }
         }
         let outcome = self.outcome();
-        if matches!(outcome, ReviewState::Saved | ReviewState::Undone) {
+        let expected_done = if self.undo {
+            matches!(outcome, ReviewState::Undone)
+        } else {
+            matches!(outcome, ReviewState::Saved)
+        };
+        if expected_done {
             let _ = store.clear_intent(&self.operation);
         } else {
             let _ = store.mark_uncertain(&self.operation);

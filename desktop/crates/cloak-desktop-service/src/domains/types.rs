@@ -519,7 +519,8 @@ impl EventSubscriber {
     pub fn apply_snapshot_resync(&mut self, snap_seq: u64) {
         self.overflowed = false;
         self.last_delivered_seq = self.last_delivered_seq.max(snap_seq);
-        self.queue.retain(|ev| ev.seq > snap_seq);
+        self.queue
+            .retain(|ev| ev.seq > snap_seq || !ev.kind.is_durable());
         if !self.queue.is_empty()
             || self.coalesced_progress.is_some()
             || self.coalesced_workspace.is_some()

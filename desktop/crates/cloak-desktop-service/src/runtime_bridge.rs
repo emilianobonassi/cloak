@@ -81,9 +81,20 @@ impl HostEventSink for ChannelEventSink {
 /// Shared single-instance Tokio runtime bridge owned by `DesktopService`.
 #[derive(Clone)]
 pub struct RuntimeBridge {
-    runtime: Arc<Runtime>,
+    runtime: Option<Arc<Runtime>>,
     default_sink: Arc<ChannelEventSink>,
     default_receiver: smol::channel::Receiver<HostEvent>,
+}
+
+impl Drop for RuntimeBridge {
+    fn drop(&mut self) {
+        if let Some(arc) = self.runtime.take()
+            && Handle::try_current().is_ok()
+            && let Ok(rt) = Arc::try_unwrap(arc)
+        {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl RuntimeBridge {
@@ -96,14 +107,18 @@ impl RuntimeBridge {
             .build()?;
         let (sink, receiver) = ChannelEventSink::bounded(256);
         Ok(Self {
-            runtime: Arc::new(runtime),
+            runtime: Some(Arc::new(runtime)),
             default_sink: Arc::new(sink),
             default_receiver: receiver,
         })
     }
 
     pub fn handle(&self) -> Handle {
-        self.runtime.handle().clone()
+        self.runtime
+            .as_ref()
+            .expect("runtime alive")
+            .handle()
+            .clone()
     }
 
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
@@ -111,11 +126,14 @@ impl RuntimeBridge {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.runtime.spawn(future)
+        self.runtime.as_ref().expect("runtime alive").spawn(future)
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.runtime.block_on(future)
+        self.runtime
+            .as_ref()
+            .expect("runtime alive")
+            .block_on(future)
     }
 
     pub fn event_sink(&self) -> Arc<dyn HostEventSink> {

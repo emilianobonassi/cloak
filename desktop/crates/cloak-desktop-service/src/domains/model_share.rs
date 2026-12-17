@@ -896,6 +896,7 @@ impl DesktopService {
         let share = ModelShareService::with_manager(self.data_dir(), slot.manager);
         let mut total_stopped = 0usize;
         let mut last_outcome = None;
+        let mut converged = false;
         for _ in 0..8 {
             let (epoch, profile, offline, locked) = self.model_share_live_policy_with_epoch();
             let mut outcome = share.enforce_policy_teardown(profile, offline).await?;
@@ -913,8 +914,12 @@ impl DesktopService {
                 && cur_offline == offline
                 && cur_locked == locked
             {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            return Err("Model Share policy sync did not converge.".into());
         }
         Ok(last_outcome.expect("loop runs at least once"))
     }
@@ -940,6 +945,9 @@ impl DesktopService {
         install_id: &str,
         set_active: bool,
     ) -> Result<AdoptedSwarmModel, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before adopting a Swarm model.".into());
+        }
         let adopted = self
             .model_share_service()
             .adopt_install_for_local_chat(install_id, set_active)?;

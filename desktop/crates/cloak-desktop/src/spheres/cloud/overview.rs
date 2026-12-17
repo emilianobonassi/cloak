@@ -1102,10 +1102,17 @@ impl WorkspaceWindow {
         let default_dir = self.service.data_dir().join("backups");
         let suggested = format!("cloak-recovery-{}.cloakvault", Utc::now().format("%Y%m%d"));
         let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        let pass_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(pass)));
         let op_gen = {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
+            if let Some(prev) = st.pending_vault_passphrase.take()
+                && let Ok(mut g) = prev.lock()
+            {
+                *g = None;
+            }
+            st.pending_vault_passphrase = Some(std::sync::Arc::clone(&pass_slot));
             st.vault_op_gen = st.vault_op_gen.saturating_add(1);
             st.vault_busy = true;
             st.vault_status_note =
@@ -1115,14 +1122,20 @@ impl WorkspaceWindow {
         cx.notify();
 
         let data_dir = self.service.data_dir();
+        let svc_check = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let take_pass = |slot: &std::sync::Arc<std::sync::Mutex<Option<SecretBuf>>>| {
+                slot.lock().ok().and_then(|mut g| g.take())
+            };
             let Some(dest_path) = picked else {
+                let _ = take_pass(&pass_slot);
                 let _ = weak.update(cx, |this, cx| {
                     let st = cx
                         .default_global::<CloudSphereGlobal>()
                         .entry_mut(&this.window_id);
                     if st.vault_op_gen == op_gen {
+                        st.pending_vault_passphrase = None;
                         st.vault_busy = false;
                         st.vault_status_note = Some("Export cancelled.".into());
                         cx.notify();
@@ -1130,26 +1143,42 @@ impl WorkspaceWindow {
                 });
                 return;
             };
-            let locked_now = weak
-                .update(cx, |this, cx| this.session.read(cx).locked)
-                .unwrap_or(true);
-            if locked_now {
-                let _ = weak.update(cx, |this, cx| {
+            let allowed = weak
+                .update(cx, |this, cx| {
+                    let in_break = this.is_any_break_ui_active(cx);
+                    let unlocked = !this.session.read(cx).locked
+                        && svc_check.snapshot().is_ok_and(|s| !s.locked);
                     let st = cx
                         .default_global::<CloudSphereGlobal>()
                         .entry_mut(&this.window_id);
-                    if st.vault_op_gen == op_gen {
-                        st.vault_busy = false;
-                        st.vault_status_note =
-                            Some("Export cancelled because Cloak was locked.".into());
-                        cx.notify();
+                    if st.vault_op_gen != op_gen || !st.terms_accepted || in_break || !unlocked {
+                        if st.vault_op_gen == op_gen {
+                            st.pending_vault_passphrase = None;
+                            st.vault_busy = false;
+                            st.vault_status_note =
+                                Some("Export cancelled because session or state changed.".into());
+                            cx.notify();
+                        }
+                        return false;
                     }
-                });
+                    st.pending_vault_passphrase = None;
+                    true
+                })
+                .unwrap_or(false);
+            let Some(pass) = (if allowed {
+                take_pass(&pass_slot)
+            } else {
+                let _ = take_pass(&pass_slot);
+                None
+            }) else {
                 return;
-            }
+            };
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    if !svc_check.snapshot().is_ok_and(|s| !s.locked) {
+                        return Err("Export cancelled because Cloak was locked.".into());
+                    }
                     let sum = export_cloakvault_to_path(&data_dir, &dest_path, pass.as_str())?;
                     let rep = inspect_vault_and_backups_readonly(&data_dir);
                     Ok::<(VaultExportSummary, VaultDiskReport), String>((sum, rep))
@@ -1234,10 +1263,17 @@ impl WorkspaceWindow {
             multiple: false,
             prompt: Some(prompt.into()),
         });
+        let pass_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(pass)));
         let op_gen = {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
+            if let Some(prev) = st.pending_vault_passphrase.take()
+                && let Ok(mut g) = prev.lock()
+            {
+                *g = None;
+            }
+            st.pending_vault_passphrase = Some(std::sync::Arc::clone(&pass_slot));
             st.vault_op_gen = st.vault_op_gen.saturating_add(1);
             st.vault_busy = true;
             st.vault_status_note = Some(format!("{prompt}…"));
@@ -1246,6 +1282,7 @@ impl WorkspaceWindow {
         cx.notify();
 
         let data_dir = self.service.data_dir();
+        let svc_check = self.service.clone();
         let reload_tx = import_into_store.then(|| {
             // Detached off-Tokio listener (matches `cloud/detail.rs::spawn_deferred_credential_reload`)
             // so `door_gateway_reload_credentials` still runs if the window entity drops after
@@ -1263,12 +1300,17 @@ impl WorkspaceWindow {
         });
         cx.spawn(async move |weak, cx| {
             let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let take_pass = |slot: &std::sync::Arc<std::sync::Mutex<Option<SecretBuf>>>| {
+                slot.lock().ok().and_then(|mut g| g.take())
+            };
             let Some(src_path) = picked.and_then(|mut v| v.pop()) else {
+                let _ = take_pass(&pass_slot);
                 let _ = weak.update(cx, |this, cx| {
                     let st = cx
                         .default_global::<CloudSphereGlobal>()
                         .entry_mut(&this.window_id);
                     if st.vault_op_gen == op_gen {
+                        st.pending_vault_passphrase = None;
                         st.vault_busy = false;
                         st.vault_status_note = Some("Archive selection cancelled.".into());
                         cx.notify();
@@ -1276,26 +1318,44 @@ impl WorkspaceWindow {
                 });
                 return;
             };
-            let locked_now = weak
-                .update(cx, |this, cx| this.session.read(cx).locked)
-                .unwrap_or(true);
-            if locked_now {
-                let _ = weak.update(cx, |this, cx| {
+            let allowed = weak
+                .update(cx, |this, cx| {
+                    let in_break = this.is_any_break_ui_active(cx);
+                    let unlocked = !this.session.read(cx).locked
+                        && svc_check.snapshot().is_ok_and(|s| !s.locked);
                     let st = cx
                         .default_global::<CloudSphereGlobal>()
                         .entry_mut(&this.window_id);
-                    if st.vault_op_gen == op_gen {
-                        st.vault_busy = false;
-                        st.vault_status_note =
-                            Some("Operation cancelled because Cloak was locked.".into());
-                        cx.notify();
+                    let terms_ok = !import_into_store || st.terms_accepted;
+                    if st.vault_op_gen != op_gen || !terms_ok || in_break || !unlocked {
+                        if st.vault_op_gen == op_gen {
+                            st.pending_vault_passphrase = None;
+                            st.vault_busy = false;
+                            st.vault_status_note = Some(
+                                "Operation cancelled because session or state changed.".into(),
+                            );
+                            cx.notify();
+                        }
+                        return false;
                     }
-                });
+                    st.pending_vault_passphrase = None;
+                    true
+                })
+                .unwrap_or(false);
+            let Some(pass) = (if allowed {
+                take_pass(&pass_slot)
+            } else {
+                let _ = take_pass(&pass_slot);
+                None
+            }) else {
                 return;
-            }
+            };
             let res: Result<(String, Option<VaultDiskReport>), String> = cx
                 .background_executor()
                 .spawn(async move {
+                    if !svc_check.snapshot().is_ok_and(|s| !s.locked) {
+                        return Err("Operation cancelled because Cloak was locked.".into());
+                    }
                     if import_into_store {
                         let sum = import_cloakvault_from_path(&data_dir, &src_path, pass.as_str())?;
                         if sum.imported_count > 0

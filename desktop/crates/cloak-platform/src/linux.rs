@@ -42,11 +42,22 @@ impl LinuxOo7SecretVault {
     pub fn probe_keyring_unlocked(&self) -> Result<bool, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
-                return Err(PlatformError::Unavailable(
-                    "D-Bus session bus unavailable".into(),
+            if self.collection_label.is_empty()
+                || !self
+                    .collection_label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(PlatformError::InvalidInput(
+                    "invalid Linux Secret Service collection label".into(),
                 ));
             }
+            let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| {
+                    PlatformError::Unavailable("D-Bus session bus unavailable".into())
+                })?;
             if !Path::new("/usr/bin/gdbus").is_file() {
                 return Err(PlatformError::Unavailable(
                     "gdbus unavailable to probe Freedesktop Secret Service lock state".into(),
@@ -54,9 +65,13 @@ impl LinuxOo7SecretVault {
             }
             let obj_path = format!("/org/freedesktop/secrets/aliases/{}", self.collection_label);
             let out = std::process::Command::new("/usr/bin/gdbus")
+                .env_clear()
+                .env("DBUS_SESSION_BUS_ADDRESS", bus)
                 .args([
                     "call",
                     "--session",
+                    "--timeout",
+                    "5",
                     "--dest",
                     "org.freedesktop.secrets",
                     "--object-path",
@@ -73,58 +88,48 @@ impl LinuxOo7SecretVault {
                     "Freedesktop Secret Service collection not reachable".into(),
                 ));
             }
-            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-            if text.contains("false") {
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            Ok(text.trim() == "(<false>,)")
         }
         #[cfg(not(target_os = "linux"))]
         {
             Err(PlatformError::Unsupported("non-Linux host"))
         }
     }
-
-    fn require_unlocked(
-        &self,
-        op: &str,
-        service: &str,
-        account: &str,
-    ) -> Result<(), PlatformError> {
-        if !self.probe_keyring_unlocked()? {
-            return Err(PlatformError::StoreLocked(format!(
-                "Linux Secret Service '{}' is locked; refusing {op} for {service}/{account}",
-                self.collection_label
-            )));
-        }
-        Ok(())
-    }
 }
 
 impl SecretVault for LinuxOo7SecretVault {
-    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
-        self.require_unlocked("read", service, account)?;
-        Ok(None)
+    fn get_secret(&self, _service: &str, _account: &str) -> Result<Option<String>, PlatformError> {
+        Err(PlatformError::Unavailable(
+            "Linux Freedesktop Secret Service read is not wired in this build.".into(),
+        ))
     }
 
-    fn set_secret(&self, service: &str, account: &str, _value: &str) -> Result<(), PlatformError> {
+    fn set_secret(
+        &self,
+        _service: &str,
+        _account: &str,
+        _value: &str,
+    ) -> Result<(), PlatformError> {
         if self.read_only {
             return Err(PlatformError::Storage(
                 "refusing write on read-only Linux Secret Service handle".into(),
             ));
         }
-        self.require_unlocked("overwrite", service, account)
+        Err(PlatformError::Unavailable(
+            "Linux Freedesktop Secret Service write is not wired in this build.".into(),
+        ))
     }
 
-    fn delete_secret(&self, service: &str, account: &str) -> Result<bool, PlatformError> {
+    fn delete_secret(&self, _service: &str, _account: &str) -> Result<bool, PlatformError> {
         if self.read_only {
             return Err(PlatformError::Storage(
                 "refusing delete on read-only Linux Secret Service handle".into(),
             ));
         }
-        self.require_unlocked("delete", service, account)?;
-        Ok(false)
+        Err(PlatformError::Unavailable(
+            "Linux Freedesktop Secret Service delete is not wired in this build.".into(),
+        ))
     }
 }
 
@@ -247,17 +252,29 @@ pub fn classify_polkit_result(
 
 #[cfg(target_os = "linux")]
 fn resolve_pkcheck_binary() -> Option<std::path::PathBuf> {
-    for candidate in ["/usr/bin/pkcheck", "/bin/pkcheck", "/usr/local/bin/pkcheck"] {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    for candidate in [
+        "/usr/bin/pkcheck",
+        "/bin/pkcheck",
+        "/run/current-system/sw/bin/pkcheck",
+    ] {
         let p = Path::new(candidate);
-        if p.is_file() {
-            return Some(p.to_path_buf());
+        let Ok(canon) = std::fs::canonicalize(p) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&canon) else {
+            continue;
+        };
+        let mode = meta.permissions().mode();
+        if meta.file_type().is_file()
+            && meta.uid() == 0
+            && (mode & 0o111) != 0
+            && (mode & 0o022) == 0
+        {
+            return Some(canon);
         }
     }
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("pkcheck"))
-            .find(|p| p.is_file())
-    })
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -273,6 +290,7 @@ fn run_pkcheck_bounded(
     const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
     let mut child = Command::new(pkcheck)
+        .env_clear()
         .args([
             "--action-id",
             action_id,

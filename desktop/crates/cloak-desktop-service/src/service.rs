@@ -44,6 +44,7 @@ pub(crate) struct ServiceInner {
     #[cfg(any(test, feature = "fixture-pilot"))]
     pub(crate) worker: Option<FakeCustodyWorker>,
     pub(crate) meta: ServiceMeta,
+    pub(crate) ledger_was_fresh: bool,
     pub(crate) fixture_mode: bool,
     pub(crate) os_auth_in_progress: bool,
     pub(crate) presence_lock_epoch: u64,
@@ -163,8 +164,13 @@ impl DesktopService {
         let runtime_bridge =
             RuntimeBridge::new().map_err(|e| ServiceError::Runtime(e.to_string()))?;
         let db_path = dir.join("host_ledger.sqlite");
+        let is_fresh = !db_path.exists();
         let ledger = HostLedger::open(&db_path)?;
-        let meta = ledger.load_meta()?;
+        let mut meta = ledger.load_meta()?;
+        if !is_fresh {
+            meta.service_generation = meta.service_generation.saturating_add(1);
+            ledger.save_meta(&meta)?;
+        }
         let preferences = ledger.load_preferences()?.unwrap_or_default();
         let disposable_apps_home = dir.join("apps_home");
         let cloak_onefold_data_dir = dir.join("cloak_onefold_data");
@@ -176,6 +182,7 @@ impl DesktopService {
             #[cfg(any(test, feature = "fixture-pilot"))]
             worker: None,
             meta,
+            ledger_was_fresh: is_fresh,
             fixture_mode: false,
             os_auth_in_progress: false,
             presence_lock_epoch: 0,
@@ -219,6 +226,9 @@ impl DesktopService {
             device_id,
         };
         svc.init_door_gateway();
+        if !is_fresh {
+            svc.reconcile_on_startup()?;
+        }
         if let Some(host_dir) = readonly_host_dir {
             let _ = svc.attach_readonly_host_dir(host_dir)?;
             svc.sync_door_gateway_from_meta();
@@ -284,6 +294,7 @@ impl DesktopService {
             ledger,
             worker: Some(worker),
             meta,
+            ledger_was_fresh: is_fresh,
             fixture_mode: true,
             os_auth_in_progress: false,
             presence_lock_epoch: 0,
@@ -459,9 +470,8 @@ impl DesktopService {
                 let snap = build_snapshot_locked(&g)?;
                 let seq = snap.cursor_seq;
                 let sgen = snap.service_generation;
-                if let Ok(mut sub) = subscriber.lock() {
-                    sub.apply_snapshot_resync(seq);
-                }
+                let mut sub = subscriber.lock().unwrap_or_else(|e| e.into_inner());
+                sub.apply_snapshot_resync(seq);
                 drop(g);
                 Ok(vec![ServiceEvent {
                     seq,

@@ -337,6 +337,7 @@ pub struct CloudUiState {
     pub vault_disk_report: Option<VaultDiskReport>,
     pub vault_passphrase_input: Option<Entity<InputState>>,
     pub vault_confirm_input: Option<Entity<InputState>>,
+    pub pending_vault_passphrase: Option<Arc<Mutex<Option<SecretBuf>>>>,
     pub provider_key_inputs: BTreeMap<String, Entity<InputState>>,
     pub provider_key_busy: bool,
     pub provider_key_gen: u64,
@@ -435,6 +436,7 @@ impl Default for CloudUiState {
             vault_disk_report: None,
             vault_passphrase_input: None,
             vault_confirm_input: None,
+            pending_vault_passphrase: None,
             provider_key_inputs: BTreeMap::new(),
             provider_key_busy: false,
             provider_key_gen: 1,
@@ -458,7 +460,7 @@ impl Default for CloudUiState {
             bridge_pending_burns_count: 0,
             bridge_journal_note: None,
             csv_export_preview_open: false,
-            token_tor: false,
+            token_tor: true,
             orbio_tor: false,
             prime_tor: false,
             near_via_tor: false,
@@ -617,7 +619,7 @@ impl CloudUiState {
             CloudProviderKey::Pearl => self.pearl_via_tor,
             CloudProviderKey::Blackthorn => self.blackthorn_via_tor,
             CloudProviderKey::Antseed => false,
-            _ => false,
+            _ => self.token_tor,
         }
     }
 
@@ -638,6 +640,11 @@ impl CloudUiState {
         self.provider_key_inputs.clear();
         self.vault_passphrase_input = None;
         self.vault_confirm_input = None;
+        if let Some(slot) = self.pending_vault_passphrase.take()
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
         if let Some(pkce) = self.openrouter_pending_pkce.take() {
             pkce.clear();
         }

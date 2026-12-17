@@ -27,12 +27,19 @@ impl DesktopService {
             g.workspace_agent.readonly_host_dir = Some(host_dir.to_path_buf());
             g.workspace_agent.local_models_refresh_gen =
                 g.workspace_agent.local_models_refresh_gen.saturating_add(1);
-            if snap.config_found {
-                g.meta.security_profile = profile_to_wire(snap.security_profile).to_owned();
-                g.meta.apps_paused = snap.door_paused;
-                g.meta.offline_session_enforced = snap.offline_session_enforced;
-                g.ledger.save_meta(&g.meta)?;
+            if snap.config_found
+                && g.ledger_was_fresh
+                && !g.meta.locked
+                && !g.door_gateway.is_paranoid_enabled()
+            {
+                let mut next_meta = g.meta.clone();
+                next_meta.security_profile = profile_to_wire(snap.security_profile).to_owned();
+                next_meta.apps_paused = snap.door_paused;
+                next_meta.offline_session_enforced = snap.offline_session_enforced;
+                g.ledger.save_meta(&next_meta)?;
+                g.meta = next_meta;
             }
+            g.ledger_was_fresh = false;
             g.readonly_host_snapshot = snap.clone();
         }
         let _ = self.refresh_local_models_off_lock();
@@ -91,10 +98,11 @@ impl DesktopService {
     /// One-shot in-memory consumption of PKCE OAuth callback parameters for `provider`
     /// (`orbio`, `monerium`, `openrouter`). Never persisted, never logged, cleared on lock/offline.
     pub fn take_pending_oauth_callback(&self, provider: &str) -> Option<OAuthCallbackParams> {
-        self.inner
-            .lock()
-            .expect("service lock")
-            .pending_oauth_callbacks
+        let mut g = self.inner.lock().expect("service lock");
+        if g.meta.locked || g.meta.offline_session_enforced {
+            return None;
+        }
+        g.pending_oauth_callbacks
             .remove(&provider.to_ascii_lowercase())
     }
 

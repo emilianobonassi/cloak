@@ -1177,9 +1177,12 @@ pub(crate) fn resolve_builtin_local_endpoint(
         req_id_clean.unwrap_or("")
     };
 
-    if let Some(env_url) = std::env::var("CLOAK_LOCAL_SERVER_URL")
-        .ok()
-        .and_then(|u| normalize_strict_loopback_origin(&u))
+    #[cfg(any(debug_assertions, test))]
+    if allow_approved_external
+        && !managed_llama.status().running
+        && let Some(env_url) = std::env::var("CLOAK_LOCAL_SERVER_URL")
+            .ok()
+            .and_then(|u| normalize_strict_loopback_origin(&u))
     {
         let env_model = if !wire_model.trim().is_empty() {
             wire_model.to_owned()

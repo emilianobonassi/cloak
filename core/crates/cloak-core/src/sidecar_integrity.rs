@@ -368,19 +368,22 @@ pub fn verify_sidecar_against_manifest(
 /// 3. On Windows release builds, verifies the binary's Authenticode signature via `WinVerifyTrust`,
 ///    unless the running program itself carries no signature at all.
 pub fn verify_sidecar_before_spawn(binary: &Path) -> Result<(), SidecarIntegrityError> {
-    if !binary.is_file() {
-        return Err(SidecarIntegrityError::MissingBinary(binary.to_path_buf()));
+    let norm = normalize_lexical_join(binary, "");
+    crate::storage::reject_symlink_path(&norm)
+        .map_err(|e| SidecarIntegrityError::Io(format!("{}: {e}", norm.display())))?;
+    if !norm.is_file() {
+        return Err(SidecarIntegrityError::MissingBinary(norm));
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(manifest) = locate_bundled_manifest(Some(&exe))
     {
-        verify_sidecar_against_manifest(binary, &manifest)?;
+        verify_sidecar_against_manifest(&norm, &manifest)?;
     }
     #[cfg(windows)]
     {
         let app_unsigned = || std::env::current_exe().is_ok_and(|exe| carries_no_signature(&exe));
         if cfg!(not(debug_assertions)) && !app_unsigned() {
-            verify_windows_authenticode(binary)?;
+            verify_windows_authenticode(&norm)?;
         }
     }
     Ok(())

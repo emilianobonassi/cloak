@@ -2123,16 +2123,42 @@ mod windows_native_shell {
             utf16_le.extend_from_slice(&unit.to_le_bytes());
         }
         let encoded = crate::base64_encode(&utf16_le);
+        use std::os::windows::fs::MetadataExt as _;
+        use std::path::{Component, Path, Prefix};
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let is_safe_disk_path = |p: &Path| {
+            let mut comps = p.components();
+            matches!(comps.next(), Some(Component::Prefix(pre)) if matches!(pre.kind(), Prefix::Disk(_)))
+                && matches!(comps.next(), Some(Component::RootDir))
+                && !p.components().any(|c| matches!(c, Component::ParentDir))
+                && std::fs::symlink_metadata(p)
+                    .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        };
         let sys_root = std::env::var_os("SystemRoot")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .filter(|p| is_safe_disk_path(p))
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
         let ps_exe = sys_root
             .join("System32")
             .join("WindowsPowerShell")
             .join("v1.0")
             .join("powershell.exe");
-        let status = Command::new(ps_exe)
+        if !is_safe_disk_path(&ps_exe) {
+            return Err(PlatformError::Unavailable(
+                "Refusing unsafe Windows PowerShell path for toast notification.".into(),
+            ));
+        }
+        let mut cmd = Command::new(&ps_exe);
+        cmd.env_clear()
+            .env("SystemRoot", &sys_root)
+            .env("WINDIR", &sys_root);
+        for key in ["TEMP", "TMP"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let mut child = cmd
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -2145,8 +2171,29 @@ mod windows_native_shell {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
+            .spawn()
             .map_err(|e| PlatformError::Unavailable(format!("Windows toast failed: {e}")))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PlatformError::Unavailable(
+                        "Windows toast notification timed out.".into(),
+                    ));
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(PlatformError::Unavailable(format!(
+                        "Windows toast wait failed: {e}"
+                    )));
+                }
+            }
+        };
         if status.success() {
             Ok(())
         } else {

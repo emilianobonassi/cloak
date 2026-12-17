@@ -861,7 +861,11 @@ impl DesktopService {
         }
         let estimated_tokens = estimated_bytes.div_ceil(4);
         for om in &resolved.omitted_items {
-            let text_preview = lookup_text_for_id(&doc, &om.id).unwrap_or_default();
+            let text_preview = if om.reason == OmitReason::SecretBlocked {
+                "[redacted secret-like item]".to_owned()
+            } else {
+                lookup_text_for_id(&doc, &om.id).unwrap_or_default()
+            };
             let row = ProvenanceRow {
                 id: om.id.clone(),
                 label: om.label.clone(),

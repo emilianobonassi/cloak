@@ -249,8 +249,18 @@ fn classify_macos_keychain_error(
     code: Option<i32>,
     stderr: &str,
 ) -> Result<Option<String>, PlatformError> {
-    if stderr.contains("could not be found") || code == Some(44) {
+    if code == Some(44) || stderr.contains("specified item could not be found") {
         return Ok(None);
+    }
+    if code == Some(50) || code == Some(53) {
+        return Err(PlatformError::StoreLocked(
+            "macOS Keychain could not be opened or is missing".into(),
+        ));
+    }
+    if code == Some(51) {
+        return Err(PlatformError::AuthDenied(
+            "macOS Keychain authentication failed".into(),
+        ));
     }
     if stderr.contains("User interaction is not allowed")
         || stderr.contains("locked")

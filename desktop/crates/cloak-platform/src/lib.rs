@@ -838,7 +838,10 @@ impl GlobalHotkeySpec {
         let set: BTreeSet<String> = self
             .modifiers
             .iter()
-            .map(|m| m.trim().to_ascii_lowercase())
+            .map(|m| match m.trim().to_ascii_lowercase().as_str() {
+                "super" | "meta" => "cmd".to_owned(),
+                other => other.to_owned(),
+            })
             .filter(|m| !m.is_empty())
             .collect();
         set.into_iter().collect()

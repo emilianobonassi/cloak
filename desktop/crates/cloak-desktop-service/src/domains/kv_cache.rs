@@ -2679,10 +2679,16 @@ impl DesktopService {
         phrases: Vec<String>,
         replacing_id: Option<&str>,
     ) -> Result<DocumentRecipe, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before saving a recipe.".into());
+        }
         save_document_recipe(&self.data_dir(), title, phrases, replacing_id)
     }
 
     pub fn recipes_delete(&self, id: &str) -> Result<bool, String> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err("Unlock Cloak before deleting a recipe.".into());
+        }
         delete_document_recipe(&self.data_dir(), id)
     }
 }
