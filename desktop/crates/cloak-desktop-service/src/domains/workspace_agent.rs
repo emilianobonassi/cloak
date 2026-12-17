@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use uuid::Uuid;
 
 use self::catalog::{LocalPickerModel, MissingModelRecommendation, ROUTE_CATALOG, route_by_id};
@@ -1206,6 +1206,15 @@ pub(crate) fn reconstruct_thread_from_records(
     hydrated.then_some(t)
 }
 
+type ChatGuard<'a> = MutexGuard<'a, ServiceInner>;
+
+#[derive(Default)]
+struct ChatWrite {
+    ready: Arc<Condvar>,
+    event: Option<(GateRecordKind, String, Vec<String>)>,
+    sidecar: bool,
+}
+
 /// Internal state stored inside `ServiceInner`.
 pub(crate) struct WorkspaceAgentState {
     pub(crate) save_history_enabled: bool,
@@ -1223,6 +1232,7 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) missing_local_model_override: Option<bool>,
     pub(crate) fixture_mode: bool,
     pub(crate) gate_store: HostGateStore,
+    chat_writes: BTreeMap<String, ChatWrite>,
     pub(crate) commit_intents: CommitIntentStore,
     pub(crate) reconciled_intent_ops: BTreeMap<String, Vec<String>>,
     pub(crate) execution_guest: ExecutionGuestController,
@@ -1522,6 +1532,7 @@ impl WorkspaceAgentState {
             missing_local_model_override: None,
             fixture_mode,
             gate_store,
+            chat_writes: BTreeMap::new(),
             commit_intents,
             reconciled_intent_ops,
             execution_guest,
@@ -1928,30 +1939,47 @@ impl WorkspaceAgentState {
         payload_json: String,
         blob_refs: Vec<String>,
     ) {
+        if self
+            .saved_chat_meta
+            .get(thread_id)
+            .is_some_and(|m| m.pending_retention_unsaved)
+        {
+            return;
+        }
+        if let Some(write) = self.chat_writes.get_mut(thread_id) {
+            write.event = Some((kind, payload_json, blob_refs));
+            return;
+        }
         let Some(saved) = self.thread_by_id(thread_id).map(|t| t.saved) else {
             return;
         };
-        let effective_saved = saved && !self.paranoid_mode;
-        match self.gate_store.append_host_event_with_blobs(
+        let result = self.gate_store.append_host_event_with_blobs(
             thread_id,
-            effective_saved,
+            saved && !self.paranoid_mode,
             kind,
             payload_json,
             blob_refs,
-        ) {
+        );
+        self.commit_gate_event(thread_id, result);
+    }
+
+    fn commit_gate_event(
+        &mut self,
+        id: &str,
+        result: Result<(u64, u64), gate_store::GateStoreError>,
+    ) {
+        let Some(t) = self.thread_mut_by_id(id) else {
+            return;
+        };
+        match result {
             Ok((seq, epoch)) => {
-                if let Some(t) = self.thread_mut_by_id(thread_id) {
-                    t.gate_store_seq = seq;
-                    t.gate_store_epoch = epoch;
-                    t.persistence_error = None;
-                }
+                t.gate_store_seq = seq;
+                t.gate_store_epoch = epoch;
+                t.persistence_error = None;
             }
             Err(err) => {
-                let msg = err.to_string();
-                if let Some(t) = self.thread_mut_by_id(thread_id) {
-                    t.persistence_error = Some(msg.clone());
-                    t.log_event("storage_error", format!("Encrypted save failed: {msg}"));
-                }
+                t.persistence_error = Some(err.to_string());
+                t.log_event("storage_error", format!("Encrypted save failed: {err}"));
             }
         }
     }
@@ -2946,7 +2974,8 @@ fn finish_ws_update(g: &mut ServiceInner, tid: Option<String>) -> WorkspaceAgent
     snap
 }
 
-type DispatchedAsyncTurn = (
+type DispatchedAsyncTurn<'a> = (
+    ChatGuard<'a>,
     u64,
     WorkspaceMessage,
     u64,
@@ -2967,10 +2996,11 @@ struct AsyncTurnSpec<'a> {
     policy_epoch: u64,
 }
 
-fn dispatch_async_turn_locked(
-    g: &mut ServiceInner,
+fn dispatch_async_turn<'a>(
+    service: &'a DesktopService,
+    mut g: ChatGuard<'a>,
     spec: AsyncTurnSpec<'_>,
-) -> Result<DispatchedAsyncTurn, ServiceError> {
+) -> Result<DispatchedAsyncTurn<'a>, ServiceError> {
     let (run_gen, user_msg, asst_msg_id) = g.workspace_agent.begin_async_turn(
         spec.thread_id,
         spec.mode,
@@ -2983,7 +3013,7 @@ fn dispatch_async_turn_locked(
     g.workspace_agent
         .active_cancels
         .insert(spec.thread_id.to_owned(), cancel.clone());
-    let mut snap = finish_ws_update(g, Some(spec.thread_id.to_owned()));
+    let mut snap = finish_ws_update(&mut g, Some(spec.thread_id.to_owned()));
     let dispatched_attachments = if spec.consume_attachments {
         let taken = g
             .workspace_agent
@@ -2991,7 +3021,9 @@ fn dispatch_async_turn_locked(
             .map(|t| std::mem::take(&mut t.attachments))
             .unwrap_or_default();
         if !taken.is_empty() {
-            g.workspace_agent.persist_thread_snapshot(spec.thread_id);
+            g = service.save_chat(g, spec.thread_id, |g| {
+                g.workspace_agent.persist_thread_snapshot(spec.thread_id)
+            });
             snap = g.workspace_agent.snapshot(spec.policy_epoch);
         }
         if spec.restore_draft_on_fail {
@@ -3003,6 +3035,7 @@ fn dispatch_async_turn_locked(
         Vec::new()
     };
     Ok((
+        g,
         run_gen,
         user_msg,
         asst_msg_id,
@@ -3169,6 +3202,16 @@ fn retention_for(saved: bool) -> GateSessionRetention {
 impl DesktopService {
     pub(super) fn lock_inner(&self) -> std::sync::MutexGuard<'_, ServiceInner> {
         self.inner.lock().expect("service lock")
+    }
+
+    fn lock_active_chat_writer(&self) -> ChatGuard<'_> {
+        loop {
+            let id = self.lock_inner().workspace_agent.active_thread_id.clone();
+            let g = self.lock_chat_writer(&id);
+            if g.workspace_agent.active_thread_id == id {
+                return g;
+            }
+        }
     }
 
     /// Runs a short synchronous state transition under `self.inner` and releases the mutex before
@@ -3374,7 +3417,7 @@ impl DesktopService {
             .take_while(|existing| existing.pinned)
             .count();
         let id = g.workspace_agent.insert_and_activate_thread(t, insert_ix);
-        saved_chat::seed_initial_draft_locked(&mut g, &id);
+        g = self.save_chat(g, &id, |g| saved_chat::seed_initial_draft_locked(g, &id));
         g.workspace_agent.sync_worker_contract_for_active();
         finish_ws_update(&mut g, Some(id))
     }
@@ -3408,7 +3451,7 @@ impl DesktopService {
     }
 
     pub fn workspace_save_thread_draft(&self, thread_id: &str, draft: &str) {
-        let mut g = self.lock_inner();
+        let mut g = self.lock_chat_writer(thread_id);
         if g.meta.locked {
             return;
         }
@@ -3471,7 +3514,7 @@ impl DesktopService {
     }
 
     pub fn workspace_toggle_pin_thread(&self, thread_id: &str) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
+        let mut g = self.lock_chat_writer(thread_id);
         if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
             t.pinned = !t.pinned;
             t.updated_at = short_now();
@@ -3480,7 +3523,9 @@ impl DesktopService {
             .thread_by_id(thread_id)
             .is_some_and(|t| t.saved && (!t.messages.is_empty() || t.gate_store_seq > 0))
         {
-            g.workspace_agent.persist_thread_meta(thread_id);
+            g = self.save_chat(g, thread_id, |g| {
+                g.workspace_agent.persist_thread_meta(thread_id)
+            });
         }
         g.workspace_agent
             .threads
@@ -3493,7 +3538,7 @@ impl DesktopService {
         thread_id: &str,
         new_title: &str,
     ) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
+        let mut g = self.lock_chat_writer(thread_id);
         let trimmed = new_title.trim();
         let (mut updated_title, mut persist_full_meta) = (None, false);
         if !trimmed.is_empty()
@@ -3515,12 +3560,16 @@ impl DesktopService {
             g.workspace_agent.bump_search_revision();
         }
         if persist_full_meta {
-            g.workspace_agent.persist_thread_meta(thread_id);
+            g = self.save_chat(g, thread_id, |g| {
+                g.workspace_agent.persist_thread_meta(thread_id)
+            });
         } else if let Some(ev) = updated_title
             && let Ok(title_json) = serde_json::to_string(&ev)
         {
-            g.workspace_agent
-                .record_gate_event(thread_id, GateRecordKind::Title, title_json);
+            g = self.save_chat(g, thread_id, |g| {
+                g.workspace_agent
+                    .record_gate_event(thread_id, GateRecordKind::Title, title_json)
+            });
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -3565,7 +3614,7 @@ impl DesktopService {
             );
             let id = g.workspace_agent.insert_and_activate_thread(forked, 0);
             if saved && has_messages {
-                g.workspace_agent.persist_thread_snapshot(&id);
+                g = self.save_chat(g, &id, |g| g.workspace_agent.persist_thread_snapshot(&id));
             }
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
@@ -3574,7 +3623,7 @@ impl DesktopService {
     /// Compacts model prompt context while keeping the full canonical transcript visible,
     /// searchable, forkable, and exportable (zero transcript truncation, zero hidden reasoning).
     pub fn workspace_compact_active_thread(&self) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
+        let mut g = self.lock_active_chat_writer();
         let mut summary_to_log: Option<(String, PersistedSummaryEvent)> = None;
         let mut changed_tid: Option<String> = None;
         let mut search_changed = false;
@@ -3664,8 +3713,10 @@ impl DesktopService {
         if let Some((tid, ev)) = summary_to_log
             && let Ok(json) = serde_json::to_string(&ev)
         {
-            g.workspace_agent
-                .record_gate_event(&tid, GateRecordKind::Summary, json);
+            g = self.save_chat(g, &tid, |g| {
+                g.workspace_agent
+                    .record_gate_event(&tid, GateRecordKind::Summary, json)
+            });
         }
         if changed_tid.is_some() {
             broadcast_workspace_update(&mut g, changed_tid);
@@ -3686,10 +3737,10 @@ impl DesktopService {
     }
 
     pub fn workspace_set_save_history(&self, enabled: bool) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
+        let mut g = self.lock_active_chat_writer();
+        let id = g.workspace_agent.active_thread_id.clone();
         g.workspace_agent.save_history_enabled = enabled;
-        let active_id = g.workspace_agent.active_thread_id.clone();
-        Self::apply_thread_saved_locked(&mut g.workspace_agent, &active_id, enabled);
+        g = self.apply_thread_saved(g, &id, enabled);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
@@ -3698,47 +3749,62 @@ impl DesktopService {
         thread_id: &str,
         saved: bool,
     ) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
-        Self::apply_thread_saved_locked(&mut g.workspace_agent, thread_id, saved);
+        let g = self.apply_thread_saved(self.lock_chat_writer(thread_id), thread_id, saved);
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
 
-    fn apply_thread_saved_locked(ws: &mut WorkspaceAgentState, thread_id: &str, saved: bool) {
-        if saved && ws.paranoid_mode {
-            return;
+    fn apply_thread_saved<'a>(
+        &'a self,
+        mut g: ChatGuard<'a>,
+        id: &str,
+        saved: bool,
+    ) -> ChatGuard<'a> {
+        let paranoid = g.workspace_agent.paranoid_mode || g.door_gateway.is_paranoid_enabled();
+        let wa = &mut g.workspace_agent;
+        if (saved && paranoid) || wa.thread_by_id(id).is_none() {
+            return g;
         }
-        let has_content = ws.thread_by_id(thread_id).is_some_and(|t| {
-            !t.messages.is_empty()
-                || t.title != "New conversation"
-                || !t.draft.is_empty()
-                || !t.queued_followups.is_empty()
-        });
-        match ws
-            .gate_store
-            .set_session_retention(thread_id, retention_for(saved))
-        {
+        wa.chat_writes.insert(id.to_owned(), ChatWrite::default());
+        let mut io = wa.gate_store.writer(id, true);
+        drop(g);
+        let result = io.set_session_retention(id, retention_for(saved));
+        g = self.lock_inner();
+        let wa = &mut g.workspace_agent;
+        wa.gate_store.commit_writer(io);
+        // An interrupted removal must not let a racing completion recreate either file.
+        let pending = !saved && result.is_err();
+        if pending {
+            wa.chat_writes.get_mut(id).unwrap().event = None;
+        }
+        if let Some(meta) = saved_chat::ensure_meta_locked(wa, id) {
+            meta.pending_retention_unsaved = pending;
+        }
+        let t = wa.thread_mut_by_id(id).unwrap();
+        t.updated_at = short_now();
+        match result {
             Ok(()) => {
-                if let Some(t) = ws.thread_mut_by_id(thread_id) {
-                    t.saved = saved;
-                    t.updated_at = short_now();
-                    t.persistence_error = None;
-                }
-                if saved && has_content {
-                    ws.persist_thread_snapshot(thread_id);
-                }
+                t.saved = saved;
+                t.persistence_error = None;
             }
             Err(err) => {
-                let msg = err.to_string();
-                if let Some(t) = ws.thread_mut_by_id(thread_id) {
-                    t.persistence_error = Some(msg.clone());
-                    t.log_event(
-                        "storage_error",
-                        format!("History retention update failed: {msg}"),
-                    );
-                    t.updated_at = short_now();
-                }
+                t.persistence_error = Some(err.to_string());
+                t.log_event(
+                    "storage_error",
+                    format!("History retention update failed: {err}"),
+                );
             }
         }
+        let snapshot = saved
+            && t.persistence_error.is_none()
+            && (!t.messages.is_empty()
+                || t.title != "New conversation"
+                || !t.draft.is_empty()
+                || !t.queued_followups.is_empty());
+        g = self.drain_chat(g, id);
+        if snapshot {
+            g = self.save_chat(g, id, |g| g.workspace_agent.persist_thread_snapshot(id));
+        }
+        g
     }
 
     /// Delegates 1-Click Paranoid Mode to `DesktopService::door_gateway_set_paranoid_mode`
@@ -3994,7 +4060,7 @@ impl DesktopService {
             ),
         );
         let id = g.workspace_agent.insert_and_activate_thread(fresh, 0);
-        saved_chat::seed_initial_draft_locked(&mut g, &id);
+        g = self.save_chat(g, &id, |g| saved_chat::seed_initial_draft_locked(g, &id));
         g.workspace_agent.sync_worker_contract_for_active();
         finish_ws_update(&mut g, Some(id))
     }
@@ -4050,7 +4116,7 @@ impl DesktopService {
         let (supported, base_warning) = is_supported_attachment(trimmed);
         let (text_content, warning) =
             extract_attachment_payload(trimmed, bytes, supported, base_warning)?;
-        let mut g = self.lock_inner();
+        let mut g = self.lock_chat_writer(thread_id);
         if let Some((scope, rev)) = expected {
             saved_chat::check_chip_edit(&g, scope, rev)?;
         }
@@ -4088,23 +4154,27 @@ impl DesktopService {
             t.updated_at = short_now();
         }
         g.workspace_agent.bump_search_revision();
-        if let Ok(payload) = serde_json::to_string(&rec) {
-            g.workspace_agent.record_gate_event_with_blobs(
-                thread_id,
-                GateRecordKind::Attachment,
-                payload,
-                vec![blob_ref],
-            );
-        }
-        saved_chat::on_chip_edit_locked(&mut g, thread_id);
+        g = self.save_chat(g, thread_id, |g| {
+            if let Ok(payload) = serde_json::to_string(&rec) {
+                g.workspace_agent.record_gate_event_with_blobs(
+                    thread_id,
+                    GateRecordKind::Attachment,
+                    payload,
+                    vec![blob_ref],
+                );
+            }
+            saved_chat::on_chip_edit_locked(g, thread_id);
+        });
         Ok(finish_ws_update(&mut g, Some(thread_id.to_owned())))
     }
 
     pub fn workspace_remove_attachment(&self, att_id: &str) -> WorkspaceAgentSnapshot {
-        let mut g = self.lock_inner();
+        let mut g = self.lock_active_chat_writer();
         let active_id = g.workspace_agent.active_thread_id.clone();
         if !g.meta.locked {
-            Self::remove_attachment_locked(&mut g, &active_id, att_id);
+            g = self.save_chat(g, &active_id, |g| {
+                Self::remove_attachment_locked(g, &active_id, att_id)
+            });
         }
         g.workspace_agent.snapshot(g.meta.policy_epoch)
     }
@@ -4115,9 +4185,11 @@ impl DesktopService {
         expected_draft_rev: u64,
         att_id: &str,
     ) -> Result<WorkspaceAgentSnapshot, String> {
-        let mut g = self.lock_inner();
+        let mut g = self.lock_chat_writer(&scope.thread_id);
         saved_chat::check_chip_edit(&g, scope, expected_draft_rev)?;
-        Self::remove_attachment_locked(&mut g, &scope.thread_id, att_id);
+        g = self.save_chat(g, &scope.thread_id, |g| {
+            Self::remove_attachment_locked(g, &scope.thread_id, att_id)
+        });
         Ok(g.workspace_agent.snapshot(g.meta.policy_epoch))
     }
 
@@ -4707,7 +4779,7 @@ impl DesktopService {
             Vec::new()
         };
 
-        let mut g = self.lock_inner();
+        let mut g = self.lock_chat_writer(thread_id);
         if g.meta.locked {
             return Err(ServiceError::Locked(
                 g.meta
@@ -4866,7 +4938,9 @@ impl DesktopService {
                 t.updated_at = short_now();
             }
             if drained_draft_atts {
-                g.workspace_agent.persist_thread_snapshot(thread_id);
+                g = self.save_chat(g, thread_id, |g| {
+                    g.workspace_agent.persist_thread_snapshot(thread_id)
+                });
             }
             g.workspace_agent.bump_search_revision();
             broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
@@ -5091,9 +5165,10 @@ impl DesktopService {
                 model_id.clone().unwrap_or_else(|| "local".into())
             };
             let data_dir = active_data_dir(&g);
-            let (run_gen, user_msg, asst_msg_id, cancel, dispatched_attachments, snap) =
-                dispatch_async_turn_locked(
-                    &mut g,
+            let (g, run_gen, user_msg, asst_msg_id, cancel, dispatched_attachments, snap) =
+                dispatch_async_turn(
+                    self,
+                    g,
                     AsyncTurnSpec {
                         thread_id,
                         mode,
@@ -5231,7 +5306,7 @@ impl DesktopService {
         let gate = agent_prepared
             .is_ok()
             .then(|| self.agent_home_gate.lock().expect("agent_home_gate"));
-        let mut g = self.lock_inner();
+        let mut g = self.lock_chat_writer(thread_id);
         if !current(&g) {
             return Err(changed());
         }
@@ -5276,7 +5351,7 @@ impl DesktopService {
                         ..Default::default()
                     },
                 );
-                let mut g = self.lock_inner();
+                let mut g = self.lock_chat_writer(thread_id);
                 if !current(&g) {
                     drop(g);
                     if let Ok(mut job) = saved {
@@ -5308,9 +5383,10 @@ impl DesktopService {
                     ));
                 }
                 t.retry_agent_job = None;
-                let (run_gen, user_msg, asst_msg_id, cancel, dispatched_attachments, snap) =
-                    dispatch_async_turn_locked(
-                        &mut g,
+                let (mut g, run_gen, user_msg, asst_msg_id, cancel, dispatched_attachments, snap) =
+                    dispatch_async_turn(
+                        self,
+                        g,
                         AsyncTurnSpec {
                             thread_id,
                             mode,
@@ -5499,12 +5575,14 @@ impl DesktopService {
                 };
                 t.updated_at = short_now();
                 g.workspace_agent.bump_search_revision();
-                g.workspace_agent.persist_completed_turn(
-                    thread_id,
-                    user_msg,
-                    asst_msg,
-                    Some(receipt),
-                );
+                g = self.save_chat(g, thread_id, |g| {
+                    g.workspace_agent.persist_completed_turn(
+                        thread_id,
+                        user_msg,
+                        asst_msg,
+                        Some(receipt),
+                    )
+                });
                 broadcast_workspace_update(&mut g, Some(thread_id.to_owned()));
                 Ok(TurnSubmissionOutcome::Dispatched {
                     thread_id: thread_id.to_owned(),

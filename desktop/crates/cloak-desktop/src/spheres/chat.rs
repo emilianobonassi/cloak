@@ -2451,7 +2451,7 @@ fn render_unified_composer(
             }
             let mut seen: std::collections::BTreeMap<String, usize> =
                 std::collections::BTreeMap::new();
-            let warnings: Vec<String> = attachments
+            let mut warnings: Vec<String> = attachments
                 .iter()
                 .filter_map(|att| {
                     att.supported
@@ -2460,6 +2460,35 @@ fn render_unified_composer(
                         .map(|w| format!("{}: {w}", middle_truncate(&att.filename, 24)))
                 })
                 .collect();
+            let agent = mode == ChatMode::Agent;
+            if agent {
+                // Count the same escaped JSON as dispatch, including the fixed-width SHA-256.
+                const LIMIT: usize = 32 * 1024;
+                let mut bytes = 2;
+                for att in attachments.iter().filter(|a| a.supported) {
+                    let name = att.filename.rsplit(['/', '\\']).next().unwrap_or_default();
+                    let text = att.text_content.as_deref().unwrap_or_default();
+                    if text.is_empty() {
+                        if att.warning.is_none() {
+                            warnings.push(format!("{} · no readable text", middle_truncate(name, 20)));
+                        }
+                    } else if att.warning.is_some() || text.len() as u64 != att.byte_len
+                        || name.to_ascii_lowercase().ends_with(".pdf") || text.starts_with("%PDF-")
+                        || text.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t')) {
+                        warnings.push(format!("{} · needs complete UTF-8 text", middle_truncate(name, 20)));
+                    }
+                    if att.byte_len > LIMIT as u64 {
+                        bytes = LIMIT + 1;
+                    } else if bytes <= LIMIT {
+                        bytes += usize::from(bytes > 2) + serde_json::json!({
+                            "basename": name, "sha256": "0".repeat(64), "bytes": att.byte_len, "text": text
+                        }).to_string().len();
+                    }
+                }
+                if bytes > LIMIT {
+                    warnings.push("Over Agent’s 32 KiB limit with file details. Remove files or shorten the text.".into());
+                }
+            }
             let chips = h_flex()
                 .w_full()
                 .gap_1()
@@ -2474,7 +2503,7 @@ fn render_unified_composer(
                         *c += 1;
                         *c
                     };
-                    let base = middle_truncate(&att.filename, if att.supported { 24 } else { 20 });
+                    let base = middle_truncate(&att.filename, if agent { 14 } else if att.supported { 24 } else { 20 });
                     let name = if totals.get(&key).copied().unwrap_or(0) > 1 {
                         format!("{base} #{ord}")
                     } else {
@@ -2503,7 +2532,9 @@ fn render_unified_composer(
                     b = if att.supported { b.ghost() } else { b.danger() };
                     b
                 }));
-            el.child(chips).when(!warnings.is_empty(), |el| {
+            el.child(chips).when(agent, |el| {
+                el.child(div().text_xs().text_color(cx.theme().muted_foreground).child("Read-only copy · for this turn"))
+            }).when(!warnings.is_empty(), |el| {
                 el.child(
                     div()
                         .w_full()

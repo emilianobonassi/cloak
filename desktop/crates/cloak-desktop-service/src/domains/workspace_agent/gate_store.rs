@@ -130,7 +130,13 @@ pub struct HostGateStore {
 
 impl HostGateStore {
     pub fn new(workspace_root: &Path) -> Self {
-        let mut store = Self {
+        let mut store = Self::empty(workspace_root);
+        store.reload_sealed_sessions();
+        store
+    }
+
+    fn empty(workspace_root: &Path) -> Self {
+        Self {
             workspace_root: workspace_root.to_path_buf(),
             root_dir: workspace_root.join("gate_store"),
             secret_store: SecretStore::new(workspace_root),
@@ -144,9 +150,38 @@ impl HostGateStore {
             load_errors: Vec::new(),
             legacy_chat_saving: None,
             legacy_chat_saving_imported: false,
-        };
-        store.reload_sealed_sessions();
-        store
+        }
+    }
+
+    // The caller owns this session's write slot. Draft-only writes never copy the transcript.
+    pub(super) fn writer(&self, id: &str, transcript: bool) -> Self {
+        let mut io = Self::empty(&self.workspace_root);
+        io.tombstones_loaded_ok = self.tombstones_loaded_ok;
+        io.session_scan_failed = self.session_scan_failed;
+        let safe = Self::sanitize_session_id(id);
+        if self.unreadable_session_ids.contains(&safe) {
+            io.unreadable_session_ids.insert(safe);
+        }
+        if self.is_tombstoned(id) {
+            io.tombstoned_sessions.insert(id.to_owned());
+        }
+        if transcript && let Some(bucket) = self.sessions.get(id) {
+            io.sessions.insert(id.to_owned(), bucket.clone());
+        }
+        io
+    }
+
+    pub(super) fn sidecar_absent(&self, id: &str, suffix: &str) -> bool {
+        let path = self.sidecar_path(&Self::sanitize_session_id(id), suffix);
+        matches!(path.try_exists(), Ok(false))
+    }
+
+    pub(super) fn session_error(&self, id: &str) -> Option<String> {
+        self.sessions.get(id)?.last_error.clone()
+    }
+
+    pub(super) fn commit_writer(&mut self, io: Self) {
+        self.sessions.extend(io.sessions);
     }
 
     pub fn workspace_root(&self) -> &Path {
