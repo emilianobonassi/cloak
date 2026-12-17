@@ -4,7 +4,16 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
-- **Improvement · Work → Visa** Preview public Tempo tasks from Taskmarket, save drafts by project and review files on Mac, Windows and Linux. Connecting Visa CLI, finding screened tasks and reviewing free submissions require an Apple silicon Mac. Purchases are off.
+## v0.11.6 (Stable + Beta · 3-OS Source Release) — 2026-12-16
+
+Synchronized Stable + Beta release (`origin/main` == `origin/beta`) bumping macOS, Windows, and Linux source manifests to `0.11.6` atop `0.11.5 (1517)`. Published Windows and Linux installers remain on their live prerelease tags until `windows-0.11.6` / `linux-0.11.6` publish, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, and Zama (Sepolia) mainnet locks remain active pending independent security audit.
+
+### Taskmarket TAP Media Bounties & Work → Visa
+- **Taskmarket Native Visa TAP Verification & Media Bounty Studio (macOS, Windows & Linux):** Added sealed ECDSA P-256 Visa TAP key management (`tap-keys.seal`) with canonical EIP-191 enrolment, hosted zero-charge verification link + automatic 5s status polling, PKCS#8/SEC1 key import/removal protected by OS owner authentication (Touch ID / Windows Hello / Polkit + `PolicyEpoch`), automatic RFC 9421 signing on TAP-gated writes, and actionable Action-Graph readiness blockers. Added cross-chain pasted task-link retention (Base → Tempo), a worker-mode Public Competition Gallery with live animated GIF playback and an `8 MB` raster preview cap (resolving artifact UUIDs from `/submissions`), "Beat These Entries in Cloak Chat" brainstorming digest, a zero-dependency local Video → Captioned Meme GIF converter (`<= 29s`, `AVFoundation`/`ImageIO` on macOS and HTML5 canvas/GIF89a on Windows/Linux), and a 1-click multi-artifact bounty composer (`entry.md` + media) that supports free submissions (`requiresPayment: false`) with `$0.00 OUSD` wallets.
+- **Work → Visa Preview & Drafts (macOS, Windows & Linux):** Preview public Tempo tasks from Taskmarket, save drafts by project, and review files across macOS, Windows, and Linux with Taskmarket/Visa Tempo collision guards and `Preview in Visa` handoff controls. Connecting Visa CLI, finding screened tasks, and reviewing free submissions require an Apple silicon Mac; purchases remain off and live card verification is pending.
+
+### Security & Dependency Updates
+- **Dependabot CVEs & Windows Tauri Sync:** Patched 14 high/critical dependency CVEs (`zip`, `lopdf`, `undici`, `ws`, `underscore`), synced `@tauri-apps/api` (`2.12.5`) and `plugin-updater` (`2.14.1`) with their Rust crates, and maintained all `50` Everystate TLA+ models (`233` configs) with the `0.11.6` legacy production LOC allowance for combined Visa + Taskmarket TAP support.
 
 ## v0.11.5 (Stable + Beta · 3-OS Source Release) — 2026-12-16
 

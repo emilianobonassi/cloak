@@ -5188,7 +5188,7 @@ dependencies = [
 
 [[package]]
 name = "regents-cloak"
-version = "0.11.5"
+version = "0.11.6"
 dependencies = [
  "arboard",
  "base64 0.22.1",

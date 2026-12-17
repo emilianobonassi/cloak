@@ -1,5 +1,5 @@
-Cloak 0.11.5 for Mac
+Cloak 0.11.6 for Mac
 
-- Launches Cloak Agent v1 with native llama-worker structured tool calling (10/10 local models) & live PolicyEpoch sync.
-- Upgrades Taskmarket 10x Workbench with Action-Graph readiness, native virtualized scrolling, and state-machine fixes.
-- Hardens Privacy Shield, mcp-proxy/bridge, and coding agent wirers with strict remote policy and Hermes routing checks.
+- Adds Taskmarket Visa TAP verification, animated GIF gallery, Video-to-GIF studio, and 1-click free bounty entries.
+- Adds Work → Visa task previews and project drafts across 3 OSes (Visa CLI connect on Apple silicon Mac; purchases off).
+- Patches 14 high/critical dependency CVEs and syncs Windows Tauri API and updater packages.

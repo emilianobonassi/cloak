@@ -55,7 +55,7 @@ export function TrayPanelWindow() {
   const [pinned, setPinned] = useState<PinnedAppDto[]>([]), [activity, setActivity] = useState<ActivityEntryDto[]>([]), [phase3, setPhase3] = useState<Phase3RuntimeStatusDto | null>(null);
   const [llama, setLlama] = useState<ManagedLlamaStatusDto | null>(null), [catalog, setCatalog] = useState<GgufCatalogSnapshotDto | null>(null);
   const [choosingFor, setChoosingFor] = useState<string | null>(null), [problem, setProblem] = useState<string | null>(null), [showEndpoints, setShowEndpoints] = useState(false);
-  const version = useAppVersion("0.11.5"), stateSeq = useSeqGuard(), { copiedKey, copy: copyText } = useCopyText();
+  const version = useAppVersion("0.11.6"), stateSeq = useSeqGuard(), { copiedKey, copy: copyText } = useCopyText();
   const [stateError, setStateError] = useState<string | null>(null);
   const [pauseTarget, setPauseTarget] = useState(false);
 
