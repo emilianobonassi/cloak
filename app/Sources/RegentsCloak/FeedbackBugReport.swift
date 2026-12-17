@@ -3,6 +3,7 @@ import CloakChat
 import CloakControl
 import CloakDoor
 import CloakSupervisor
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -38,28 +39,294 @@ struct XBrandIcon: View {
     }
 }
 
+@MainActor @Observable
+final class FeedbackNotificationCenter {
+    static let shared = FeedbackNotificationCenter()
+    private static let storageKey = "cloak.feedback.tracked.v1"
+    private static let minPollInterval: TimeInterval = 180
+
+    private(set) var records: [FeedbackAckRecord] = []
+    private(set) var isChecking = false
+    @ObservationIgnored private var lastCheckedAt: Date?
+    @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var activeRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var profileObserver: (any NSObjectProtocol)?
+
+    private init() {
+        records = loadRecords()
+        profileObserver = NotificationCenter.default.addObserver(
+            forName: .cloakSecurityProfileChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if AppSettings.standard.effectiveSecurityProfile != .privateCloud {
+                    self?.cancelInFlight()
+                }
+            }
+        }
+    }
+
+    func visibleNotifications(for profile: SecurityProfile) -> [FeedbackAckRecord] {
+        FeedbackAckLedger.visibleNotifications(in: records, securityProfile: profile)
+    }
+
+    func recordSubmission(receipt: FeedbackSubmissionReceipt, kind: FeedbackKind, preview: String) {
+        records = FeedbackAckLedger.recordSubmission(
+            records: records,
+            receipt: receipt,
+            kind: kind,
+            preview: preview
+        )
+        saveRecords()
+    }
+
+    func dismiss(id: String) {
+        records = FeedbackAckLedger.dismiss(id: id, in: records)
+        saveRecords()
+    }
+
+    func cancelInFlight() {
+        generation &+= 1
+        activeRefreshTask?.cancel()
+        activeRefreshTask = nil
+        isChecking = false
+        lastCheckedAt = nil
+    }
+
+    func refreshIfAllowed(profile: SecurityProfile, force: Bool = false) async {
+        guard profile == .privateCloud else {
+            cancelInFlight()
+            return
+        }
+        let items = FeedbackAckLedger.queryItems(
+            from: records,
+            securityProfile: profile,
+            includeDismissed: force
+        )
+        guard !items.isEmpty else {
+            return
+        }
+        if !force, let last = lastCheckedAt, Date().timeIntervalSince(last) < Self.minPollInterval {
+            return
+        }
+        guard !isChecking else {
+            return
+        }
+        generation &+= 1
+        let gen = generation
+        isChecking = true
+        let task = Task { @MainActor [weak self] in
+            guard let self else {
+                return
+            }
+            defer {
+                if self.generation == gen {
+                    self.isChecking = false
+                    self.activeRefreshTask = nil
+                }
+            }
+            do {
+                let updates = try await FeedbackSubmitter.checkStatuses(
+                    items,
+                    securityProfile: profile,
+                    appVersion: FeedbackBugReportSheet.release
+                )
+                guard !Task.isCancelled,
+                      self.generation == gen,
+                      AppSettings.standard.effectiveSecurityProfile == .privateCloud
+                else {
+                    return
+                }
+                self.lastCheckedAt = Date()
+                let next = FeedbackAckLedger.apply(updates: updates, to: self.records)
+                if next != self.records {
+                    self.records = next
+                    self.saveRecords()
+                }
+            } catch {
+                if !Task.isCancelled, self.generation == gen {
+                    self.lastCheckedAt = Date()
+                }
+            }
+        }
+        activeRefreshTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    private func loadRecords() -> [FeedbackAckRecord] {
+        guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
+              let decoded = try? JSONDecoder().decode([FeedbackAckRecord].self, from: data)
+        else {
+            return []
+        }
+        return FeedbackAckLedger.prune(decoded)
+    }
+
+    private func saveRecords() {
+        guard let data = try? JSONEncoder().encode(records) else {
+            return
+        }
+        UserDefaults.standard.set(data, forKey: Self.storageKey)
+    }
+}
+
 private struct BugReportCornerOverlay: ViewModifier {
     @State private var showingSheet = false
     @State private var capturedScreen: (image: NSImage, pngData: Data)?
     @State private var hovering = false
+    @State private var confirmExternalURL: URL?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    private var settings: AppSettings { AppSettings.standard }
+    private var notifications: FeedbackNotificationCenter { FeedbackNotificationCenter.shared }
+
     func body(content: Content) -> some View {
+        let profile = settings.effectiveSecurityProfile
+        let visibleAcks = notifications.visibleNotifications(for: profile)
+
         content
             .overlay(alignment: .bottomTrailing) {
-                Button { capturedScreen = CloakWindowSnapshot.captureActiveWindow(); showingSheet = true } label: {
-                    Image(systemName: "ladybug.fill").font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(hovering ? Color.primary : Color.secondary)
-                        .frame(width: 30, height: 30).background(.ultraThinMaterial, in: Circle())
-                        .overlay(Circle().stroke(Color.primary.opacity(hovering ? 0.28 : 0.12), lineWidth: 1))
-                        .shadow(color: .black.opacity(hovering ? 0.22 : 0.14), radius: hovering ? 6 : 4, y: 2)
-                        .animation(reduceMotion ? nil : .hover, value: hovering)
+                VStack(alignment: .trailing, spacing: 8) {
+                    if let latest = visibleAcks.first {
+                        feedbackAckBanner(for: latest, extraCount: max(0, visibleAcks.count - 1))
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
+                    Button {
+                        capturedScreen = CloakWindowSnapshot.captureActiveWindow()
+                        showingSheet = true
+                    } label: {
+                        Image(systemName: "ladybug.fill")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(hovering ? Color.primary : Color.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(.ultraThinMaterial, in: Circle())
+                            .overlay(Circle().stroke(Color.primary.opacity(hovering ? 0.28 : 0.12), lineWidth: 1))
+                            .overlay(alignment: .topTrailing) {
+                                if !visibleAcks.isEmpty {
+                                    Circle()
+                                        .fill(Color.green)
+                                        .frame(width: 8, height: 8)
+                                        .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                                        .offset(x: 1, y: -1)
+                                }
+                            }
+                            .shadow(color: .black.opacity(hovering ? 0.22 : 0.14), radius: hovering ? 6 : 4, y: 2)
+                            .animation(reduceMotion ? nil : .hover, value: hovering)
+                    }
+                    .buttonStyle(.tactile(Circle(), pressScale: 0.92, hoverOpacity: 0))
+                    .onHover { hovering = $0 }
+                    .accessibilityLabel("Feedback & Bug Report")
+                    .tip("Feedback & Bug Report")
                 }
-                .buttonStyle(.tactile(Circle(), pressScale: 0.92, hoverOpacity: 0)).onHover { hovering = $0 }
-                .accessibilityLabel("Feedback & Bug Report").tip("Feedback & Bug Report")
-                .padding(.trailing, 14).padding(.bottom, 14)
+                .padding(.leading, 14)
+                .padding(.trailing, 14)
+                .padding(.bottom, 14)
             }
-            .sheet(isPresented: $showingSheet) { FeedbackBugReportSheet(initialScreenCapture: capturedScreen, onClose: { showingSheet = false }) }
+            .task(id: profile) {
+                guard profile == .privateCloud else {
+                    notifications.cancelInFlight()
+                    return
+                }
+                while !Task.isCancelled {
+                    await notifications.refreshIfAllowed(profile: profile)
+                    do {
+                        try await Task.sleep(for: .seconds(600))
+                    } catch {
+                        break
+                    }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                Task {
+                    await notifications.refreshIfAllowed(profile: settings.effectiveSecurityProfile)
+                }
+            }
+            .sheet(isPresented: $showingSheet) {
+                FeedbackBugReportSheet(initialScreenCapture: capturedScreen, onClose: { showingSheet = false })
+            }
+            .cloakExternalBrowserSheet($confirmExternalURL)
+    }
+
+    private func feedbackAckBanner(for record: FeedbackAckRecord, extraCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.green)
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(extraCount > 0 ? "Regents acknowledged your feedback (+\(extraCount) more)" : "Regents acknowledged your feedback")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let note = record.acknowledgmentNote, !note.isEmpty {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(4)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    } else {
+                        Text("Thank you for sending report \(record.id).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 4)
+                Button {
+                    notifications.dismiss(id: record.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss feedback acknowledgement")
+            }
+            AdaptiveSplitRow(spacing: 6, verticalSpacing: 4, minSpacer: 4, trailingWrap: .flow) {
+                HStack(spacing: 6) {
+                    if let url = record.validatedPatchbayURL {
+                        Button {
+                            confirmExternalURL = url
+                        } label: {
+                            Label("View on Patchbay", systemImage: "arrow.up.right")
+                                .font(.caption2.weight(.medium))
+                                .fixedSize()
+                        }
+                        .buttonStyle(.cloakPush)
+                        .controlSize(.mini)
+                    }
+                    Button("Details") {
+                        capturedScreen = CloakWindowSnapshot.captureActiveWindow()
+                        showingSheet = true
+                    }
+                    .controlSize(.mini)
+                    .fixedSize()
+                }
+            } trailing: {
+                Text(record.id)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: 300, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
     }
 }
 
@@ -113,14 +380,27 @@ struct FeedbackBugReportSheet: View {
     }
 
     var body: some View {
-        ActionSheetChrome(title: "Feedback & Bug Report", subtitle: "Cloak \(Self.release) · Nothing leaves your Mac without your action.", symbol: "ladybug.fill", symbolTint: .orange, width: 650, height: 600, onDismissRequest: onClose) {
+        ActionSheetChrome(
+            title: "Feedback & Bug Report",
+            subtitle: "Cloak \(Self.release) · Drafts stay local; All modes checks Sentinel for sent report updates.",
+            symbol: "ladybug.fill",
+            symbolTint: .orange,
+            width: 650,
+            height: 600,
+            onDismissRequest: onClose
+        ) {
             Button { confirmExternalURL = Self.xURL } label: {
                 HStack(spacing: 5) { XBrandIcon(size: 12); Text("@regents_sh").font(.caption.weight(.medium)) }
                     .padding(.horizontal, 9).padding(.vertical, 5).background(Color.primary.opacity(0.08), in: Capsule())
             }
             .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).fixedSize().accessibilityLabel("Follow Regents on X").tip("Open x.com/regents_sh")
         } content: {
-            Form { feedbackSection; bugReportSection }.formStyle(.grouped)
+            Form {
+                feedbackSection
+                recentSubmissionsSection
+                bugReportSection
+            }
+            .formStyle(.grouped)
         } footer: {
             Button { confirmExternalURL = Self.xURL } label: { HStack(spacing: 5) { XBrandIcon(size: 12); Text("x.com/regents_sh").font(.caption) }.padding(.horizontal, 6).padding(.vertical, 3) }
                 .buttonStyle(.tactile(Capsule(), pressScale: 0.96, hoverOpacity: 0.08)).foregroundStyle(.secondary).fixedSize().accessibilityLabel("Open x.com/regents_sh")
@@ -130,7 +410,21 @@ struct FeedbackBugReportSheet: View {
             }
             Button("Done", action: onClose).buttonStyle(.cloakProminent).keyboardShortcut(.cancelAction).fixedSize().layoutPriority(1)
         }
-        .onAppear { if screenCapture == nil { screenCapture = initialScreenCapture } }
+        .onAppear {
+            if screenCapture == nil {
+                screenCapture = initialScreenCapture
+            }
+        }
+        .task {
+            await FeedbackNotificationCenter.shared.refreshIfAllowed(
+                profile: AppSettings.standard.effectiveSecurityProfile
+            )
+        }
+        .onChange(of: AppSettings.standard.effectiveSecurityProfile) { _, next in
+            if next != .privateCloud {
+                FeedbackNotificationCenter.shared.cancelInFlight()
+            }
+        }
         .modalEditingGuard(isSendingAny || !trimmedFeedback.isEmpty || !attachments.isEmpty)
         .sheet(isPresented: $showingDiagnostics) {
             if let app = AppDelegate.current { DiagnosticReportSheet(supervisor: Launch.supervisor, negotiatedCryptoSummary: app.nearMode.negotiatedCryptoSummary) }
@@ -231,6 +525,84 @@ struct FeedbackBugReportSheet: View {
         .disabled(isSendingAny || (trimmedFeedback.isEmpty && attachments.isEmpty) || exceedsDirectSendLimit)
         .tip(exceedsDirectSendLimit ? "Direct Send supports up to 4 images / 10 MB — use Save Package… for larger sets." : "Send feedback directly to Regents.")
         .accessibilityLabel("Send feedback to Regents")
+    }
+
+    @ViewBuilder
+    private var recentSubmissionsSection: some View {
+        let profile = AppSettings.standard.effectiveSecurityProfile
+        let center = FeedbackNotificationCenter.shared
+        if profile == .privateCloud && !center.records.isEmpty {
+            Section {
+                ForEach(center.records.prefix(5)) { record in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: record.isAcknowledged ? "checkmark.seal.fill" : "clock")
+                                .font(.caption)
+                                .foregroundStyle(record.isAcknowledged ? .green : .secondary)
+                                .accessibilityHidden(true)
+                            Text(record.isAcknowledged ? "Acknowledged" : "Sent")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(record.isAcknowledged ? .primary : .secondary)
+                            Text(record.id)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            if let url = record.validatedPatchbayURL {
+                                Button {
+                                    confirmExternalURL = url
+                                } label: {
+                                    Label("Patchbay", systemImage: "arrow.up.right")
+                                        .font(.caption2)
+                                        .fixedSize()
+                                }
+                                .controlSize(.mini)
+                            }
+                            if record.isAcknowledged && record.dismissedAt == nil {
+                                Button("Dismiss") {
+                                    center.dismiss(id: record.id)
+                                }
+                                .controlSize(.mini)
+                                .fixedSize()
+                            }
+                        }
+                        Text(record.preview)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        if let note = record.acknowledgmentNote, !note.isEmpty {
+                            Text("Regents: \(note)")
+                                .font(.caption)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                HStack {
+                    Text("Your Recent Feedback")
+                    Spacer(minLength: 8)
+                    Button {
+                        Task {
+                            await center.refreshIfAllowed(profile: profile, force: true)
+                        }
+                    } label: {
+                        if center.isChecking {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Text("Check Status")
+                                .font(.caption2)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .disabled(center.isChecking)
+                }
+            }
+        }
     }
 
     private var bugReportSection: some View {
@@ -403,6 +775,11 @@ struct FeedbackBugReportSheet: View {
         let submittedIDs = attachments.map(\.id)
         do {
             let receipt = try await FeedbackSubmitter.submit(req, securityProfile: AppSettings.standard.effectiveSecurityProfile)
+            FeedbackNotificationCenter.shared.recordSubmission(
+                receipt: receipt,
+                kind: kind,
+                preview: req.message
+            )
             if shot != nil { screenshotSentReceipt = receipt } else { sentReceipt = receipt }
             if feedbackText != req.message || attachments.map(\.id) != submittedIDs {
                 statusMessage = "Sent the earlier draft. Your edits are still here."
