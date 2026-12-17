@@ -15,7 +15,7 @@ use cloak_core::{
     probe_blackthorn_bridge, run_blackthorn_cli_verify, validate_blackthorn_port,
 };
 use serde_json::{Value, json};
-use tauri::{State, WebviewWindow};
+use tauri::{AppHandle, State, WebviewWindow};
 
 use crate::{AppError, CloakRuntime, lock_state};
 
@@ -41,7 +41,8 @@ fn has_blackthorn_key(rt: &CloakRuntime) -> bool {
 }
 
 #[tauri::command]
-pub(crate) async fn blackthorn_action(
+pub async fn blackthorn_action(
+    app: AppHandle,
     window: WebviewWindow,
     runtime: State<'_, Arc<CloakRuntime>>,
     action: String,
@@ -121,13 +122,13 @@ pub(crate) async fn blackthorn_action(
             })
             .map_err(|e| AppError::Runtime(e.to_string()))?;
 
-            let _ = runtime.mutate_config(|c| {
+            let _ = crate::update_cfg_and_emit(&app, &runtime, |c| {
                 c.blackthorn_port = next.config.bridge_port;
                 c.blackthorn_tor = next.config.via_tor_attestation;
                 c.blackthorn_require_attestation = next.config.require_verified_attestation;
                 c.chat_models
                     .insert(DoorRoute::Blackthorn, next.config.selected_model_id.clone());
-            });
+            })?;
             runtime
                 .door_state
                 .invalidate_models_cache(Some(DoorRoute::Blackthorn));
