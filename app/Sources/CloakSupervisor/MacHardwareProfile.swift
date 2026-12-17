@@ -87,6 +87,7 @@ public struct MacHardwareProfile: Sendable, Equatable {
         return nil
     }
     public var canRunInkling2Small: Bool { memoryGiB >= 192 }
+    public var canRunDeepSeekV41AbliteratedMLX: Bool { memoryGiB >= 256 }
 
     public static let verifiedInkling2SmallQuants: [RecommendedSmallQuant] = [
         .init(id: "peasantsmith-iq2-xxs-mix", title: "Inkling 2 Small · IQ2_XXS-mix (GGUF)", engine: "llama.cpp (inkling2)",
@@ -103,13 +104,44 @@ public struct MacHardwareProfile: Sendable, Equatable {
               highlight: "Near-lossless NVFP4 + 4-bit MLX flagship with DSpark MTP for 512 GB Mac Studio."),
     ]
 
+    public static let verifiedDeepSeekV41AbliteratedMLXQuants: [RecommendedSmallQuant] = [
+        .init(id: "orcarouter-deepseek-v41-abliterated-4bit",
+              title: "DeepSeek V4.1 Flash 1214 Abliterated · 4-bit (MLX)",
+              engine: "mlx-vlm (deepseek_v41 fork)",
+              repo: "orcarouter/DeepSeek-V4.1-Flash-1214-abliterated-MLX",
+              sizeGB: 458.7, minRAMGiB: 512,
+              highlight: "Recommended 4-bit OrcaSAQ mixed-precision (MIT, gated HF) for 512 GB Macs; "
+                + "8-bit attention, higher-bit w2, BF16 embeddings."),
+        .init(id: "orcarouter-deepseek-v41-abliterated-3bit",
+              title: "DeepSeek V4.1 Flash 1214 Abliterated · 3-bit (MLX)",
+              engine: "mlx-vlm (deepseek_v41 fork)",
+              repo: "orcarouter/DeepSeek-V4.1-Flash-1214-abliterated-MLX",
+              sizeGB: 364.3, minRAMGiB: 512,
+              highlight: "Balanced 3-bit OrcaSAQ mixed-precision (MIT, gated HF) leaving extra KV-cache headroom on 512 GB Macs."),
+        .init(id: "orcarouter-deepseek-v41-abliterated-2bit",
+              title: "DeepSeek V4.1 Flash 1214 Abliterated · 2-bit (MLX)",
+              engine: "mlx-vlm (deepseek_v41 fork)",
+              repo: "orcarouter/DeepSeek-V4.1-Flash-1214-abliterated-MLX",
+              sizeGB: 212.2, minRAMGiB: 256,
+              highlight: "2-bit g128 format floor (MIT, gated HF, DSpark dropped) that fits 256 GB Macs — pick for fit, not quality."),
+    ]
+
     private static func quant(_ id: String) -> RecommendedSmallQuant? { verifiedInkling2SmallQuants.first { $0.id == id } }
+    private static func deepSeekAbliteratedQuant(_ id: String) -> RecommendedSmallQuant? {
+        verifiedDeepSeekV41AbliteratedMLXQuants.first { $0.id == id }
+    }
 
     public var bestFittingInkling2SmallQuant: RecommendedSmallQuant? {
         if memoryGiB >= 448 { return Self.quant("mlx-oq4e") }
         if memoryGiB >= 384 { return Self.quant("hygaard-oqe-307") }
         if memoryGiB >= 256 { return Self.quant("hygaard-oq2e") }
         if memoryGiB >= 192 { return Self.quant("peasantsmith-iq2-xxs-mix") }
+        return nil
+    }
+
+    public var bestFittingDeepSeekV41AbliteratedMLXQuant: RecommendedSmallQuant? {
+        if memoryGiB >= 512 { return Self.deepSeekAbliteratedQuant("orcarouter-deepseek-v41-abliterated-4bit") }
+        if memoryGiB >= 256 { return Self.deepSeekAbliteratedQuant("orcarouter-deepseek-v41-abliterated-2bit") }
         return nil
     }
 

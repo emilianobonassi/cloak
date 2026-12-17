@@ -11,6 +11,12 @@ export const LOCAL_MODEL_CATEGORIES: readonly LocalModelCategoryMeta[] = [
   { id: "everydayAgentic", label: "Everyday, Agentic", description: "Daily-driver chat, coding, tool calling, multimodal vision, and specialist GGUFs." },
   { id: "smarterSlower", label: "Smarter, Slower", description: "Frontier high-memory reasoning and large coding models that trade speed for depth." },
   { id: "scientific", label: "Scientific", description: "Local biology, protein dynamics, sequence embeddings, and biomedical literature models." },
+  {
+    id: "uncensoredAbliterated",
+    label: "Uncensored / Abliterated",
+    description:
+      "Opt-in refusal-removed and abliterated models (plus built-in GGUFs with an optional Unfiltered LoRA) for research and red-teaming.",
+  },
 ] as const;
 
 export const isGgufRunnable = (m: Pick<GgufModelStatusDto, "filename">): boolean => m.filename.toLowerCase().endsWith(".gguf");
@@ -23,6 +29,7 @@ export const isFeatured32GbModel = (m: Pick<GgufModelStatusDto, "id">): boolean 
 export function resolveLocalModelCategory(m: Pick<GgufModelStatusDto, "id" | "role" | "catalogCategory">): LocalModelCategory {
   if (m.catalogCategory) return m.catalogCategory;
   const id = m.id.toLowerCase();
+  if (id.includes("abliterated") || id.includes("uncensored") || id.includes("unbound")) return "uncensoredAbliterated";
   if (id.includes("nemotron-3.5-decision") || m.role === "fastSmall") return "fastDecisions";
   if (id.includes("deepseek-v41-flash") || id.includes("flash-next")) return "smarterSlower";
   if (m.role === "science") return "scientific";
@@ -56,7 +63,20 @@ export const MODEL_CANDIDATES: ModelCandidate[] = (
     ["qwen3.6-35b-a3b", "Qwen3.6-35B-A3B (Fast MoE)", "Coding & tools", "everydayAgentic", "mlx-community/Qwen3.6-35B-A3B-4bit", "Splash / mlx-serve", false, 20.0, 22.0, 32768, 32, "High-speed coding and tool model that activates only 3B parameters per token (180–261 tok/s on M4 Max). Stays responsive on 32 GB machines."],
     ["daisyrose-27b", "DaisyRose-27B", "Coding & tools", "everydayAgentic", "mlx-community/DaisyRose-27B-4bit", "vmlx-swift (52fdb628 · MLXVLM)", false, 16.1, 26.7, 32768, 36, "Vision, coding, and tool-capable 27B model (passed 7/7 benchmark suites with tighter coding answers; slightly slower than Qwen 3.8 27B on throughput)."],
     ["qwen3.8-27b-super-adapter", "Qwen3.8-27B Super-Adapter", "Coding & tools", "everydayAgentic", "harness-hub/Qwen3.8-27B-super-adapter-GGUF", "llama.cpp (requires Qwen3.8-27B Q8 base)", false, 0.96, 31.0, 32768, 48, "Small 956 MB coding add-on for Qwen 3.8 27B (requires the Q8 base model). Pending validation with Cloak coding apps on llama.cpp."],
-    ["inkling-mini-unbound", "Inkling 2 Mini Unbound", "More models…", "everydayAgentic", "nokeepai/Inkling-2-Mini-Unbound", "llama.cpp", false, 10.5, 11.5, 19456, 16, "Optional community variant kept separate from Prime so you can opt in to different response behavior explicitly."],
+    [
+      "inkling-mini-unbound",
+      "Inkling 2 Mini Unbound",
+      "More models…",
+      "uncensoredAbliterated",
+      "nokeepai/Inkling-2-Mini-Unbound",
+      "llama.cpp",
+      false,
+      10.5,
+      11.5,
+      19456,
+      16,
+      "Optional community variant kept separate from Prime so you can opt in to different response behavior explicitly.",
+    ],
     ["inkling-mini-exl3", "Inkling 2 Mini EXL3 (Experimental)", "More models…", "everydayAgentic", "grantoverton/Inkling-2-Mini-EXL3", "TensorFold (PR #5610 fork)", true, 10.1, 13.5, 19456, 24, "Experimental fast-drafting edition (up to ~260 tok/s code on high-end hardware). Requires a custom engine fork and is tracked separately from Prime."],
     ["kolibri-1.1", "Kolibri 1.1 (64 GB+ Specialist)", "More models…", "smarterSlower", "Aleph-Alpha/Kolibri-1.1-GGUF", "llama.cpp (upstream pending)", false, 40.2, 48.0, 32768, 64, "Large specialist model for 64 GB+ workstations (40.2 GB download). Waiting on mainstream llama.cpp support."],
     ["bioemu2-mlx", "BioEmu2-MLX (Protein Ensembles & MD)", "Science", "scientific", "bios-labs/BioEmu2-MLX", "Python / marimo (Apple Silicon MLX; PyTorch CUDA for PC/Linux)", false, 2.0, 10.7, 0, 16, "Equilibrium protein conformational sampling & local molecular dynamics (~2 GB weights). Supply a local alignment so unpublished sequences stay on your machine; not a chat GGUF model."],
@@ -68,7 +88,10 @@ export const MODEL_CANDIDATES: ModelCandidate[] = (
 ).map(([id, name, role, catalogCategory, repo, engine, experimental, downloadGb, memoryGb, contextTokens, needsMemoryGb, evidence]) => ({ id, name, role, catalogCategory, repo, engine, experimental, downloadGb, memoryGb, contextTokens, needsMemoryGb, evidence }));
 
 export const SCIENTIFIC_CANDIDATES = MODEL_CANDIDATES.filter((m) => m.catalogCategory === "scientific");
-export const NON_SCIENTIFIC_CANDIDATES = MODEL_CANDIDATES.filter((m) => m.catalogCategory !== "scientific");
+export const UNCENSORED_CANDIDATES = MODEL_CANDIDATES.filter((m) => m.catalogCategory === "uncensoredAbliterated");
+export const NON_SCIENTIFIC_CANDIDATES = MODEL_CANDIDATES.filter(
+  (m) => m.catalogCategory !== "scientific" && m.catalogCategory !== "uncensoredAbliterated",
+);
 
 export const candidateResources = (m: ModelCandidate) =>
   `${m.downloadGb < 1 ? `${Math.round(m.downloadGb * 1000)} MB` : `${m.downloadGb.toFixed(1)} GB`} download · ~${m.memoryGb.toFixed(1)} GB RAM${m.contextTokens > 0 ? ` · ${m.contextTokens >= 1000 ? `${Math.floor(m.contextTokens / 1000)}K ctx` : `${m.contextTokens} ctx`}` : ""}`;

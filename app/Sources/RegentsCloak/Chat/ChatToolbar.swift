@@ -54,12 +54,19 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
         let detail: String
         let selected: Bool
         var section: String? = nil
+        var isUncensored: Bool = false
         var priceSummary: String? = nil
         var veniceTier: VeniceTier? = nil
         var createdAt: Date? = nil
         var freshnessBadge: CloudModelFreshness.Badge? = nil
         var privacyBadge: CloudModelPrivacyBadge? = nil
         var servingOptions: [CloudModelServingOption] = []
+
+        var isUncensoredOrAbliterated: Bool {
+            if isUncensored || section == "NEAR AI Red" { return true }
+            let haystack = "\(id) \(name) \(detail)".lowercased()
+            return haystack.contains("uncensored") || haystack.contains("abliterated") || haystack.contains("unbound")
+        }
     }
 
     private static let usdPerMillionFormat = Decimal.FormatStyle.Currency(code: "USD").precision(.fractionLength(2...4))
@@ -303,25 +310,34 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
     }
 
     @MainActor
-    func filteredModelEntries(chat: Chat, conversation: Conversation?, isActive: Bool, query q: String, limit: Int) -> (total: Int, items: [ModelEntry]) {
+    func filteredModelEntries(
+        chat: Chat,
+        conversation: Conversation?,
+        isActive: Bool,
+        query q: String,
+        uncensoredOnly: Bool = false,
+        limit: Int
+    ) -> (total: Int, uncensoredCount: Int, items: [ModelEntry]) {
         let pool = Self.privateRoutePool(chat: chat)
         let now = Date.now
+        let entries: [ModelEntry]
         if self == .surplus {
             let all = chat.surplusMode.offered, sel = conversation?.surplus?.model ?? chat.surplusMode.effectiveChoice?.id
-            let enriched = all.map { enrich(Self.surplusEntry($0, selected: sel, isActive: isActive), chat: chat, privatePool: pool, now: now) }
-            let matched = q.isEmpty ? enriched : enriched.filter { Self.matchesFilter($0, query: q) }
-            let ordered = Self.floatNewToTop(matched)
-            return (all.count, Array(ordered.prefix(limit)))
+            entries = all.map { enrich(Self.surplusEntry($0, selected: sel, isActive: isActive), chat: chat, privatePool: pool, now: now) }
+        } else {
+            entries = modelEntries(chat: chat, conversation: conversation, isActive: isActive, privatePool: pool, now: now)
         }
-        let entries = modelEntries(chat: chat, conversation: conversation, isActive: isActive, privatePool: pool, now: now)
-        let matched = q.isEmpty ? entries : entries.filter { Self.matchesFilter($0, query: q) }
+        let uncensoredCount = entries.count(where: \.isUncensoredOrAbliterated)
+        let scoped = (uncensoredOnly && uncensoredCount > 0) ? entries.filter(\.isUncensoredOrAbliterated) : entries
+        let matched = q.isEmpty ? scoped : scoped.filter { Self.matchesFilter($0, query: q) }
         let ordered = Self.floatNewToTop(matched)
-        return (entries.count, Array(ordered.prefix(limit)))
+        return (entries.count, uncensoredCount, Array(ordered.prefix(limit)))
     }
 
-    private static func matchesFilter(_ entry: ModelEntry, query q: String) -> Bool {
+    static func matchesFilter(_ entry: ModelEntry, query q: String) -> Bool {
         if entry.name.lowercased().contains(q) || entry.id.lowercased().contains(q) || entry.detail.lowercased().contains(q) { return true }
         if q == "new", entry.freshnessBadge != nil { return true }
+        if (q.contains("uncensored") || q.contains("abliterated") || q.contains("unbound")), entry.isUncensoredOrAbliterated { return true }
         if let priv = entry.privacyBadge, priv.label.lowercased().contains(q) { return true }
         return false
     }
@@ -343,14 +359,32 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
                 ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel, priceSummary: $0.pricingLabel, createdAt: $0.createdAt)
             }
             let red = chat.nearMode.redTeamModels.map {
-                ModelEntry(id: $0.id, name: $0.name, detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary, selected: isActive && $0.id == sel, section: "NEAR AI Red", priceSummary: $0.pricingLabel, createdAt: $0.createdAt)
+                ModelEntry(
+                    id: $0.id,
+                    name: $0.name,
+                    detail: $0.compactSummary.isEmpty ? "Sealed hardware" : $0.compactSummary,
+                    selected: isActive && $0.id == sel,
+                    section: "NEAR AI Red",
+                    isUncensored: true,
+                    priceSummary: $0.pricingLabel,
+                    createdAt: $0.createdAt
+                )
             }
             raw = standard + red
         case .phala:
             let sel = chat.phalaMode.selectedModelID
             let make: (PhalaModel, String?) -> ModelEntry = { m, section in
                 let price = m.inputPerMillion.flatMap { i in m.outputPerMillion.map { Self.priceText(i, $0) } }
-                return ModelEntry(id: m.id, name: m.name, detail: price ?? "Verified TEE", selected: isActive && m.id == sel, section: section, priceSummary: price, createdAt: m.createdAt)
+                return ModelEntry(
+                    id: m.id,
+                    name: m.name,
+                    detail: price ?? "Verified TEE",
+                    selected: isActive && m.id == sel,
+                    section: section,
+                    isUncensored: m.isUncensored,
+                    priceSummary: price,
+                    createdAt: m.createdAt
+                )
             }
             raw = chat.phalaMode.standardModels.map { make($0, nil) } + chat.phalaMode.uncensoredModels.map { make($0, "") }
         case .venice:
@@ -395,8 +429,13 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
     }
 
     @MainActor
-    func emptyModelHint(chat: Chat, filter: String) -> String {
+    func emptyModelHint(chat: Chat, filter: String, uncensoredOnly: Bool = false) -> String {
         if let pay = payProvider, pay.isCompat, let err = chat.compatErrors[pay] { return err }
+        if uncensoredOnly {
+            return filter.isEmpty
+                ? "No uncensored or abliterated models available on \(title)."
+                : "No uncensored or abliterated models match “\(filter)”."
+        }
         if !filter.isEmpty { return "No models match “\(filter)”." }
         return switch self {
         case .zkapi: "Start Tor to load Anon Inference models."
@@ -444,6 +483,38 @@ enum CloudPickerProvider: String, CaseIterable, Identifiable {
     }
 }
 
+struct UncensoredModelFilterChip: View {
+    @Binding var isOn: Bool
+    let count: Int
+
+    var body: some View {
+        Button { isOn.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "shield.slash").font(.caption2).accessibilityHidden(true)
+                Text("Uncensored / Abliterated").font(.caption.weight(.medium))
+                Text("\(count)")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(isOn ? Color.white.opacity(0.22) : Color.primary.opacity(0.08), in: Capsule())
+            }
+            .foregroundStyle(isOn ? Color.white : Color.primary)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(
+                isOn ? AnyShapeStyle(.tint) : AnyShapeStyle(Color.primary.opacity(0.06)),
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .overlay {
+                if !isOn {
+                    RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.14), lineWidth: 1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityLabel("Filter Uncensored / Abliterated models, \(count) available")
+    }
+}
+
 struct TitlebarModePill: View {
     @Bindable var chat: Chat; let kind: Chat.Kind; var conversation: Conversation? = nil; var isPopout = false; let showLlamaSettings, showNearSettings: () -> Void
     private struct PendingServingChoice {
@@ -455,6 +526,7 @@ struct TitlebarModePill: View {
     @State private var inspectedCloud: CloudPickerProvider?
     @State private var pendingServingChoice: PendingServingChoice?
     @State private var modelFilter = ""
+    @State private var uncensoredOnly = false
     @State private var availDiskText = ""
     @State private var showUnconfiguredCloud = false
     @AppStorage("sh.regents.cloak.pickerShowCredits") private var showCredits = false
@@ -559,6 +631,7 @@ struct TitlebarModePill: View {
                 inspectedCloud = activeCloudProvider
                 pendingServingChoice = nil
                 modelFilter = ""
+                uncensoredOnly = false
                 chat.refreshCompatKeyStatuses()
                 if showCredits { await refreshCloudCreditsIfNeeded() }
                 if let p = activeCloudProvider { await p.loadModels(chat: chat) }
@@ -688,8 +761,21 @@ struct TitlebarModePill: View {
             showCredits: showCredits,
             isActive: isActive,
             isInspected: isInspected,
-            onSelect: { pendingServingChoice = nil; modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } },
-            onInspect: { if inspectedCloud != p { pendingServingChoice = nil; modelFilter = ""; inspectedCloud = p; Task { await p.loadModels(chat: chat) } } },
+            onSelect: {
+                pendingServingChoice = nil
+                modelFilter = ""
+                uncensoredOnly = false
+                inspectedCloud = p
+                Task { await p.loadModels(chat: chat) }
+            },
+            onInspect: {
+                guard inspectedCloud != p else { return }
+                pendingServingChoice = nil
+                modelFilter = ""
+                uncensoredOnly = false
+                inspectedCloud = p
+                Task { await p.loadModels(chat: chat) }
+            },
             onConfigure: { openConfigure(for: p) }
         )
     }
@@ -741,7 +827,14 @@ struct TitlebarModePill: View {
 
     @ViewBuilder private func cloudModelSublist(for p: CloudPickerProvider) -> some View {
         let q = modelFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let (totalCount, filtered) = p.filteredModelEntries(chat: chat, conversation: target, isActive: activeCloudProvider == p, query: q, limit: 80)
+        let (totalCount, uncensoredCount, filtered) = p.filteredModelEntries(
+            chat: chat,
+            conversation: target,
+            isActive: activeCloudProvider == p,
+            query: q,
+            uncensoredOnly: uncensoredOnly,
+            limit: 80
+        )
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 CloudProviderLogo(provider: p.logo, size: 16).frame(width: 22, height: 22)
@@ -756,13 +849,25 @@ struct TitlebarModePill: View {
             if totalCount > 6 {
                 TextField("Filter \(totalCount) models…", text: $modelFilter).textFieldStyle(.roundedBorder).controlSize(.small)
             }
+            if uncensoredCount > 0 {
+                UncensoredModelFilterChip(isOn: $uncensoredOnly, count: uncensoredCount)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 3) {
                     if totalCount == 0, p.isLoadingModels(chat: chat) {
                         HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Loading \(p.title) models…").font(.caption).foregroundStyle(.secondary) }.padding(8)
                     } else if filtered.isEmpty {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(p.emptyModelHint(chat: chat, filter: modelFilter)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            Text(
+                                p.emptyModelHint(
+                                    chat: chat,
+                                    filter: modelFilter,
+                                    uncensoredOnly: uncensoredOnly && uncensoredCount > 0
+                                )
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 8) {
                                 Button("Use \(p.title)") { pickCloud(p.chatKind, provider: p.payProvider) }.buttonStyle(.cloakProminent).controlSize(.small)
                                 Button("Refresh") { Task { await p.loadModels(chat: chat, force: true) } }.controlSize(.small)

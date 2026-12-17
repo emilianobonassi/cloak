@@ -24,6 +24,7 @@ pub enum CatalogCategory {
     EverydayAgentic,
     SmarterSlower,
     Scientific,
+    UncensoredAbliterated,
 }
 impl CatalogCategory {
     pub const fn title(self) -> &'static str {
@@ -32,6 +33,7 @@ impl CatalogCategory {
             Self::EverydayAgentic => "Everyday, Agentic",
             Self::SmarterSlower => "Smarter, Slower",
             Self::Scientific => "Scientific",
+            Self::UncensoredAbliterated => "Uncensored / Abliterated",
         }
     }
 }
@@ -786,6 +788,8 @@ mod tests { use super::*; use tokio::io::{AsyncReadExt, AsyncWriteExt}; use toki
         assert_eq!(nemotron.files.iter().map(|f| f.size).sum::<u64>(), 7_107_401_161);
         assert_eq!(nemotron.files[0].sha256, "a2da22b9a29275b583ada99ddbf7022c9d8c142c37a917c53ad1d7fb4db2c443");
         assert_eq!(nemotron.files[1].sha256, "623c34567aebb18582765289fbe23d901c62704d6518d71866e0e58db892b5b7");
+        assert_eq!(CatalogCategory::UncensoredAbliterated.title(), "Uncensored / Abliterated");
+        assert_eq!(serde_json::to_string(&CatalogCategory::UncensoredAbliterated).unwrap(), "\"uncensoredAbliterated\"");
         assert!(recommended_for_hardware(&catalog, 32 << 30, u32::MAX).iter().all(|m| m.id != "nvidia-nemotron-3.5-decision-8b-nvfp4")); }
     #[test]
     fn deepseek_v41_flash_five_shard_engram_manifest_and_weights_resolution() {

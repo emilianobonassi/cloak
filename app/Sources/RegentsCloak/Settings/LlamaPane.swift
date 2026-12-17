@@ -201,24 +201,43 @@ struct LlamaPane: View {
             }.onChange(of: installedIDs) { clearPublisherCheck() }
 
             let scientificRecords = LocalModelCatalog.records(for: .scientific)
+            let bestAbliteratedRecordID: String? = hardware.memoryGiB >= 512
+                ? "deepseek-v41-flash-1214-abliterated-mlx-4bit"
+                : (hardware.memoryGiB >= 256 ? "deepseek-v41-flash-1214-abliterated-mlx-2bit" : nil)
+            let uncensoredRecords = LocalModelCatalog.records(for: .uncensoredAbliterated).sorted { lhs, rhs in
+                let lf = lhs.fits(memoryGiB: hardware.memoryGiB), rf = rhs.fits(memoryGiB: hardware.memoryGiB)
+                if lf != rf { return lf }
+                let lb = lhs.id == bestAbliteratedRecordID, rb = rhs.id == bestAbliteratedRecordID
+                if lb != rb { return lb }
+                return lhs.workingMemoryGB > rhs.workingMemoryGB
+            }
             let externalDecision = LocalModelCatalog.externalDecisionRecord
             let extraDecisionCount = externalDecision != nil ? 1 : 0
             let totalAvailableCount = availableModels.count
                 + extraMatrixModels.count
                 + scientificRecords.count
+                + uncensoredRecords.count
                 + extraDecisionCount
             if totalAvailableCount > 0 {
                 let newlyAddedDownloads = effNewIDs.compactMap { id in availableModels.first { $0.model.name == id } }
+                let matchesCategory: (ModelDownload, LocalModelCategory) -> Bool = { dl, cat in
+                    if cat == .uncensoredAbliterated {
+                        return LocalModelCatalog.category(forBuiltInModelName: dl.model.name) == .uncensoredAbliterated
+                            || dl.model.unfilteredLora != nil
+                    }
+                    return LocalModelCatalog.category(forBuiltInModelName: dl.model.name) == cat
+                }
                 let categoryAvailable = availableModels.filter {
-                    !newSet.contains($0.model.name) && LocalModelCatalog.category(forBuiltInModelName: $0.model.name) == selectedCategory
+                    !newSet.contains($0.model.name) && matchesCategory($0, selectedCategory)
                 }
                 let pinnedAvailable = categoryAvailable.filter { pinnedSet.contains($0.model.name) }
                 let otherAvailable = categoryAvailable.filter { !pinnedSet.contains($0.model.name) }
                 let countFor: (LocalModelCategory) -> Int = { cat in
-                    let builtInCount = availableModels.count { LocalModelCatalog.category(forBuiltInModelName: $0.model.name) == cat }
+                    let builtInCount = availableModels.count { matchesCategory($0, cat) }
                     return switch cat {
                     case .fastDecisions: builtInCount + (externalDecision != nil ? 1 : 0)
                     case .scientific: builtInCount + scientificRecords.count
+                    case .uncensoredAbliterated: builtInCount + uncensoredRecords.count
                     case .everydayAgentic, .smarterSlower: builtInCount
                     }
                 }
@@ -293,6 +312,7 @@ struct LlamaPane: View {
                         || !otherAvailable.isEmpty
                         || (selectedCategory == .fastDecisions && externalDecision != nil)
                         || (selectedCategory == .scientific && !scientificRecords.isEmpty)
+                        || (selectedCategory == .uncensoredAbliterated && !uncensoredRecords.isEmpty)
                     if hasTopEntries && hasCategoryBody {
                         Divider().opacity(0.45)
                     }
@@ -309,52 +329,19 @@ struct LlamaPane: View {
                     }
                     if selectedCategory == .scientific {
                         ForEach(scientificRecords) { rec in
-                            let fits = rec.fits(memoryGiB: hardware.memoryGiB)
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: rec.role.symbol)
-                                    .foregroundStyle(fits ? .secondary : .tertiary)
-                                    .frame(width: roleSymbolWidth)
-                                    .padding(.top, 2)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    TMFlowLayout(spacing: 6) {
-                                        Text(rec.name).font(.callout.weight(.medium))
-                                        if let badge = rec.highlightBadge {
-                                            Text(verbatim: badge)
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(.tint)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 1)
-                                                .background(.tint.opacity(0.14), in: Capsule())
-                                                .fixedSize()
-                                        }
-                                        if !fits { StatusPill("Needs \(rec.minMacRAMGiB) GB", .off) }
-                                    }
-                                    Text("\(rec.resourceSummary) · \(rec.engine)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                        .fixedSize(horizontal: false, vertical: true)
-                                    Text(rec.evidence)
-                                        .font(.caption)
-                                        .foregroundStyle(.tertiary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer(minLength: 6)
-                                if let url = rec.repositoryURL {
-                                    SymbolButton("Open on Hugging Face", symbol: "arrow.up.right.square") {
-                                        confirmExternalURL = url
-                                    }
-                                    .overhanging()
-                                    .help("View \(rec.repo) on Hugging Face")
-                                }
-                            }
-                            .opacity(fits ? 1.0 : 0.78).padding(.vertical, 3)
+                            catalogCandidateRow(rec, hardware: hardware)
+                        }
+                    }
+                    if selectedCategory == .uncensoredAbliterated {
+                        if !pinnedAvailable.isEmpty || !otherAvailable.isEmpty { Divider().opacity(0.45) }
+                        ForEach(uncensoredRecords) { rec in
+                            catalogCandidateRow(rec, hardware: hardware, isBestFit: rec.id == bestAbliteratedRecordID)
                         }
                     }
                     if pinnedAvailable.isEmpty && otherAvailable.isEmpty
                         && !(selectedCategory == .fastDecisions && externalDecision != nil)
-                        && !(selectedCategory == .scientific && !scientificRecords.isEmpty) {
+                        && !(selectedCategory == .scientific && !scientificRecords.isEmpty)
+                        && !(selectedCategory == .uncensoredAbliterated && !uncensoredRecords.isEmpty) {
                         Text("All built-in \(selectedCategory.title) models are already installed above.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
@@ -407,6 +394,7 @@ struct LlamaPane: View {
             }
 
             if hardware.isM5OrNewer || hardware.canRunInkling2Small { smallQuantsSection(hardware: hardware, guidance: guidance) }
+            if hardware.canRunDeepSeekV41AbliteratedMLX { deepSeekAbliteratedMLXSection(hardware: hardware) }
             LocalModelStudioSection(settings: settings, discovered: discovered, freeDiskBytes: freeDiskBytes)
             if let onOpenSwarm {
                 Section {
@@ -600,6 +588,103 @@ struct LlamaPane: View {
         } header: { Text("Recommended for This Mac") } footer: { Text("Tailored to \(hardware.summaryBadge). Photos and Coding tools tags show only once Cloak has tested them end to end.") }
     }
 
+    private func catalogCandidateRow(_ rec: TestedModelRecord, hardware: MacHardwareProfile, isBestFit: Bool = false) -> some View {
+        let fits = rec.fits(memoryGiB: hardware.memoryGiB)
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: rec.catalogCategory == .uncensoredAbliterated ? "shield.slash" : rec.role.symbol)
+                .foregroundStyle(fits ? .secondary : .tertiary)
+                .frame(width: roleSymbolWidth)
+                .padding(.top, 2)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                TMFlowLayout(spacing: 6) {
+                    Text(rec.name).font(.callout.weight(.medium))
+                    if fits && isBestFit {
+                        CalmStatusLabel("Best fit", .ready)
+                    } else if let badge = rec.highlightBadge {
+                        Text(verbatim: badge)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(.tint.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                    }
+                    if !fits { StatusPill("Needs \(rec.minMacRAMGiB) GB", .off) }
+                }
+                Text("\(rec.resourceSummary) · \(rec.engine)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(rec.evidence)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            if let url = rec.repositoryURL {
+                SymbolButton("Open on Hugging Face", symbol: "arrow.up.right.square") {
+                    confirmExternalURL = url
+                }
+                .overhanging()
+                .help("View \(rec.repo) on Hugging Face")
+            }
+        }
+        .opacity(fits ? 1.0 : 0.78)
+        .padding(.vertical, 3)
+    }
+
+    private func deepSeekAbliteratedMLXSection(hardware: MacHardwareProfile) -> some View {
+        let topPickID = hardware.bestFittingDeepSeekV41AbliteratedMLXQuant?.id
+        return Section {
+            ForEach(MacHardwareProfile.verifiedDeepSeekV41AbliteratedMLXQuants) { quant in
+                let fits = hardware.memoryGiB >= quant.minRAMGiB
+                let isTopPick = topPickID == quant.id
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: fits ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .foregroundStyle(fits ? .green : .secondary)
+                        .padding(.top, 2)
+                        .accessibilityLabel(fits ? "Fits" : "Too large")
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(quant.title).fontWeight(isTopPick ? .semibold : .regular)
+                            if fits && isTopPick { CalmStatusLabel("Best fit", .ready) }
+                            else if !fits { CalmStatusLabel("Needs \(quant.minRAMGiB) GB", .off) }
+                        }
+                        Text("\(quant.engine) · \(String(format: "%.1f", quant.sizeGB)) GB · \(quant.highlight)")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 6)
+                    SymbolButton("Open on Hugging Face", symbol: "arrow.up.right.square") {
+                        confirmExternalURL = quant.url
+                    }
+                    .overhanging()
+                    .help("Open \(quant.repo) on Hugging Face")
+                }
+                .opacity(fits ? 1.0 : 0.78)
+            }
+        } header: {
+            Text("DeepSeek V4.1 Flash 1214 Abliterated (MLX)")
+        } footer: {
+            HStack(spacing: 4) {
+                Text(
+                    "Opt-in abliterated 763B MLX for 256 GB+ Macs (MIT · gated Hugging Face access). "
+                        + "Serve via the mlx-vlm deepseek_v41 fork and select under Local Servers."
+                )
+                InfoButton(
+                    "About DeepSeek V4.1 Flash 1214 Abliterated MLX",
+                    note: "OrcaRouter's MIT-licensed abliterated MLX release of DeepSeek V4.1 Flash (763.2B MoE). "
+                        + "4-bit (458.7 GB) and 3-bit (364.3 GB) use OrcaSAQ mixed-precision for 512 GB Macs; "
+                        + "2-bit (212.2 GB) is a format-floor fit for 256 GB Macs with DSpark blocks dropped. "
+                        + "Requires accepting Hugging Face access and running "
+                        + "Lazarus-931/mlx-vlm@wip/deepseek-v41-support; refusal guardrails are reduced."
+                )
+            }
+        }
+    }
+
     private func smallQuantsSection(hardware: MacHardwareProfile, guidance: MacHardwareProfile.ModelGuidance) -> some View {
         Section {
             ForEach(MacHardwareProfile.verifiedInkling2SmallQuants) { quant in
@@ -736,7 +821,10 @@ struct LlamaPane: View {
 
     private func testingSection(hardware: MacHardwareProfile, chipTier: LocalChipTier) -> some View {
         let catalogExtras = LocalModelCatalog.records.filter {
-            $0.builtInModelName == nil && $0.catalogCategory != .scientific && !$0.isExternalDecisionRuntime
+            $0.builtInModelName == nil
+                && $0.catalogCategory != .scientific
+                && $0.catalogCategory != .uncensoredAbliterated
+                && !$0.isExternalDecisionRuntime
         }
         return Section {
             DisclosureHeader(title: "More Models", isExpanded: $showMoreModels) {

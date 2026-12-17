@@ -12,6 +12,7 @@ struct ChatProviderModelPicker: View {
     @State private var showingModels = false
     @State private var serverModels: [DiscoveredLocalModel]?
     @State private var searchQuery = ""
+    @State private var uncensoredOnly = false
     @State private var pendingServingChoice: CloudPickerProvider.ModelEntry?
 
     private var activeProvider: String? { chat.activeProviderName(for: kind, conversation: chat.selected) }
@@ -32,6 +33,7 @@ struct ChatProviderModelPicker: View {
             serverModels = nil
             pendingServingChoice = nil
             searchQuery = ""
+            uncensoredOnly = false
             showingModels.toggle()
         } label: {
             Label("Models", systemImage: "square.stack").labelStyle(.iconOnly).frame(width: 26, height: 26)
@@ -58,7 +60,10 @@ struct ChatProviderModelPicker: View {
             .frame(width: 368)
             .task { await loadModels() }
             .onChange(of: showingModels) { _, open in
-                if !open { pendingServingChoice = nil }
+                if !open {
+                    pendingServingChoice = nil
+                    uncensoredOnly = false
+                }
             }
         }
     }
@@ -66,7 +71,16 @@ struct ChatProviderModelPicker: View {
     @ViewBuilder
     private var modelListContent: some View {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let cloudResult = cloudProvider.map { $0.filteredModelEntries(chat: chat, conversation: chat.selected, isActive: true, query: query, limit: 80) }
+        let cloudResult = cloudProvider.map {
+            $0.filteredModelEntries(
+                chat: chat,
+                conversation: chat.selected,
+                isActive: true,
+                query: query,
+                uncensoredOnly: uncensoredOnly,
+                limit: 80
+            )
+        }
         VStack(alignment: .leading, spacing: 8) {
             Text("Models").font(.headline)
             if kind != .llama, chat.selected?.turns.isEmpty == false {
@@ -82,10 +96,13 @@ struct ChatProviderModelPicker: View {
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
             }
+            if let result = cloudResult, result.uncensoredCount > 0 {
+                UncensoredModelFilterChip(isOn: $uncensoredOnly, count: result.uncensoredCount)
+            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
                     if let cloud = cloudProvider, let result = cloudResult {
-                        cloudModels(for: cloud, total: result.total, filtered: result.items)
+                        cloudModels(for: cloud, total: result.total, uncensoredCount: result.uncensoredCount, filtered: result.items)
                     } else if let server = chat.settings.externalLocalSelection {
                         externalModels(server)
                     } else {
@@ -99,14 +116,19 @@ struct ChatProviderModelPicker: View {
     }
 
     @ViewBuilder
-    private func cloudModels(for provider: CloudPickerProvider, total: Int, filtered: [CloudPickerProvider.ModelEntry]) -> some View {
+    private func cloudModels(
+        for provider: CloudPickerProvider,
+        total: Int,
+        uncensoredCount: Int,
+        filtered: [CloudPickerProvider.ModelEntry]
+    ) -> some View {
         if total == 0 && provider.isLoadingModels(chat: chat) {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Loading \(provider.title) models…").font(.callout).foregroundStyle(.secondary)
             }.padding(8)
         } else if filtered.isEmpty {
-            status(provider.emptyModelHint(chat: chat, filter: searchQuery))
+            status(provider.emptyModelHint(chat: chat, filter: searchQuery, uncensoredOnly: uncensoredOnly && uncensoredCount > 0))
         } else {
             ForEach(Array(filtered.enumerated()), id: \.element.id) { index, item in
                 let prevSection = index > 0 ? filtered[index - 1].section : nil

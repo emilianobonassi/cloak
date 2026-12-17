@@ -20,7 +20,7 @@ public enum LocalModelRole: String, CaseIterable, Identifiable, Codable, Sendabl
 }
 
 public enum LocalModelCategory: String, CaseIterable, Identifiable, Codable, Sendable {
-    case fastDecisions, everydayAgentic, smarterSlower, scientific
+    case fastDecisions, everydayAgentic, smarterSlower, scientific, uncensoredAbliterated
     public var id: Self { self }
     public var title: String {
         switch self {
@@ -28,6 +28,7 @@ public enum LocalModelCategory: String, CaseIterable, Identifiable, Codable, Sen
         case .everydayAgentic: "Everyday, Agentic"
         case .smarterSlower: "Smarter, Slower"
         case .scientific: "Scientific"
+        case .uncensoredAbliterated: "Uncensored / Abliterated"
         }
     }
     public var subtitle: String {
@@ -36,6 +37,9 @@ public enum LocalModelCategory: String, CaseIterable, Identifiable, Codable, Sen
         case .everydayAgentic: "Daily-driver chat, coding, tool calling, multimodal vision, and specialist models."
         case .smarterSlower: "Frontier high-memory reasoning and large coding models that trade speed for depth."
         case .scientific: "Local biology, protein dynamics, sequence embeddings, and biomedical literature models."
+        case .uncensoredAbliterated:
+            "Opt-in refusal-removed and abliterated models (plus built-in models with an optional "
+                + "Unfiltered LoRA) for research and red-teaming."
         }
     }
     public var symbol: String {
@@ -44,6 +48,7 @@ public enum LocalModelCategory: String, CaseIterable, Identifiable, Codable, Sen
         case .everydayAgentic: "sparkles"
         case .smarterSlower: "brain.head.profile"
         case .scientific: "atom"
+        case .uncensoredAbliterated: "shield.slash"
         }
     }
 }
@@ -126,6 +131,7 @@ public struct TestedModelRecord: Identifiable, Equatable, Codable, Sendable {
     private static func inferredCategory(id: String, role: LocalModelRole) -> LocalModelCategory {
         if role == .science { return .scientific }
         let low = id.lowercased()
+        if low.contains("abliterated") || low.contains("uncensored") || low.contains("unbound") { return .uncensoredAbliterated }
         if role == .fastSmall || low.contains("nemotron-3.5-decision") { return .fastDecisions }
         if low.contains("deepseek-v41-flash") || low.contains("flash-next") || low.contains("kolibri") { return .smarterSlower }
         return .everydayAgentic
@@ -218,7 +224,15 @@ public enum LocalModelCatalog {
             ? "36–48 GB Max tier: Inkling 2 Mini (Fast) for Everyday, Qwen 3.5 4B for quick tasks, and built-in Qwen 3.8 27B (Coding + Vision) with Max memory bandwidth."
             : "32–48 GB Base/Pro tier: Inkling 2 Mini for Everyday, Qwen 3.5 4B for Photos Q&A, and sparse MoE models (Inkling NVFP4 / Qwen3.6-35B-A3B) so coding stays fast on Base/Pro bandwidth."
         case 60..<192: "64–128 GB tier: room for Everyday + \(memoryGiB >= 128 && chipTier >= .max ? "built-in Qwen 3.8 Flash Next 4M (best local coding model)" : "built-in Qwen 3.8 Flash Next (best local coding model)"), Qwen 3.8 27B, and Darkbloom concurrently\((chipGeneration ?? 0) >= 5 ? " with M5 Neural Accelerator fast prefill" : "")."
-        default: "192 GB+ tier: fits built-in Qwen 3.8 Flash Next 4M (best local coding model) and 594B/17B-active Inkling 2 Small alongside Everyday models with generous context and Darkbloom headroom."
+        case 192..<256:
+            "192 GB tier: fits built-in Qwen 3.8 Flash Next 4M (best local coding model) and "
+                + "594B/17B-active Inkling 2 Small alongside Everyday models with generous context "
+                + "and Darkbloom headroom."
+        default:
+            "256 GB+ tier: fits built-in Qwen 3.8 Flash Next 4M (best local coding model) and "
+                + "594B/17B-active Inkling 2 Small alongside Everyday models; opt-in OrcaRouter "
+                + "DeepSeek V4.1 Flash 1214 Abliterated MLX (\(memoryGiB >= 512 ? "4-bit / 3-bit" : "2-bit")) "
+                + "is listed under Uncensored / Abliterated."
         }
     }
 
