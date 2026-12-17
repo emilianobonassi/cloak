@@ -1279,7 +1279,10 @@ impl WorkWorkbenchView {
             || s.service_generation != lp.service_generation
             || p_chg
             || s.locked != lp.locked;
-        if !drift && !(s.locked && self.proposal_drawer.is_some()) {
+        if !drift
+            && !(s.locked
+                && (self.proposal_drawer.is_some() || self.local.bio_viewer.has_active_data()))
+        {
             return false;
         }
         if down || drift {
@@ -1421,7 +1424,12 @@ impl WorkWorkbenchView {
         }
         self.invalidate_in_flight();
         self.darkbloom.clear_pending_confirmations();
-        self.local.bio_viewer.on_break_ui_change(mode);
+        let locked = self.session.read(cx).locked;
+        if locked {
+            self.local.bio_viewer.on_lock();
+        } else {
+            self.local.bio_viewer.on_break_ui_change(mode);
+        }
         self.break_ui_mode = mode;
         if mode == BreakUiMode::Normal
             && let Some(dir) = self.data_dir()
