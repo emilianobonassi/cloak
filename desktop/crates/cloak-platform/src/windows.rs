@@ -8,7 +8,11 @@ use crate::{
     SecretVault, SystemLifecycleTrigger, normalize_hotkey_key_name,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "windows")]
+use std::ffi::c_void;
 use std::path::PathBuf;
+#[cfg(target_os = "windows")]
+use windows_sys::core::GUID as Guid;
 
 pub const WINDOWS_APP_USER_MODEL_ID: &str = "sh.regents.cloak";
 pub const WINDOWS_CONTROL_PIPE_NAME: &str = r"\\.\pipe\regents-cloak-control";
@@ -32,8 +36,8 @@ impl WindowsDpapiVault {
     }
 
     pub fn blob_path(&self, service: &str, account: &str) -> Result<PathBuf, PlatformError> {
-        let s = sanitize_segment(service)?;
-        let a = sanitize_segment(account)?;
+        let s_short = sanitize_segment(service, 24)?;
+        let a_short = sanitize_segment(account, 16)?;
         let tag_input = format!(
             "s:{}:{}\0a:{}:{}",
             service.len(),
@@ -42,15 +46,13 @@ impl WindowsDpapiVault {
             account
         );
         let hash = &crate::sha256_hex(tag_input.as_bytes())[..32];
-        let s_short: String = s.chars().take(24).collect();
-        let a_short: String = a.chars().take(16).collect();
         Ok(self
             .base_dir
             .join(format!("{s_short}_{a_short}_{hash}.dpapi")))
     }
 }
 
-fn sanitize_segment(raw: &str) -> Result<String, PlatformError> {
+fn sanitize_segment(raw: &str, limit: usize) -> Result<String, PlatformError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.contains("..")
@@ -64,6 +66,7 @@ fn sanitize_segment(raw: &str) -> Result<String, PlatformError> {
     }
     Ok(trimmed
         .chars()
+        .take(limit)
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
                 c
@@ -84,7 +87,7 @@ impl SecretVault for WindowsDpapiVault {
             }
             let raw = std::fs::read(&path)
                 .map_err(|e| PlatformError::Storage(format!("DPAPI read failed: {e}")))?;
-            let plain = dpapi_unprotect(&raw, &Self::entropy(service, account))?;
+            let plain = Dpapi::Unprotect.apply(raw, Self::entropy(service, account))?;
             String::from_utf8(plain)
                 .map(Some)
                 .map_err(|e| PlatformError::Storage(format!("non-UTF-8 DPAPI secret: {e}")))
@@ -107,7 +110,8 @@ impl SecretVault for WindowsDpapiVault {
         {
             std::fs::create_dir_all(&self.base_dir)
                 .map_err(|e| PlatformError::Storage(format!("create DPAPI dir: {e}")))?;
-            let sealed = dpapi_protect(value.as_bytes(), &Self::entropy(service, account))?;
+            let sealed =
+                Dpapi::Protect.apply(value.as_bytes().to_vec(), Self::entropy(service, account))?;
             let tmp = path.with_extension("dpapi.part");
             std::fs::write(&tmp, &sealed)
                 .map_err(|e| PlatformError::Storage(format!("DPAPI temp write: {e}")))?;
@@ -176,12 +180,6 @@ unsafe extern "system" {
 }
 
 #[cfg(target_os = "windows")]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn LocalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
-}
-
-#[cfg(target_os = "windows")]
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe { std::ptr::write_volatile(b, 0) };
@@ -190,117 +188,93 @@ fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 #[cfg(target_os = "windows")]
-fn dpapi_protect(plain: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError> {
-    let mut plain_copy = plain.to_vec();
-    let mut ent_copy = entropy.to_vec();
-    let in_b = CryptoApiBlob {
-        cb_data: u32::try_from(plain_copy.len())
-            .map_err(|_| PlatformError::InvalidInput("secret too large".into()))?,
-        pb_data: if plain_copy.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            plain_copy.as_mut_ptr()
-        },
-    };
-    let ent_b = CryptoApiBlob {
-        cb_data: u32::try_from(ent_copy.len())
-            .map_err(|_| PlatformError::InvalidInput("entropy too large".into()))?,
-        pb_data: if ent_copy.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            ent_copy.as_mut_ptr()
-        },
-    };
-    let ent_ptr = if ent_copy.is_empty() {
-        std::ptr::null()
-    } else {
-        &ent_b as *const _
-    };
-    let mut out_b = CryptoApiBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-    let ok = unsafe {
-        CryptProtectData(
-            &in_b,
-            std::ptr::null(),
-            ent_ptr,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0x1,
-            &mut out_b,
-        )
-    };
-    zeroize_bytes(&mut plain_copy);
-    zeroize_bytes(&mut ent_copy);
-    if ok == 0 || out_b.pb_data.is_null() {
-        return Err(PlatformError::Storage("CryptProtectData failed".into()));
-    }
-    let res = unsafe { std::slice::from_raw_parts(out_b.pb_data, out_b.cb_data as usize) }.to_vec();
-    unsafe { LocalFree(out_b.pb_data.cast()) };
-    Ok(res)
+enum Dpapi {
+    Protect,
+    Unprotect,
 }
 
 #[cfg(target_os = "windows")]
-fn dpapi_unprotect(cipher: &[u8], entropy: &[u8]) -> Result<Vec<u8>, PlatformError> {
-    let mut ent_copy = entropy.to_vec();
-    let in_b = CryptoApiBlob {
-        cb_data: u32::try_from(cipher.len())
-            .map_err(|_| PlatformError::InvalidInput("ciphertext too large".into()))?,
-        pb_data: if cipher.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            cipher.as_ptr().cast_mut()
-        },
-    };
-    let ent_b = CryptoApiBlob {
-        cb_data: u32::try_from(ent_copy.len())
-            .map_err(|_| PlatformError::InvalidInput("entropy too large".into()))?,
-        pb_data: if ent_copy.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            ent_copy.as_mut_ptr()
-        },
-    };
-    let ent_ptr = if ent_copy.is_empty() {
-        std::ptr::null()
-    } else {
-        &ent_b as *const _
-    };
-    let mut out_b = CryptoApiBlob {
-        cb_data: 0,
-        pb_data: std::ptr::null_mut(),
-    };
-    let ok = unsafe {
-        CryptUnprotectData(
-            &in_b,
-            std::ptr::null_mut(),
-            ent_ptr,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0x1,
-            &mut out_b,
-        )
-    };
-    zeroize_bytes(&mut ent_copy);
-    if ok == 0 || (out_b.cb_data > 0 && out_b.pb_data.is_null()) {
-        return Err(PlatformError::StoreLocked(
-            "DPAPI decryption failed; existing secret left untouched".into(),
-        ));
+impl Dpapi {
+    fn apply(self, mut input: Vec<u8>, mut entropy: Vec<u8>) -> Result<Vec<u8>, PlatformError> {
+        use windows_sys::Win32::Foundation::LocalFree;
+
+        let output = self.transform(&mut input, &mut entropy);
+        zeroize_bytes(&mut input);
+        zeroize_bytes(&mut entropy);
+        let out = output?;
+        if out.pb_data.is_null() {
+            return Ok(Vec::new());
+        }
+        // DPAPI owns the output allocation until LocalFree. Wipe plaintext before releasing it.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.pb_data, out.cb_data as usize) };
+        let result = bytes.to_vec();
+        if matches!(self, Self::Unprotect) {
+            zeroize_bytes(bytes);
+        }
+        unsafe { LocalFree(out.pb_data.cast()) };
+        Ok(result)
     }
-    let res = if out_b.cb_data == 0 {
-        Vec::new()
-    } else {
-        let slice =
-            unsafe { std::slice::from_raw_parts_mut(out_b.pb_data, out_b.cb_data as usize) };
-        let v = slice.to_vec();
-        zeroize_bytes(slice);
-        v
-    };
-    if !out_b.pb_data.is_null() {
-        unsafe { LocalFree(out_b.pb_data.cast()) };
+
+    fn transform(
+        &self,
+        input: &mut [u8],
+        entropy: &mut [u8],
+    ) -> Result<CryptoApiBlob, PlatformError> {
+        use std::ptr::{null, null_mut};
+
+        let blob = |bytes: &mut [u8], name: &str| -> Result<CryptoApiBlob, PlatformError> {
+            Ok(CryptoApiBlob {
+                cb_data: u32::try_from(bytes.len())
+                    .map_err(|_| PlatformError::InvalidInput(format!("{name} too large")))?,
+                pb_data: if bytes.is_empty() {
+                    null_mut()
+                } else {
+                    bytes.as_mut_ptr()
+                },
+            })
+        };
+        let protect = matches!(self, Self::Protect);
+        let data = blob(input, if protect { "secret" } else { "ciphertext" })?;
+        let ent = blob(entropy, "entropy")?;
+        let ent_ptr: *const CryptoApiBlob = if entropy.is_empty() { null() } else { &ent };
+        let mut out = CryptoApiBlob {
+            cb_data: 0,
+            pb_data: null_mut(),
+        };
+        // The buffers live through the synchronous call. Neither operation may display UI.
+        const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
+        let ok = unsafe {
+            match self {
+                Self::Protect => CryptProtectData(
+                    &data,
+                    null(),
+                    ent_ptr,
+                    null_mut(),
+                    null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out,
+                ),
+                Self::Unprotect => CryptUnprotectData(
+                    &data,
+                    null_mut(),
+                    ent_ptr,
+                    null_mut(),
+                    null_mut(),
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut out,
+                ),
+            }
+        };
+        if ok == 0 || (out.pb_data.is_null() && (protect || out.cb_data != 0)) {
+            return Err(match self {
+                Self::Protect => PlatformError::Storage("CryptProtectData failed".into()),
+                Self::Unprotect => PlatformError::StoreLocked(
+                    "DPAPI decryption failed; existing secret left untouched".into(),
+                ),
+            });
+        }
+        Ok(out)
     }
-    Ok(res)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -321,25 +295,21 @@ pub fn sanitize_windows_hello_reason(reason: &str) -> Result<String, PlatformErr
     Ok(trimmed.chars().take(256).collect())
 }
 
+fn hello_unavailable(code: i32) -> PlatformError {
+    PlatformError::Unavailable(match code {
+        1 => "Windows Hello hardware is not present on this PC.".into(),
+        2 => "Windows Hello is not configured for this Windows account.".into(),
+        3 => "Windows Hello is disabled by system policy.".into(),
+        4 => "Windows Hello device is busy; try again.".into(),
+        other => format!("Windows Hello is unavailable (code {other})."),
+    })
+}
+
 /// Maps WinRT `UserConsentVerifierAvailability` enum values (`0..=4`) into readiness or `Unavailable`.
 pub fn classify_windows_hello_availability(code: i32) -> Result<(), PlatformError> {
     match code {
         0 => Ok(()),
-        1 => Err(PlatformError::Unavailable(
-            "Windows Hello hardware is not present on this PC.".into(),
-        )),
-        2 => Err(PlatformError::Unavailable(
-            "Windows Hello is not configured for this Windows account.".into(),
-        )),
-        3 => Err(PlatformError::Unavailable(
-            "Windows Hello is disabled by system policy.".into(),
-        )),
-        4 => Err(PlatformError::Unavailable(
-            "Windows Hello device is busy; try again.".into(),
-        )),
-        other => Err(PlatformError::Unavailable(format!(
-            "Windows Hello is unavailable (code {other})."
-        ))),
+        _ => Err(hello_unavailable(code)),
     }
 }
 
@@ -355,18 +325,7 @@ pub fn classify_windows_hello_result(
             verified: true,
             mechanism: "windows_hello".into(),
         }),
-        1 => Err(PlatformError::Unavailable(
-            "Windows Hello hardware is not present on this PC.".into(),
-        )),
-        2 => Err(PlatformError::Unavailable(
-            "Windows Hello is not configured for this Windows account.".into(),
-        )),
-        3 => Err(PlatformError::Unavailable(
-            "Windows Hello is disabled by system policy.".into(),
-        )),
-        4 => Err(PlatformError::Unavailable(
-            "Windows Hello device is busy; try again.".into(),
-        )),
+        1..=4 => Err(hello_unavailable(code)),
         5 => Err(PlatformError::AuthDenied(
             "Windows Hello verification failed after too many attempts.".into(),
         )),
@@ -381,7 +340,7 @@ pub fn classify_windows_hello_result(
 
 #[cfg(target_os = "windows")]
 mod windows_hello_winrt {
-    use super::{classify_windows_hello_availability, classify_windows_hello_result};
+    use super::{Guid, classify_windows_hello_availability, classify_windows_hello_result};
     use crate::{OwnerPresenceResult, PlatformError};
     use std::ffi::{CStr, c_char, c_void};
     use std::ptr;
@@ -399,41 +358,15 @@ mod windows_hello_winrt {
     const ASYNC_STATUS_ERROR: i32 = 3;
     const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Guid {
-        _data1: u32,
-        _data2: u16,
-        _data3: u16,
-        _data4: [u8; 8],
-    }
-
     // Verified against Windows SDK / `windows-0.62.2` & `windows-future-0.3.2`.
-    const IID_IUSER_CONSENT_VERIFIER_STATICS: Guid = Guid {
-        _data1: 0xaf4f_3f91,
-        _data2: 0x564c,
-        _data3: 0x4ddc,
-        _data4: [0xb8, 0xb5, 0x97, 0x34, 0x47, 0x62, 0x7c, 0x65],
-    };
-    const IID_IUSER_CONSENT_VERIFIER_INTEROP: Guid = Guid {
-        _data1: 0x39e0_50c3,
-        _data2: 0x4e74,
-        _data3: 0x441a,
-        _data4: [0x8d, 0xc0, 0xb8, 0x11, 0x04, 0xdf, 0x94, 0x9c],
-    };
-    const IID_IASYNC_INFO: Guid = Guid {
-        _data1: 0x0000_0036,
-        _data2: 0x0000,
-        _data3: 0x0000,
-        _data4: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
-    };
+    const IID_IUSER_CONSENT_VERIFIER_STATICS: Guid =
+        Guid::from_u128(0xaf4f_3f91_564c_4ddc_b8b5_9734_4762_7c65);
+    const IID_IUSER_CONSENT_VERIFIER_INTEROP: Guid =
+        Guid::from_u128(0x39e0_50c3_4e74_441a_8dc0_b811_04df_949c);
+    const IID_IASYNC_INFO: Guid = Guid::from_u128(0x0000_0036_0000_0000_c000_0000_0000_0046);
     // Parameterized WinRT GUID for `IAsyncOperation<UserConsentVerificationResult>`.
-    const IID_IASYNC_OP_VERIFICATION_RESULT: Guid = Guid {
-        _data1: 0xfd59_6ffd,
-        _data2: 0x2318,
-        _data3: 0x558f,
-        _data4: [0x9d, 0xbe, 0xd2, 0x1d, 0xf4, 0x37, 0x64, 0xa5],
-    };
+    const IID_IASYNC_OP_VERIFICATION_RESULT: Guid =
+        Guid::from_u128(0xfd59_6ffd_2318_558f_9dbe_d21d_f437_64a5);
 
     #[repr(C)]
     struct IUnknownVtbl {
@@ -565,6 +498,10 @@ mod windows_hello_winrt {
             .map_err(|msg| PlatformError::Unavailable(msg.clone()))
     }
 
+    fn hresult_error(message: &str, hr: i32) -> PlatformError {
+        PlatformError::Unavailable(format!("{message} (HRESULT 0x{:08x}).", hr as u32))
+    }
+
     struct RoInitGuard {
         uninit: Option<RoUninitializeFn>,
     }
@@ -579,10 +516,7 @@ mod windows_hello_winrt {
             } else if hr == RPC_E_CHANGED_MODE {
                 Ok(Self { uninit: None })
             } else {
-                Err(PlatformError::Unavailable(format!(
-                    "Windows Runtime initialization failed (HRESULT 0x{:08x}).",
-                    hr as u32
-                )))
+                Err(hresult_error("Windows Runtime initialization failed", hr))
             }
         }
     }
@@ -608,10 +542,7 @@ mod windows_hello_winrt {
             let mut raw = ptr::null_mut();
             let hr = unsafe { (api.windows_create_string)(utf16.as_ptr(), len, &mut raw) };
             if hr < 0 {
-                return Err(PlatformError::Unavailable(format!(
-                    "WindowsCreateString failed (HRESULT 0x{:08x}).",
-                    hr as u32
-                )));
+                return Err(hresult_error("WindowsCreateString failed", hr));
             }
             Ok(Self {
                 raw,
@@ -632,19 +563,19 @@ mod windows_hello_winrt {
     struct ComPtr(*mut c_void);
 
     impl ComPtr {
-        fn as_ptr(&self) -> *mut c_void {
-            self.0
+        fn from_call(call: impl FnOnce(*mut *mut c_void) -> i32) -> Result<Self, i32> {
+            let mut out = ptr::null_mut();
+            let hr = call(&mut out);
+            if hr < 0 || out.is_null() {
+                Err(hr)
+            } else {
+                Ok(Self(out))
+            }
         }
 
         fn query_interface(&self, iid: &Guid) -> Result<ComPtr, i32> {
             let vtbl = unsafe { &*(*self.0.cast::<*const IUnknownVtbl>()) };
-            let mut out = ptr::null_mut();
-            let hr = unsafe { (vtbl.query_interface)(self.0, iid, &mut out) };
-            if hr < 0 || out.is_null() {
-                Err(hr)
-            } else {
-                Ok(ComPtr(out))
-            }
+            Self::from_call(|out| unsafe { (vtbl.query_interface)(self.0, iid, out) })
         }
     }
 
@@ -697,72 +628,56 @@ mod windows_hello_winrt {
     }
 
     fn await_async_operation_i32(op: &ComPtr, label: &str) -> Result<i32, PlatformError> {
-        let info = op.query_interface(&IID_IASYNC_INFO).map_err(|hr| {
-            PlatformError::Unavailable(format!(
-                "Windows Hello {label} missing IAsyncInfo (HRESULT 0x{:08x}).",
-                hr as u32
-            ))
-        })?;
-        let info_vtbl = unsafe { &*(*info.as_ptr().cast::<*const IAsyncInfoVtbl>()) };
+        let failed = |what: &str, hr| hresult_error(&format!("Windows Hello {label} {what}"), hr);
+        let info = op
+            .query_interface(&IID_IASYNC_INFO)
+            .map_err(|hr| failed("missing IAsyncInfo", hr))?;
+        let info_vtbl = unsafe { &*(*info.0.cast::<*const IAsyncInfoVtbl>()) };
         let deadline = Instant::now() + PROMPT_TIMEOUT;
-        loop {
+        let outcome = loop {
             let mut status = ASYNC_STATUS_STARTED;
-            let hr = unsafe { (info_vtbl.status)(info.as_ptr(), &mut status) };
+            let hr = unsafe { (info_vtbl.status)(info.0, &mut status) };
             if hr < 0 {
-                let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
-                return Err(PlatformError::Unavailable(format!(
-                    "Windows Hello {label} status query failed (HRESULT 0x{:08x}).",
-                    hr as u32
-                )));
+                break Err(failed("status query failed", hr));
             }
             match status {
                 ASYNC_STATUS_STARTED => {
                     if Instant::now() >= deadline {
-                        let _ = unsafe { (info_vtbl.cancel)(info.as_ptr()) };
-                        let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
-                        return Err(PlatformError::AuthDenied(
+                        let _ = unsafe { (info_vtbl.cancel)(info.0) };
+                        break Err(PlatformError::AuthDenied(
                             "Windows Hello verification timed out.".into(),
                         ));
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 ASYNC_STATUS_COMPLETED => {
-                    let op_vtbl =
-                        unsafe { &*(*op.as_ptr().cast::<*const IAsyncOperationI32Vtbl>()) };
-                    let mut result = -1i32;
-                    let res_hr = unsafe { (op_vtbl.get_results)(op.as_ptr(), &mut result) };
-                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
-                    if res_hr < 0 {
-                        return Err(PlatformError::Unavailable(format!(
-                            "Windows Hello {label} result failed (HRESULT 0x{:08x}).",
-                            res_hr as u32
-                        )));
+                    let op_vtbl = unsafe { &*(*op.0.cast::<*const IAsyncOperationI32Vtbl>()) };
+                    let mut result = -1;
+                    let hr = unsafe { (op_vtbl.get_results)(op.0, &mut result) };
+                    if hr < 0 {
+                        break Err(failed("result failed", hr));
                     }
-                    return Ok(result);
+                    break Ok(result);
                 }
                 ASYNC_STATUS_CANCELED => {
-                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
-                    return Err(PlatformError::AuthDenied(
+                    break Err(PlatformError::AuthDenied(
                         "Windows Hello verification was cancelled.".into(),
                     ));
                 }
                 ASYNC_STATUS_ERROR => {
-                    let mut err_hr = 0i32;
-                    let _ = unsafe { (info_vtbl.error_code)(info.as_ptr(), &mut err_hr) };
-                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
-                    return Err(PlatformError::Unavailable(format!(
-                        "Windows Hello {label} failed (HRESULT 0x{:08x}).",
-                        err_hr as u32
-                    )));
+                    let mut err_hr = 0;
+                    let _ = unsafe { (info_vtbl.error_code)(info.0, &mut err_hr) };
+                    break Err(failed("failed", err_hr));
                 }
                 other => {
-                    let _ = unsafe { (info_vtbl.close)(info.as_ptr()) };
-                    return Err(PlatformError::Unavailable(format!(
+                    break Err(PlatformError::Unavailable(format!(
                         "Windows Hello {label} returned unexpected async status {other}."
                     )));
                 }
             }
-        }
+        };
+        let _ = unsafe { (info_vtbl.close)(info.0) };
+        outcome
     }
 
     pub(super) fn verify_windows_hello(
@@ -774,37 +689,16 @@ mod windows_hello_winrt {
         let class_id =
             OwnedHString::new(api, "Windows.Security.Credentials.UI.UserConsentVerifier")?;
 
-        let mut statics_raw = ptr::null_mut();
-        let hr = unsafe {
-            (api.ro_get_activation_factory)(
-                class_id.raw,
-                &IID_IUSER_CONSENT_VERIFIER_STATICS,
-                &mut statics_raw,
-            )
-        };
-        if hr < 0 || statics_raw.is_null() {
-            return Err(PlatformError::Unavailable(format!(
-                "Windows Hello UserConsentVerifier is unavailable (HRESULT 0x{:08x}).",
-                hr as u32
-            )));
-        }
-        let statics = ComPtr(statics_raw);
-        let statics_vtbl = unsafe {
-            &*(*statics
-                .as_ptr()
-                .cast::<*const IUserConsentVerifierStaticsVtbl>())
-        };
-
-        let mut avail_op_raw = ptr::null_mut();
-        let hr =
-            unsafe { (statics_vtbl.check_availability_async)(statics.as_ptr(), &mut avail_op_raw) };
-        if hr < 0 || avail_op_raw.is_null() {
-            return Err(PlatformError::Unavailable(format!(
-                "Windows Hello availability check failed (HRESULT 0x{:08x}).",
-                hr as u32
-            )));
-        }
-        let avail_op = ComPtr(avail_op_raw);
+        let statics = ComPtr::from_call(|out| unsafe {
+            (api.ro_get_activation_factory)(class_id.raw, &IID_IUSER_CONSENT_VERIFIER_STATICS, out)
+        })
+        .map_err(|hr| hresult_error("Windows Hello UserConsentVerifier is unavailable", hr))?;
+        let statics_vtbl =
+            unsafe { &*(*statics.0.cast::<*const IUserConsentVerifierStaticsVtbl>()) };
+        let avail_op = ComPtr::from_call(|out| unsafe {
+            (statics_vtbl.check_availability_async)(statics.0, out)
+        })
+        .map_err(|hr| hresult_error("Windows Hello availability check failed", hr))?;
         let avail_code = await_async_operation_i32(&avail_op, "availability check")?;
         classify_windows_hello_availability(avail_code)?;
 
@@ -813,41 +707,23 @@ mod windows_hello_winrt {
         let verify_op = if !hwnd.is_null()
             && let Ok(interop) = statics.query_interface(&IID_IUSER_CONSENT_VERIFIER_INTEROP)
         {
-            let interop_vtbl = unsafe {
-                &*(*interop
-                    .as_ptr()
-                    .cast::<*const IUserConsentVerifierInteropVtbl>())
-            };
-            let mut op_raw = ptr::null_mut();
-            let hr = unsafe {
+            let interop_vtbl =
+                unsafe { &*(*interop.0.cast::<*const IUserConsentVerifierInteropVtbl>()) };
+            ComPtr::from_call(|out| unsafe {
                 (interop_vtbl.request_verification_for_window_async)(
-                    interop.as_ptr(),
+                    interop.0,
                     hwnd,
                     msg.raw,
                     &IID_IASYNC_OP_VERIFICATION_RESULT,
-                    &mut op_raw,
+                    out,
                 )
-            };
-            if hr < 0 || op_raw.is_null() {
-                return Err(PlatformError::Unavailable(format!(
-                    "Windows Hello prompt failed to open (HRESULT 0x{:08x}).",
-                    hr as u32
-                )));
-            }
-            ComPtr(op_raw)
+            })
         } else {
-            let mut op_raw = ptr::null_mut();
-            let hr = unsafe {
-                (statics_vtbl.request_verification_async)(statics.as_ptr(), msg.raw, &mut op_raw)
-            };
-            if hr < 0 || op_raw.is_null() {
-                return Err(PlatformError::Unavailable(format!(
-                    "Windows Hello prompt failed to open (HRESULT 0x{:08x}).",
-                    hr as u32
-                )));
-            }
-            ComPtr(op_raw)
-        };
+            ComPtr::from_call(|out| unsafe {
+                (statics_vtbl.request_verification_async)(statics.0, msg.raw, out)
+            })
+        }
+        .map_err(|hr| hresult_error("Windows Hello prompt failed to open", hr))?;
 
         let result_code = await_async_operation_i32(&verify_op, "owner verification")?;
         classify_windows_hello_result(result_code, auth_generation)
@@ -1016,9 +892,41 @@ pub fn windows_virtual_key_for_spec(spec: &GlobalHotkeySpec) -> Result<(u32, u32
     Ok((mods, vk))
 }
 
+// The tray and hotkey threads have separate queues but use the same Win32 MSG layout.
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Default)]
+struct WinMsg {
+    _hwnd: *mut c_void,
+    message: u32,
+    w_param: usize,
+    _l_param: isize,
+    _time: u32,
+    _pt: Point,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetMessageW(
+        lp_msg: *mut WinMsg,
+        hwnd: *mut c_void,
+        w_msg_filter_min: u32,
+        w_msg_filter_max: u32,
+    ) -> i32;
+}
+
 #[cfg(target_os = "windows")]
 mod windows_hotkeys {
-    use super::windows_virtual_key_for_spec;
+    use super::{GetMessageW, WinMsg, windows_virtual_key_for_spec};
     use crate::{
         GlobalHotkeyBackendStatus, GlobalHotkeyEvent, GlobalHotkeyRegistry, GlobalHotkeyScope,
         GlobalHotkeySpec, HotkeyEventCallback, PlatformError,
@@ -1035,22 +943,6 @@ mod windows_hotkeys {
     const MOD_NOREPEAT: u32 = 0x4000;
     const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 
-    #[repr(C)]
-    struct WinPoint {
-        _x: i32,
-        _y: i32,
-    }
-
-    #[repr(C)]
-    struct WinMsg {
-        _hwnd: *mut c_void,
-        message: u32,
-        w_param: usize,
-        _l_param: isize,
-        _time: u32,
-        _pt: WinPoint,
-    }
-
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterHotKey(hwnd: *mut c_void, id: i32, fs_modifiers: u32, vk: u32) -> i32;
@@ -1061,12 +953,6 @@ mod windows_hotkeys {
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
             w_remove_msg: u32,
-        ) -> i32;
-        fn GetMessageW(
-            lp_msg: *mut WinMsg,
-            hwnd: *mut c_void,
-            w_msg_filter_min: u32,
-            w_msg_filter_max: u32,
         ) -> i32;
         fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
@@ -1151,6 +1037,17 @@ mod windows_hotkeys {
             }
         }
 
+        fn request<T>(
+            &self,
+            command: impl FnOnce(mpsc::SyncSender<Result<T, PlatformError>>) -> WinHotkeyCmd,
+        ) -> Result<T, PlatformError> {
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.enqueue_and_wake(command(tx))?;
+            rx.recv().map_err(|_| {
+                PlatformError::Unavailable("Windows hotkey worker disconnected".into())
+            })?
+        }
+
         fn enqueue_and_wake(&self, cmd: WinHotkeyCmd) -> Result<(), PlatformError> {
             if self.thread_id == 0 {
                 return Err(PlatformError::Unavailable(
@@ -1180,14 +1077,7 @@ mod windows_hotkeys {
         callback: HotkeyEventCallback,
         ready_tx: mpsc::SyncSender<u32>,
     ) {
-        let mut msg = WinMsg {
-            _hwnd: ptr::null_mut(),
-            message: 0,
-            w_param: 0,
-            _l_param: 0,
-            _time: 0,
-            _pt: WinPoint { _x: 0, _y: 0 },
-        };
+        let mut msg = WinMsg::default();
         // Force creation of this thread's Win32 message queue before advertising `thread_id`.
         unsafe { PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
         let tid = unsafe { GetCurrentThreadId() };
@@ -1200,11 +1090,7 @@ mod windows_hotkeys {
             snapshot: &snapshot,
         };
 
-        loop {
-            let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
-            if ret <= 0 {
-                break;
-            }
+        'pump: while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
             if msg.message == WM_HOTKEY {
                 let id = msg.w_param as i32;
                 if let Some(action_id) = ctx.id_to_action.get(&id).cloned() {
@@ -1215,12 +1101,7 @@ mod windows_hotkeys {
             if msg.message != WM_APP_CMD {
                 continue;
             }
-            let mut should_exit = false;
-            loop {
-                let next_cmd = queue.lock().ok().and_then(|mut q| q.pop_front());
-                let Some(cmd) = next_cmd else {
-                    break;
-                };
+            while let Some(cmd) = queue.lock().ok().and_then(|mut q| q.pop_front()) {
                 match cmd {
                     WinHotkeyCmd::Register {
                         spec,
@@ -1244,14 +1125,8 @@ mod windows_hotkeys {
                         };
                         let _ = reply.send(Ok(removed));
                     }
-                    WinHotkeyCmd::Shutdown => {
-                        should_exit = true;
-                        break;
-                    }
+                    WinHotkeyCmd::Shutdown => break 'pump,
                 }
-            }
-            if should_exit {
-                break;
             }
         }
 
@@ -1295,19 +1170,12 @@ mod windows_hotkeys {
             }
             return Ok(());
         }
-        let mut fresh_id = None;
-        for _ in 0..0xBFFE {
-            let cand = ctx.next_id;
-            ctx.next_id = if ctx.next_id >= 0xBFFE {
-                1
-            } else {
-                ctx.next_id + 1
-            };
-            if !ctx.id_to_action.contains_key(&cand) {
-                fresh_id = Some(cand);
-                break;
-            }
-        }
+        const MAX_ID: i32 = 0xBFFE;
+        let fresh_id = (0..MAX_ID).find_map(|_| {
+            let candidate = ctx.next_id;
+            ctx.next_id = candidate % MAX_ID + 1;
+            (!ctx.id_to_action.contains_key(&candidate)).then_some(candidate)
+        });
         let Some(fresh_id) = fresh_id else {
             return Err(PlatformError::Unavailable(
                 "Windows global hotkey ID table exhausted".into(),
@@ -1352,27 +1220,19 @@ mod windows_hotkeys {
         fn register(&self, mut spec: GlobalHotkeySpec) -> Result<(), PlatformError> {
             spec.modifiers = spec.normalized_modifiers();
             let (mods, vk) = windows_virtual_key_for_spec(&spec)?;
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.enqueue_and_wake(WinHotkeyCmd::Register {
+            self.request(|reply| WinHotkeyCmd::Register {
                 spec,
                 mods,
                 vk,
-                reply: tx,
-            })?;
-            rx.recv().map_err(|_| {
-                PlatformError::Unavailable("Windows hotkey worker disconnected".into())
-            })?
+                reply,
+            })
         }
 
         fn unregister(&self, action_id: &str) -> Result<bool, PlatformError> {
-            let (tx, rx) = mpsc::sync_channel(1);
-            self.enqueue_and_wake(WinHotkeyCmd::Unregister {
+            self.request(|reply| WinHotkeyCmd::Unregister {
                 action_id: action_id.to_owned(),
-                reply: tx,
-            })?;
-            rx.recv().map_err(|_| {
-                PlatformError::Unavailable("Windows hotkey worker disconnected".into())
-            })?
+                reply,
+            })
         }
 
         fn active_hotkeys(&self) -> Vec<GlobalHotkeySpec> {
@@ -1402,7 +1262,7 @@ pub use windows_hotkeys::WindowsGlobalHotkeyBackend;
 
 #[cfg(target_os = "windows")]
 mod windows_native_shell {
-    use super::WindowsTrayAdapter;
+    use super::{GetMessageW, Guid, Point, WinMsg, WindowsTrayAdapter};
     use crate::{
         NativeTrayConfig, PlatformError, TrayAction, TrayBackend, TrayEventCallback, TrayMenuState,
         TrayStatus, build_native_tray_menu, format_tray_door_status,
@@ -1447,22 +1307,6 @@ mod windows_native_shell {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     #[repr(C)]
-    struct Point {
-        x: i32,
-        y: i32,
-    }
-
-    #[repr(C)]
-    struct Msg {
-        _hwnd: *mut c_void,
-        message: u32,
-        _w_param: usize,
-        _l_param: isize,
-        _time: u32,
-        _pt: Point,
-    }
-
-    #[repr(C)]
     struct WndClassW {
         _style: u32,
         _lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
@@ -1474,14 +1318,6 @@ mod windows_native_shell {
         _hbr_background: *mut c_void,
         _lpsz_menu_name: *const u16,
         _lpsz_class_name: *const u16,
-    }
-
-    #[repr(C)]
-    struct TrayGuid {
-        _d1: u32,
-        _d2: u16,
-        _d3: u16,
-        _d4: [u8; 8],
     }
 
     #[repr(C)]
@@ -1499,7 +1335,7 @@ mod windows_native_shell {
         _u_timeout_or_version: u32,
         sz_info_title: [u16; 64],
         _dw_info_flags: u32,
-        _guid_item: TrayGuid,
+        _guid_item: Guid,
         _h_balloon_icon: *mut c_void,
     }
 
@@ -1519,12 +1355,7 @@ mod windows_native_shell {
                 _u_timeout_or_version: 5000,
                 sz_info_title: [0; 64],
                 _dw_info_flags: 0,
-                _guid_item: TrayGuid {
-                    _d1: 0,
-                    _d2: 0,
-                    _d3: 0,
-                    _d4: [0; 8],
-                },
+                _guid_item: Guid::from_u128(0),
                 _h_balloon_icon: ptr::null_mut(),
             }
         }
@@ -1550,14 +1381,8 @@ mod windows_native_shell {
         ) -> *mut c_void;
         fn DestroyWindow(h_wnd: *mut c_void) -> i32;
         fn DefWindowProcW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
-        fn GetMessageW(
-            lp_msg: *mut Msg,
-            h_wnd: *mut c_void,
-            w_msg_filter_min: u32,
-            w_msg_filter_max: u32,
-        ) -> i32;
-        fn TranslateMessage(lp_msg: *const Msg) -> i32;
-        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn TranslateMessage(lp_msg: *const WinMsg) -> i32;
+        fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
         fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
         fn PostQuitMessage(n_exit_code: i32);
         fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
@@ -1683,7 +1508,7 @@ mod windows_native_shell {
                                     }
                                 }
                             }
-                            let mut pt = Point { x: 0, y: 0 };
+                            let mut pt = Point::default();
                             unsafe {
                                 GetCursorPos(&mut pt);
                                 SetForegroundWindow(hwnd);
@@ -1850,14 +1675,7 @@ mod windows_native_shell {
             return;
         }
 
-        let mut msg = Msg {
-            _hwnd: ptr::null_mut(),
-            message: 0,
-            _w_param: 0,
-            _l_param: 0,
-            _time: 0,
-            _pt: Point { x: 0, y: 0 },
-        };
+        let mut msg = WinMsg::default();
         loop {
             let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
             if ret <= 0 || msg.message == WM_APP_QUIT {

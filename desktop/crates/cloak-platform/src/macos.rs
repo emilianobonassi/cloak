@@ -24,6 +24,11 @@ pub struct MacOsKeychainVault {
     pub read_only: bool,
 }
 
+enum KeychainLookup {
+    Metadata,
+    Password,
+}
+
 impl MacOsKeychainVault {
     pub fn service_name(&self, base: &str) -> String {
         if !self.is_dev {
@@ -52,10 +57,13 @@ impl MacOsKeychainVault {
         let dir = PathBuf::from(home).join("Library/Keychains");
         !dir.join("login.keychain-db").exists() && !dir.join("login.keychain").exists()
     }
-}
 
-impl SecretVault for MacOsKeychainVault {
-    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
+    fn lookup(
+        &self,
+        service: &str,
+        account: &str,
+        lookup: KeychainLookup,
+    ) -> Result<Option<Vec<u8>>, PlatformError> {
         validate_keychain_field(service, false)?;
         validate_keychain_field(account, true)?;
         #[cfg(target_os = "macos")]
@@ -65,28 +73,44 @@ impl SecretVault for MacOsKeychainVault {
                     "macOS dev keychain skipped".into(),
                 ));
             }
-            let svc = self.service_name(service);
             let mut cmd = std::process::Command::new("/usr/bin/security");
-            cmd.args(["find-generic-password", "-s", &svc]);
+            cmd.args(["find-generic-password", "-s", &self.service_name(service)]);
             if !account.is_empty() {
                 cmd.args(["-a", account]);
             }
-            cmd.arg("-w");
+            // Metadata probes must omit -w to avoid prompting for secret bytes.
+            let operation = match lookup {
+                KeychainLookup::Password => {
+                    cmd.arg("-w");
+                    "security lookup failed"
+                }
+                KeychainLookup::Metadata => "security metadata lookup",
+            };
             let out = cmd
                 .output()
-                .map_err(|e| PlatformError::Storage(format!("security lookup failed: {e}")))?;
+                .map_err(|e| PlatformError::Storage(format!("{operation}: {e}")))?;
             if out.status.success() {
-                let val = String::from_utf8(out.stdout)
-                    .map_err(|e| PlatformError::Storage(format!("non-UTF-8 secret: {e}")))?;
-                return Ok(Some(val.trim_end_matches(['\r', '\n']).to_owned()));
+                return Ok(Some(out.stdout));
             }
             classify_macos_keychain_error(out.status.code(), &String::from_utf8_lossy(&out.stderr))
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (service, account);
+            let _ = lookup;
             Err(PlatformError::Unsupported("non-macOS host"))
         }
+    }
+}
+
+impl SecretVault for MacOsKeychainVault {
+    fn get_secret(&self, service: &str, account: &str) -> Result<Option<String>, PlatformError> {
+        self.lookup(service, account, KeychainLookup::Password)?
+            .map(|bytes| {
+                let val = String::from_utf8(bytes)
+                    .map_err(|e| PlatformError::Storage(format!("non-UTF-8 secret: {e}")))?;
+                Ok(val.trim_end_matches(['\r', '\n']).to_owned())
+            })
+            .transpose()
     }
 
     fn has_secret_non_interactive(
@@ -94,42 +118,9 @@ impl SecretVault for MacOsKeychainVault {
         service: &str,
         account: &str,
     ) -> Result<bool, PlatformError> {
-        validate_keychain_field(service, false)?;
-        validate_keychain_field(account, true)?;
-        #[cfg(target_os = "macos")]
-        {
-            if self.should_skip_legacy_keychain() {
-                return Err(PlatformError::StoreLocked(
-                    "macOS dev keychain skipped".into(),
-                ));
-            }
-            // Omit `-w` so macOS checks item metadata only without prompting to decrypt secret bytes.
-            let svc = self.service_name(service);
-            let mut cmd = std::process::Command::new("/usr/bin/security");
-            cmd.args(["find-generic-password", "-s", &svc]);
-            if !account.is_empty() {
-                cmd.args(["-a", account]);
-            }
-            let out = cmd
-                .output()
-                .map_err(|e| PlatformError::Storage(format!("security metadata lookup: {e}")))?;
-            if out.status.success() {
-                return Ok(true);
-            }
-            match classify_macos_keychain_error(
-                out.status.code(),
-                &String::from_utf8_lossy(&out.stderr),
-            ) {
-                Ok(None) => Ok(false),
-                Ok(Some(_)) => Ok(true),
-                Err(e) => Err(e),
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (service, account);
-            Err(PlatformError::Unsupported("non-macOS host"))
-        }
+        Ok(self
+            .lookup(service, account, KeychainLookup::Metadata)?
+            .is_some())
     }
 
     fn set_secret(&self, service: &str, account: &str, value: &str) -> Result<(), PlatformError> {
@@ -246,7 +237,7 @@ fn validate_keychain_field(raw: &str, allow_empty: bool) -> Result<(), PlatformE
 fn classify_macos_keychain_error(
     code: Option<i32>,
     stderr: &str,
-) -> Result<Option<String>, PlatformError> {
+) -> Result<Option<Vec<u8>>, PlatformError> {
     if code == Some(44) || stderr.contains("specified item could not be found") {
         return Ok(None);
     }
@@ -318,44 +309,26 @@ impl Default for MacOsTouchIdAuth {
 
 /// Maps Apple `LocalAuthentication` `LAError` codes into honest `PlatformError` variants.
 pub fn classify_la_error(code: Option<isize>, detail: Option<&str>) -> PlatformError {
+    use PlatformError::{AuthDenied, Unavailable};
     let detail_text = detail.map(str::trim).filter(|s| !s.is_empty());
     let fallback = |msg: &str| detail_text.unwrap_or(msg).to_owned();
     match code {
-        Some(-2) => PlatformError::AuthDenied("Owner authentication was cancelled.".into()),
-        Some(-4) => {
-            PlatformError::AuthDenied("Owner authentication was cancelled by macOS.".into())
+        Some(-2) => AuthDenied("Owner authentication was cancelled.".into()),
+        Some(-4) => AuthDenied("Owner authentication was cancelled by macOS.".into()),
+        Some(-9) => AuthDenied("Owner authentication was cancelled by Cloak.".into()),
+        Some(-3) => AuthDenied("Owner chose fallback outside Touch ID biometrics.".into()),
+        Some(-5) => Unavailable("macOS account password or passcode is not set.".into()),
+        Some(-6) => Unavailable("Touch ID / biometry is not available on this Mac.".into()),
+        Some(-7) => Unavailable("Touch ID / biometry is not enrolled on this Mac.".into()),
+        Some(-8) => {
+            Unavailable("Touch ID is locked out; unlock macOS with your password first.".into())
         }
-        Some(-9) => {
-            PlatformError::AuthDenied("Owner authentication was cancelled by Cloak.".into())
-        }
-        Some(-3) => {
-            PlatformError::AuthDenied("Owner chose fallback outside Touch ID biometrics.".into())
-        }
-        Some(-1) => {
-            PlatformError::AuthDenied(fallback("macOS device owner authentication failed."))
-        }
-        Some(-5) => {
-            PlatformError::Unavailable("macOS account password or passcode is not set.".into())
-        }
-        Some(-6) => {
-            PlatformError::Unavailable("Touch ID / biometry is not available on this Mac.".into())
-        }
-        Some(-7) => {
-            PlatformError::Unavailable("Touch ID / biometry is not enrolled on this Mac.".into())
-        }
-        Some(-8) => PlatformError::Unavailable(
-            "Touch ID is locked out; unlock macOS with your password first.".into(),
-        ),
-        Some(-10) => {
-            PlatformError::Unavailable("LocalAuthentication context was invalidated.".into())
-        }
-        Some(-14..=-11) => {
-            PlatformError::Unavailable(fallback("Biometry or companion device is unavailable."))
-        }
-        Some(-1004) => PlatformError::Unavailable(
+        Some(-10) => Unavailable("LocalAuthentication context was invalidated.".into()),
+        Some(-14..=-11) => Unavailable(fallback("Biometry or companion device is unavailable.")),
+        Some(-1004) => Unavailable(
             "Owner authentication requires an interactive macOS desktop session.".into(),
         ),
-        _ => PlatformError::AuthDenied(fallback("macOS device owner authentication failed.")),
+        _ => AuthDenied(fallback("macOS device owner authentication failed.")),
     }
 }
 
@@ -393,19 +366,35 @@ impl OwnerPresenceAuth for MacOsTouchIdAuth {
 }
 
 #[cfg(target_os = "macos")]
-mod macos_la {
-    use super::classify_la_error;
-    use crate::{OwnerPresenceResult, PlatformError};
-    use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
-    use std::ptr;
-    use std::sync::{Arc, Condvar, Mutex};
-    use std::time::Duration;
+use std::ffi::{c_char, c_void};
 
-    const LA_POLICY_BIOMETRICS: isize = 1;
-    const LA_POLICY_DEVICE_OWNER: isize = 2;
-    const BLOCK_HAS_COPY_DISPOSE: c_int = 1 << 25;
+#[cfg(target_os = "macos")]
+#[link(name = "objc", kind = "dylib")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> *mut c_void;
+    fn objc_msgSend();
+    fn objc_release(obj: *mut c_void);
+}
+
+// Each selector needs its exact ABI, including the register class of floating-point
+// arguments. Generate typed, unsafe calls without repeating the cast at every use.
+#[cfg(target_os = "macos")]
+macro_rules! objc_method {
+    ($vis:vis fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
+        $vis unsafe fn $name(obj: *mut c_void, selector: *mut c_void, $($arg: $ty),*) $(-> $ret)? {
+            type Method = unsafe extern "C" fn(*mut c_void, *mut c_void, $($ty),*) $(-> $ret)?;
+            let send = unsafe { std::mem::transmute::<unsafe extern "C" fn(), Method>(objc_msgSend) };
+            unsafe { send(obj, selector, $($arg),*) }
+        }
+    };
+}
+
+#[cfg(target_os = "macos")]
+mod objc {
+    use super::objc_msgSend;
+    use std::ffi::{CStr, c_char, c_void};
+
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -420,34 +409,22 @@ mod macos_la {
         fn CFRelease(cf: *const c_void);
     }
 
-    #[link(name = "LocalAuthentication", kind = "framework")]
-    unsafe extern "C" {
-        static LAErrorDomain: *const c_void;
-    }
-
     #[link(name = "objc", kind = "dylib")]
     unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
-        fn objc_release(obj: *mut c_void);
     }
 
-    unsafe extern "C" {
-        static _NSConcreteStackBlock: [usize; 32];
-    }
+    pub(super) struct PoolGuard(*mut c_void);
 
-    struct AutoreleasePoolGuard(*mut c_void);
-
-    impl AutoreleasePoolGuard {
-        fn push() -> Self {
+    impl PoolGuard {
+        pub(super) fn push() -> Self {
             Self(unsafe { objc_autoreleasePoolPush() })
         }
     }
 
-    impl Drop for AutoreleasePoolGuard {
+    impl Drop for PoolGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { objc_autoreleasePoolPop(self.0) };
@@ -455,12 +432,15 @@ mod macos_la {
         }
     }
 
-    struct OwnedCfString(*const c_void);
+    pub(super) struct CfStr(*const c_void);
 
-    impl OwnedCfString {
-        fn from_str(s: &str) -> Result<Self, PlatformError> {
-            let len = isize::try_from(s.len())
-                .map_err(|_| PlatformError::InvalidInput("Touch ID reason too long".into()))?;
+    impl CfStr {
+        pub(super) fn new(s: &str) -> Option<Self> {
+            Self::try_new(s).ok().flatten()
+        }
+
+        pub(super) fn try_new(s: &str) -> Result<Option<Self>, std::num::TryFromIntError> {
+            let len = isize::try_from(s.len())?;
             let raw = unsafe {
                 CFStringCreateWithBytes(
                     kCFAllocatorDefault,
@@ -470,20 +450,15 @@ mod macos_la {
                     0,
                 )
             };
-            if raw.is_null() {
-                return Err(PlatformError::Unavailable(
-                    "failed to allocate NSString for LocalAuthentication prompt".into(),
-                ));
-            }
-            Ok(Self(raw))
+            Ok((!raw.is_null()).then_some(Self(raw)))
         }
 
-        fn as_ptr(&self) -> *const c_void {
+        pub(super) fn as_ptr(&self) -> *const c_void {
             self.0
         }
     }
 
-    impl Drop for OwnedCfString {
+    impl Drop for CfStr {
         fn drop(&mut self) {
             if !self.0.is_null() {
                 unsafe { CFRelease(self.0) };
@@ -491,19 +466,53 @@ mod macos_la {
         }
     }
 
+    pub(super) fn sel(name: &CStr) -> *mut c_void {
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    objc_method!(pub(super) fn msg_ptr() -> *mut c_void);
+    objc_method!(pub(super) fn msg_void());
+    objc_method!(pub(super) fn msg_isize() -> isize);
+
+    pub(super) unsafe fn alloc_init(cls: *mut c_void) -> *mut c_void {
+        let alloc = unsafe { msg_ptr(cls, sel(c"alloc")) };
+        if alloc.is_null() {
+            return alloc;
+        }
+        unsafe { msg_ptr(alloc, sel(c"init")) }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_la {
+    use super::objc::{CfStr, PoolGuard, alloc_init, msg_isize, msg_ptr, msg_void, sel};
+    use super::{classify_la_error, objc_getClass, objc_msgSend, objc_release};
+    use crate::{OwnerPresenceResult, PlatformError};
+    use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
+    use std::ptr;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    const LA_POLICY_BIOMETRICS: isize = 1;
+    const LA_POLICY_DEVICE_OWNER: isize = 2;
+    const BLOCK_HAS_COPY_DISPOSE: c_int = 1 << 25;
+    const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    #[link(name = "LocalAuthentication", kind = "framework")]
+    unsafe extern "C" {
+        static LAErrorDomain: *const c_void;
+    }
+
+    unsafe extern "C" {
+        static _NSConcreteStackBlock: [usize; 32];
+    }
+
     struct OwnedLaContext(*mut c_void);
 
     impl OwnedLaContext {
         fn invalidate(&self) {
             if !self.0.is_null() {
-                let sel = unsafe { sel_registerName(c"invalidate".as_ptr()) };
-                let send: unsafe extern "C" fn(*mut c_void, *mut c_void) = unsafe {
-                    std::mem::transmute::<
-                        unsafe extern "C" fn(),
-                        unsafe extern "C" fn(*mut c_void, *mut c_void),
-                    >(objc_msgSend)
-                };
-                unsafe { send(self.0, sel) };
+                unsafe { msg_void(self.0, sel(c"invalidate")) };
             }
         }
     }
@@ -566,7 +575,7 @@ mod macos_la {
         success: i8,
         error: *mut c_void,
     ) {
-        let _pool = AutoreleasePoolGuard::push();
+        let _pool = PoolGuard::push();
         if block.is_null() {
             return;
         }
@@ -608,49 +617,27 @@ mod macos_la {
         }
     }
 
+    objc_method!(fn msg_utf8() -> *const c_char);
+    objc_method!(fn set_reuse_duration(duration: f64));
+    objc_method!(fn can_evaluate(policy: isize, error: *mut *mut c_void) -> i8);
+    objc_method!(fn evaluate(policy: isize, reason: *const c_void, reply: *mut LaReplyBlock));
+
     fn extract_ns_error(err: *mut c_void) -> (Option<isize>, Option<String>) {
         if err.is_null() {
             return (None, None);
         }
-        let sel_code = unsafe { sel_registerName(c"code".as_ptr()) };
-        let send_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize,
-            >(objc_msgSend)
-        };
-        let code = unsafe { send_isize(err, sel_code) };
-
-        let sel_desc = unsafe { sel_registerName(c"localizedDescription".as_ptr()) };
-        let send_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
-            >(objc_msgSend)
-        };
-        let ns_desc = unsafe { send_ptr(err, sel_desc) };
-        let desc = if ns_desc.is_null() {
-            None
-        } else {
-            let sel_utf8 = unsafe { sel_registerName(c"UTF8String".as_ptr()) };
-            let send_cstr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char = unsafe {
-                std::mem::transmute::<
-                    unsafe extern "C" fn(),
-                    unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char,
-                >(objc_msgSend)
-            };
-            let cstr = unsafe { send_cstr(ns_desc, sel_utf8) };
-            if cstr.is_null() {
-                None
-            } else {
-                Some(
-                    unsafe { CStr::from_ptr(cstr) }
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            }
-        };
-        (Some(code), desc)
+        let code = unsafe { msg_isize(err, sel(c"code")) };
+        let desc = unsafe { msg_ptr(err, sel(c"localizedDescription")) };
+        if desc.is_null() {
+            return (Some(code), None);
+        }
+        let text = unsafe { msg_utf8(desc, sel(c"UTF8String")) };
+        let detail = (!text.is_null()).then(|| {
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        (Some(code), detail)
     }
 
     pub(super) fn evaluate_device_owner(
@@ -658,7 +645,7 @@ mod macos_la {
         allow_passcode_fallback: bool,
         auth_generation: u64,
     ) -> Result<OwnerPresenceResult, PlatformError> {
-        let _pool = AutoreleasePoolGuard::push();
+        let _pool = PoolGuard::push();
         // Force LocalAuthentication.framework symbol reference so ld64 records LC_LOAD_DYLIB.
         let domain = unsafe { LAErrorDomain };
         if domain.is_null() {
@@ -673,20 +660,7 @@ mod macos_la {
                 "LocalAuthentication LAContext class is unavailable.".into(),
             ));
         }
-        let send_ptr: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
-            >(objc_msgSend)
-        };
-        let sel_alloc = unsafe { sel_registerName(c"alloc".as_ptr()) };
-        let sel_init = unsafe { sel_registerName(c"init".as_ptr()) };
-        let alloc_obj = unsafe { send_ptr(cls, sel_alloc) };
-        let ctx_ptr = if alloc_obj.is_null() {
-            ptr::null_mut()
-        } else {
-            unsafe { send_ptr(alloc_obj, sel_init) }
-        };
+        let ctx_ptr = unsafe { alloc_init(cls) };
         if ctx_ptr.is_null() {
             return Err(PlatformError::Unavailable(
                 "failed to initialize LAContext.".into(),
@@ -695,16 +669,8 @@ mod macos_la {
         let ctx = OwnedLaContext(ctx_ptr);
 
         // Always require fresh presence (zero silent reuse window).
-        let sel_reuse = unsafe {
-            sel_registerName(c"setTouchIDAuthenticationAllowableReuseDuration:".as_ptr())
-        };
-        let send_f64: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, f64),
-            >(objc_msgSend)
-        };
-        unsafe { send_f64(ctx.0, sel_reuse, 0.0) };
+        let reuse = sel(c"setTouchIDAuthenticationAllowableReuseDuration:");
+        unsafe { set_reuse_duration(ctx.0, reuse, 0.0) };
 
         let policy = if allow_passcode_fallback {
             LA_POLICY_DEVICE_OWNER
@@ -712,40 +678,34 @@ mod macos_la {
             LA_POLICY_BIOMETRICS
         };
 
-        let sel_can_eval = unsafe { sel_registerName(c"canEvaluatePolicy:error:".as_ptr()) };
-        let send_can_eval: unsafe extern "C" fn(
-            *mut c_void,
-            *mut c_void,
-            isize,
-            *mut *mut c_void,
-        ) -> i8 = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, isize, *mut *mut c_void) -> i8,
-            >(objc_msgSend)
+        let mut can_err = ptr::null_mut();
+        let can_eval = unsafe {
+            can_evaluate(
+                ctx.0,
+                sel(c"canEvaluatePolicy:error:"),
+                policy,
+                &mut can_err,
+            )
         };
-        let mut can_err: *mut c_void = ptr::null_mut();
-        let can_eval = unsafe { send_can_eval(ctx.0, sel_can_eval, policy, &mut can_err) };
         if can_eval == 0 {
             let (code, desc) = extract_ns_error(can_err);
             return Err(classify_la_error(code, desc.as_deref()));
         }
 
-        let sel_bio = unsafe { sel_registerName(c"biometryType".as_ptr()) };
-        let send_isize: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize,
-            >(objc_msgSend)
-        };
-        let biometry_type = unsafe { send_isize(ctx.0, sel_bio) };
+        let biometry_type = unsafe { msg_isize(ctx.0, sel(c"biometryType")) };
         let mechanism = if biometry_type != 0 {
             "touch_id"
         } else {
             "passcode_fallback"
         };
 
-        let cf_reason = OwnedCfString::from_str(reason)?;
+        let cf_reason = CfStr::try_new(reason)
+            .map_err(|_| PlatformError::InvalidInput("Touch ID reason too long".into()))?
+            .ok_or_else(|| {
+                PlatformError::Unavailable(
+                    "failed to allocate NSString for LocalAuthentication prompt".into(),
+                )
+            })?;
         let shared = Arc::new(LaReplyState {
             outcome: Mutex::new(None),
             condvar: Condvar::new(),
@@ -761,27 +721,8 @@ mod macos_la {
             state: raw_state,
         };
 
-        let sel_eval =
-            unsafe { sel_registerName(c"evaluatePolicy:localizedReason:reply:".as_ptr()) };
-        let send_eval: unsafe extern "C" fn(
-            *mut c_void,
-            *mut c_void,
-            isize,
-            *const c_void,
-            *mut LaReplyBlock,
-        ) = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    isize,
-                    *const c_void,
-                    *mut LaReplyBlock,
-                ),
-            >(objc_msgSend)
-        };
-        unsafe { send_eval(ctx.0, sel_eval, policy, cf_reason.as_ptr(), &mut block) };
+        let sel_eval = sel(c"evaluatePolicy:localizedReason:reply:");
+        unsafe { evaluate(ctx.0, sel_eval, policy, cf_reason.as_ptr(), &mut block) };
 
         let guard = shared
             .outcome
@@ -1499,6 +1440,14 @@ mod macos_carbon_hotkeys {
         spec: GlobalHotkeySpec,
     }
 
+    impl RegisteredCarbonHotkey {
+        fn unregister(self) {
+            if !self.handle.0.is_null() {
+                unsafe { UnregisterEventHotKey(self.handle.0) };
+            }
+        }
+    }
+
     struct DispatchState {
         callback: HotkeyEventCallback,
         id_to_action: Mutex<BTreeMap<u32, String>>,
@@ -1713,10 +1662,8 @@ mod macos_carbon_hotkeys {
                 }
                 map.insert(fresh_id, spec.action_id);
             }
-            if let Some(prev) = old
-                && !prev.handle.0.is_null()
-            {
-                unsafe { UnregisterEventHotKey(prev.handle.0) };
+            if let Some(prev) = old {
+                prev.unregister();
             }
             Ok(())
         }
@@ -1732,9 +1679,7 @@ mod macos_carbon_hotkeys {
             if let Ok(mut map) = self.dispatch.id_to_action.lock() {
                 map.remove(&prev.id);
             }
-            if !prev.handle.0.is_null() {
-                unsafe { UnregisterEventHotKey(prev.handle.0) };
-            }
+            prev.unregister();
             Ok(true)
         }
 
@@ -1754,9 +1699,7 @@ mod macos_carbon_hotkeys {
                     map.clear();
                 }
                 for (_, entry) in bindings {
-                    if !entry.handle.0.is_null() {
-                        unsafe { UnregisterEventHotKey(entry.handle.0) };
-                    }
+                    entry.unregister();
                 }
                 if let Some(href) = g.handler_ref.take()
                     && !href.0.is_null()
@@ -1776,7 +1719,8 @@ pub use macos_carbon_hotkeys::MacOsCarbonHotkeyBackend;
 
 #[cfg(target_os = "macos")]
 mod macos_native_shell {
-    use super::MacOsTrayAdapter;
+    use super::objc::{CfStr, PoolGuard, alloc_init, msg_isize, msg_ptr, msg_void, sel};
+    use super::{MacOsTrayAdapter, objc_getClass, objc_msgSend, objc_release};
     use crate::{
         NativeTrayConfig, PlatformError, TrayAction, TrayBackend, TrayEventCallback, TrayMenuState,
         TrayStatus, build_native_tray_menu, format_tray_door_status,
@@ -1788,7 +1732,6 @@ mod macos_native_shell {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
     const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
     const NS_NO_IMAGE: isize = 0;
     const NS_IMAGE_ONLY: isize = 1;
@@ -1800,19 +1743,6 @@ mod macos_native_shell {
     const BLOCK_IS_GLOBAL: c_int = 1 << 28;
     const BLOCK_HAS_SIGNATURE: c_int = 1 << 30;
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFAllocatorDefault: *const c_void;
-        fn CFStringCreateWithBytes(
-            alloc: *const c_void,
-            bytes: *const u8,
-            num_bytes: isize,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> *const c_void;
-        fn CFRelease(cf: *const c_void);
-    }
-
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
         static NSApp: *mut c_void;
@@ -1820,7 +1750,6 @@ mod macos_native_shell {
 
     #[link(name = "objc", kind = "dylib")]
     unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn objc_lookUpClass(name: *const c_char) -> *mut c_void;
         fn objc_allocateClassPair(
             superclass: *mut c_void,
@@ -1835,12 +1764,7 @@ mod macos_native_shell {
             imp: *const c_void,
             types: *const c_char,
         ) -> i8;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
         fn objc_retain(obj: *mut c_void) -> *mut c_void;
-        fn objc_release(obj: *mut c_void);
-        fn objc_autoreleasePoolPush() -> *mut c_void;
-        fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
 
     unsafe extern "C" {
@@ -1854,211 +1778,23 @@ mod macos_native_shell {
         static _NSConcreteGlobalBlock: [usize; 32];
     }
 
-    struct PoolGuard(*mut c_void);
-
-    impl PoolGuard {
-        fn push() -> Self {
-            Self(unsafe { objc_autoreleasePoolPush() })
-        }
-    }
-
-    impl Drop for PoolGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { objc_autoreleasePoolPop(self.0) };
-            }
-        }
-    }
-
-    struct CfStr(*const c_void);
-
-    impl CfStr {
-        fn new(s: &str) -> Option<Self> {
-            let len = isize::try_from(s.len()).ok()?;
-            let raw = unsafe {
-                CFStringCreateWithBytes(
-                    kCFAllocatorDefault,
-                    s.as_ptr(),
-                    len,
-                    K_CF_STRING_ENCODING_UTF8,
-                    0,
-                )
-            };
-            (!raw.is_null()).then_some(Self(raw))
-        }
-
-        fn as_ptr(&self) -> *const c_void {
-            self.0
-        }
-    }
-
-    impl Drop for CfStr {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    fn sel(name: &CStr) -> *mut c_void {
-        unsafe { sel_registerName(name.as_ptr()) }
-    }
-
-    unsafe fn msg_ptr(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void,
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s) }
-    }
-
-    unsafe fn msg_void(obj: *mut c_void, s: *mut c_void) {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void),
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s) }
-    }
-
-    unsafe fn msg_void_ptr(obj: *mut c_void, s: *mut c_void, arg: *const c_void) {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void),
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, arg) }
-    }
+    objc_method!(fn msg_void_ptr(arg: *const c_void));
+    objc_method!(fn msg_void_i8(flag: i8));
+    objc_method!(fn msg_void_isize(val: isize));
+    objc_method!(fn msg_ptr_isize(val: isize) -> *mut c_void);
+    objc_method!(fn msg_ptr_f64(val: f64) -> *mut c_void);
+    objc_method!(fn msg_ptr_2(a: *const c_void, b: *const c_void) -> *mut c_void);
+    objc_method!(fn msg_ptr_3(a: *const c_void, b: *const c_void, c: *const c_void) -> *mut c_void);
+    objc_method!(fn has_suffix(suffix: *const c_void) -> i8);
+    objc_method!(fn is_main() -> i8);
 
     unsafe fn msg_void_bool(obj: *mut c_void, s: *mut c_void, flag: bool) {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, i8),
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, if flag { 1 } else { 0 }) }
-    }
-
-    unsafe fn msg_void_isize(obj: *mut c_void, s: *mut c_void, val: isize) {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, isize),
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, val) }
-    }
-
-    unsafe fn msg_isize(obj: *mut c_void, s: *mut c_void) -> isize {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize,
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s) }
-    }
-
-    unsafe fn msg_ptr_isize(obj: *mut c_void, s: *mut c_void, val: isize) -> *mut c_void {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> *mut c_void = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> *mut c_void,
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, val) }
-    }
-
-    unsafe fn msg_bool_ptr(obj: *mut c_void, s: *mut c_void, arg: *const c_void) -> bool {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> i8 = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> i8,
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, arg) != 0 }
-    }
-
-    unsafe fn msg_ptr_f64(obj: *mut c_void, s: *mut c_void, val: f64) -> *mut c_void {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) -> *mut c_void = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, f64) -> *mut c_void,
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, val) }
-    }
-
-    unsafe fn msg_ptr_2(
-        obj: *mut c_void,
-        s: *mut c_void,
-        a: *const c_void,
-        b: *const c_void,
-    ) -> *mut c_void {
-        let f: unsafe extern "C" fn(
-            *mut c_void,
-            *mut c_void,
-            *const c_void,
-            *const c_void,
-        ) -> *mut c_void = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    *const c_void,
-                    *const c_void,
-                ) -> *mut c_void,
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, a, b) }
-    }
-
-    unsafe fn msg_ptr_3(
-        obj: *mut c_void,
-        s: *mut c_void,
-        a: *const c_void,
-        b: *const c_void,
-        c: *const c_void,
-    ) -> *mut c_void {
-        let f: unsafe extern "C" fn(
-            *mut c_void,
-            *mut c_void,
-            *const c_void,
-            *const c_void,
-            *const c_void,
-        ) -> *mut c_void = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    *const c_void,
-                    *const c_void,
-                    *const c_void,
-                ) -> *mut c_void,
-            >(objc_msgSend)
-        };
-        unsafe { f(obj, s, a, b, c) }
+        unsafe { msg_void_i8(obj, s, i8::from(flag)) }
     }
 
     fn is_main_thread() -> bool {
         let cls = unsafe { objc_getClass(c"NSThread".as_ptr()) };
-        if cls.is_null() {
-            return false;
-        }
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8,
-            >(objc_msgSend)
-        };
-        unsafe { f(cls, sel(c"isMainThread")) != 0 }
+        !cls.is_null() && unsafe { is_main(cls, sel(c"isMainThread")) != 0 }
     }
 
     fn tray_dispatch_map() -> &'static Mutex<BTreeMap<usize, TrayEventCallback>> {
@@ -2325,18 +2061,8 @@ mod macos_native_shell {
                 return unavailable("macOS refused to allocate NSStatusItem.".into());
             }
             unsafe { objc_retain(item) };
-            let menu_alloc = unsafe { msg_ptr(menu_cls, sel(c"alloc")) };
-            let menu = if menu_alloc.is_null() {
-                ptr::null_mut()
-            } else {
-                unsafe { msg_ptr(menu_alloc, sel(c"init")) }
-            };
-            let target_alloc = unsafe { msg_ptr(target_cls, sel(c"alloc")) };
-            let target = if target_alloc.is_null() {
-                ptr::null_mut()
-            } else {
-                unsafe { msg_ptr(target_alloc, sel(c"init")) }
-            };
+            let menu = unsafe { alloc_init(menu_cls) };
+            let target = unsafe { alloc_init(target_cls) };
             if menu.is_null() || target.is_null() {
                 unsafe {
                     if !menu.is_null() {
@@ -2548,8 +2274,11 @@ mod macos_native_shell {
         let Some(suffix) = CfStr::new(".app") else {
             return false;
         };
-        unsafe { msg_bool_ptr(path, sel(c"hasSuffix:"), suffix.as_ptr()) }
+        unsafe { has_suffix(path, sel(c"hasSuffix:"), suffix.as_ptr()) != 0 }
     }
+
+    objc_method!(fn request_authorization(options: usize, completion: *const GlobalAuthBlock));
+    objc_method!(fn add_notification(request: *mut c_void, completion: *const GlobalErrBlock));
 
     fn try_post_user_notification(id: &str, title: &str, body: &str, play_sound: bool) -> bool {
         if !has_main_bundle_identifier() {
@@ -2581,14 +2310,8 @@ mod macos_native_shell {
         if (UN_AUTH_OPTIONS_REQUESTED.fetch_or(auth_opts, Ordering::SeqCst) & auth_opts)
             != auth_opts
         {
-            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *const GlobalAuthBlock) = unsafe {
-                std::mem::transmute::<
-                    unsafe extern "C" fn(),
-                    unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *const GlobalAuthBlock),
-                >(objc_msgSend)
-            };
             unsafe {
-                f(
+                request_authorization(
                     center,
                     sel(c"requestAuthorizationWithOptions:completionHandler:"),
                     auth_opts,
@@ -2596,12 +2319,7 @@ mod macos_native_shell {
                 );
             }
         }
-        let alloc = unsafe { msg_ptr(content_cls, sel(c"alloc")) };
-        let content = if alloc.is_null() {
-            ptr::null_mut()
-        } else {
-            unsafe { msg_ptr(alloc, sel(c"init")) }
-        };
+        let content = unsafe { alloc_init(content_cls) };
         if content.is_null() {
             return false;
         }
@@ -2639,19 +2357,8 @@ mod macos_native_shell {
         if req.is_null() {
             return false;
         }
-        let add_fn: unsafe extern "C" fn(
-            *mut c_void,
-            *mut c_void,
-            *mut c_void,
-            *const GlobalErrBlock,
-        ) = unsafe {
-            std::mem::transmute::<
-                unsafe extern "C" fn(),
-                unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const GlobalErrBlock),
-            >(objc_msgSend)
-        };
         unsafe {
-            add_fn(
+            add_notification(
                 center,
                 sel(c"addNotificationRequest:withCompletionHandler:"),
                 req,

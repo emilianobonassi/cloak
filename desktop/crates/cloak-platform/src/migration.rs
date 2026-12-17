@@ -17,6 +17,7 @@ use crate::{PlatformError, SecretVault, base64_encode, now_unix_secs, sha256_byt
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -59,29 +60,19 @@ pub const MACOS_CONVERSATION_KEYCHAIN: LegacyKeychainEntrySpec = kc(
     false,
 );
 
+const fn provider(id: &'static str, service: &'static str) -> LegacyKeychainEntrySpec {
+    kc(id, service, id, "Cloud Provider", false)
+}
+
+const fn operating_wallet(id: &'static str, service: &'static str) -> LegacyKeychainEntrySpec {
+    kc(id, service, "", "Operating EVM Wallet", true)
+}
+
 /// Exact 14 macOS provider Keychain services from `app/Sources/CloakChat/Keychain.swift`.
 pub const MACOS_PROVIDER_KEYCHAIN_SERVICES: &[LegacyKeychainEntrySpec] = &[
-    kc(
-        "near",
-        "sh.regents.cloak.near",
-        "near",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "venice",
-        "sh.regents.cloak.venice",
-        "venice",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "surplus",
-        "sh.regents.cloak.surplus",
-        "surplus",
-        "Cloud Provider",
-        false,
-    ),
+    provider("near", "sh.regents.cloak.near"),
+    provider("venice", "sh.regents.cloak.venice"),
+    provider("surplus", "sh.regents.cloak.surplus"),
     kc(
         "prime",
         "sh.regents.cloak.prime",
@@ -89,69 +80,15 @@ pub const MACOS_PROVIDER_KEYCHAIN_SERVICES: &[LegacyKeychainEntrySpec] = &[
         "Cloud Provider",
         false,
     ),
-    kc(
-        "openrouter",
-        "sh.regents.cloak.openrouter",
-        "openrouter",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "engy",
-        "sh.regents.cloak.engy",
-        "engy",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "deepinfra",
-        "sh.regents.cloak.deepinfra",
-        "deepinfra",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "akashml",
-        "sh.regents.cloak.akashml",
-        "akashml",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "malibu",
-        "sh.regents.cloak.malibu",
-        "malibu",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "malibu_invite",
-        "sh.regents.cloak.malibu.invite",
-        "malibu_invite",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "phala",
-        "sh.regents.cloak.phala",
-        "phala",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "chutes",
-        "sh.regents.cloak.chutes",
-        "chutes",
-        "Cloud Provider",
-        false,
-    ),
-    kc(
-        "pearl",
-        "sh.regents.cloak.pearl",
-        "pearl",
-        "Cloud Provider",
-        false,
-    ),
+    provider("openrouter", "sh.regents.cloak.openrouter"),
+    provider("engy", "sh.regents.cloak.engy"),
+    provider("deepinfra", "sh.regents.cloak.deepinfra"),
+    provider("akashml", "sh.regents.cloak.akashml"),
+    provider("malibu", "sh.regents.cloak.malibu"),
+    provider("malibu_invite", "sh.regents.cloak.malibu.invite"),
+    provider("phala", "sh.regents.cloak.phala"),
+    provider("chutes", "sh.regents.cloak.chutes"),
+    provider("pearl", "sh.regents.cloak.pearl"),
     kc(
         "marimohub",
         "sh.regents.cloak.marimohub",
@@ -203,55 +140,16 @@ pub const MACOS_VAULT_KEYCHAIN_SERVICES: &[LegacyKeychainEntrySpec] = &[
         "Sealed Payment Disk",
         true,
     ),
-    kc(
-        "remote_wallet",
-        "sh.regents.cloak.wallet",
-        "",
-        "Operating EVM Wallet",
-        true,
-    ),
-    kc(
-        "venice_wallet",
-        "sh.regents.cloak.venice-wallet",
-        "",
-        "Operating EVM Wallet",
-        true,
-    ),
-    kc(
-        "surplus_wallet",
-        "sh.regents.cloak.surplus-wallet",
-        "",
-        "Operating EVM Wallet",
-        true,
-    ),
-    kc(
-        "arc_wallet",
-        "sh.regents.cloak.arc-wallet",
-        "",
-        "Operating EVM Wallet",
-        true,
-    ),
-    kc(
-        "taskmarket_wallet",
-        "sh.regents.cloak.taskmarket-wallet",
-        "",
-        "Operating EVM Wallet",
-        true,
-    ),
-    kc(
+    operating_wallet("remote_wallet", "sh.regents.cloak.wallet"),
+    operating_wallet("venice_wallet", "sh.regents.cloak.venice-wallet"),
+    operating_wallet("surplus_wallet", "sh.regents.cloak.surplus-wallet"),
+    operating_wallet("arc_wallet", "sh.regents.cloak.arc-wallet"),
+    operating_wallet("taskmarket_wallet", "sh.regents.cloak.taskmarket-wallet"),
+    operating_wallet(
         "opengradient_wallet",
         "sh.regents.cloak.opengradient-wallet",
-        "",
-        "Operating EVM Wallet",
-        true,
     ),
-    kc(
-        "arkhai_wallet",
-        "sh.regents.cloak.arkhai-wallet",
-        "",
-        "Operating EVM Wallet",
-        true,
-    ),
+    operating_wallet("arkhai_wallet", "sh.regents.cloak.arkhai-wallet"),
     kc(
         "seal_wallet",
         "sh.regents.cloak.seal-sepolia-wallet",
@@ -552,12 +450,7 @@ impl LegacyMigrator {
             LegacySourcePlatform::MacOs => {
                 // Real macOS uses lowercase `conversations/` (`Manifest.swift:205`); fall back to
                 // `Conversations/` only when lowercase is absent (avoids double-counting on APFS).
-                let (conv_rel_dir, conv_files) = scan_subdir_ext_readonly(
-                    source_dir,
-                    "conversations",
-                    "Conversations",
-                    "conversation",
-                );
+                let (conv_rel_dir, conv_files) = scan_conversations(source_dir);
                 convs = conv_files.len();
                 key_availability = probe_key_readonly(
                     vault,
@@ -622,102 +515,68 @@ impl LegacyMigrator {
                     (false, MACOS_PROVIDER_KEYCHAIN_SERVICES),
                     (true, MACOS_VAULT_KEYCHAIN_SERVICES),
                 ] {
+                    let namespace = if is_vault { "vault" } else { "keychain" };
                     for spec in specs {
                         let acct = resolve_macos_account(spec.account, &profile_b64);
-                        match vault.has_secret_non_interactive(spec.service, &acct) {
+                        let probe = vault.has_secret_non_interactive(spec.service, &acct);
+                        let action;
+                        let (label, category, note) = match probe {
+                            Ok(false) => continue,
                             Ok(true) => {
+                                action = MigrationUnitAction::PreserveReferenceOnly;
+                                let note = format!(
+                                    "Preserved in OS Keychain ('{}') without exporting secrets.",
+                                    spec.service
+                                );
                                 if is_vault {
                                     vault_refs += 1;
+                                    (spec.category.to_owned(), "Custody & Vaults", note)
                                 } else {
                                     prov_keys += 1;
+                                    (format!("Provider key: {}", spec.id), spec.category, note)
                                 }
-                                items.push(MigrationArtifactItem {
-                                    id: format!(
-                                        "macos.{}.{}",
-                                        if is_vault { "vault" } else { "keychain" },
-                                        spec.id
-                                    ),
-                                    rel_path: None,
-                                    source_sha256: None,
-                                    label: if is_vault {
-                                        spec.category.into()
-                                    } else {
-                                        format!("Provider key: {}", spec.id)
-                                    },
-                                    category: if is_vault {
-                                        "Custody & Vaults"
-                                    } else {
-                                        spec.category
-                                    }
-                                    .into(),
-                                    action: MigrationUnitAction::PreserveReferenceOnly,
-                                    record_count: 1,
-                                    unreadable_count: 0,
-                                    bytes: 0,
-                                    non_rollback_ledger: spec.sensitive_wallet,
-                                    note: format!(
-                                        "Preserved in OS Keychain ('{}') without exporting secrets.",
-                                        spec.service
-                                    ),
-                                });
-                            }
-                            Ok(false) => {}
-                            Err(PlatformError::StoreLocked(_))
-                            | Err(PlatformError::AuthDenied(_)) => {
-                                unreadable += 1;
-                                key_availability = KeyAvailability::LockedOrUnreadable;
-                                if blocking_reason.is_none() {
-                                    blocking_reason = Some(
-                                        "macOS Keychain is locked or denied; unlock before migrating keys or vaults."
-                                            .into(),
-                                    );
-                                }
-                                items.push(MigrationArtifactItem {
-                                    id: format!(
-                                        "macos.{}.{}",
-                                        if is_vault { "vault" } else { "keychain" },
-                                        spec.id
-                                    ),
-                                    rel_path: None,
-                                    source_sha256: None,
-                                    label: format!("Locked Keychain: {}", spec.id),
-                                    category: spec.category.into(),
-                                    action: MigrationUnitAction::HaltUnreadable,
-                                    record_count: 1,
-                                    unreadable_count: 1,
-                                    bytes: 0,
-                                    non_rollback_ledger: spec.sensitive_wallet,
-                                    note: "Keychain locked or denied; untouched.".into(),
-                                });
                             }
                             Err(err) => {
                                 unreadable += 1;
                                 key_availability = KeyAvailability::LockedOrUnreadable;
-                                if blocking_reason.is_none() {
-                                    blocking_reason = Some(format!(
-                                        "macOS Keychain probe failed for '{}': {err}",
-                                        spec.id
-                                    ));
-                                }
-                                items.push(MigrationArtifactItem {
-                                    id: format!(
-                                        "macos.{}.{}",
-                                        if is_vault { "vault" } else { "keychain" },
-                                        spec.id
+                                action = MigrationUnitAction::HaltUnreadable;
+                                let (kind, reason, note) = match err {
+                                    PlatformError::StoreLocked(_)
+                                    | PlatformError::AuthDenied(_) => (
+                                        "Locked",
+                                        "macOS Keychain is locked or denied; \
+                                         unlock before migrating keys or vaults."
+                                            .into(),
+                                        "Keychain locked or denied; untouched.".into(),
                                     ),
-                                    rel_path: None,
-                                    source_sha256: None,
-                                    label: format!("Unreadable Keychain: {}", spec.id),
-                                    category: spec.category.into(),
-                                    action: MigrationUnitAction::HaltUnreadable,
-                                    record_count: 1,
-                                    unreadable_count: 1,
-                                    bytes: 0,
-                                    non_rollback_ledger: spec.sensitive_wallet,
-                                    note: format!("Keychain probe failed ({err}); untouched."),
-                                });
+                                    _ => (
+                                        "Unreadable",
+                                        format!(
+                                            "macOS Keychain probe failed for '{}': {err}",
+                                            spec.id
+                                        ),
+                                        format!("Keychain probe failed ({err}); untouched."),
+                                    ),
+                                };
+                                blocking_reason.get_or_insert(reason);
+                                (format!("{kind} Keychain: {}", spec.id), spec.category, note)
                             }
-                        }
+                        };
+                        items.push(MigrationArtifactItem {
+                            id: format!("macos.{namespace}.{}", spec.id),
+                            rel_path: None,
+                            source_sha256: None,
+                            label,
+                            category: category.into(),
+                            action,
+                            record_count: 1,
+                            unreadable_count: usize::from(
+                                action == MigrationUnitAction::HaltUnreadable,
+                            ),
+                            bytes: 0,
+                            non_rollback_ledger: spec.sensitive_wallet,
+                            note,
+                        });
                     }
                 }
 
@@ -833,15 +692,8 @@ impl LegacyMigrator {
                         }
                     }
                     let src_hash = if exists && !is_weights {
-                        sha256_file(&full).ok().and_then(|hash| {
-                            if !journaled {
-                                return Some(hash);
-                            }
-                            journals.iter().try_fold(hash, |db, name| {
-                                let log = sha256_file(&source_dir.join(name)).ok()?;
-                                Some(sha256_hex(format!("{db}|{name}|{log}").as_bytes()))
-                            })
-                        })
+                        let logs = if journaled { journals.as_slice() } else { &[] };
+                        source_file_digest(&full, logs)
                     } else {
                         None
                     };
@@ -1005,18 +857,16 @@ impl LegacyMigrator {
         };
         if let Some(body) = active.as_deref() {
             let generation = pointer_generation(body, &profile)?;
-            if previous
+            let cp = previous
                 .as_ref()
-                .is_none_or(|cp| cp.generation < generation)
-            {
-                return Err(PlatformError::Storage(
-                    "The active generation has no matching checkpoint.".into(),
-                ));
-            }
+                .filter(|cp| cp.generation >= generation)
+                .ok_or_else(|| {
+                    PlatformError::Storage(
+                        "The active generation has no matching checkpoint.".into(),
+                    )
+                })?;
             // The pointer is the commit record. A crash can leave the checkpoint at Verifying.
-            if let Some(cp) = &previous
-                && cp.generation == generation
-            {
+            if cp.generation == generation {
                 if body != pointer_body(cp, &profile) {
                     return Err(PlatformError::Storage(
                         "The active pointer and checkpoint disagree.".into(),
@@ -1472,19 +1322,16 @@ fn is_resumed_unit_intact(
     if item.action != MigrationUnitAction::MigrateCopy {
         return true;
     }
-    let Some(rel) = item.rel_path.as_deref() else {
+    let (Some(rel), Some(expected_sha)) = (&item.rel_path, &item.source_sha256) else {
         return false;
     };
-    let Some(expected_sha) = item.source_sha256.as_deref() else {
-        return false;
-    };
-    if cp.completed_digests.get(&item.id).map(String::as_str) != Some(expected_sha) {
+    if cp.completed_digests.get(&item.id) != Some(expected_sha) {
         return false;
     }
     let dst = staged_dir.join(rel);
     dst.is_file()
         && file_len(&dst) == item.bytes
-        && sha256_file(&dst).ok().as_deref() == Some(expected_sha)
+        && sha256_file(&dst).ok().as_ref() == Some(expected_sha)
 }
 
 fn macos_profile_hash_b64(source_dir: &Path) -> String {
@@ -1560,32 +1407,21 @@ struct ScannedFile {
     sha256: Option<String>,
 }
 
-fn scan_subdir_ext_readonly(
-    source_dir: &Path,
-    primary_sub: &str,
-    fallback_sub: &str,
-    ext: &str,
-) -> (&'static str, Vec<ScannedFile>) {
-    let (label, dir) = if source_dir.join(primary_sub).is_dir() {
-        (primary_sub, source_dir.join(primary_sub))
-    } else if source_dir.join(fallback_sub).is_dir() {
-        (fallback_sub, source_dir.join(fallback_sub))
-    } else {
+fn scan_conversations(source_dir: &Path) -> (&'static str, Vec<ScannedFile>) {
+    let Some(rel_label) = ["conversations", "Conversations"]
+        .into_iter()
+        .find(|name| source_dir.join(name).is_dir())
+    else {
         return ("conversations", Vec::new());
     };
-    let rel_label = if label == primary_sub {
-        "conversations"
-    } else {
-        "Conversations"
-    };
-    let Ok(entries) = fs::read_dir(&dir) else {
+    let Ok(entries) = fs::read_dir(source_dir.join(rel_label)) else {
         return (rel_label, Vec::new());
     };
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         if is_regular_non_symlink(&p)
-            && p.extension().and_then(|s| s.to_str()) == Some(ext)
+            && p.extension().is_some_and(|ext| ext == "conversation")
             && let Some(fname) = p.file_name().and_then(|n| n.to_str())
         {
             found.push(ScannedFile {
@@ -1646,6 +1482,14 @@ fn sync_parent_dir(path: &Path) -> Result<(), PlatformError> {
     Ok(())
 }
 
+fn source_file_digest(path: &Path, journals: &[&str]) -> Option<String> {
+    let hash = sha256_file(path).ok()?;
+    journals.iter().try_fold(hash, |db, name| {
+        let log = sha256_file(&path.with_file_name(name)).ok()?;
+        Some(sha256_hex(format!("{db}|{name}|{log}").as_bytes()))
+    })
+}
+
 fn sha256_file(path: &Path) -> Result<String, PlatformError> {
     if !is_regular_non_symlink(path) {
         return Err(PlatformError::Storage(format!(
@@ -1653,15 +1497,13 @@ fn sha256_file(path: &Path) -> Result<String, PlatformError> {
             path.display()
         )));
     }
-    let file =
-        File::open(path).map_err(|e| PlatformError::Storage(format!("read for SHA-256: {e}")))?;
+    let read_error = |e| PlatformError::Storage(format!("read for SHA-256: {e}"));
+    let file = File::open(path).map_err(read_error)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = crate::Sha256Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| PlatformError::Storage(format!("read for SHA-256: {e}")))?;
+        let n = reader.read(&mut buf).map_err(read_error)?;
         if n == 0 {
             break;
         }
@@ -1694,19 +1536,15 @@ fn compute_inventory_digest(
         "{platform:?}|{dev_namespace}|{}\n",
         kv_escape(&canonical_path_string(source))
     );
-    for it in items {
-        acc.push_str(&kv_escape(&it.id));
-        acc.push('|');
-        if let Some(r) = it.rel_path.as_deref() {
-            acc.push_str(&kv_escape(r));
-        }
-        acc.push('|');
-        acc.push_str(&it.bytes.to_string());
-        acc.push('|');
-        if let Some(h) = it.source_sha256.as_deref() {
-            acc.push_str(h);
-        }
-        acc.push('\n');
+    for item in items {
+        let _ = writeln!(
+            acc,
+            "{}|{}|{}|{}",
+            kv_escape(&item.id),
+            kv_escape(item.rel_path.as_deref().unwrap_or_default()),
+            item.bytes,
+            item.source_sha256.as_deref().unwrap_or_default()
+        );
     }
     sha256_hex(acc.as_bytes())
 }
@@ -1823,13 +1661,10 @@ fn join_digests(map: &BTreeMap<String, String>) -> String {
 }
 
 fn split_digests(v: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for entry in v.split(',').filter(|s| !s.is_empty()) {
-        if let Some((k, val)) = entry.split_once('|') {
-            map.insert(kv_unescape(k), kv_unescape(val));
-        }
-    }
-    map
+    v.split(',')
+        .filter_map(|entry| entry.split_once('|'))
+        .map(|(k, val)| (kv_unescape(k), kv_unescape(val)))
+        .collect()
 }
 
 fn read_checkpoint(path: &Path) -> Option<MigrationCheckpoint> {
