@@ -1131,10 +1131,15 @@ public final class DarkbloomMode {
 
     public nonisolated static func normalizeEndpointURL(_ raw: String?) -> URL? {
         guard let raw, !raw.isEmpty else { return nil }
-        let withScheme = raw.hasPrefix("http://") || raw.hasPrefix("https://")
-            ? raw
-            : "http://\(raw)"
-        guard var url = URL(string: withScheme) else { return nil }
+        let hasScheme = raw.hasPrefix("http://") || raw.hasPrefix("https://")
+        guard var url = URL(string: hasScheme ? raw : "http://\(raw)") else { return nil }
+        if !hasScheme {
+            let host = url.host?.lowercased() ?? ""
+            if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+                guard let httpsURL = URL(string: "https://\(raw)") else { return nil }
+                url = httpsURL
+            }
+        }
         if url.path == "/v1" { url.deleteLastPathComponent() }
         return url
     }

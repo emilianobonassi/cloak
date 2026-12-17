@@ -1297,6 +1297,12 @@ struct DarkbloomTests {
         #expect(verified?.port == 41234)
         #expect(verified?.path != "/v1")
 
+        #expect(DarkbloomMode.normalizeEndpointURL("127.0.0.1:41234/v1")?.scheme == "http")
+        #expect(DarkbloomMode.normalizeEndpointURL("localhost:41234")?.scheme == "http")
+        #expect(DarkbloomMode.normalizeEndpointURL("[::1]:41234")?.scheme == "http")
+        #expect(DarkbloomMode.normalizeEndpointURL("example.com:8443/v1")?.scheme == "https")
+        #expect(DarkbloomMode.normalizeEndpointURL("127.0.0.1.evil.com")?.scheme == "https")
+
         let exact = LocalServerDiscovery.boundBearerToken(
             for: URL(string: "http://127.0.0.1:41234")!,
             verifiedEndpoint: verified,
