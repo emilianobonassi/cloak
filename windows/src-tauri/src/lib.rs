@@ -74,6 +74,7 @@ mod zcash_vault; mod zcash_wallet;
 mod antseed;
 mod visa;
 mod gnosis_vpn;
+mod yukon;
 
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use chrono::Utc;
@@ -3749,7 +3750,7 @@ pub(crate) fn build_taskmarket_local_corpus(rt: &CloakRuntime, cfg: &CloakConfig
     }
     corpus
 }
-fn regents_ctx(rt: &CloakRuntime) -> (SecurityProfile, bool, bool, Option<String>) {
+pub(crate) fn regents_ctx(rt: &CloakRuntime) -> (SecurityProfile, bool, bool, Option<String>) {
     let cfg = rt.door_state.config();
     (cfg.security_profile(), cfg.offline_session_enforced, cfg.firewall_snapshot.token_tor, rt.tor_manager.socks_addr().map(|a| format!("socks5h://{a}")))
 }
@@ -3781,65 +3782,6 @@ async fn regents_companion(window: WebviewWindow, runtime: State<'_, Arc<CloakRu
 async fn open_regents_url(url: String, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), String> {
     let cfg = runtime.door_state.config();
     if window.label() != "main" || cfg.security_profile() != SecurityProfile::PrivateCloud || cfg.offline_session_enforced || !cloak_core::regents_work::valid_url(&url) {
-        return Err("This link is unavailable in the current session.".into());
-    }
-    window.opener().open_url(url, None::<&str>).map_err(|_| "Could not open the browser. Check your default browser and try again.".into())
-}
-#[tauri::command]
-async fn yukon_read(request: cloak_core::yukon::YukonRequest, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<cloak_core::yukon::YukonReply, String> {
-    if window.label() != "main" { return Err("Open Yukon in the main window.".into()); }
-    if let cloak_core::yukon::YukonRequest::Cancel { ref request_id } = request {
-        cloak_core::yukon::cancel_request(request_id);
-        return Ok(cloak_core::yukon::YukonReply::Cancelled);
-    }
-    let (profile, offline, via_tor, tor) = regents_ctx(&runtime);
-    cloak_core::yukon::run(profile, offline, via_tor, tor.as_deref(), request).await.map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn yukon_preflight_scan(request: cloak_core::yukon::YukonPreflightRequest, window: WebviewWindow) -> Result<cloak_core::yukon::YukonPreflightReply, String> {
-    if window.label() != "main" { return Err("Open Yukon in the main window.".into()); }
-    tokio::task::spawn_blocking(move || cloak_core::yukon::preflight_scan(request))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn yukon_inspect_checkout(request: cloak_core::yukon::YukonCheckoutInspectRequest, window: WebviewWindow) -> Result<cloak_core::yukon::YukonCheckoutInspectReply, String> {
-    if window.label() != "main" { return Err("Open Yukon in the main window.".into()); }
-    tokio::task::spawn_blocking(move || cloak_core::yukon::inspect_checkout(request))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn yukon_ops(action: String, payload: Value, app: AppHandle, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, String> {
-    if window.label() != "main" { return Err("Open Yukon in the main window.".into()); }
-    if action == "approve" {
-        let confirmed = crate::funds::confirm_owner_for(&app, "Confirm it's you to approve this frozen Yukon submission plan.").await
-            .map_err(|e| e.to_string())?;
-        if !confirmed {
-            return Err("Owner confirmation was cancelled.".into());
-        }
-    }
-    let dir = runtime.data_dir.clone();
-    let (profile, offline, _, _) = regents_ctx(&runtime);
-    let private_terms = cloak_core::PrivacyShieldPolicy::parse_private_terms(&runtime.door_state.config().effective_private_words(None));
-    let epoch = cloak_core::agent_home::PolicyEpochStore::open(&dir)
-        .current(Utc::now())
-        .map_err(|e| format!("Policy epoch store unavailable: {e}"))?
-        .map(|s| s.policy_epoch)
-        .unwrap_or(0);
-    tokio::task::spawn_blocking(move || {
-        cloak_core::yukon_ops::dispatch_yukon_ops_action(&dir, &action, payload, profile, offline, epoch, &private_terms)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
-}
-#[tauri::command]
-async fn open_yukon_url(url: String, window: WebviewWindow, runtime: State<'_, Arc<CloakRuntime>>) -> Result<(), String> {
-    let cfg = runtime.door_state.config();
-    if window.label() != "main" || cfg.security_profile() != SecurityProfile::PrivateCloud || cfg.offline_session_enforced || !cloak_core::yukon::valid_external_url(&url) {
         return Err("This link is unavailable in the current session.".into());
     }
     window.opener().open_url(url, None::<&str>).map_err(|_| "Could not open the browser. Check your default browser and try again.".into())
@@ -5922,8 +5864,9 @@ pub fn run() {
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
             phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer,
-            regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan,
-            yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
+            regents_work, regents_agent, regents_companion, open_regents_url, yukon::yukon_read,
+            yukon::yukon_preflight_scan, yukon::yukon_inspect_checkout, yukon::yukon_ops,
+            yukon::open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
             agent::project_agent_action, antseed::fetch_antscan_marketplace, antseed::probe_antseed_buyer,
             orbio::orbio_action,
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,

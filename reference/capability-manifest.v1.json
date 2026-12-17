@@ -29,13 +29,14 @@
   "providerSummary": {
     "catalogSchemaVersion": 1,
     "catalogRevision": "2026-12-09.1",
-    "totalRouteDefinitions": 20,
+    "totalRouteDefinitions": 21,
     "localRouteCount": 1,
-    "cloudRouteCount": 19,
-    "cloudProviderGroupCount": 18,
+    "cloudRouteCount": 20,
+    "cloudProviderGroupCount": 19,
     "cloudProviderGroups": [
       "akashml",
       "antseed",
+      "blackthorn",
       "chutes",
       "deepinfra",
       "engy",
@@ -245,11 +246,11 @@
           "core/crates/cloak-core/src/agent_home.rs",
           "core/crates/cloak-core/src/approval_contract.rs"
         ],
-        "liveFilesSha256": "sha256:cc192dcca97e19d5fe510c654a40c63d2914ed3fca8325f5c6ed845a5fad6ead",
+        "liveFilesSha256": "sha256:2cdeb48a9b0d2dc55d8b99f7d910e6bcafc38b5bfc3118d2436e4e01fa41511f",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:cc192dcca97e19d5fe510c654a40c63d2914ed3fca8325f5c6ed845a5fad6ead",
+            "expectedFilesSha256": "sha256:2cdeb48a9b0d2dc55d8b99f7d910e6bcafc38b5bfc3118d2436e4e01fa41511f",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -257,7 +258,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:cc192dcca97e19d5fe510c654a40c63d2914ed3fca8325f5c6ed845a5fad6ead",
+            "expectedFilesSha256": "sha256:2cdeb48a9b0d2dc55d8b99f7d910e6bcafc38b5bfc3118d2436e4e01fa41511f",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -311,11 +312,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:afe0cda4c2130e36ab3fe8741e979c3fd09c52f631c4c515232ff8a365201a95",
+        "liveFilesSha256": "sha256:9b46c906d5463ed5b785615d3031d72d91ae1ef5d2961e55a0b51651baf2f391",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:afe0cda4c2130e36ab3fe8741e979c3fd09c52f631c4c515232ff8a365201a95",
+            "expectedFilesSha256": "sha256:9b46c906d5463ed5b785615d3031d72d91ae1ef5d2961e55a0b51651baf2f391",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -323,7 +324,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:afe0cda4c2130e36ab3fe8741e979c3fd09c52f631c4c515232ff8a365201a95",
+            "expectedFilesSha256": "sha256:9b46c906d5463ed5b785615d3031d72d91ae1ef5d2961e55a0b51651baf2f391",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -409,7 +410,7 @@
           "core/crates/cloak-core/src/observation_receipt.rs",
           "app/Sources/CloakChat/CloudReceiptBundle.swift"
         ],
-        "liveFilesSha256": "sha256:5db6c8d0d0a5a2d40bdce2ba0cf19acc7e41ca41f4aadccc3ce8f68d8d4ca43b",
+        "liveFilesSha256": "sha256:a4ae57b555ba61412076eb48b27a60cbb4b2192d9f511dbe86de93ac211059c5",
         "platforms": {}
       },
       "releasedArtifactAvailability": {
@@ -565,11 +566,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
+        "liveFilesSha256": "sha256:53518bca5c9a0cd62357b8ba4d67b01dffe0f596d2d8362e3116dfe5ab26b40b",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
+            "expectedFilesSha256": "sha256:53518bca5c9a0cd62357b8ba4d67b01dffe0f596d2d8362e3116dfe5ab26b40b",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -577,7 +578,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
+            "expectedFilesSha256": "sha256:53518bca5c9a0cd62357b8ba4d67b01dffe0f596d2d8362e3116dfe5ab26b40b",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -585,7 +586,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
+            "expectedFilesSha256": "sha256:53518bca5c9a0cd62357b8ba4d67b01dffe0f596d2d8362e3116dfe5ab26b40b",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -593,7 +594,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
+            "expectedFilesSha256": "sha256:53518bca5c9a0cd62357b8ba4d67b01dffe0f596d2d8362e3116dfe5ab26b40b",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -1083,6 +1084,25 @@
       "accountLinkage": "singleWallet",
       "retentionKind": "providerStandard",
       "cancellationSemantics": "nonCancellableOnceAccepted",
+      "supportedPlatforms": {
+        "macos": true,
+        "linux": true,
+        "windows": true
+      }
+    },
+    {
+      "id": "blackthorn",
+      "displayName": "Arcium Blackthorn",
+      "doorRoute": "blackthorn",
+      "protocol": "blackthornGpuMpcE2ee",
+      "requiredProfile": "privateCloud",
+      "torSupport": "optInExperimental",
+      "plaintextAccess": "enclaveAfterAttestedE2ee",
+      "verificationStatus": "hardwareAttestedVerified",
+      "executionLocation": "externalLoopback",
+      "accountLinkage": "accountApiKey",
+      "retentionKind": "zeroRetentionContract",
+      "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {
         "macos": true,
         "linux": true,
