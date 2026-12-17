@@ -75,7 +75,7 @@ pub fn locate_tor_binary() -> Option<PathBuf> {
     crate::sidecar_integrity::locate_installed_sidecar(
         "CLOAK_TOR_BIN",
         &[bin],
-        &["", "tor", "binaries"],
+        &["", "tor", "binaries", "../Resources"],
         &["binaries", "tor", ""],
         &["host/.build/tor", "windows/src-tauri/target/cloud-binaries", "windows/src-tauri/binaries"],
         true,

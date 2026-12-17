@@ -1460,7 +1460,15 @@ fn run_bridge(action: BridgeAction) -> CliRes {
         println!("Route:        {} → {}\nAtomic Input: {atomic}\nGas:          {}\nPrivacy:      {notice}", orig.short_label(), dest.short_label(), orig.gas_summary());
         if let Some(note) = &circle_note { println!("Note:         {note}"); }
         if let Some(q) = &live_quote {
-            println!("Live Quote:   {} {} → {} {} (fee ~${:.2}, ETA ~{}s)", q.amount_in_formatted, q.amount_in_symbol, q.amount_out_formatted, q.amount_out_symbol, q.total_fee_usd(), q.time_estimate_seconds);
+            let fee_str = if policy_valid == Some(false) || !q.total_fee_usd().is_finite() {
+                "invalid".to_owned()
+            } else {
+                format!("~${:.2}", q.total_fee_usd())
+            };
+            println!(
+                "Live Quote:   {} {} → {} {} (fee {fee_str}, ETA ~{}s)",
+                q.amount_in_formatted, q.amount_in_symbol, q.amount_out_formatted, q.amount_out_symbol, q.time_estimate_seconds
+            );
             println!("Policy:       {}", policy_error.as_ref().map(|e| format!("BLOCKED ({e})")).unwrap_or_else(|| "OK".into()));
         } else {
             println!("Live Quote:   Pass --user 0x... (with cloak-sender available) to fetch live Relay pricing.");

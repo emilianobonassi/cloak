@@ -58,7 +58,12 @@ fn split_decimal_input(input: &str, allow_dollar: bool) -> Option<(String, Strin
     let whole = match parts.next()? { "" => "0", w => w }; let frac = parts.next().unwrap_or("");
     if parts.next().is_some() || !whole.bytes().all(|b| b.is_ascii_digit()) || !frac.bytes().all(|b| b.is_ascii_digit()) { return None; }
     Some((whole.to_string(), frac.to_string())) }
-fn parse_non_negative_f64(raw: &str) -> f64 { raw.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0) }
+fn parse_strict_non_negative_f64(raw: &str) -> Option<f64> {
+    raw.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0)
+}
+fn parse_non_negative_f64(raw: &str) -> f64 {
+    parse_strict_non_negative_f64(raw).unwrap_or(0.0)
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct RelayIntentStatus { pub request_id: String, pub status: String,
     #[serde(default)] pub in_tx_hashes: Vec<String>, #[serde(default)] pub tx_hashes: Vec<String>, #[serde(default)] pub details: Option<String>, }
 impl RelayIntentStatus {
@@ -87,10 +92,40 @@ impl CrossRailBridgePolicy { pub const HARD_MAX_FEE_USD: f64 = 25.0; pub const M
         if !is_valid_relay_request_id(&quote.request_id) { return bad("invalid Relay requestId"); }
         if quote.origin_chain_id != origin.chain_id() || quote.destination_chain_id != destination.chain_id() { return bad("quote chain IDs do not match selected route"); }
         let out_amount: f64 = quote.amount_out_formatted.trim().parse().unwrap_or(0.0); if !out_amount.is_finite() || out_amount <= 0.0 { return Err(V::ZeroOutput); }
-        let total_fee = quote.total_fee_usd(); if total_fee > Self::HARD_MAX_FEE_USD { return Err(V::FeeExceedsHardCap { fee_usd: total_fee, cap_usd: Self::HARD_MAX_FEE_USD }); }
-        let input_usd = quote.input_usd(); if input_usd > 0.0 { let max_ratio = if input_usd < Self::MICRO_TRANSFER_THRESHOLD_USD { Self::MAX_MICRO_FEE_RATIO
-            } else { Self::MAX_STANDARD_FEE_RATIO }; let ratio = total_fee / input_usd; if ratio > max_ratio {
-                return Err(V::FeeRatioTooHigh { fee_percent: ratio * 100.0, limit_percent: max_ratio * 100.0 }); } } match quote.execution_kind {
+        let relayer_fee = parse_strict_non_negative_f64(&quote.relayer_fee_usd)
+            .ok_or_else(|| V::MalformedExecutionTarget("invalid relayer fee USD".into()))?;
+        let gas_fee = parse_strict_non_negative_f64(&quote.gas_fee_usd)
+            .ok_or_else(|| V::MalformedExecutionTarget("invalid gas fee USD".into()))?;
+        let total_fee = relayer_fee + gas_fee;
+        if !total_fee.is_finite() {
+            return bad("bridge fee USD overflows finite bounds");
+        }
+        if total_fee > Self::HARD_MAX_FEE_USD {
+            return Err(V::FeeExceedsHardCap { fee_usd: total_fee, cap_usd: Self::HARD_MAX_FEE_USD });
+        }
+        if !quote.amount_out_usd.trim().is_empty()
+            && parse_strict_non_negative_f64(&quote.amount_out_usd).is_none()
+        {
+            return bad("invalid output USD");
+        }
+        let input_usd = if quote.amount_in_usd.trim().is_empty() {
+            0.0
+        } else {
+            parse_strict_non_negative_f64(&quote.amount_in_usd)
+                .ok_or_else(|| V::MalformedExecutionTarget("invalid input USD".into()))?
+        };
+        if input_usd > 0.0 {
+            let max_ratio = if input_usd < Self::MICRO_TRANSFER_THRESHOLD_USD {
+                Self::MAX_MICRO_FEE_RATIO
+            } else {
+                Self::MAX_STANDARD_FEE_RATIO
+            };
+            let ratio = total_fee / input_usd;
+            if !ratio.is_finite() || ratio > max_ratio {
+                return Err(V::FeeRatioTooHigh { fee_percent: ratio * 100.0, limit_percent: max_ratio * 100.0 });
+            }
+        }
+        match quote.execution_kind {
             BridgeExecutionKind::DepositAddress => { if origin == BridgeAsset::BaseUsdc { return bad("Base USDC must execute via gasless EIP-3009 permit"); }
                 let dep = quote.deposit_address.as_deref().ok_or_else(|| V::MalformedExecutionTarget("missing Relay depositAddress".into()))?;
                 if !is_valid_evm_address(dep) { return bad("invalid Relay depositAddress"); } } BridgeExecutionKind::BaseEip3009Permit => {
@@ -299,9 +334,25 @@ mod tests { use super::*; const RECIP: &str = "0x1111111111111111111111111111111
         let mut expired_permit = sample_base_permit_quote(BridgeAsset::TempoUsdce);
         expired_permit.base_permit.as_mut().unwrap().valid_before = 1_000;
         assert!(matches!(check(SecurityProfile::PrivateCloud, &policy, BridgeAsset::BaseUsdc, BridgeAsset::TempoUsdce, &expired_permit), Err(CrossRailBridgeViolation::MalformedExecutionTarget(_))));
-        let mut inverted_permit = sample_base_permit_quote(BridgeAsset::TempoUsdce);
-        inverted_permit.base_permit.as_mut().unwrap().valid_after = 2_000_000_000;
-        assert!(matches!(check(SecurityProfile::PrivateCloud, &policy, BridgeAsset::BaseUsdc, BridgeAsset::TempoUsdce, &inverted_permit), Err(CrossRailBridgeViolation::MalformedExecutionTarget(_))));
+        let inverted_permit = {
+            let mut q = sample_base_permit_quote(BridgeAsset::TempoUsdce);
+            q.base_permit.as_mut().unwrap().valid_after = 2_000_000_000;
+            q
+        };
+        assert!(matches!(
+            check(SecurityProfile::PrivateCloud, &policy, BridgeAsset::BaseUsdc, BridgeAsset::TempoUsdce, &inverted_permit),
+            Err(CrossRailBridgeViolation::MalformedExecutionTarget(_))
+        ));
+        let base_q = sample_deposit_quote(BridgeAsset::ArcUsdc, BridgeAsset::TempoUsdce);
+        let (pc, arc, tempo) = (SecurityProfile::PrivateCloud, BridgeAsset::ArcUsdc, BridgeAsset::TempoUsdce);
+        for bad_usd in ["NaN", "Infinity", "-1.00", "abc"] {
+            let bad_fee = RelayBridgeQuote { relayer_fee_usd: bad_usd.into(), ..base_q.clone() };
+            assert!(matches!(check(pc, &policy, arc, tempo, &bad_fee), Err(CrossRailBridgeViolation::MalformedExecutionTarget(_))));
+            let bad_in = RelayBridgeQuote { amount_in_usd: bad_usd.into(), ..base_q.clone() };
+            assert!(matches!(check(pc, &policy, arc, tempo, &bad_in), Err(CrossRailBridgeViolation::MalformedExecutionTarget(_))));
+        }
+        let overflow_fee = RelayBridgeQuote { relayer_fee_usd: "1e308".into(), gas_fee_usd: "1e308".into(), ..base_q };
+        assert!(matches!(check(pc, &policy, arc, tempo, &overflow_fee), Err(CrossRailBridgeViolation::MalformedExecutionTarget(_))));
     }
     #[test]
     fn bridge_journal_persists_atomically_and_caps_at_15() { let dir = tempfile::tempdir().unwrap(); let mut journal = BridgeTransferJournal::in_data_dir(dir.path());

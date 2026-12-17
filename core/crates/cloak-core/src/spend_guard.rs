@@ -142,9 +142,22 @@ fn prune_committed(main: &mut BTreeMap<String, u64>, by_app: &mut BTreeMap<Strin
         by_app.retain(|k, _| k.split('|').next().is_some_and(|p| keep.contains(p))); } }
 impl SpendLedger { const MAX_TRACKED_DAYS: usize = 14; const MAX_TRACKED_MONTHS: usize = 12; const FAR_FUTURE_POISON_SECS: i64 = 31 * 86_400;
     pub fn in_memory() -> Self { Self::open(None, 200) }
-    pub fn open(file: Option<PathBuf>, max_stored_receipts: usize) -> Self { Self::open_internal(file, max_stored_receipts, true) }
-    pub fn open_live(file: Option<PathBuf>, max_stored_receipts: usize) -> Self { Self::open_internal(file, max_stored_receipts, false) }
-    fn open_internal(file: Option<PathBuf>, max_stored_receipts: usize, promote_reserved: bool) -> Self { let mut ledger = Self { receipts: Vec::new(), daily_committed_micro_usd: BTreeMap::new(),
+    pub fn open(file: Option<PathBuf>, max_stored_receipts: usize) -> Self { Self::open_internal(file, max_stored_receipts, true, true) }
+    pub fn open_live(file: Option<PathBuf>, max_stored_receipts: usize) -> Self {
+        Self::open_internal(file, max_stored_receipts, false, true)
+    }
+    pub fn open_readonly(file: Option<PathBuf>, max_stored_receipts: usize) -> Self {
+        Self::open_internal(file, max_stored_receipts, false, false)
+    }
+    fn open_internal(
+        file: Option<PathBuf>,
+        max_stored_receipts: usize,
+        promote_reserved: bool,
+        quarantine: bool,
+    ) -> Self {
+        let mut ledger = Self {
+            receipts: Vec::new(),
+            daily_committed_micro_usd: BTreeMap::new(),
             daily_committed_by_app_micro_usd: BTreeMap::new(), monthly_committed_micro_usd: BTreeMap::new(), monthly_committed_by_app_micro_usd: BTreeMap::new(),
             corrupt_state: None, quarantined_path: None, high_water_timestamp: None, last_persistence_error: None, disk_stamp: file.as_deref().and_then(storage::file_stamp), file: file.clone(), max_stored_receipts, };
         let Some(path) = file.filter(|p| p.exists()) else { return ledger }; let data = match fs::read(&path) { Ok(b) => b, Err(err) => {
@@ -152,7 +165,7 @@ impl SpendLedger { const MAX_TRACKED_DAYS: usize = 14; const MAX_TRACKED_MONTHS:
         let (loaded_receipts, ld, lda, lm, lma, loaded_hwm) = if let Ok(p) = serde_json::from_slice::<PersistedLedger>(&data) {
             (p.receipts, Some(p.daily_committed_micro_usd), p.daily_committed_by_app_micro_usd, p.monthly_committed_micro_usd, p.monthly_committed_by_app_micro_usd, p.high_water_timestamp)
         } else if let Ok(legacy) = serde_json::from_slice::<Vec<SpendReceipt>>(&data) { (legacy, None, None, None, None, None) } else {
-            let quarantine = storage::quarantine_corrupt_file(&path, &data, "spend-ledger");
+            let quarantine = if quarantine { storage::quarantine_corrupt_file(&path, &data, "spend-ledger") } else { None };
             let name = quarantine.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()).map(str::to_string); ledger.quarantined_path = quarantine;
             ledger.corrupt_state = Some(CorruptLedgerState { quarantined_file: name, detected_at: Utc::now(), reason: format!("corrupt JSON ledger ({} bytes)", data.len()) });
             return ledger; }; let mut promoted = Vec::new(); ledger.receipts = loaded_receipts.into_iter().map(|mut item| { if promote_reserved && item.status == SpendReceiptStatus::Reserved {
@@ -168,7 +181,9 @@ impl SpendLedger { const MAX_TRACKED_DAYS: usize = 14; const MAX_TRACKED_MONTHS:
                 if let Some((day, app)) = k.split_once('|') && day.len() >= 7 { add_micro(m, format!("{}|{app}", &day[..7]), amt); } } });
         ledger.high_water_timestamp = loaded_hwm.or_else(|| ledger.receipts.iter().map(|r| r.timestamp).max()); ledger }
     fn reload_if_changed(&mut self) { let Some(path) = self.file.clone() else { return; }; if !path.is_file() { return; }
-        if storage::file_stamp(&path) != self.disk_stamp { let fresh = Self::open_internal(Some(path), self.max_stored_receipts, false); self.disk_stamp = fresh.disk_stamp;
+        if storage::file_stamp(&path) != self.disk_stamp {
+            let fresh = Self::open_internal(Some(path), self.max_stored_receipts, false, true);
+            self.disk_stamp = fresh.disk_stamp;
             if fresh.corrupt_state.is_some() { self.corrupt_state = fresh.corrupt_state; self.quarantined_path = fresh.quarantined_path; return; }
             self.receipts = fresh.receipts; self.daily_committed_micro_usd = fresh.daily_committed_micro_usd; self.daily_committed_by_app_micro_usd = fresh.daily_committed_by_app_micro_usd;
             self.monthly_committed_micro_usd = fresh.monthly_committed_micro_usd; self.monthly_committed_by_app_micro_usd = fresh.monthly_committed_by_app_micro_usd;
