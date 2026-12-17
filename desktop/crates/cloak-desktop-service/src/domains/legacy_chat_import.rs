@@ -21,6 +21,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use cloak_core::storage::{
     SecretStore, create_new_owner_only_file, default_data_dir, make_owner_only_dir,
     open_regular_file_no_follow, read_bounded_regular_file_if_present, reject_symlink_path,
+    with_file_lock, write_owner_only_atomically,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -389,9 +390,8 @@ impl DesktopService {
     /// Repeat/resume safety:
     /// - Only inserts live threads for sessions newly `Inserted` into `HostGateStore`; NEVER
     ///   clobbers an existing live thread, draft, rename, or native GPUI turns.
-    /// - Never mutates the live `save_history_enabled` default for future chats (single source of
-    ///   truth is `settings-prefs.json`, defaulting to Off); imported transcripts remain saved
-    ///   individually in `HostGateStore` while legacy preference is only recorded in metadata.
+    /// - The first clean import seeds the default for future chats only if no local choice
+    ///   exists. Existing chats and explicit settings are left alone.
     pub fn import_legacy_chat_history(
         &self,
         source: &LegacyChatSource,
@@ -451,8 +451,38 @@ impl DesktopService {
             (ws_root, committed?)
         };
 
-        verified_import_report(&workspace_root, committed)
+        let applied_saving = committed.3;
+        let report = verified_import_report(&workspace_root, committed)?;
+        if applied_saving
+            && let Some(saving) = report.chat_saving_preference
+            && seed_save_chat_history_if_absent(&workspace_root, saving).map_err(|err| {
+                LegacyImportError::GateStore(format!(
+                    "Chat import verified, but the new-chat preference could not be saved ({err}). Set it in Settings."
+                ))
+            })?
+        {
+            self.workspace_set_default_save_history(saving);
+        }
+        Ok(report)
     }
+}
+
+fn seed_save_chat_history_if_absent(workspace_root: &Path, saving: bool) -> io::Result<bool> {
+    let path = workspace_root.join("settings-prefs.json");
+    reject_symlink_path(&path)?;
+    with_file_lock(&path, || {
+        let mut prefs: serde_json::Map<String, Value> =
+            match open_regular_file_no_follow(&path, "settings")? {
+                Some((file, _)) => serde_json::from_reader(file)?,
+                None => serde_json::Map::new(),
+            };
+        if prefs.contains_key("saveChatHistory") || prefs.contains_key("save_chat_history") {
+            return Ok(false);
+        }
+        prefs.insert("saveChatHistory".into(), Value::Bool(saving));
+        write_owner_only_atomically(&path, &serde_json::to_vec_pretty(&prefs)?)?;
+        Ok(true)
+    })
 }
 
 /// Exhaustively compares all 24 deterministic fields of `ImportedThreadSnapshot` for drift
@@ -780,7 +810,12 @@ fn read_legacy_batch_readonly(
 // MARK: - macOS `.conversation` ChaCha20-Poly1305 Reader
 
 fn resolve_macos_conversations_dir(source_dir: &Path) -> Option<PathBuf> {
-    if has_conversation_files(source_dir) {
+    if has_conversation_files(source_dir)
+        || (source_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("conversations"))
+            && source_dir.is_dir())
+    {
         return Some(source_dir.to_path_buf());
     }
     ["conversations", "Conversations"]
@@ -1243,24 +1278,99 @@ fn parse_unix_timestamp(val: &Value) -> Option<DateTime<Utc>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn read_saved_chats(mut file: fs::File) -> io::Result<bool> {
+    use std::io::Seek;
+    use std::process::Command;
+
+    let mut plutil = |args: &[&str]| {
+        file.rewind()?;
+        Command::new("/usr/bin/plutil")
+            .args(args)
+            .arg("-")
+            .stdin(file.try_clone()?)
+            .output()
+    };
+    // Raw output for an array is its length, which can look like a boolean.
+    let kind = plutil(&["-type", "savedChats"])?;
+    if !kind.status.success() {
+        // plutil -lint also accepts arbitrary bare words. Only a preferences dictionary
+        // without the key should inherit the legacy default.
+        let xml = plutil(&["-convert", "xml1", "-o", "-"])?;
+        if xml.status.success()
+            && String::from_utf8_lossy(&xml.stdout)
+                .split_once(r#"<plist version="1.0">"#)
+                .is_some_and(|(_, root)| root.trim_start().starts_with("<dict"))
+        {
+            return Ok(true); // AppSettings defaults to saving when the key is absent.
+        }
+    } else if matches!(kind.stdout.trim_ascii(), b"bool" | b"integer" | b"string") {
+        let value = plutil(&["-extract", "savedChats", "raw", "-o", "-"])?;
+        if value.status.success() {
+            match value.stdout.trim_ascii() {
+                b"true" | b"1" => return Ok(true),
+                b"false" | b"0" => return Ok(false),
+                _ => {}
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unreadable savedChats preference",
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_chat_saving(
+    source_dir: &Path,
+    key_source: &MacOsLegacyKeySource,
+    has_conversations: bool,
+    batch: &mut PreparedImportBatch,
+) {
+    const PLIST: &str = "sh.regents.cloak.plist";
+    let host = match key_source {
+        MacOsLegacyKeySource::SystemKeychain {
+            dev_namespace: false,
+        } => std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Preferences").join(PLIST)),
+        _ => None,
+    };
+    for path in std::iter::once(source_dir.join(PLIST)).chain(host) {
+        match open_regular_file_no_follow(&path, "legacy preferences")
+            .and_then(|entry| entry.map(|(file, _)| read_saved_chats(file)).transpose())
+        {
+            Ok(None) => continue,
+            Ok(saving) => batch.chat_saving_preference = saving,
+            Err(err) => batch.skip_file(&path, err),
+        }
+        return;
+    }
+    batch.chat_saving_preference = has_conversations.then_some(true);
+}
+
 fn read_macos_conversations_readonly(
     source_dir: &Path,
     original_profile: &str,
     key_source: &MacOsLegacyKeySource,
 ) -> Result<PreparedImportBatch, LegacyImportError> {
     let kind = LegacyStoreKind::MacOsConversations;
-    let Some(conv_dir) = resolve_macos_conversations_dir(source_dir) else {
-        return Ok(PreparedImportBatch::empty(
-            kind,
-            original_profile,
-            source_dir,
-        ));
-    };
-    let mut batch = PreparedImportBatch::empty(kind, original_profile, &conv_dir);
-    if let Err(e) = reject_symlink_path(&conv_dir) {
-        batch.skip_file(&conv_dir, e);
+    let conv_dir = resolve_macos_conversations_dir(source_dir);
+    let mut batch = PreparedImportBatch::empty(
+        kind,
+        original_profile,
+        conv_dir.as_deref().unwrap_or(source_dir),
+    );
+    if let Some(dir) = &conv_dir
+        && let Err(e) = reject_symlink_path(dir)
+    {
+        batch.skip_file(dir, e);
         return Ok(batch);
     }
+    #[cfg(target_os = "macos")]
+    read_macos_chat_saving(source_dir, key_source, conv_dir.is_some(), &mut batch);
+    let Some(conv_dir) = conv_dir else {
+        return Ok(batch);
+    };
 
     let mut files = Vec::new();
     let read_error = |e| LegacyImportError::Source(format!("read {}: {e}", conv_dir.display()));
