@@ -51,6 +51,8 @@ const SAFE_HOST_ENV_ALLOWLIST: [&str; 10] = [
 /// Strictly isolated per-feature AppContainer profile identity (distinct derived SID per class).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppContainerProfileId {
+    DesktopAgent,
+    DesktopGuest,
     PrivacyPoolsV2,
     OrbioIncognito,
     OfflineMedia,
@@ -64,6 +66,8 @@ pub enum AppContainerProfileId {
 impl AppContainerProfileId {
     const fn meta(self) -> (&'static str, &'static str) {
         match self {
+            Self::DesktopAgent => ("Regents.Cloak.DesktopAgent.v1", "Cloak Desktop Project Assistant"),
+            Self::DesktopGuest => ("Regents.Cloak.DesktopGuest.v1", "Cloak Desktop Linux Guest"),
             Self::PrivacyPoolsV2 => ("Regents.Cloak.PrivacyPoolsV2.v1", "Cloak Privacy Pools v2 Worker"),
             Self::OrbioIncognito => ("Regents.Cloak.OrbioIncognito.v1", "Cloak Orbio Incognito Worker"),
             Self::OfflineMedia => ("Regents.Cloak.OfflineMedia.v1", "Cloak Offline Media Worker"),

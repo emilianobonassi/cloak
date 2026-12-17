@@ -1488,18 +1488,38 @@ impl ProjectContextPackStore {
         ensure(existing.approval_binding_v3.is_none(), || {
             AgentHomeError::Invalid("Proposal already carries ApprovalBindingV3.".into())
         })?;
-        let pid = existing.project_id.ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+        self.renew_handoff_proposal(proposal_id, live_policy, now)
+    }
+
+    /// Carry the original author and content into a new review after a policy or pack change.
+    pub fn renew_handoff_proposal(
+        &mut self,
+        proposal_id: Uuid,
+        live_policy: &PolicySnapshot,
+        now: DateTime<Utc>,
+    ) -> Result<Proposal, AgentHomeError> {
         let preview = self.inspect_staged_handoff(proposal_id)?;
-        // Claim the legacy proposal atomically under lock so concurrent callers cannot mint duplicates.
+        let pid = preview
+            .proposal
+            .project_id
+            .ok_or_else(|| AgentHomeError::Invalid("Proposal is missing project_id.".into()))?;
+        // Claim the proposal under lock so concurrent callers cannot create duplicates.
         self.store.mutate_locked(AgentHomeError::Storage, |s| {
             let old = s
                 .proposals
                 .iter_mut()
                 .find(|p| p.proposal_id == proposal_id)
                 .ok_or_else(|| AgentHomeError::NotFound(format!("proposal {proposal_id}")))?;
-            ensure(old.status == ProposalStatus::Pending && old.approval_binding_v3.is_none(), || {
-                AgentHomeError::denied("proposal_not_pending", format!("Legacy proposal is {:?}, not pending.", old.status))
-            })?;
+            ensure(
+                old.status == ProposalStatus::Pending
+                    && old.proposal_hash == preview.proposal.proposal_hash,
+                || {
+                    AgentHomeError::denied(
+                        "proposal_not_pending",
+                        format!("Proposal is {:?} or has changed.", old.status),
+                    )
+                },
+            )?;
             old.status = ProposalStatus::Stale;
             Ok(())
         })?;

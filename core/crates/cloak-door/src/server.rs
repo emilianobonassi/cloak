@@ -52,6 +52,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type Reworder = Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, Result<Vec<String>, DoorFailure>> + Send + Sync>;
 
 pub trait UpstreamAdapter: Send + Sync {
+    fn local_identity(&self, _app: Uuid) -> String { "local".into() }
     fn list_models<'a>(&'a self, route: DoorRoute) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>>;
     fn complete<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>>;
     /// Optional true incremental streaming path; defaults to converting `complete()` into events.
@@ -264,6 +265,7 @@ struct AgentBox { pass: String, fingerprint: [u8; 32], route: DoorRoute }
 
 #[derive(Clone)]
 pub struct DoorState {
+    changes: tokio::sync::watch::Sender<()>,
     inner: Arc<Mutex<DoorInner>>,
     upstream: Arc<dyn UpstreamAdapter>,
     reworder: Arc<OnceLock<Reworder>>,
@@ -276,6 +278,7 @@ pub struct DoorState {
 impl DoorState {
     pub fn new(config: CloakConfig, spend_ledger: SpendLedger, upstream: Arc<dyn UpstreamAdapter>) -> Self {
         Self {
+            changes: tokio::sync::watch::channel(()).0,
             inner: Arc::new(Mutex::new(DoorInner {
                 config, apps: Vec::new(), apps_path: None, apps_stamp: None, spend_ledger, redaction_maps: SessionLruMap::default(),
                 activity: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES), models_cache: HashMap::new(),
@@ -392,9 +395,16 @@ impl DoorState {
         CreatedAppResponse { app, one_time_api_key }
     }
     pub fn insert_app_record(&self, record: ConnectedAppRecord) { self.lock_inner().apps.push(record); }
+    pub fn app_records(&self) -> Vec<ConnectedAppRecord> { self.lock_inner().apps.clone() }
+    pub fn watch_activity(&self) -> tokio::sync::watch::Receiver<()> { self.changes.subscribe() }
     pub fn list_apps(&self) -> Vec<ConnectedAppDto> { self.lock_inner().apps.iter().map(ConnectedAppRecord::to_dto).collect() }
     pub fn set_app_policy(&self, app_id: Uuid, policy: ConnectedAppPolicy) {
         if let Some(app) = self.lock_inner().apps.iter_mut().find(|a| a.id == app_id) { app.policy = policy; }
+    }
+    pub fn forget_app_context(&self, app_id: Uuid) {
+        let mut g = self.lock_inner();
+        g.redaction_maps.remove_app(app_id);
+        g.memories.remove_app(app_id);
     }
     pub fn remove_app(&self, app_id: Uuid) -> bool {
         let mut g = self.lock_inner();
@@ -409,6 +419,8 @@ impl DoorState {
         let mut g = self.lock_inner();
         g.activity.push_front(entry);
         while g.activity.len() > MAX_ACTIVITY_ENTRIES { g.activity.pop_back(); }
+        drop(g);
+        self.changes.send_replace(());
     }
     pub fn smart_private_plan(&self, preset: SmartPrivatePreset, ready: impl Fn(DoorRoute) -> bool) -> Vec<DoorRoute> {
         let g = self.lock_inner();
@@ -1022,7 +1034,34 @@ fn admit_request_scoped(
         if app.matches_key(&presented) { matched = Some(idx); }
     }
     let idx = matched.ok_or_else(DoorFailure::unauthorized)?;
-    if g.apps[idx].policy.is_paused { return Err(DoorFailure::app_paused(&g.apps[idx].name)); }
+    if g.apps[idx].policy.is_paused {
+        let app = &g.apps[idx];
+        let error = DoorFailure::app_paused(&app.name);
+        let entry = ActivityEntryDto {
+            id: Uuid::new_v4(),
+            timestamp: Utc::now(),
+            app_id: Some(app.id),
+            app_name: app.name.clone(),
+            route: app.policy.route.unwrap_or(g.config.default_route),
+            model: None,
+            endpoint: "Local API".into(),
+            stage: "blocked".into(),
+            status_code: error.status.as_u16(),
+            error_code: Some(error.code.into()),
+            summary: "This app is paused.".into(),
+            duration_ms: 0,
+            shielded_count: 0,
+            restored_count: 0,
+            blocked_secret_kinds: vec![],
+            prompt_tokens: None,
+            completion_tokens: None,
+            cached_prompt_tokens: None,
+            cache_write_tokens: None,
+        };
+        drop(g);
+        state.record_activity(entry);
+        return Err(error);
+    }
     let default_route = g.config.default_route;
     let app = &mut g.apps[idx];
     if count_usage {
@@ -1393,6 +1432,7 @@ async fn handle_context_mcp(State(state): State<DoorState>, headers: HeaderMap, 
         ContextMcpCaller::Remote { lease_id, app_name, allowed_tools, data_dir } => {
             let (resp, redacted) = context_api::handle_mcp_jsonrpc_scoped(&backend, lease_id, &app_name, &bytes, Some(&allowed_tools), true).await;
             cloak_core::record_remote_mcp_call(&data_dir, lease_id, redacted);
+            state.changes.send_replace(());
             resp
         }
     }
@@ -1660,7 +1700,9 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     } else {
         // CDR-V1: Always supply a valid 64-hex Tor stream identity for cloud routes (never literal `"near"`).
         (openai_bytes, 0, if route == DoorRoute::Local {
-            state.local_identity(&admitted, &headers, &list, &model).unwrap_or_else(|| "local".into())
+            state
+                .local_identity(&admitted, &headers, &list, &model)
+                .unwrap_or_else(|| state.upstream.local_identity(admitted.id))
         } else { crate::sender::fresh_64_hex_identity() })
     };
     let neural = state.neural_pii.get().cloned();
@@ -1984,6 +2026,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             let mut ph = perm_hold;
             let mut pguard = pearl_guard;
             let mut mh = margin_hold;
+            let mut cancelled = false;
             let (mut settled, mut saw_output, mut uncharged_err, mut client_disconnected) = (false, false, false, false);
             let (mut p_host, mut p_req_id, mut p_usage): (Option<String>, Option<String>, Option<cloak_core::NormalizedTokenUsage>) = (None, None, None);
             while let Some(ev) = {
@@ -1999,6 +2042,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                         if !served_host.is_empty() { p_host = Some(served_host.clone()); }
                         if upstream_request_id.is_some() { p_req_id = upstream_request_id.clone(); }
                     }
+                    StreamEvent::Cancelled { .. } => { cancelled = true; }
                     StreamEvent::ToolCallDelta { .. } => { saw_output = true; continue; }
                     StreamEvent::TextDelta { .. } | StreamEvent::ReasoningDelta { .. } => { saw_output = true; }
                     StreamEvent::UsageUpdate { usage, .. } => { p_usage = Some(usage.clone()); }
@@ -2062,7 +2106,16 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                     );
                 }
                 // SM-02: Always record an ActivityEntryDto on non-completed streams (client stop / partial stream).
-                let (stage, err_code, summary) = if client_disconnected {
+                let (stage, err_code, summary) = if route == DoorRoute::Local && (cancelled || client_disconnected) {
+                    let msg = if client_disconnected {
+                        "The app stopped reading the local reply."
+                    } else {
+                        "The local reply was stopped."
+                    };
+                    ("cancelled", "client_stream_stopped", msg.into())
+                } else if route == DoorRoute::Local && saw_output {
+                    ("error", "partial_stream", "The local reply ended early.".into())
+                } else if client_disconnected {
                     ("cancelled", "client_stream_stopped", format!("Client stream stopped on {} ({}).", route.provider_name(), if uncharged_err { "released" } else { "upstream charge ambiguous" }))
                 } else if saw_output {
                     ("error", "partial_stream", format!("Partial stream ended early on {} ({}).", route.provider_name(), if uncharged_err { "released" } else { "upstream charge ambiguous" }))
@@ -2305,7 +2358,16 @@ async fn handle_upstream_failure(
 ) -> Response {
     finalize_unsettled_holds(state, reservation_id, perm_hold, margin_hold, hold::nothing_charged(&err), true, false);
     state.record_outcome(route, Some(model), Some(err.code), is_accepted_paid_work_uncertain(err.code, reservation_id.is_some()));
-    log_door_failure(state, admitted, route, Some(model_label), endpoint, "error", &err, masked_count, Vec::new(), format!("Upstream error ({}).", err.code), started);
+    let cancelled = route == DoorRoute::Local && err.code == "app_request_cancelled";
+    let stage = if cancelled { "cancelled" } else { "error" };
+    let summary = if cancelled {
+        err.message.clone()
+    } else {
+        format!("Upstream error ({}).", err.code)
+    };
+    log_door_failure(
+        state, admitted, route, Some(model_label), endpoint, stage, &err, masked_count, Vec::new(), summary, started,
+    );
     if leaves_tor_circuit_in_doubt(err.code) { state.rotate_identity(session_key).await; }
     err.into_http_response(anthropic)
 }

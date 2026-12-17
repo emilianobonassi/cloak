@@ -109,10 +109,16 @@ public final class Engine: @unchecked Sendable {
             }
             let effort = conversation.reasoningEffort.flatMap { strdup($0) }
             let toolsJSON = conversation.toolsJSON.flatMap { strdup($0) }
+            let schema = conversation.responseSchema.flatMap { strdup($0) }
+            let tuning = conversation.tuning
+            let requestedContext = tuning.flatMap { $0.contextTokens > 0 ? $0.contextTokens : nil }
+            let context = min(maxContext, requestedContext ?? maxContext)
+            let answer = tuning == nil ? maxAnswerTokens : max(1, min(maxAnswerTokens, Int32(context / 4)))
             defer {
                 (roles + contents + reasonings + toolCallsJSONs + toolCallIDs).forEach { free($0) }
                 free(effort)
                 free(toolsJSON)
+                free(schema)
             }
 
             let perMsg = decodedImages ?? Array(repeating: [], count: conversation.messages.count)
@@ -151,9 +157,13 @@ public final class Engine: @unchecked Sendable {
                             roles.count,
                             effort.map { UnsafePointer($0) },
                             toolsJSON.map { UnsafePointer($0) },
-                            maxAnswerTokens,
+                            schema.map { UnsafePointer($0) },
+                            answer,
                             maxThinkingTokens,
-                            maxContext,
+                            context,
+                            tuning?.temperature ?? -1,
+                            tuning?.topP ?? -1,
+                            tuning?.seed ?? UInt32.max,
                             callback,
                             box.map { Unmanaged.passUnretained($0).toOpaque() }
                         )

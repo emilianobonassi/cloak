@@ -131,16 +131,29 @@ public struct Conversation: Decodable, Sendable {
     public let reasoningEffort: String?
     /// Optional JSON-encoded OpenAI `tools` array for native structured tool calling on `llama`, `vmlx`, and `nano`.
     public let toolsJSON: String?
+    /// Optional JSON schema constraining structured output on `llama` workers.
+    public let responseSchema: String?
+
+    public struct Tuning: Decodable, Sendable {
+        public let contextTokens: UInt32
+        public let temperature: Float?
+        public let topP: Float?
+        public let seed: UInt32?
+    }
+
+    public let tuning: Tuning?
 
     enum CodingKeys: String, CodingKey, CaseIterable {
         case messages
         case reasoningEffort = "reasoning_effort"
         case toolsJSON = "tools_json"
+        case responseSchema = "response_schema"
+        case tuning
     }
 
     public init(from decoder: any Decoder) throws {
         let raw = try decoder.container(keyedBy: AnyKey.self)
-        let allowed: Set<String> = ["messages", "reasoning_effort", "tools_json"]
+        let allowed: Set<String> = ["messages", "reasoning_effort", "tools_json", "response_schema", "tuning"]
         let present = Set(raw.allKeys.map(\.stringValue))
         guard present.isSubset(of: allowed), present.contains("messages") else {
             throw WorkerError("unexpected fields in conversation")
@@ -150,6 +163,16 @@ public struct Conversation: Decodable, Sendable {
         guard !messages.isEmpty else {
             throw WorkerError("conversation has no messages")
         }
+        let rawSchema = try container.decodeIfPresent(String.self, forKey: .responseSchema)
+        if let rawSchema, !rawSchema.isEmpty {
+            guard rawSchema.utf8.count <= Self.maxToolsJSONBytes else {
+                throw WorkerError("response_schema exceeds size limit")
+            }
+            self.responseSchema = rawSchema
+        } else {
+            self.responseSchema = nil
+        }
+        self.tuning = try container.decodeIfPresent(Tuning.self, forKey: .tuning)
         let rawToolsJSON = try container.decodeIfPresent(String.self, forKey: .toolsJSON)
         if let rawToolsJSON, !rawToolsJSON.isEmpty {
             guard rawToolsJSON.utf8.count <= Self.maxToolsJSONBytes else {
