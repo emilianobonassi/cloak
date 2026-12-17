@@ -9,8 +9,10 @@ struct AntseedServeSection: View {
     let openUse: () -> Void
     let openAnts: () -> Void
     let confirm: (AntseedConfirm) -> Void
-    @State private var modelID: String?; @State private var payments: Bool?; @State private var input = "0"; @State private var output = "0"
-    @State private var listLimit = 20; @State private var otherLimit = 20; @State private var healthLimit = 20
+    @State private var modelID: String?
+    @State private var payments: Bool?
+    @State private var input = "0"
+    @State private var output = "0"
     private var saving: Bool { mode.sellerUpdate != nil }
     @State private var check: Task<Void, Never>?
     @State private var checkFailure: AntseedFailure?
@@ -45,6 +47,14 @@ struct AntseedServeSection: View {
             case .stopRestoredSeller: Task { await mode.stop(.seller) }
             case .copyWalletAddress:
                 if case .ready(let addr) = mode.wallet { _ = Clipboard.copy(addr) }
+            case .startDownloadedModel:
+                if let first = mode.downloadedModels.first {
+                    Task {
+                        if let started = await mode.startDownloadedCloakModel(first.id) {
+                            modelID = started.id
+                        }
+                    }
+                }
             default: break
             }
         }
@@ -73,6 +83,9 @@ struct AntseedServeSection: View {
                     Text(verbatim: "\(chosen.model) · \(chosen.baseURL)").font(.callout).textSelection(.enabled)
                         .environment(\.layoutDirection, .leftToRight).fixedSize(horizontal: false, vertical: true)
                 }
+            }
+            AntseedDownloadedModelsStrip(mode: mode) { started in
+                modelID = started.id
             }
             if mode.restoredSeller {
                 AntseedAdaptiveRow {
@@ -121,32 +134,38 @@ struct AntseedServeSection: View {
         .onChange(of: mode.canUseWallet) { if !mode.canUseWallet { check?.cancel(); check = nil } }
         .onDisappear { check?.cancel(); check = nil }
         if !otherServices.isEmpty {
-            Section("Other configured services") {
-                ForEach(otherServices.prefix(otherLimit), id: \.self) { Text(verbatim: $0).fixedSize(horizontal: false, vertical: true) }
-                AntseedMoreButton(total: otherServices.count, limit: $otherLimit)
+            Section("Other configured services (\(otherServices.count.formatted()))") {
+                AntseedBoundedList(count: otherServices.count, threshold: 8, height: 220, spacing: 6) {
+                    ForEach(otherServices, id: \.self) {
+                        Text(verbatim: $0).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
         }
         if !listed.isEmpty {
-            Section("Listed") {
-                ForEach(listed.keys.sorted().prefix(listLimit), id: \.self) { id in
-                    let pricing = listed[id]?.pricing
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text(verbatim: id).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                        AntseedAdaptiveRow {
-                            if let input = pricing?.inputUsdPerMillion, let output = pricing?.outputUsdPerMillion {
-                                Text(verbatim: AntseedFormat.price(input, output))
-                                    .font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                Text("Price unavailable").font(.caption).foregroundStyle(.secondary)
+            let sortedIDs = listed.keys.sorted()
+            Section("Listed (\(sortedIDs.count.formatted()))") {
+                AntseedBoundedList(count: sortedIDs.count, threshold: 8, height: 260, spacing: 8) {
+                    ForEach(sortedIDs, id: \.self) { id in
+                        let pricing = listed[id]?.pricing
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(verbatim: id).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                            AntseedAdaptiveRow {
+                                if let input = pricing?.inputUsdPerMillion, let output = pricing?.outputUsdPerMillion {
+                                    Text(verbatim: AntseedFormat.price(input, output))
+                                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    Text("Price unavailable").font(.caption).foregroundStyle(.secondary)
+                                }
+                            } trailing: {
+                                Button("Remove", role: .destructive) {
+                                    mode.changeSeller("Removed \(id).") { await mode.removeService(id) }
+                                }.controlSize(.small).fixedSize().disabled(saving)
                             }
-                        } trailing: {
-                            Button("Remove", role: .destructive) {
-                                mode.changeSeller("Removed \(id).") { await mode.removeService(id) }
-                            }.controlSize(.small).fixedSize().disabled(saving)
                         }
                     }
                 }
-                AntseedMoreButton(total: listed.count, limit: $listLimit)
             }
         }
         serving
@@ -176,18 +195,23 @@ struct AntseedServeSection: View {
                 LabeledContent("Tokens today") { Text(verbatim: status.tokensToday?.formatted() ?? "—").monospacedDigit() }
                 LabeledContent("Channels") { Text(verbatim: status.activeChannels?.formatted() ?? "—").monospacedDigit() }
                 let healthModels = status.health?.models ?? []
-                ForEach(Array(healthModels.prefix(healthLimit).enumerated()), id: \.offset) { _, model in
-                    let rawSvc = model.service?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", title = rawSvc.isEmpty ? "Model" : rawSvc
-                    VStack(alignment: .leading, spacing: 3) {
-                        AntseedAdaptiveRow {
-                            Text(verbatim: title).lineLimit(2).truncationMode(.middle).help(title)
-                        } trailing: { health(model.status) }
-                        if let reason = model.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
-                            Text(verbatim: reason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                AntseedBoundedList(count: healthModels.count, threshold: 8, height: 220, spacing: 6) {
+                    ForEach(Array(healthModels.enumerated()), id: \.offset) { _, model in
+                        let rawSvc = model.service?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let title = rawSvc.isEmpty ? "Model" : rawSvc
+                        VStack(alignment: .leading, spacing: 3) {
+                            AntseedAdaptiveRow {
+                                Text(verbatim: title).lineLimit(2).truncationMode(.middle).help(title)
+                            } trailing: {
+                                health(model.status)
+                            }
+                            if let reason = model.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+                                Text(verbatim: reason).font(.caption).foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                 }
-                AntseedMoreButton(total: healthModels.count, limit: $healthLimit)
             }
             if mode.servingActive && mode.sellerStatus?.health?.running == true {
                 LabeledContent("Dashboard") { Link(destination: Self.sellerPage) { Text(verbatim: Self.sellerPage.absoluteString).monospaced() }.environment(\.layoutDirection, .leftToRight) }
@@ -259,32 +283,33 @@ struct AntseedServeSection: View {
                     return failure
                 }
             }.controlSize(.small).fixedSize().disabled(!addressValid || saving || check != nil)
-            ViewThatFits(in: .horizontal) {
-                LabeledContent("Public address") { HStack(spacing: 8) { addrField; saveBtn } }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Public address")
-                    HStack(spacing: 8) { addrField; saveBtn }
+            AntseedAdaptiveRow {
+                Text("Public address")
+            } trailing: {
+                HStack(spacing: 8) {
+                    addrField
+                    saveBtn
                 }
             }
             if !trimmedAddress.isEmpty && !addressValid {
-                Text("Enter a host and port from 1 to 65535.").font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                AntseedNote("Enter a host and port from 1 to 65535.", warning: true)
             }
         }
     }
 
     private func price(_ title: String, _ value: Binding<String>) -> some View {
-        let field = TMFlowLayout(spacing: 6) {
-            HStack(spacing: 4) {
-                Text("$").foregroundStyle(.secondary)
-                TextField(title, text: value).labelsHidden().multilineTextAlignment(.trailing)
-                    .monospacedDigit().environment(\.layoutDirection, .leftToRight)
-                    .frame(minWidth: 70, idealWidth: 110, maxWidth: 180)
+        AntseedAdaptiveRow {
+            Text(title)
+        } trailing: {
+            TMFlowLayout(spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("$").foregroundStyle(.secondary)
+                    TextField(title, text: value).labelsHidden().multilineTextAlignment(.trailing)
+                        .monospacedDigit().environment(\.layoutDirection, .leftToRight)
+                        .frame(minWidth: 70, idealWidth: 110, maxWidth: 180)
+                }
+                Text("per 1M tokens").foregroundStyle(.secondary).fixedSize()
             }
-            Text("per 1M tokens").foregroundStyle(.secondary).fixedSize()
-        }
-        return ViewThatFits(in: .horizontal) {
-            LabeledContent(title) { field }
-            VStack(alignment: .leading, spacing: 4) { Text(title); field }
         }
     }
 

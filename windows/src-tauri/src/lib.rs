@@ -69,6 +69,7 @@ mod recipes; mod regents_account; mod rewording; mod science; mod session_log; m
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
+mod antseed;
 mod visa;
 
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
@@ -4516,30 +4517,6 @@ async fn inspect_local_torrent(input: String) -> Result<Value, AppError> {
 }
 
 #[tauri::command]
-async fn fetch_antscan_marketplace(runtime: State<'_, Arc<CloakRuntime>>) -> Result<Value, AppError> {
-    let cfg = runtime.door_state.config();
-    if cfg.offline_session_enforced || cfg.security_profile() != SecurityProfile::PrivateCloud {
-        return Err(AppError::SecurityProfileBlocked("Set Allowed connections to Cloud allowed to browse Antscan offers.".into()));
-    }
-    let mut resp = if cfg.firewall_snapshot.token_tor {
-        let addr = runtime.tor_manager.socks_addr().ok_or_else(|| AppError::Runtime("Start Tor to browse Antscan over Tor, or turn off Tor for cloud connections.".into()))?;
-        let tor_client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).proxy(reqwest::Proxy::all(format!("socks5h://{addr}")).map_err(|e| AppError::Runtime(e.to_string()))?).timeout(Duration::from_secs(20)).build().map_err(|e| AppError::Runtime(e.to_string()))?;
-        tor_client.get("https://antscan.co/api/marketplace?limit=5000").send().await
-    } else {
-        platform_io::http_client_no_redirect().map_err(AppError::Runtime)?.get("https://antscan.co/api/marketplace?limit=5000").timeout(Duration::from_secs(20)).send().await
-    }.map_err(|e| AppError::Runtime(format!("Couldn't reach Antscan: {e}")))?;
-    if !resp.status().is_success() { return Err(AppError::Runtime(format!("Antscan returned HTTP {}.", resp.status().as_u16()))); }
-    const MAX_ANTSCAN_BYTES: usize = 8 * 1024 * 1024;
-    if resp.content_length().is_some_and(|n| n > MAX_ANTSCAN_BYTES as u64) { return Err(AppError::Runtime("Antscan response exceeded 8 MB safety limit.".into())); }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| AppError::Runtime(format!("Couldn't read Antscan response: {e}")))? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_ANTSCAN_BYTES { return Err(AppError::Runtime("Antscan response exceeded 8 MB safety limit.".into())); }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice::<Value>(&bytes).map_err(|e| AppError::Runtime(format!("Antscan returned unreadable JSON: {e}")))
-}
-
-#[tauri::command]
 async fn open_user_model_overrides(app: AppHandle, runtime: State<'_, Arc<CloakRuntime>>) -> Result<UserModelOverridesReport, AppError> {
     let rt = Arc::clone(&runtime);
     let path = tokio::task::spawn_blocking(move || rt.ensure_user_model_overrides_template()).await??;
@@ -5890,7 +5867,8 @@ pub fn run() {
             phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer,
             regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan,
             yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
-            agent::project_agent_action, fetch_antscan_marketplace, orbio::orbio_action,
+            agent::project_agent_action, antseed::fetch_antscan_marketplace, antseed::probe_antseed_buyer,
+            orbio::orbio_action,
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
             science::science_action, science::notebooks_action,
             visa::visa_action, visa::visa_stop, visa::open_visa_url,

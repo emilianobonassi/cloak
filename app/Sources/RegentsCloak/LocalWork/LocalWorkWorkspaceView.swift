@@ -189,18 +189,16 @@ struct LocalWorkWorkspaceView: View {
                 )
             }
         case .antseed:
-            if isVisible {
-                let navBinding = Binding(
-                    get: { antseedNavByProject[settings.activeProjectProfileID] ?? AntseedView.Navigation() },
-                    set: { antseedNavByProject[settings.activeProjectProfileID] = $0 }
-                )
-                #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
-                let shownSeed = BreakUIStore.shared.antseedMode ?? antseed()
-                AntseedView(mode: shownSeed, settings: settings, navigation: navBinding)
-                #else
-                AntseedView(mode: antseed(), settings: settings, navigation: navBinding)
-                #endif
-            }
+            let navBinding = Binding(
+                get: { antseedNavByProject[settings.activeProjectProfileID] ?? AntseedView.Navigation() },
+                set: { antseedNavByProject[settings.activeProjectProfileID] = $0 }
+            )
+            #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
+            let shownSeed = BreakUIStore.shared.antseedMode ?? antseed()
+            AntseedView(mode: shownSeed, settings: settings, isVisible: isVisible, navigation: navBinding)
+            #else
+            AntseedView(mode: antseed(), settings: settings, isVisible: isVisible, navigation: navBinding)
+            #endif
         case .darkbloom:
             #if DARKBLOOM
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV

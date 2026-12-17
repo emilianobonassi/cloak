@@ -20,30 +20,12 @@ import IOKit.ps
 /// Shared exact-effect approval helper for Antseed value-moving actions and Colony payout links.
 public enum AntseedApprovalPreflight {
     public static func canonicalArgsDigest(_ arguments: [String: String]) -> String {
-        let sorted = arguments.keys.sorted().map { k in
-            let ek = escapeJSONString(k)
-            let ev = escapeJSONString(arguments[k] ?? "")
-            return "\"\(ek)\":\"\(ev)\""
-        }.joined(separator: ",")
-        let payload = "{\(sorted)}"
-        let digest = SHA256.hash(data: Data(payload.utf8)).map { String(format: "%02x", $0) }.joined()
+        let data = (try? JSONSerialization.data(
+            withJSONObject: arguments,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )) ?? Data("{}".utf8)
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         return "sha256:\(digest)"
-    }
-
-    private static func escapeJSONString(_ raw: String) -> String {
-        var out = ""
-        out.reserveCapacity(raw.count)
-        for ch in raw {
-            switch ch {
-            case "\"": out += "\\\""
-            case "\\": out += "\\\\"
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            default: out.append(ch)
-            }
-        }
-        return out
     }
 
     public static func stage(for action: AntseedAction) -> ApprovalStage {
@@ -132,6 +114,9 @@ public enum AntseedApprovalPreflight {
 public enum ColonyMemorySizing {
     public static let minLeaseBytes: UInt64 = 2 * 1_073_741_824
     public static let defaultLeaseBytes: UInt64 = 4 * 1_073_741_824
+    /// Overhead reservation when serving a Cloak-managed `mlx-serve` model whose weights
+    /// are already governed in `MemoryGovernor`'s `LocalChat` slot (prevents double-counting).
+    public static let managedWorkerOverheadBytes: UInt64 = 256 * 1_048_576
 
     /// Computes unified-memory reservation size (in bytes) for MemoryGovernor work leases.
     /// Prefers measured weight bytes (+25% KV headroom) when known; otherwise maps Colony model tiers.
@@ -139,31 +124,36 @@ public enum ColonyMemorySizing {
         service: String,
         pin: String,
         modelName: String,
-        knownWeightBytes: UInt64? = nil
+        knownWeightBytes: UInt64? = nil,
+        managedByCloak: Bool = false
     ) -> UInt64 {
+        if managedByCloak { return managedWorkerOverheadBytes }
         if let weights = knownWeightBytes, weights > 0 {
             let headroom = weights / 4
             let (total, overflow) = weights.addingReportingOverflow(headroom)
             return max(minLeaseBytes, overflow ? UInt64.max : total)
         }
         let haystack = "\(service) \(pin) \(modelName)".lowercased()
-        let gib: UInt64
-        if haystack.contains("glm-5.3") || haystack.contains("glm-4") || haystack.contains("110g") || haystack.contains("120b") {
-            gib = 120
-        } else if haystack.contains("70b") || haystack.contains("72b") || haystack.contains("65b") {
-            gib = 48
-        } else if haystack.contains("27b") || haystack.contains("30b") || haystack.contains("32b") || haystack.contains("35b") {
-            gib = 24
-        } else if haystack.contains("14b") || haystack.contains("12b") {
-            gib = 14
-        } else if haystack.contains("8b") || haystack.contains("9b") || haystack.contains("7b") {
-            gib = 10
-        } else if haystack.contains("2b") || haystack.contains("3b") || haystack.contains("4b") {
-            gib = 4
-        } else {
+        let tiers: [(keys: [String], gib: UInt64)] = [
+            (["glm-5.3", "glm-4", "110g", "120b"], 120),
+            (["70b", "72b", "65b"], 48),
+            (["27b", "30b", "32b", "35b"], 24),
+            (["14b", "12b"], 14),
+            (["8b", "9b", "7b"], 10),
+            (["2b", "3b", "4b"], 4),
+        ]
+        guard let matched = tiers.first(where: { tier in tier.keys.contains { haystack.contains($0) } }) else {
             return defaultLeaseBytes
         }
-        return max(minLeaseBytes, gib * 1_073_741_824)
+        return max(minLeaseBytes, matched.gib * 1_073_741_824)
+    }
+
+    static func writeOwnerOnly(_ data: Data, to url: URL) {
+        let dir = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        try? data.write(to: url, options: [.atomic])
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
     public static func formattedGiB(_ bytes: UInt64) -> String {
@@ -292,22 +282,8 @@ public enum ColonyEnvironmentDiagnostics {
                 let iface = String(cString: ptr.pointee.ifa_name)
                 guard iface.hasPrefix("utun") || iface.hasPrefix("ipsec") || iface.hasPrefix("ppp") else { continue }
                 let family = Int32(addr.pointee.sa_family)
-                if family == AF_INET {
-                    var ip = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                    let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
-                    var mutable = sin
-                    if inet_ntop(AF_INET, &mutable, &ip, socklen_t(INET_ADDRSTRLEN)) != nil {
-                        let s = String(decoding: ip.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
-                        if !s.hasPrefix("169.254.") && !tunnels.contains(iface) { tunnels.append(iface) }
-                    }
-                } else if family == AF_INET6 {
-                    var ip = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-                    let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee.sin6_addr }
-                    var mutable = sin6
-                    if inet_ntop(AF_INET6, &mutable, &ip, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                        let s = String(decoding: ip.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased()
-                        if !s.hasPrefix("fe80:") && !tunnels.contains(iface) { tunnels.append(iface) }
-                    }
+                if formatNonLinkLocalIP(addr: addr, family: family) != nil, !tunnels.contains(iface) {
+                    tunnels.append(iface)
                 }
             }
         }
@@ -327,6 +303,28 @@ public enum ColonyEnvironmentDiagnostics {
             tunnelInterfaces: tunnels.sorted()
         )
     }
+
+    #if canImport(Darwin)
+    private static func formatNonLinkLocalIP(addr: UnsafeMutablePointer<sockaddr>, family: Int32) -> String? {
+        let maxLen = family == AF_INET ? Int(INET_ADDRSTRLEN) : (family == AF_INET6 ? Int(INET6_ADDRSTRLEN) : 0)
+        guard maxLen > 0 else { return nil }
+        var buf = [CChar](repeating: 0, count: maxLen)
+        let ok: Bool = if family == AF_INET {
+            addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                var a = $0.pointee.sin_addr
+                return inet_ntop(AF_INET, &a, &buf, socklen_t(maxLen)) != nil
+            }
+        } else {
+            addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) {
+                var a = $0.pointee.sin6_addr
+                return inet_ntop(AF_INET6, &a, &buf, socklen_t(maxLen)) != nil
+            }
+        }
+        guard ok else { return nil }
+        let s = String(decoding: buf.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self).lowercased()
+        return (s.hasPrefix("169.254.") || s.hasPrefix("fe80:")) ? nil : s
+    }
+    #endif
 
     /// Reads an optional external `activity.log` safely (rejecting symlinks and bounding to 64 KiB).
     public static func readBoundedExternalLog(at url: URL, maxBytes: Int = 65_536) -> String? {
@@ -375,45 +373,32 @@ public enum ColonyEnvironmentDiagnostics {
         worker: ColonyWorker,
         externalLogURL: URL? = defaultExternalColonyLogURL
     ) -> String {
-        var lines: [String] = []
-        lines.append("=== Regents Cloak · Antseed Colony Diagnostics (Scrubbed) ===")
-        lines.append("Timestamp: \(ISO8601DateFormatter().string(from: .now))")
-        lines.append("Phase: \(worker.phase)")
-        lines.append("Chain: \(worker.plan.chain.rawValue)")
-        lines.append("Service: \(worker.plan.trimmedService.isEmpty ? "(unset)" : worker.plan.trimmedService)")
-        lines.append("Free requests/hr: \(worker.plan.freePerHour)")
-        if let leaseBytes = worker.activeLeaseBytes {
-            lines.append("Active MemoryGovernor lease: \(ColonyMemorySizing.formattedGiB(leaseBytes))")
-        }
-        let extSummary = worker.externalColony.isRunning
+        let hc = worker.hostConditions
+        let ext = worker.externalColony.isRunning
             ? "YES (\(worker.externalColony.matchedProcesses.joined(separator: ", ")))"
             : "no"
-        lines.append("External Colony app running: \(extSummary)")
-        lines.append("VPN/Proxy conflict hint: \(worker.networkConflicts.diagnosticHint ?? "none detected")")
-        let hc = worker.hostConditions
-        lines.append(
-            "Host conditions: battery=\(hc.onBattery), lowPower=\(hc.lowPowerMode), "
-                + "thermalHigh=\(hc.thermalSeriousOrCritical), ramOK=\(hc.ramHeadroomSufficient)"
-        )
-        if let prot = worker.protection {
-            lines.append("Protection: \(prot.summary)")
-        }
-        if let verdict = worker.poolCodeVerdict {
-            lines.append("Pool contract verdict: \(verdict)")
-        }
-        if let msg = worker.message {
-            lines.append("Last worker message: \(msg)")
-        }
+        let svc = worker.plan.trimmedService.isEmpty ? "(unset)" : worker.plan.trimmedService
+        var lines = [
+            "=== Regents Cloak · Antseed Colony Diagnostics (Scrubbed) ===",
+            "Timestamp: \(ISO8601DateFormatter().string(from: .now))",
+            "Phase: \(worker.phase) · Chain: \(worker.plan.chain.rawValue) · Service: \(svc)",
+            "Free requests/hr: \(worker.plan.freePerHour)",
+            "External Colony app running: \(ext)",
+            "VPN/Proxy conflict hint: \(worker.networkConflicts.diagnosticHint ?? "none detected")",
+            "Host: battery=\(hc.onBattery) lowPower=\(hc.lowPowerMode) "
+                + "thermalHigh=\(hc.thermalSeriousOrCritical) ramOK=\(hc.ramHeadroomSufficient)",
+        ]
+        if let lease = worker.activeLeaseBytes { lines.append("Active MemoryGovernor lease: \(ColonyMemorySizing.formattedGiB(lease))") }
+        if let prot = worker.protection { lines.append("Protection: \(prot.summary)") }
+        if let verdict = worker.poolCodeVerdict { lines.append("Pool contract verdict: \(verdict)") }
+        if let msg = worker.message { lines.append("Last worker message: \(msg)") }
         if let events = worker.session?.events, !events.isEmpty {
-            lines.append("")
-            lines.append("--- Cloak Colony Session Events (latest \(events.count)) ---")
-            for ev in events {
-                lines.append("[\(ISO8601DateFormatter().string(from: ev.date))] \(ev.text)")
-            }
+            lines.append("\n--- Cloak Colony Session Events (latest \(events.count)) ---")
+            let iso = ISO8601DateFormatter()
+            lines.append(contentsOf: events.map { "[\(iso.string(from: $0.date))] \($0.text)" })
         }
         if let logURL = externalLogURL, let external = readBoundedExternalLog(at: logURL) {
-            lines.append("")
-            lines.append("--- External AntseedColonyFree/activity.log (tail, scrubbed) ---")
+            lines.append("\n--- External AntseedColonyFree/activity.log (tail, scrubbed) ---")
             lines.append(external)
         }
         return scrubText(lines.joined(separator: "\n"))
@@ -462,31 +447,14 @@ public enum AntseedLiveHostMonitor {
 // MARK: - Unified Action-Graph Readiness Model (Humans & Agents)
 
 public enum AntseedActionStatus: String, Codable, Equatable, Sendable {
-    case done
-    case actionNeeded
-    case blocked
+    case done, actionNeeded, blocked
 }
 
 public enum AntseedActionIntent: String, Codable, Equatable, Sendable {
-    case importColonyJoin
-    case inspectColonyPool
-    case setColonyFreeLimit
-    case openLocalModels
-    case refreshLocalModels
-    case useChatModel
-    case recheckExternalColony
-    case startColony
-    case switchToColony
-    case checkCliSetup
-    case startBuyer
-    case refreshBuyerModels
-    case browseFreeOffers
-    case browseNetwork
-    case refreshBalance
-    case switchToUse
-    case stopRestoredSeller
-    case switchToAnts
-    case copyWalletAddress
+    case importColonyJoin, inspectColonyPool, setColonyFreeLimit, openLocalModels, refreshLocalModels
+    case useChatModel, recheckExternalColony, startColony, switchToColony, checkCliSetup
+    case startBuyer, refreshBuyerModels, browseFreeOffers, browseNetwork, refreshBalance
+    case switchToUse, stopRestoredSeller, switchToAnts, copyWalletAddress, startDownloadedModel, openPrivateFunds
 }
 
 public struct AntseedReadinessStep: Identifiable, Equatable, Sendable {
@@ -510,13 +478,55 @@ public enum AntseedActionGraph {
         intent: AntseedActionIntent? = nil
     ) -> AntseedReadinessStep {
         AntseedReadinessStep(
-            id: id,
-            status: status,
-            title: title,
-            detail: detail,
-            buttonLabel: button,
-            intent: intent
+            id: id, status: status, title: title, detail: detail, buttonLabel: button, intent: intent
         )
+    }
+
+    @MainActor
+    private static func blockedWalletStep(
+        id: String,
+        mode: AntseedMode,
+        missingTitle: String,
+        missingDetail: String,
+        missingButton: String?,
+        missingIntent: AntseedActionIntent?,
+        lockedDetail: String,
+        lockedButton: String? = nil,
+        lockedIntent: AntseedActionIntent? = nil
+    ) -> AntseedReadinessStep? {
+        switch mode.wallet {
+        case .missing:
+            return step(id, .actionNeeded, missingTitle, missingDetail, button: missingButton, intent: missingIntent)
+        case .locked:
+            return step(
+                id, .blocked, "Wallet is locked (passphrase / Antseed Desktop)",
+                lockedDetail, button: lockedButton, intent: lockedIntent
+            )
+        case .unknown where !mode.readingWallet:
+            return step(
+                id, .blocked, "Wallet could not be read",
+                "Recheck the local Antseed CLI to read your wallet address.",
+                button: "Check Again", intent: .checkCliSetup
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func missingLocalModelStep(
+        id: String,
+        downloadedModels: [AntseedDownloadedModel],
+        fallbackTitle: String,
+        fallbackDetail: String
+    ) -> AntseedReadinessStep {
+        if let first = downloadedModels.first {
+            return step(
+                id, .actionNeeded, "Start your downloaded Cloak model",
+                "Reuse \(first.name) directly from Cloak’s verified local weights (0 B extra download).",
+                button: "Start & Select", intent: .startDownloadedModel
+            )
+        }
+        return step(id, .actionNeeded, fallbackTitle, fallbackDetail, button: "Open Models", intent: .openLocalModels)
     }
 
     @MainActor
@@ -524,7 +534,8 @@ public enum AntseedActionGraph {
         worker: ColonyWorker,
         localModels: [AntseedLocalModel],
         chosenModel: AntseedLocalModel?,
-        chatModel: AntseedLocalModel?
+        chatModel: AntseedLocalModel?,
+        downloadedModels: [AntseedDownloadedModel] = []
     ) -> [AntseedReadinessStep] {
         guard !worker.active else { return [] }
         var steps: [AntseedReadinessStep] = []
@@ -566,11 +577,12 @@ public enum AntseedActionGraph {
         }
 
         if localModels.isEmpty {
-            steps.append(step(
-                "colony.model", .actionNeeded, "Start a local chat model",
-                "No local model server is running yet. Start a model in Cloak Models "
-                    + "(mlx-serve / llama-server), Ollama, or LM Studio.",
-                button: "Open Models", intent: .openLocalModels
+            steps.append(missingLocalModelStep(
+                id: "colony.model",
+                downloadedModels: downloadedModels,
+                fallbackTitle: "Start a local chat model",
+                fallbackDetail: "No local model server is running yet. Start a model in Cloak Models "
+                    + "(mlx-serve / llama-server), Ollama, or LM Studio."
             ))
         } else if chosenModel == nil {
             steps.append(step(
@@ -588,8 +600,7 @@ public enum AntseedActionGraph {
             ))
         }
 
-        if worker.readiness(model: chosenModel) == nil
-            && !(worker.poolIsFreePool && worker.plan.freePerHour == 0) {
+        if worker.readiness(model: chosenModel) == nil && !(worker.poolIsFreePool && worker.plan.freePerHour == 0) {
             steps.append(step(
                 "colony.start", .actionNeeded, "Start sharing on Colony",
                 "Cloak reserves unified memory via Memory Governor and pauses automatically if local Chat needs RAM.",
@@ -597,7 +608,6 @@ public enum AntseedActionGraph {
                 intent: .startColony
             ))
         }
-
         return steps
     }
 
@@ -607,30 +617,18 @@ public enum AntseedActionGraph {
         var steps: [AntseedReadinessStep] = []
         let buyerRunning = mode.buyer == .on || mode.buyer == .outside
 
-        switch mode.wallet {
-        case .missing:
-            steps.append(step(
-                "use.wallet", .actionNeeded, "Create your Antseed wallet",
-                "Antseed generates a local Base wallet automatically the first time you start the buyer.",
-                button: buyerRunning ? nil : "Start Buyer",
-                intent: buyerRunning ? nil : .startBuyer
-            ))
-        case .locked:
-            steps.append(step(
-                "use.wallet", .blocked, "Wallet is locked (passphrase / Antseed Desktop)",
-                "Cloak cannot sign with a passphrase-locked wallet. "
-                    + "You can still browse Network offers or use Cloak’s built-in Colony tab.",
-                button: "Open Built-in Colony", intent: .switchToColony
-            ))
-        case .unknown:
-            if !mode.readingWallet {
-                steps.append(step(
-                    "use.wallet", .blocked, "Wallet could not be read",
-                    "Recheck the local Antseed CLI to read your wallet address.",
-                    button: "Check Again", intent: .checkCliSetup
-                ))
-            }
-        case .ready(let address):
+        if let walletBlock = blockedWalletStep(
+            id: "use.wallet", mode: mode,
+            missingTitle: "Create your Antseed wallet",
+            missingDetail: "Antseed generates a local Base wallet automatically the first time you start the buyer.",
+            missingButton: buyerRunning ? nil : "Start Buyer",
+            missingIntent: buyerRunning ? nil : .startBuyer,
+            lockedDetail: "Cloak cannot sign with a passphrase-locked wallet. You can still browse Network offers or use built-in Colony.",
+            lockedButton: "Open Built-in Colony",
+            lockedIntent: .switchToColony
+        ) {
+            steps.append(walletBlock)
+        } else if case .ready(let address) = mode.wallet {
             let walletPos = Antseed.hasPositiveDecimal(mode.balance?.walletUSDC)
             let creditsPos = Antseed.hasPositiveDecimal(mode.balance?.depositsAvailable)
             if walletPos == false && creditsPos == false {
@@ -652,18 +650,16 @@ public enum AntseedActionGraph {
         if !buyerRunning && mode.wallet != .missing {
             steps.append(step(
                 "use.buyer", .actionNeeded, "Start local Antseed buyer",
-                "Starts http://127.0.0.1:\(Antseed.buyerPort)/v1 for Cloak Try, Chat, "
-                    + "and connected coding agents (Claude Code, Codex, OpenCode).",
+                "Starts http://127.0.0.1:\(Antseed.buyerPort)/v1 for Cloak Try, Chat, and connected coding agents.",
                 button: "Start Buyer", intent: .startBuyer
             ))
         } else if buyerRunning && mode.models.isEmpty && !mode.modelsUnavailable {
             steps.append(step(
                 "use.models", .actionNeeded, "Waiting for peer models",
-                "Buyer is discovering peers on the network. Refresh or browse Network offers while peers connect.",
+                "Buyer is discovering peers on the network. Refresh or browse Network offers.",
                 button: "Refresh Models", intent: .refreshBuyerModels
             ))
         }
-
         return steps
     }
 
@@ -681,16 +677,16 @@ public enum AntseedActionGraph {
         }
 
         if mode.localModels.isEmpty {
-            steps.append(step(
-                "serve.localModel", .actionNeeded, "Start a local model server",
-                "No local models detected. Start a model in Cloak Models, Ollama, or LM Studio, then Refresh.",
-                button: "Open Models", intent: .openLocalModels
+            steps.append(missingLocalModelStep(
+                id: "serve.localModel",
+                downloadedModels: mode.downloadedModels,
+                fallbackTitle: "Start a local model server",
+                fallbackDetail: "No local models detected. Start a model in Cloak Models, Ollama, or LM Studio, then Refresh."
             ))
         } else if nothingListed {
             steps.append(step(
                 "serve.list", .actionNeeded, "Save a model to list",
-                "Choose a local model below and click Save before starting direct P2P serving "
-                    + "(or use Colony for zero-CLI pool sharing).",
+                "Choose a local model below and click Save before starting direct P2P serving (or use Colony for zero-CLI pool sharing).",
                 button: "Open Colony", intent: .switchToColony
             ))
         }
@@ -708,7 +704,7 @@ public enum AntseedActionGraph {
                 if gasEmpty {
                     steps.append(step(
                         "serve.gas", .actionNeeded, "Add Base ETH for registration gas",
-                        "Copy your Antseed wallet address and send a small amount of ETH on Base to register on-chain.",
+                        "Copy your Antseed wallet address and send a little ETH on Base to register on-chain.",
                         button: "Copy Wallet Address", intent: .copyWalletAddress
                     ))
                 } else if mode.sellerStatus?.onChain?.registryBound == false {
@@ -725,7 +721,6 @@ public enum AntseedActionGraph {
                 }
             }
         }
-
         return steps
     }
 
@@ -734,31 +729,20 @@ public enum AntseedActionGraph {
         guard case .ready = mode.setup else { return [] }
         var steps: [AntseedReadinessStep] = []
 
-        switch mode.wallet {
-        case .missing:
-            steps.append(step(
-                "ants.wallet", .actionNeeded, "Create an Antseed wallet first",
-                "Start Antseed once in Use to create your local Base wallet before staking or claiming ANTS.",
-                button: "Go to Use", intent: .switchToUse
-            ))
-        case .locked:
-            steps.append(step(
-                "ants.wallet", .blocked, "Wallet locked by passphrase or Antseed Desktop",
-                "Staking, claiming, and withdrawals cannot be signed inside Cloak while this wallet is locked."
-            ))
-        case .unknown:
-            if !mode.readingWallet {
-                steps.append(step(
-                    "ants.wallet", .blocked, "Could not read Antseed wallet",
-                    "Check Antseed CLI status and try again.",
-                    button: "Check Again", intent: .checkCliSetup
-                ))
-            }
-        case .ready:
+        if let walletBlock = blockedWalletStep(
+            id: "ants.wallet", mode: mode,
+            missingTitle: "Create an Antseed wallet first",
+            missingDetail: "Start Antseed once in Use to create your local Base wallet before staking or claiming ANTS.",
+            missingButton: "Go to Use",
+            missingIntent: .switchToUse,
+            lockedDetail: "Staking, claiming, and withdrawals cannot be signed inside Cloak while this wallet is locked."
+        ) {
+            steps.append(walletBlock)
+        } else if case .ready = mode.wallet {
             if Antseed.hasPositiveUnits(mode.ants?.wallet?.eth) == false {
                 steps.append(step(
                     "ants.gas", .actionNeeded, "Add Base ETH for transaction gas",
-                    "Claiming rewards, staking, extending, Max Lock, and withdrawing ANTS all require a little ETH on Base.",
+                    "Claiming rewards, staking, extending, Max Lock, and withdrawing ANTS require a little ETH on Base.",
                     button: "Copy Wallet Address", intent: .copyWalletAddress
                 ))
             }
@@ -766,8 +750,7 @@ public enum AntseedActionGraph {
                 && (mode.positions?.positions ?? []).isEmpty {
                 steps.append(step(
                     "ants.balance", .actionNeeded, "No ANTS balance yet",
-                    "Send ANTS on Base to your Antseed wallet or earn rewards via Colony / P2P serving "
-                        + "before staking with a seller pool.",
+                    "Send ANTS on Base to your Antseed wallet or earn rewards via Colony / P2P serving before staking.",
                     button: "Copy Wallet Address", intent: .copyWalletAddress
                 ))
             }

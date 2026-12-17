@@ -2,6 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type * as T from "../types/cloak";
+import type { AntscanMarketplaceDto, AntseedBuyerProbeDto } from "./antseed";
 import type { ChatLink, ChatMessage, SavedChats } from "./chatHistory";
 import type { CloudRoute } from "./models";
 import type { RegentsSlug, ScreenRouteId } from "./navigation";
@@ -71,7 +72,8 @@ export const cloakIpc = {
     getLocalModelsEnhanced: r0<T.LocalModelsEnhancedDto>(), checkLocalModelUpdates: r0<T.ModelUpdateInfoDto[]>(), openUserModelOverrides: r0<T.UserModelOverridesReportDto>(),
     listPinnedModelArtifacts: r0<T.PinnedArtifactStoreDto>(), verifyPhala: r0<T.PhalaCheckResultDto>(), getModelShareStatus: r0<T.ModelShareStatusDto>(), listCrossSeedRoots: r0<T.DiscoveredModelRootDto[]>(),
     getHermesStatus: r0<T.HermesInstallationStatusDto>(), getHermesRemoteMcpStatus: r0<T.HermesRemoteMcpStatusDto>(),
-    fetchAntscanMarketplace: r0<{ status?: string; updatedAt?: number; totals?: { activePeers?: number; activeOfferings?: number; uniqueServices?: number; sellerCount?: number }; offerings?: Array<{ id: string; peerId?: string; sellerName?: string; provider?: string; service: string; serviceDisplayName?: string | null; inputUsdPerMillion?: number; outputUsdPerMillion?: number; cachedInputUsdPerMillion?: number | null; hasPricedUnits?: boolean; currentLoad?: number; maxConcurrency?: number }> }>(),
+    fetchAntscanMarketplace: r0<AntscanMarketplaceDto>(),
+    probeAntseedBuyer: r0<AntseedBuyerProbeDto>(),
     getPlatformIsolationPosture: r0<T.PlatformIsolationPostureDto>(),
     getKvCacheStatus: r0<T.EncryptedKvCacheStatusDto>(), shredKvCache: r0<{ shreddedCount: number; status: T.EncryptedKvCacheStatusDto }>(), getRewordingModel: r0<T.RewordingModelDto>(), downloadRewordingModel: r0<T.RewordingModelDto>(),
     getManagedLlamaStatus: r0<T.ManagedLlamaStatusDto>(), stopManagedLlama: r0<T.ManagedLlamaStatusDto>(), startedCommands: r0<string[][]>(), readMemory: r0<T.MemoryDto>(),

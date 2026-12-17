@@ -10,25 +10,22 @@ struct AntseedAntsSection: View {
 
     let mode: AntseedMode
     let openUse: () -> Void
+    var openPrivateFunds: () -> Void = {}
     let confirm: (AntseedConfirm) -> Void
-    @State private var lock: Lock?; @State private var leaving: Int?; @State private var acceptBurn = false
+    @State private var lock: Lock?
+    @State private var leaving: Int?
+    @State private var acceptBurn = false
 
     private var knownNoGas: Bool {
         Antseed.hasPositiveUnits(mode.ants?.wallet?.eth) == false
     }
 
     @State private var previewID: UUID?
-    @State private var positionLimit = 20; @State private var poolLimit = 20; @State private var noticeLimit = 10
     @ScaledMetric(relativeTo: .caption) private var previewMaxHeight: CGFloat = 160
 
     private var epochs: ClosedRange<Int> {
         let low = max(1, mode.positions?.config?.minStakeEpochs ?? 1), high = min(104, mode.positions?.config?.maxStakeEpochs ?? 104)
         return low <= high ? low...high : 1...104
-    }
-
-    private func poolTitle(_ pool: AntseedPools.Pool) -> String {
-        let name = pool.profile?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return name.isEmpty ? "Seller #\(pool.agentId)" : name
     }
 
     private func tokenText(_ base: String?, _ symbol: String) -> some View {
@@ -77,10 +74,11 @@ struct AntseedAntsSection: View {
                     Text("ANTS transfers aren't open yet.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 let notices = (ants.notices ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                ForEach(Array(notices.prefix(noticeLimit).enumerated()), id: \.offset) { _, notice in
-                    Text(verbatim: notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                AntseedBoundedList(count: notices.count, threshold: 6, height: 160, spacing: 4) {
+                    ForEach(Array(notices.enumerated()), id: \.offset) { _, notice in
+                        Text(verbatim: notice).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                AntseedMoreButton(total: notices.count, limit: $noticeLimit, step: 10)
             } else if mode.canUseWallet && mode.antsFailure == nil {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity).accessibilityLabel("Loading ANTS")
             }
@@ -100,6 +98,12 @@ struct AntseedAntsSection: View {
                 }
             }
             AntseedProcessRow(mode: mode, role: .dashboard, start: mode.openDashboard)
+            AntseedAdaptiveRow {
+                Text("Shield settled Base earnings into Privacy Pools v2 or RAILGUN over Tor.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                Button("Private Funds…", action: openPrivateFunds).controlSize(.small).fixedSize()
+            }
         } header: {
             AntseedAdaptiveRow {
                 Text("Staking")
@@ -114,43 +118,56 @@ struct AntseedAntsSection: View {
             }
         }
         if let positions = mode.positions?.positions {
-            Section("Positions") {
+            Section("Positions (\(positions.count.formatted()))") {
                 if positions.isEmpty {
                     Text("No staked positions yet.").font(.callout).foregroundStyle(.secondary)
                 } else {
-                    ForEach(positions.prefix(positionLimit)) { row($0) }
-                    AntseedMoreButton(total: positions.count, limit: $positionLimit)
+                    AntseedBoundedList(count: positions.count, threshold: 8, height: 320, spacing: 10) {
+                        ForEach(positions) { row($0) }
+                    }
                 }
             }
         }
         if mode.canUseWallet {
-            Section("Pools") {
-                if let error = mode.pools?.sourceError { AntseedFailureRow(failure: AntseedFailure("Some pools missing", detail: error)) { Task { await mode.refreshAnts() } } }
-                let pools = mode.pools?.pools ?? []
+            let pools = mode.pools?.pools ?? []
+            Section("Pools (\(pools.count.formatted()))") {
+                if let error = mode.pools?.sourceError {
+                    AntseedFailureRow(failure: AntseedFailure("Some pools missing", detail: error)) {
+                        Task { await mode.refreshAnts() }
+                    }
+                }
                 if mode.pools == nil && mode.antsFailure == nil {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity).accessibilityLabel("Loading pools")
                 } else if pools.isEmpty, mode.pools != nil {
                     Text("No seller pools yet.").font(.callout).foregroundStyle(.secondary)
                 }
                 let knownNoAnts = Antseed.hasPositiveUnits(mode.ants?.wallet?.ants) == false
-                ForEach(pools.prefix(poolLimit)) { pool in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(verbatim: poolTitle(pool)).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
-                        AntseedAdaptiveRow(alignment: .top) {
-                            Text(verbatim: poolLine(pool)).font(.caption).foregroundStyle(.secondary).monospacedDigit().fixedSize(horizontal: false, vertical: true)
-                        } trailing: {
-                            TMFlowLayout(spacing: 8) {
-                                if pool.stakeable == false { Text("Not open for stake").font(.caption).foregroundStyle(.secondary) }
-                                else if knownNoAnts { Text("No ANTS balance").font(.caption).foregroundStyle(.secondary) }
-                                else if knownNoGas { Text("Needs Base ETH gas").font(.caption).foregroundStyle(.orange) }
-                                AntseedPressPill(mode: mode) { if case .stake(_, pool.agentId, _) = $0 { true } else { false } }
-                                Button("Stake") { lock = .stake(pool) }.controlSize(.small).fixedSize()
-                                    .disabled(!mode.canUseWallet || pool.stakeable == false || knownNoAnts || knownNoGas)
+                AntseedBoundedList(count: pools.count, threshold: 8, height: 340, spacing: 10) {
+                    ForEach(pools) { pool in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(verbatim: pool.displayTitle).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+                            AntseedAdaptiveRow(alignment: .top) {
+                                Text(verbatim: poolLine(pool)).font(.caption).foregroundStyle(.secondary)
+                                    .monospacedDigit().fixedSize(horizontal: false, vertical: true)
+                            } trailing: {
+                                TMFlowLayout(spacing: 8) {
+                                    if pool.stakeable == false {
+                                        Text("Not open for stake").font(.caption).foregroundStyle(.secondary)
+                                    } else if knownNoAnts {
+                                        Text("No ANTS balance").font(.caption).foregroundStyle(.secondary)
+                                    } else if knownNoGas {
+                                        Text("Needs Base ETH gas").font(.caption).foregroundStyle(.orange)
+                                    }
+                                    AntseedPressPill(mode: mode) {
+                                        if case .stake(_, pool.agentId, _) = $0 { true } else { false }
+                                    }
+                                    Button("Stake") { lock = .stake(pool) }.controlSize(.small).fixedSize()
+                                        .disabled(!mode.canUseWallet || pool.stakeable == false || knownNoAnts || knownNoGas)
+                                }
                             }
                         }
                     }
                 }
-                AntseedMoreButton(total: pools.count, limit: $poolLimit)
             }
         }
         }
@@ -168,10 +185,10 @@ struct AntseedAntsSection: View {
             TMFlowLayout(spacing: 6) {
                 Text(verbatim: "#\(position.id)").monospaced().monospacedDigit()
                 if let agent = position.agentId { Text(verbatim: "· Seller #\(agent)").foregroundStyle(.secondary).monospacedDigit() }
-                Text("·").foregroundStyle(.tertiary).accessibilityHidden(true)
+                AntseedDot()
                 tokenText(position.amount, "ANTS")
                 if let s = position.state?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    AntseedDot()
                     CalmStatusLabel(s.replacingOccurrences(of: "_", with: " ").capitalized, s.lowercased() == "active" ? .ready : .off)
                 }
                 if position.maxLocked == true { Text("· Max Lock").font(.caption).foregroundStyle(.secondary) }
@@ -257,15 +274,17 @@ struct AntseedAntsSection: View {
     }
 }
 
+private extension AntseedPools.Pool {
+    var displayTitle: String {
+        let n = profile?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return n.isEmpty ? "Seller #\(agentId)" : n
+    }
+}
+
 /// Stake with a seller, or extend a position. The primary button states the lock, then Touch ID or the Mac password follows.
 private struct AntseedLockSheet: View {
     let lock: AntseedAntsSection.Lock; let epochs: ClosedRange<Int>; let epochSeconds: Int?; let mode: AntseedMode
     @Environment(\.dismiss) private var dismiss; @State private var amount = ""; @State private var count: Int?
-
-    private func sellerName(_ pool: AntseedPools.Pool) -> String {
-        let n = pool.profile?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return n.isEmpty ? "Seller #\(pool.agentId)" : n
-    }
 
     var body: some View {
         let clamped = min(max(count ?? epochs.lowerBound, epochs.lowerBound), epochs.upperBound)
@@ -289,7 +308,7 @@ private struct AntseedLockSheet: View {
                     AntseedAdaptiveRow(alignment: .top) {
                         Text("Seller").foregroundStyle(.secondary)
                     } trailing: {
-                        Text(verbatim: sellerName(pool)).lineLimit(2).truncationMode(.middle).help(sellerName(pool))
+                        Text(verbatim: pool.displayTitle).lineLimit(2).truncationMode(.middle).help(pool.displayTitle)
                     }
                     AntseedAdaptiveRow {
                         Text("Amount").foregroundStyle(.secondary)
@@ -350,7 +369,8 @@ private struct AntseedLockSheet: View {
         let span = count == 1 ? "1 epoch" : "\(count) epochs"
         switch lock {
         case .stake(let pool):
-            return "\(valid ?? "Your") ANTS stays locked with \(sellerName(pool)) for \(span). Leaving early burns part of it. The transaction needs a little ETH on Base."
+            return "\(valid ?? "Your") ANTS stays locked with \(pool.displayTitle) for \(span). "
+                + "Leaving early burns part of it. The transaction needs a little ETH on Base."
         case .extend(let position):
             return "Position #\(position.id) stays locked \(span) longer. Leaving early burns part of it. The transaction needs a little ETH on Base."
         }

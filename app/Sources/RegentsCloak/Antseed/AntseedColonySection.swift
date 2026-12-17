@@ -9,6 +9,7 @@ struct AntseedColonySection: View {
     let chatModelID: String?
     let openModels: () -> Void
     let openChat: (String?) -> Void
+    var openPrivateFunds: () -> Void = {}
 
     @State private var refreshing = false
     @State private var probe: Task<Void, Never>?
@@ -17,11 +18,7 @@ struct AntseedColonySection: View {
     @State private var joinImportMessage: String?
     @State private var joinImportIsError = false
     @State private var payoutWalletInput = ""
-    @State private var showAllPoolOffers = false
-    @State private var eventLimit = 20
     @State private var copiedDiagnostics = false
-
-    private static let defaultVisiblePoolOffers = 6
 
     private var worker: ColonyWorker { mode.colony }
     private var chosen: AntseedLocalModel? { mode.localModels.first { $0.id == worker.plan.modelID } }
@@ -29,12 +26,10 @@ struct AntseedColonySection: View {
 
     var body: some View {
         Section("Colony") {
-            ViewThatFits(in: .horizontal) {
-                HStack { phase; Spacer(); actions }
-                VStack(alignment: .leading, spacing: 8) {
-                    phase
-                    TMFlowLayout(spacing: 8) { actions }
-                }
+            AntseedAdaptiveRow {
+                phase
+            } trailing: {
+                TMFlowLayout(spacing: 8) { actions }
             }
             if let collision = worker.externalColony.collisionNotice {
                 AntseedAdaptiveRow {
@@ -97,7 +92,8 @@ struct AntseedColonySection: View {
                     worker: worker,
                     localModels: mode.localModels,
                     chosenModel: chosen,
-                    chatModel: chat
+                    chatModel: chat,
+                    downloadedModels: mode.downloadedModels
                 ),
                 onIntent: handleColonyIntent
             )
@@ -200,16 +196,9 @@ struct AntseedColonySection: View {
             }
         }
         return Section("Pool") {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    importBtn
-                    probeControls
-                    Spacer()
-                }
-                TMFlowLayout(spacing: 8) {
-                    importBtn
-                    probeControls
-                }
+            TMFlowLayout(spacing: 8) {
+                importBtn
+                probeControls
             }
             if let msg = joinImportMessage { note(msg, warning: joinImportIsError) }
             if let err = worker.probePoolError { note(err, warning: true) }
@@ -220,52 +209,41 @@ struct AntseedColonySection: View {
             if !worker.plan.trimmedPool.isEmpty, let prob = worker.plan.poolProblem { note(prob, warning: true) }
 
             if !worker.poolOffers.isEmpty {
-                let visibleOffers = showAllPoolOffers
-                    ? worker.poolOffers
-                    : Array(worker.poolOffers.prefix(Self.defaultVisiblePoolOffers))
-                let hiddenCount = max(0, worker.poolOffers.count - visibleOffers.count)
                 VStack(alignment: .leading, spacing: 6) {
                     TMFlowLayout(spacing: 6) {
                         Text("Models accepted by pool (\(worker.poolOffers.count.formatted()))")
                             .font(.subheadline.weight(.medium)).monospacedDigit()
                         if worker.poolIsFreePool { CalmStatusLabel("Free pool", .ready) }
                     }
-                    TMFlowLayout(spacing: 6) {
-                        ForEach(visibleOffers) { offer in
-                            let fits = offer.fitsHostMemory()
-                            let selected = worker.plan.trimmedService == offer.service
-                            let hint = offer.estimatedMinMemoryGiB.map { " (\($0)GB+)" } ?? ""
-                            Button {
-                                worker.applyOffer(offer)
-                            } label: {
-                                Label {
-                                    Text(verbatim: "\(offer.service)\(hint)")
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                        .frame(maxWidth: 220, alignment: .leading)
-                                        .environment(\.layoutDirection, .leftToRight)
-                                } icon: {
-                                    Image(systemName: selected ? "checkmark.circle.fill" : (fits ? "cpu" : "exclamationmark.triangle"))
+                    AntseedBoundedList(count: worker.poolOffers.count, threshold: 8, height: 150, spacing: 6) {
+                        TMFlowLayout(spacing: 6) {
+                            ForEach(worker.poolOffers) { offer in
+                                let fits = offer.fitsHostMemory()
+                                let selected = worker.plan.trimmedService == offer.service
+                                let hint = offer.estimatedMinMemoryGiB.map { " (\($0)GB+)" } ?? ""
+                                Button {
+                                    worker.applyOffer(offer)
+                                } label: {
+                                    Label {
+                                        Text(verbatim: "\(offer.service)\(hint)")
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .frame(maxWidth: 220, alignment: .leading)
+                                            .environment(\.layoutDirection, .leftToRight)
+                                    } icon: {
+                                        Image(systemName: selected ? "checkmark.circle.fill" : (fits ? "cpu" : "exclamationmark.triangle"))
+                                    }
                                 }
+                                .buttonStyle(.bordered)
+                                .tint(selected ? .accentColor : (fits ? .secondary : .orange))
+                                .disabled(!fits)
+                                .help(
+                                    fits
+                                        ? "\(offer.service) · \(offer.model)"
+                                        : "Needs ~\(offer.estimatedMinMemoryGiB ?? 0) GB unified memory on this Mac (\(offer.service))."
+                                )
                             }
-                            .buttonStyle(.bordered)
-                            .tint(selected ? .accentColor : (fits ? .secondary : .orange))
-                            .disabled(!fits)
-                            .help(
-                                fits
-                                    ? "\(offer.service) · \(offer.model)"
-                                    : "Needs ~\(offer.estimatedMinMemoryGiB ?? 0) GB unified memory on this Mac (\(offer.service))."
-                            )
                         }
-                    }
-                    if worker.poolOffers.count > Self.defaultVisiblePoolOffers {
-                        let toggleLabel = showAllPoolOffers
-                            ? "Show fewer models"
-                            : "Show \(hiddenCount.formatted()) more (\(worker.poolOffers.count.formatted()) total)"
-                        Button(toggleLabel) {
-                            showAllPoolOffers.toggle()
-                        }
-                        .controlSize(.small).monospacedDigit()
                     }
                 }
             }
@@ -280,17 +258,8 @@ struct AntseedColonySection: View {
                 Text("Base Sepolia").tag(ColonyPlan.Chain.test)
             }
             Stepper(value: $worker.plan.freePerHour, in: 0...10_000, step: 10) {
-                let freeLabel = worker.plan.freePerHour == 0
-                    ? "Off"
-                    : "Up to \(worker.plan.freePerHour.formatted()) per hour"
-                let value = Text(freeLabel).monospacedDigit()
-                ViewThatFits(in: .horizontal) {
-                    LabeledContent("Free requests") { value }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Free requests")
-                        value.font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    }
-                }
+                let freeLabel = worker.plan.freePerHour == 0 ? "Off" : "Up to \(worker.plan.freePerHour.formatted()) per hour"
+                AntseedKeyValueRow(title: "Free requests", value: freeLabel, allowTruncation: false).monospacedDigit()
             }.accessibilityIdentifier("colony.free")
             let freeQuotaCopy = worker.plan.freePerHour == 1
                 ? "Serves up to 1 free buyer request per hour (one at a time). Pool health checks always run."
@@ -335,6 +304,9 @@ struct AntseedColonySection: View {
                         + "Basalt Mac, or TensorFold, then refresh."
                 )
             }
+            AntseedDownloadedModelsStrip(mode: mode) { started in
+                worker.plan.modelID = started.id
+            }
             let chatAction: some View = Group {
                 if let chat, chosen != chat {
                     Button("Use Chat Model") { worker.plan.modelID = chat.id }
@@ -346,13 +318,17 @@ struct AntseedColonySection: View {
                 refreshing = true
                 Task { await mode.refreshModels(); refreshing = false }
             }.disabled(refreshing).fixedSize().accessibilityIdentifier("colony.refresh")
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { chatAction; Spacer(minLength: 8); openBtn; refreshBtn }
-                TMFlowLayout(spacing: 8) { chatAction; openBtn; refreshBtn }
+            AntseedAdaptiveRow {
+                chatAction
+            } trailing: {
+                TMFlowLayout(spacing: 8) {
+                    openBtn
+                    refreshBtn
+                }
             }
             if let chosen {
                 AntseedKeyValueRow(title: "Server", value: "\(chosen.baseURL) · \(chosen.model)", monospaced: true, ltr: true)
-                let probeControl: some View = Group {
+                AntseedAdaptiveRow(alignment: .firstTextBaseline) {
                     if probe != nil {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small).accessibilityLabel("Testing model")
@@ -361,11 +337,8 @@ struct AntseedColonySection: View {
                     } else {
                         Button("Test Model") { test(chosen) }.fixedSize().accessibilityIdentifier("colony.test")
                     }
-                }
-                let probeNote = note(probeResult ?? "Sends “Reply OK” to this server. No pool connection.")
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) { probeControl; probeNote }
-                    VStack(alignment: .leading, spacing: 6) { probeControl; probeNote }
+                } trailing: {
+                    AntseedNote(probeResult ?? "Sends “Reply OK” to this server. No pool connection.", font: .callout)
                 }
                 note("Decrypted buyer prompts are forwarded only to this local loopback server.")
             }
@@ -377,34 +350,21 @@ struct AntseedColonySection: View {
     private func activity(_ session: ColonyWorker.Session) -> some View {
         Section(worker.active ? "Session" : "Last session") {
             let counts = "Channel \(session.metered.formatted()) · Free \(session.free.formatted()) · Checks \(session.checks.formatted())"
-            ViewThatFits(in: .horizontal) {
-                LabeledContent("Requests served") { Text(verbatim: counts).monospacedDigit() }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Requests served")
-                    Text(verbatim: counts).font(.callout).monospacedDigit().foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
+            AntseedKeyValueRow(title: "Requests served", value: counts, allowTruncation: false).monospacedDigit()
             DisclosureGroup("Activity (\(session.events.count.formatted()))") {
                 if session.events.isEmpty {
                     note("No events yet.")
                 } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(session.events.prefix(eventLimit)) { event in
-                            let stamp = AntseedFormat.timestamp(event.date, seconds: true)
-                            ViewThatFits(in: .horizontal) {
-                                HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                    Text(verbatim: stamp).monospacedDigit().foregroundStyle(.secondary).fixedSize()
-                                    Text(verbatim: event.text).fixedSize(horizontal: false, vertical: true)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(verbatim: stamp).font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                                    Text(verbatim: event.text).fixedSize(horizontal: false, vertical: true)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
+                    AntseedBoundedList(count: session.events.count, threshold: 8, height: 220, spacing: 6) {
+                        ForEach(session.events) { event in
+                            AntseedAdaptiveRow(alignment: .firstTextBaseline, spacing: 10) {
+                                Text(verbatim: AntseedFormat.timestamp(event.date, seconds: true))
+                                    .font(.caption).monospacedDigit().foregroundStyle(.secondary).fixedSize()
+                            } trailing: {
+                                Text(verbatim: event.text).fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        AntseedMoreButton(total: session.events.count, limit: $eventLimit, step: 20)
                     }.font(.callout).frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
                 }
             }
@@ -415,14 +375,8 @@ struct AntseedColonySection: View {
         Section("Pool estimates") {
             AntseedKeyValueRow(title: worker.active ? "Source" : "Last pool", value: session.plan.pool, monospaced: true, ltr: true)
             if let address = session.address ?? worker.workerAddress {
-                AntseedAdaptiveRow {
-                    Text("Worker")
-                } trailing: {
-                    HStack(spacing: 4) {
-                        Text(verbatim: ShieldedWalletAddress.short(address)).monospaced()
-                            .environment(\.layoutDirection, .leftToRight).tip(address).accessibilityLabel(address)
-                        CopyButton("Copy Worker Address", text: address)
-                    }
+                AntseedAdaptiveRow { Text("Worker") } trailing: {
+                    AntseedShortAddress(address: address, copyLabel: "Copy Worker Address")
                 }
                 if let report = worker.estimate {
                     estimateRow("Today", "\(AntseedFormat.groupDecimalString(report.today)) USDC")
@@ -460,14 +414,8 @@ struct AntseedColonySection: View {
         let antseedWalletAddr: String? = if case .ready(let addr) = mode.wallet { addr } else { nil }
         return Section("Payout wallet link") {
             if let linked = worker.linkedPayoutWallet {
-                AntseedAdaptiveRow {
-                    Text("Linked payout wallet")
-                } trailing: {
-                    HStack(spacing: 4) {
-                        Text(verbatim: ShieldedWalletAddress.short(linked)).monospaced()
-                            .environment(\.layoutDirection, .leftToRight).tip(linked)
-                        CopyButton("Copy Payout Wallet", text: linked)
-                    }
+                AntseedAdaptiveRow { Text("Linked payout wallet") } trailing: {
+                    AntseedShortAddress(address: linked, copyLabel: "Copy Payout Wallet")
                 }
             }
             TextField("Payout wallet (0x…)", text: $payoutWalletInput, prompt: Text("0x…"))
@@ -481,6 +429,8 @@ struct AntseedColonySection: View {
                     Button("Use Antseed Wallet") { payoutWalletInput = antseedWalletAddr }
                         .controlSize(.small).fixedSize()
                 }
+                Button("Shield via Private Funds…", action: openPrivateFunds)
+                    .controlSize(.small).fixedSize()
             }
             if let err = worker.payoutLinkError { note(err, warning: true) }
             if let link = worker.pendingPayoutLink {
@@ -531,6 +481,15 @@ struct AntseedColonySection: View {
         case .recheckExternalColony: worker.refreshEnvironmentDiagnostics(model: chosen)
         case .startColony:
             if let chosen { worker.start(model: chosen) }
+        case .startDownloadedModel:
+            if let first = mode.downloadedModels.first {
+                Task {
+                    if let started = await mode.startDownloadedCloakModel(first.id) {
+                        worker.plan.modelID = started.id
+                    }
+                }
+            }
+        case .openPrivateFunds: openPrivateFunds()
         default: break
         }
     }
@@ -540,27 +499,29 @@ struct AntseedColonySection: View {
         let powerText = cond.onBattery ? "On battery" : "AC power"
         let thermalText = cond.thermalSeriousOrCritical ? "High thermal" : "Thermal normal"
         let hasWarning = cond.onBattery || cond.lowPowerMode || cond.thermalSeriousOrCritical || !cond.ramHeadroomSufficient
+        let activeModel = chosen ?? worker.session?.model
         let plannedLease = worker.activeLeaseBytes ?? ColonyMemorySizing.estimatedLeaseBytes(
             service: worker.plan.trimmedService,
             pin: worker.plan.trimmedPin,
-            modelName: chosen?.model ?? worker.session?.model.model ?? ""
+            modelName: activeModel?.model ?? "",
+            managedByCloak: activeModel?.isManagedByCloak == true
         )
         return AntseedAdaptiveRow {
             Text("Mac readiness")
         } trailing: {
             TMFlowLayout(spacing: 6) {
                 CalmStatusLabel(powerText, cond.onBattery ? .attention : .ready)
-                Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                AntseedDot()
                 CalmStatusLabel(thermalText, cond.thermalSeriousOrCritical ? .attention : .ready)
                 if cond.lowPowerMode {
-                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    AntseedDot()
                     CalmStatusLabel("Low power mode", .attention)
                 }
                 if !cond.ramHeadroomSufficient {
-                    Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                    AntseedDot()
                     CalmStatusLabel("Low RAM", .blocked)
                 }
-                Text("·").font(.caption).foregroundStyle(.tertiary).accessibilityHidden(true)
+                AntseedDot()
                 Text(verbatim: "Lease \(ColonyMemorySizing.formattedGiB(plannedLease))")
                     .font(.caption).monospacedDigit()
                     .foregroundStyle(hasWarning ? Color.orange : Color.secondary)
@@ -615,8 +576,7 @@ struct AntseedColonySection: View {
     }
 
     private func note(_ text: String, warning: Bool = false) -> some View {
-        Text(verbatim: text).font(.callout).foregroundStyle(warning ? Color.orange : Color.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+        AntseedNote(text, font: .callout, warning: warning)
     }
 
     private func warningLabel(_ text: String, symbol: String = "exclamationmark.triangle") -> some View {

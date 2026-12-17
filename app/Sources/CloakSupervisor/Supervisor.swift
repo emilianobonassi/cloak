@@ -738,6 +738,39 @@ public final class Supervisor {
         }
     }
 
+    public var activeManagedMlxEndpoint: (modelID: String, baseURL: URL)? {
+        guard let snap = managedMlxSnapshot, !snap.isLoading, let baseURL = snap.baseURL else { return nil }
+        return (snap.modelID, baseURL)
+    }
+
+    /// Starts an already-downloaded verified Cloak MLX model inside Seatbelt-confined `mlx-serve`
+    /// so Work modules (Antseed Colony / Seller) can reuse local weights with zero duplicate download.
+    public func startManagedMlxForWork(modelID: String) async throws -> (modelID: String, baseURL: URL) {
+        guard let model = manifest.answerModels.first(where: { $0.name == modelID }) else {
+            throw MlxServeManagedError.spawnFailed("Model '\(modelID)' is not in Cloak's local manifest.")
+        }
+        if let reason = managedMlxServeBlockReason(for: model, lora: nil) {
+            throw MlxServeManagedError.spawnFailed(reason)
+        }
+        for case (_, let failure?) in [
+            manifest.answerCheck(model, hardware: hardware),
+            Checks.modelCheck(model, in: layout.model(model)),
+        ] {
+            throw MlxServeManagedError.spawnFailed(failure.detail)
+        }
+        if local != nil { endLocal(.interrupted) }
+        await localEnding?.value
+        await stack.relay?.restNow()
+        let target = try await managedMlxServe.ensureRunning(
+            manifest: manifest,
+            layout: layout,
+            modelPath: layout.model(model),
+            modelID: model.name,
+            estimatedBytes: model.memory
+        )
+        return (target.servedModelID, target.baseURL)
+    }
+
     public func isLocalModelLoading(_ model: Manifest.Model, lora: Manifest.Model.Adapter? = nil) -> Bool {
         if let snap = managedMlxSnapshot, snap.isLoading, snap.modelID == model.name, lora == nil { return true }
         return localWorker == .loading && local?.model == model.name && local?.lora == lora?.name

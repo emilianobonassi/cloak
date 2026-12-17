@@ -50,6 +50,8 @@ const ALLOWED_PROPOSAL_ACTIONS: &[&str] = &[
     "colony_resume",
     "buyer_start",
     "seller_start",
+    "start_downloaded_model",
+    "private_funds_reconcile",
 ];
 
 const FORBIDDEN_POSTURE_TOKENS: &[&str] = &[
@@ -91,6 +93,14 @@ pub struct AntseedOperationalHealthSnapshot {
     pub available_model_ids: Vec<String>,
     #[serde(default)]
     pub local_model_count: u32,
+    #[serde(default)]
+    pub downloaded_cloak_model_count: u32,
+    #[serde(default)]
+    pub colony_memory_lease_bytes: Option<u64>,
+    #[serde(default)]
+    pub host_on_battery: bool,
+    #[serde(default)]
+    pub host_high_thermal: bool,
     #[serde(default)]
     pub colony_plan_ready: bool,
     #[serde(default)]
@@ -209,6 +219,13 @@ pub fn antseed_mcp_tool_definitions() -> Vec<Value> {
                     "type": "string",
                     "description": "Optional case-insensitive filter across service name, model ID, or provider label."
                 },
+                "freeOnly": { "type": "boolean", "description": "Filter to $0 free offers only." },
+                "spareCapacityOnly": { "type": "boolean", "description": "Filter to peers reporting spare concurrency." },
+                "sortBy": {
+                    "type": "string",
+                    "enum": ["cost", "reputation", "recent"],
+                    "description": "Sort offers by estimated job cost, on-chain reputation, or most recently seen."
+                },
                 "maxResults": { "type": "integer", "minimum": 1, "maximum": 50 }
             }),
             &[],
@@ -306,7 +323,9 @@ fn is_forbidden_posture_action(action: &str) -> bool {
 fn approval_stage_for_antseed_action(action: &str) -> ApprovalStage {
     match action {
         "authorize_self" | "buyer_withdraw" | "stake" | "extend" | "max_lock" | "claim_rewards"
-        | "withdraw" | "colony_link_payout" | "colony_start_paid" => ApprovalStage::ClaimOrFund,
+        | "withdraw" | "colony_link_payout" | "colony_start_paid" | "private_funds_reconcile" => {
+            ApprovalStage::ClaimOrFund
+        }
         "seller_register" => ApprovalStage::FinalPublish,
         _ => ApprovalStage::Execute,
     }
@@ -350,6 +369,22 @@ fn action_node(
         "ownerStep": owner_step,
         "agentNextAction": agent_next_action,
     })
+}
+
+fn os_capability(native_colony: bool) -> Value {
+    if native_colony {
+        json!({
+            "buyerLoopback": true, "antscanExplorer": true, "nativeColony": true,
+            "verifiedLocalWeightReuse": true, "memoryGovernorPreemption": true,
+            "privateFundsReconciliation": true
+        })
+    } else {
+        json!({
+            "buyerLoopback": true, "antscanExplorer": true, "nativeColony": false,
+            "verifiedLocalWeightReuse": false, "memoryGovernorPreemption": false,
+            "servingStatus": "gated_pending_sandbox_confinement_and_drain_stop"
+        })
+    }
 }
 
 fn blocked_node(code: &str, owner_step: &str) -> Value {
@@ -456,6 +491,15 @@ fn build_antseed_action_graph(
         action_node("active", &[], None, Some("cloak_antseed_propose_action(action=colony_pause)"))
     } else if matches!(health.colony_phase.as_str(), "paused") {
         action_node("paused", &[], None, Some("cloak_antseed_propose_action(action=colony_resume)"))
+    } else if health.local_model_count == 0 && health.downloaded_cloak_model_count > 0 {
+        action_node(
+            "action_needed",
+            &["downloaded_model_not_started"],
+            Some(
+                "Start one of your already-downloaded Cloak local models (0 extra download) in Work → Antseed → Colony.",
+            ),
+            Some("cloak_antseed_propose_action(action=start_downloaded_model)"),
+        )
     } else if health.local_model_count == 0 {
         blocked_node(
             "local_model_missing",
@@ -463,6 +507,11 @@ fn build_antseed_action_graph(
                 "Download or start a local chat model (mlx-serve, llama-server, Ollama, ",
                 "or LM Studio) in Cloak Models."
             ),
+        )
+    } else if health.host_high_thermal {
+        blocked_node(
+            "host_high_thermal",
+            "Device thermal pressure is high; wait for cooling before starting Colony compute.",
         )
     } else if !health.colony_plan_ready {
         blocked_node(
@@ -559,6 +608,11 @@ pub fn dispatch_antseed_mcp_tool(
                 "offlineSessionEnforced": ctx.offline_session_enforced, "egress": egress,
                 "buyerLoopbackUrl": "http://127.0.0.1:8377/v1", "health": health,
                 "pendingProposalCount": pending_proposals, "actionGraph": action_graph,
+                "osCapabilities": {
+                    "macos": os_capability(true),
+                    "windows": os_capability(false),
+                    "linux": os_capability(false),
+                },
                 "disclosures": {
                     "plaintextBoundary": concat!(
                         "Antseed P2P buyer requests are decrypted and read by the serving peer; ",
@@ -600,18 +654,52 @@ pub fn dispatch_antseed_mcp_tool(
                 )?;
             }
             let max_results = args.get("maxResults").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
+            let free_only = args.get("freeOnly").and_then(Value::as_bool).unwrap_or(false);
+            let spare_only = args.get("spareCapacityOnly").and_then(Value::as_bool).unwrap_or(false);
+            let sort_by = opt_trimmed("sortBy").unwrap_or("cost");
             let cache_path = data_dir.join("antseed").join("market-cache.json");
             let cached = read_bounded_json::<Value>(&cache_path, DEFAULT_JOURNAL_MAX_BYTES)
                 .map_err(|e| (500, "antseed_market_cache_error", e.to_string()))?;
             let q_lower = query.to_ascii_lowercase();
+            let offer_job_cost = |item: &Value| -> f64 {
+                let inp = item.get("inputUsdPerMillion").and_then(Value::as_f64);
+                let out = item.get("outputUsdPerMillion").and_then(Value::as_f64);
+                match (inp, out) {
+                    (Some(i), Some(o)) if i.is_finite() && o.is_finite() && i >= 0.0 && o >= 0.0 => {
+                        (100_000.0 * i + 10_000.0 * o) / 1_000_000.0
+                    }
+                    _ => f64::INFINITY,
+                }
+            };
             let (offers, updated_at, has_cache) = if let Some(val) = cached {
                 let raw_offers = val.get("offers").or_else(|| val.get("services"))
                     .and_then(Value::as_array).cloned().unwrap_or_default();
-                let filtered: Vec<Value> = raw_offers
+                let mut filtered: Vec<Value> = raw_offers
                     .into_iter()
+                    .filter(|item| !free_only || item.get("isFree").and_then(Value::as_bool) == Some(true))
+                    .filter(|item| !spare_only || item.get("spareCapacity").and_then(Value::as_bool) == Some(true))
                     .filter(|item| q_lower.is_empty() || item.to_string().to_ascii_lowercase().contains(&q_lower))
-                    .take(max_results)
                     .collect();
+                filtered.sort_by(|a, b| match sort_by {
+                    "reputation" => {
+                        let ra = a.get("reputationScore").and_then(Value::as_f64).unwrap_or(-1.0);
+                        let rb = b.get("reputationScore").and_then(Value::as_f64).unwrap_or(-1.0);
+                        rb.total_cmp(&ra)
+                    }
+                    "recent" => {
+                        let ta = a.get("lastSeenAtMs").and_then(Value::as_i64).unwrap_or(0);
+                        let tb = b.get("lastSeenAtMs").and_then(Value::as_i64).unwrap_or(0);
+                        tb.cmp(&ta)
+                    }
+                    _ => offer_job_cost(a).total_cmp(&offer_job_cost(b)),
+                });
+                filtered.truncate(max_results);
+                for item in &mut filtered {
+                    let est = offer_job_cost(item);
+                    if est.is_finite() && let Some(obj) = item.as_object_mut() {
+                        obj.insert("estimatedCodingJobUsd".into(), json!((est * 1_000_000.0).round() / 1_000_000.0));
+                    }
+                }
                 let ts = val.get("updatedAt")
                     .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|n| n.to_string())));
                 (filtered, ts, true)
@@ -1074,5 +1162,85 @@ mod tests {
         let lower = ready.to_string().to_ascii_lowercase();
         assert!(!lower.contains("walletaddress"));
         assert!(!lower.contains("usdcbalance"));
+        assert_eq!(ready["osCapabilities"]["macos"]["nativeColony"], true);
+        assert_eq!(ready["osCapabilities"]["windows"]["nativeColony"], false);
+        assert_eq!(ready["osCapabilities"]["linux"]["nativeColony"], false);
+    }
+
+    #[test]
+    fn action_graph_guides_downloaded_model_reuse_and_market_search_sorts() {
+        let dir = tempfile::tempdir().unwrap();
+        let antseed_dir = dir.path().join("antseed");
+        std::fs::create_dir_all(&antseed_dir).unwrap();
+        std::fs::write(
+            antseed_dir.join("runtime-health.json"),
+            serde_json::to_vec(&json!({
+                "nativeColonyReady": true,
+                "localModelCount": 0,
+                "downloadedCloakModelCount": 2,
+                "colonyPlanReady": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let health = dispatch_antseed_mcp_tool(
+            dir.path(),
+            "cloak_antseed_health",
+            &json!({}),
+            &ctx(SecurityProfile::PrivateCloud, false, false),
+        )
+        .unwrap();
+        assert_eq!(health["actionGraph"]["serveColony"]["status"], "action_needed");
+        assert_eq!(
+            health["actionGraph"]["serveColony"]["blockedBy"][0],
+            "downloaded_model_not_started"
+        );
+
+        std::fs::write(
+            antseed_dir.join("market-cache.json"),
+            serde_json::to_vec(&json!({
+                "updatedAt": 1_800_000_000_000u64,
+                "offers": [
+                    { "service": "exp", "inputUsdPerMillion": 5.0, "outputUsdPerMillion": 15.0, "isFree": false, "spareCapacity": true, "reputationScore": 95.0 },
+                    { "service": "cheap", "inputUsdPerMillion": 0.0, "outputUsdPerMillion": 0.0, "isFree": true, "spareCapacity": true, "reputationScore": 60.0 },
+                    { "service": "full", "inputUsdPerMillion": 0.1, "outputUsdPerMillion": 0.2, "isFree": false, "spareCapacity": false, "reputationScore": 99.0 }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let by_cost = dispatch_antseed_mcp_tool(
+            dir.path(),
+            "cloak_antseed_market_search",
+            &json!({ "spareCapacityOnly": true, "sortBy": "cost" }),
+            &ctx(SecurityProfile::PrivateCloud, false, false),
+        )
+        .unwrap();
+        assert_eq!(by_cost["offerCount"], 2);
+        assert_eq!(by_cost["offers"][0]["service"], "cheap");
+        assert_eq!(by_cost["offers"][0]["estimatedCodingJobUsd"], 0.0);
+
+        let by_rep = dispatch_antseed_mcp_tool(
+            dir.path(),
+            "cloak_antseed_market_search",
+            &json!({ "spareCapacityOnly": true, "sortBy": "reputation" }),
+            &ctx(SecurityProfile::PrivateCloud, false, false),
+        )
+        .unwrap();
+        assert_eq!(by_rep["offers"][0]["service"], "exp");
+
+        let staged = dispatch_antseed_mcp_tool(
+            dir.path(),
+            "cloak_antseed_propose_action",
+            &json!({
+                "action": "private_funds_reconcile",
+                "destination": "cloak://private-funds",
+                "summary": "Derive fresh staging address for Antseed earnings"
+            }),
+            &ctx(SecurityProfile::PrivateCloud, false, false),
+        )
+        .unwrap();
+        assert_eq!(staged["approvalBindingV3"]["stage"], "claimOrFund");
     }
 }

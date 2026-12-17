@@ -9,6 +9,7 @@ struct AntseedUseSection: View {
     let back: () -> Void
     let browseFree: () -> Void
     let openColony: () -> Void
+    var openPrivateFunds: () -> Void = {}
     let refreshMarket: () -> Void
     let confirm: (AntseedConfirm) -> Void
     @State private var model = ""; @State private var prompt = ""; @State private var amount = ""
@@ -108,6 +109,7 @@ struct AntseedUseSection: View {
             case .browseNetwork: back()
             case .refreshBalance: Task { await mode.refreshBalance() }
             case .switchToColony: openColony()
+            case .openPrivateFunds: openPrivateFunds()
             default: break
             }
         }
@@ -173,8 +175,9 @@ struct AntseedUseSection: View {
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 TextField("Prompt", text: $prompt, prompt: Text("Say hello in five words"), axis: .vertical).lineLimit(2...6).disabled(asking)
-                let chooseHint = model.isEmpty ? Text("Choose a model").font(.caption).foregroundStyle(.secondary) : nil
-                let actionView: some View = Group {
+                AntseedAdaptiveRow {
+                    if model.isEmpty { Text("Choose a model").font(.caption).foregroundStyle(.secondary) }
+                } trailing: {
                     if asking {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small).accessibilityLabel("Asking")
@@ -184,10 +187,6 @@ struct AntseedUseSection: View {
                         Button("Ask") { mode.ask(model: model, prompt: prompt) }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize()
                             .disabled(mode.modelsUnavailable || !mode.models.contains { $0.id == model } || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { Spacer(); chooseHint; actionView }
-                    VStack(alignment: .leading, spacing: 6) { chooseHint; actionView }
                 }
                 switch mode.reply {
                 case .asking:
@@ -225,19 +224,17 @@ struct AntseedUseSection: View {
             LabeledContent("Credits") { Text(verbatim: usdc(mode.balance?.depositsAvailable)).monospacedDigit() }
             LabeledContent("Reserved") { Text(verbatim: usdc(mode.balance?.depositsReserved)).monospacedDigit() }
             if let event = mode.deposit?.status?.lastEvent {
-                let amountText = event.amountBaseUnits.map { Text(verbatim: AntseedFormat.usdcUnits($0)).monospacedDigit() }
-                let pill = depositPill(event)
-                ViewThatFits(in: .horizontal) {
-                    LabeledContent("Last deposit") { HStack(spacing: 8) { amountText; pill } }
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack { Text("Last deposit"); Spacer(); pill }
-                        if let amountText { amountText.font(.callout).foregroundStyle(.secondary) }
+                AntseedAdaptiveRow {
+                    Text("Last deposit")
+                } trailing: {
+                    HStack(spacing: 8) {
+                        if let units = event.amountBaseUnits { Text(verbatim: AntseedFormat.usdcUnits(units)).monospacedDigit() }
+                        depositPill(event)
                     }
                 }
                 if let rawErr = event.error?.trimmingCharacters(in: .whitespacesAndNewlines), !rawErr.isEmpty {
                     let sep = rawErr.hasSuffix(".") || rawErr.hasSuffix("!") || rawErr.hasSuffix("?") ? " " : ". "
-                    Text(verbatim: "\(rawErr)\(sep)Check the wallet and credit balance before retrying.")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    AntseedNote("\(rawErr)\(sep)Check the wallet and credit balance before retrying.")
                 }
             }
         } header: {
@@ -250,6 +247,13 @@ struct AntseedUseSection: View {
         Section("Add Funds") {
             AntseedCopyable(text: address)
             AntseedBullets(["Send only USDC on Base.", "The first deposit must be at least $1.", "While Antseed runs, it moves USDC into credits by itself. It takes a small fixed fee and needs no ETH."])
+            AntseedAdaptiveRow {
+                Text("Move settled USDC earnings into Privacy Pools v2 or RAILGUN over Tor (2-step public → shield).")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                Button("Shield via Private Funds…", action: openPrivateFunds)
+                    .controlSize(.small).fixedSize()
+            }
         }
         Section("Withdraw") {
             let valid = AntseedAction.amount(amount, decimals: 6)

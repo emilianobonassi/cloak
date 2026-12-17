@@ -8,7 +8,9 @@ import Observation
 import SwiftUI
 
 struct CloakFundedSourceWallet: Identifiable, Equatable, Sendable {
-    enum SourceKind: String, Sendable { case taskmarket, poidh, darkbloom, venice, surplus, openGradient }
+    enum SourceKind: String, Sendable {
+        case taskmarket, poidh, darkbloom, antseed, venice, surplus, openGradient
+    }
     enum ReadState: Equatable, Sendable { case unchecked, loaded, unavailable(String) }
     let id: String; let kind: SourceKind; let category, label: String; let address: String?; let stableMicroUsd: UInt64; let nativeWei: String
     let readState: ReadState
@@ -120,6 +122,7 @@ struct SendToPrivateWalletSheet: View {
     @State private var directShieldReceipt: (txHash: String, detail: String, tone: Tone)?
     @State private var freshDarkbloomDest: String?
     @State private var allocatingDarkbloom = false
+    @State private var allocateGeneration: UInt64 = 0
     @State private var sweepingVaultIndex: UInt32?
     @State private var vaultsLimit = 4
     @State private var openedShieldedPane = false
@@ -132,10 +135,20 @@ struct SendToPrivateWalletSheet: View {
         if initialSourceKind == .darkbloom && !list.contains(where: { $0.kind == .darkbloom }) {
             list.insert(CloakFundedSourceWallet(id: "darkbloom-payout", kind: .darkbloom, category: "Work", label: "Darkbloom · Payout Balance", address: nil, stableMicroUsd: 0, nativeWei: "0"), at: 0)
         }
+        if initialSourceKind == .antseed && !list.contains(where: { $0.kind == .antseed }) {
+            list.insert(CloakFundedSourceWallet(
+                id: "antseed-payout", kind: .antseed, category: "Work",
+                label: "Antseed · Colony & Earnings", address: nil, stableMicroUsd: 0, nativeWei: "0"
+            ), at: 0)
+        }
         return list
     }
+    private var isExternalPayout: Bool { activeSource?.kind == .darkbloom || activeSource?.kind == .antseed }
     private var activeSource: CloakFundedSourceWallet? { selectableSources.first(where: { $0.id == selectedSourceID }) ?? selectableSources.first(where: { $0.kind == initialSourceKind }) ?? selectableSources.first }
-    private var needsGaslessFallback: Bool { rail == .privacyPoolsV2 && asset == "USDC" && activeSource != nil && activeSource?.kind != .darkbloom && activeSource?.hasBaseEthGas == false }
+    private var needsGaslessFallback: Bool {
+        rail == .privacyPoolsV2 && asset == "USDC" && activeSource != nil
+            && !isExternalPayout && activeSource?.hasBaseEthGas == false
+    }
     private var willUseRelayPermit: Bool { rail == .railgun || (needsGaslessFallback && useGaslessEthPPv2) }
     private var profileAllowed: Bool { !settings.offlineSessionEnforced && settings.effectiveSecurityProfile == .privateCloud }
     private var torReady: Bool { settings.tokenTor && !shielded.allowDirectWithoutTor && supervisor.phase == .running && supervisor.torSocket != nil }
@@ -248,7 +261,7 @@ struct SendToPrivateWalletSheet: View {
                             }
                         }
                     }
-                    if activeSource?.kind == .darkbloom { darkbloomGuideRow }
+                    if isExternalPayout { darkbloomGuideRow }
                     else if let src = activeSource {
                         if let addr = src.address { LabeledContent("Source address") { ShieldedWalletAddress(address: addr, sensitive: false) } }
                         LabeledContent("Available") { Text(src.balanceSummary).font(.callout.weight(.semibold)).monospacedDigit().multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true) }
@@ -310,7 +323,7 @@ struct SendToPrivateWalletSheet: View {
                 if let tx = step1TxRef { Section("Step 2 of 2 — Shield into \(rail.shortTitle) (Required for Privacy)") { LabeledContent("Step 1 Transfer / Intent") { ShieldedWalletAddress(address: tx, sensitive: false) }; Button { closeAndOpenPrivate(prefill: completedShield) } label: { Label("Step 2: Open Private Funds & Shield Now", systemImage: "lock.shield.fill") }.buttonStyle(.cloakProminent) } }
             }.formStyle(.grouped).scrollContentBackground(.hidden).contentMargins(.top, 8, for: .scrollContent)
         } footer: {
-            let showPrimary = activeSource?.kind != .darkbloom && step1TxRef == nil
+            let showPrimary = !isExternalPayout && step1TxRef == nil
             let primaryDisabled = !guardsReady || activeSource == nil || amountText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy
             let closeBtn = Button("Close") { if !isBusyAction { close() } }.keyboardShortcut(.cancelAction).disabled(isBusyAction).fixedSize()
             ViewThatFits(in: .horizontal) {
@@ -339,7 +352,7 @@ struct SendToPrivateWalletSheet: View {
             PrivateDepositRailChoice.saved = next
             if next == .railgun { asset = "USDC" }
             resetTransientStepState()
-            if guardsReady && activeSource?.kind == .darkbloom {
+            if guardsReady && isExternalPayout {
                 let net: ShieldedWalletNetwork = next == .privacyPoolsV2 ? .base : .ethereum
                 Task { do { try await shielded.switchNetworkAndAwaitReady(net); _ = try await shielded.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
             }
@@ -370,23 +383,70 @@ struct SendToPrivateWalletSheet: View {
         ))
     }
 
-    private var darkbloomVaults: [EphemeralVaultStatus] { shielded.ephemeralVaults.filter { $0.target.lowercased().contains("darkbloom") && !$0.isSwept } }
+    private var externalPayoutTag: String { activeSource?.kind == .antseed ? "antseed" : "darkbloom" }
+    private var externalPayoutName: String { activeSource?.kind == .antseed ? "Antseed" : "Darkbloom" }
+    private var darkbloomVaults: [EphemeralVaultStatus] {
+        shielded.ephemeralVaults.filter { $0.target.lowercased().contains(externalPayoutTag) && !$0.isSwept }
+    }
     private var darkbloomGuideRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Step 1 (Public): Derive a fresh one-time staging 0x address below (so Darkbloom payouts never cluster with Taskmarket or personal deposits) and withdraw a round bucket amount from console.darkbloom.dev. Step 2 (Private): Once settled, shield directly below into \(rail.shortTitle) over Tor.").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        let isAntseed = activeSource?.kind == .antseed
+        let intro = isAntseed
+            ? "Step 1 (Public): Derive a fresh Base staging 0x address below so Antseed Colony payouts or CLI withdrawals "
+                + "never cluster with personal wallets, then bind it in Colony → Payout wallet link or withdraw to it. "
+                + "Step 2 (Private): Once settled, shield directly below into \(rail.shortTitle) over Tor."
+            : "Step 1 (Public): Derive a fresh one-time staging 0x address below (so Darkbloom payouts never cluster "
+                + "with Taskmarket or personal deposits) and withdraw a round bucket amount from console.darkbloom.dev. "
+                + "Step 2 (Private): Once settled, shield directly below into \(rail.shortTitle) over Tor."
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(intro).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Label(rail == .privacyPoolsV2 ? "Gas tip (Base): ETH payouts shield directly. For Base USDC, include ~0.0002 Base ETH on that same fresh staging address (never from your main wallet) so Step 2 can approve & shield." : "Gas tip (Ethereum): ETH payouts shield directly into RAILGUN 0zk. ERC-20 USDC requires ETH gas on that same fresh staging address (never from your main wallet).", systemImage: "fuelpump").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let addr = freshDarkbloomDest { LabeledContent("Fresh Darkbloom staging 0x") { ShieldedWalletAddress(address: addr, sensitive: false, copyLabel: "Copy fresh Darkbloom address") } }
+            if let addr = freshDarkbloomDest {
+                LabeledContent("Fresh \(externalPayoutName) staging 0x") {
+                    ShieldedWalletAddress(address: addr, sensitive: false, copyLabel: "Copy fresh \(externalPayoutName) address")
+                }
+            }
             TMFlowLayout(spacing: 8) {
                 Button(allocatingDarkbloom ? "Deriving…" : (freshDarkbloomDest == nil ? "Step 1: Fresh Staging Address" : "New Staging Address")) {
-                    allocatingDarkbloom = true; errorMessage = nil; let cid: UInt64 = rail == .privacyPoolsV2 ? 8453 : 1
-                    Task { defer { allocatingDarkbloom = false }; do { freshDarkbloomDest = try await shielded.allocateEphemeralRecipient(purpose: "darkbloom_payout", destinationLabel: "Darkbloom Payout", chainId: cid).address; _ = try? await shielded.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) } }
+                    allocateGeneration &+= 1
+                    let gen = allocateGeneration
+                    let expectedKind = activeSource?.kind
+                    let expectedRail = rail
+                    allocatingDarkbloom = true
+                    errorMessage = nil
+                    let cid: UInt64 = expectedRail == .privacyPoolsV2 ? 8453 : 1
+                    let purpose = isAntseed ? "antseed_payout" : "darkbloom_payout"
+                    let label = "\(externalPayoutName) Payout"
+                    Task {
+                        defer {
+                            if gen == allocateGeneration && activeSource?.kind == expectedKind && rail == expectedRail {
+                                allocatingDarkbloom = false
+                            }
+                        }
+                        do {
+                            let addr = try await shielded.allocateEphemeralRecipient(
+                                purpose: purpose, destinationLabel: label, chainId: cid
+                            ).address
+                            guard gen == allocateGeneration, activeSource?.kind == expectedKind, rail == expectedRail else { return }
+                            freshDarkbloomDest = addr
+                            _ = try? await shielded.loadEphemeralVaults()
+                        } catch {
+                            guard gen == allocateGeneration, activeSource?.kind == expectedKind, rail == expectedRail else { return }
+                            errorMessage = ShieldedWallet.message(for: error)
+                        }
+                    }
                 }.controlSize(.small).disabled(!guardsReady || allocatingDarkbloom)
-                Button { showDarkbloomPayoutsBrowser = true } label: { Label("Open Darkbloom Payouts", systemImage: "arrow.up.right.square") }.controlSize(.small)
+                if !isAntseed {
+                    Button { showDarkbloomPayoutsBrowser = true } label: {
+                        Label("Open Darkbloom Payouts", systemImage: "arrow.up.right.square")
+                    }.controlSize(.small)
+                }
                 Button("Refresh Balances") { Task { _ = try? await shielded.loadEphemeralVaults() } }.controlSize(.small).disabled(!guardsReady || sweepingVaultIndex != nil)
                 Button("Step 2: Open Private Funds…") { closeAndOpenPrivate(prefill: .init(rail: rail, network: rail == .privacyPoolsV2 ? .base : .ethereum, symbol: "USDC", amount: "")) }.controlSize(.small).disabled(!guardsReady)
             }
             if !darkbloomVaults.isEmpty {
-                Divider(); Text("Darkbloom Staging Addresses (Step 2 Direct Shield)").font(.caption.weight(.semibold)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+                Text("\(externalPayoutName) Staging Addresses (Step 2 Direct Shield)")
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 LazyVStack(alignment: .leading, spacing: 8) {
                     ForEach(darkbloomVaults.prefix(vaultsLimit)) { v in
                         let balancesText = ShieldedEphemeralVaultFormatter.liveBalances(v, includePrefix: false)
@@ -440,6 +500,9 @@ struct SendToPrivateWalletSheet: View {
         step1TxRef = nil
         completedShield = nil
         directShieldReceipt = nil
+        freshDarkbloomDest = nil
+        allocatingDarkbloom = false
+        allocateGeneration &+= 1
     }
     private func fillFraction(_ fraction: Double, from src: CloakFundedSourceWallet) {
         if rail == .privacyPoolsV2 && asset == "ETH" {
@@ -475,7 +538,13 @@ struct SendToPrivateWalletSheet: View {
         return frac.isEmpty ? whole : "\(whole).\(frac)"
     }
     nonisolated private static func loadSourceKeyHex(_ kind: CloakFundedSourceWallet.SourceKind) throws -> String? {
-        guard var data: Data = switch kind { case .taskmarket, .poidh, .darkbloom: nil; case .venice: try VeniceWalletKeychain.key(); case .surplus: try SurplusWalletKeychain.key(); case .openGradient: try OpenGradientWalletKeychain.key() } else { return nil }
+        let raw: Data? = switch kind {
+        case .taskmarket, .poidh, .darkbloom, .antseed: nil
+        case .venice: try VeniceWalletKeychain.key()
+        case .surplus: try SurplusWalletKeychain.key()
+        case .openGradient: try OpenGradientWalletKeychain.key()
+        }
+        guard var data = raw else { return nil }
         defer { Places.zeroize(&data) }
         return "0x" + data.cloakHexString
     }
