@@ -506,7 +506,7 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                         .w_full()
                         .min_w_0()
                         .text_xs()
-                        .text_color(cx.theme().primary)
+                        .text_color(cx.theme().link)
                         .child(url.clone()),
                 )
                 .child(

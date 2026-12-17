@@ -23,13 +23,15 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     parse_eur_cents, validate_aztec_revolut_handoff, validate_iban_mod97,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, QrMatrix, act_btn, action_group, banner, btn, btn_pair,
-    choice_strip, col, encode_qr, end_truncate, ensure_global_window_eviction, format_usd_micros,
-    grouped_rows, header_bar, human_plural, kv_sub, metrics_rows, middle_truncate, pick,
-    qr_code_card, quiet_value, row_wrap, selectable_row, status_pill, v_btn, v_primary, v_row_btn,
-    window_mount_hook, wrap_bar,
+    BreakUiMode, Btn, LucideIcon, NoticeTone, QrMatrix, act_btn, action_group, banner, btn,
+    btn_pair, capped_input, card_box, choice_strip, col, empty_state_card, encode_qr, end_truncate,
+    ensure_global_window_eviction, format_usd_micros, grouped_rows, header_bar, human_plural,
+    kv_sub, lucide_icon, metrics_rows, middle_truncate, pick, qr_code_card, quiet_value, row_wrap,
+    selectable_row, status_pill, v_btn, v_primary, v_row_btn, window_mount_hook, wrap_bar,
 };
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _, WindowExt as _,
     button::Button,
     h_flex,
     input::{Input, InputState},
@@ -97,7 +99,7 @@ use super::models::{
     ActivityEntry, activity_csv, allowances_for_mode, mask_if_shielded,
     rail_rows_for_mode_with_live,
 };
-use super::shell::{choice_bar, input_strip, pf_row, private_rail_pin_key};
+use super::shell::{choice_bar, input_strip, pf_row, private_rail_mark, private_rail_pin_key};
 use super::state::{
     ActivePrivateModal, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab, OverviewTab,
     PqaiDevnetChoice, PrivateFundsUiState, SharedInputs, StagedConfirmEffect, WalletRead,
@@ -131,6 +133,127 @@ fn rail_readout(
     cx: &App,
 ) -> AnyElement {
     selectable_row(id, title, detail, true, quiet_value(value, cx), cx)
+}
+
+// Keep the gallery query local to this view. The activity and transaction filters have their own lifetime.
+#[derive(IntoElement)]
+struct RailGallery {
+    generation: u64,
+    cards: Vec<(PrivateFundsRailId, &'static str, Stateful<Div>)>,
+    preview: bool,
+}
+
+impl RenderOnce for RailGallery {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let key = pick(
+            self.preview,
+            "private-preview-rail-search",
+            "private-rail-search",
+        );
+        let filter = window.use_keyed_state((key, self.generation), cx, |w, cx| {
+            capped_input(w, cx, "Filter private rails", 120)
+        });
+        let query = filter.read(cx).value().trim().to_lowercase();
+        let mut cards = self
+            .cards
+            .into_iter()
+            .filter_map(|(rail, status, card)| {
+                let spec = rail.spec();
+                (query.is_empty()
+                    || [
+                        spec.title,
+                        spec.short_label,
+                        spec.summary,
+                        spec.network_label,
+                        status,
+                    ]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&query)))
+                .then_some(card)
+            })
+            .peekable();
+        let columns = if window.viewport_size().width < cx.theme().font_size * 46. {
+            1
+        } else {
+            2
+        };
+        let search = h_flex()
+            .w(px(256.))
+            .max_w_full()
+            .min_w_0()
+            .px(px(9.))
+            .py(px(3.))
+            .gap(px(6.))
+            .rounded_full()
+            .bg(cx.theme().foreground.opacity(0.06))
+            .child(lucide_icon(LucideIcon::Search, 13.).text_color(cx.theme().muted_foreground))
+            .child(
+                Input::new(&filter)
+                    .id("private-rail-filter")
+                    .appearance(false)
+                    .cleanable(true)
+                    .small()
+                    .flex_1()
+                    .min_w_0(),
+            );
+        let results = if cards.peek().is_none() {
+            let clear = act_btn(
+                "private-rail-clear",
+                "Clear Filter",
+                Btn::Ghost,
+                move |_, window, cx| {
+                    filter.update(cx, |input, cx| input.set_value("", window, cx));
+                },
+            );
+            empty_state_card(
+                "private-rail-empty",
+                "No Matching Private Rails",
+                "Try a name, network or status.",
+                Some(clear.into_any_element()),
+                cx,
+            )
+        } else {
+            div()
+                .id("private-overview-rails")
+                .w_full()
+                .min_w_0()
+                .grid()
+                .grid_cols(columns)
+                .gap(px(12.))
+                .children(cards)
+        };
+        col()
+            .gap(px(14.))
+            .child(
+                wrap_bar().justify_between().child(search).child(
+                    quiet_value(
+                        "Switching rails locks Cloak and clears copied wallet data.",
+                        cx,
+                    )
+                    .min_w_0()
+                    .max_w_full(),
+                ),
+            )
+            .child(results)
+    }
+}
+
+// The ten sites listed in the release's ShieldedWalletView. The local signer has no public site.
+fn rail_website(rail: PrivateFundsRailId) -> Option<&'static str> {
+    use PrivateFundsRailId::*;
+    Some(match rail {
+        PrivacyPoolsV2 => "https://privacypools.com",
+        Railgun => "https://railgun.org",
+        Zcash => "https://z.cash",
+        PqaiEthereum => "https://daisugi.fyi",
+        Tacit => "https://tacit.finance/",
+        Seal => "https://sealpool.app",
+        Zama => "https://docs.zama.org",
+        Aztec => "https://wallet.zk.money",
+        Monerium => "https://monerium.com",
+        GnosisVpn => "https://genesis.vpn.gnosis.eth.limo/",
+        Overview | NativeSignerDefi => return None,
+    })
 }
 
 fn rail_stack(
@@ -1129,6 +1252,66 @@ impl WorkspaceWindow {
         action_group("pf-quote", review_title, Some(note.into()), rows, cx).into_any_element()
     }
 
+    fn review_rail_website(&self, url: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self
+            .service
+            .snapshot()
+            .ok()
+            .filter(|s| {
+                funds_session_open(s)
+                    && !self.is_any_break_ui_active(cx)
+                    && !self.service.is_fixture_mode()
+            })
+            .map(|s| (s.service_generation, s.policy_epoch));
+        let owner = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let owner = owner.clone();
+            let open = btn(
+                "private-site-open",
+                "Open Browser",
+                Btn::Primary,
+                session.is_none(),
+                move |_, window, cx| {
+                    window.close_dialog(cx);
+                    if let Some((generation, epoch)) = session
+                        && owner
+                            .read_with(cx, |ws, cx| {
+                                !ws.is_any_break_ui_active(cx)
+                                    && !ws.pf_posture_stale(generation, epoch)
+                            })
+                            .unwrap_or(false)
+                    {
+                        cx.open_url(url);
+                    }
+                },
+            );
+            dialog
+                .title("Open external link?")
+                .centered()
+                .w(px(420.))
+                .child(quiet_value(
+                    if session.is_some() {
+                        "Your browser will connect directly outside Cloak."
+                    } else {
+                        "Browser access is unavailable in this mode."
+                    },
+                    cx,
+                ))
+                .child(cloak_ui_kit::selectable_text("private-site-url", url, cx))
+                .footer(btn_pair(
+                    act_btn(
+                        "private-site-cancel",
+                        "Cancel",
+                        Btn::Ghost,
+                        |_, window, cx| {
+                            window.close_dialog(cx);
+                        },
+                    ),
+                    open,
+                ))
+        });
+    }
+
     fn panel_overview(
         &self,
         panel: RailPanel<'_>,
@@ -1232,29 +1415,64 @@ impl WorkspaceWindow {
             ),
         };
         let pins = self.command_wheel_state(cx).pinned_sphere_apps;
-        let rail_rows: Vec<_> = PrivateFundsRailId::RAILS_ONLY
-            .iter()
-            .map(|&rail| {
-                let pin_key = private_rail_pin_key(rail, &pins)
+        let mut rails = PrivateFundsRailId::RAILS_ONLY.to_vec();
+        rails.sort_by_key(|&rail| private_rail_pin_key(rail, &pins).is_none());
+        let cards = rails
+            .into_iter()
+            .map(|rail| {
+                let spec = rail.spec();
+                let key = private_rail_pin_key(rail, &pins)
                     .cloned()
                     .unwrap_or_else(|| format!("private.{}", rail.key()));
+                let base = card_box(format!("private-card-{}", rail.key()), cx)
+                    .min_h(px(140.))
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .hover(|el| {
+                        el.bg(cx.theme().muted)
+                            .border_color(cx.theme().primary.opacity(0.35))
+                    });
                 let (card, actions) = gallery::card(
-                    div().id(format!("private-card-{}", rail.key())).w_full(),
+                    base,
                     cx.weak_entity(),
-                    (&pins, pin_key),
-                    rail.spec().title,
+                    (&pins, key),
+                    spec.short_label,
                     (format!("overview-open-{}", rail.key()), "Open"),
                     cx,
                     move |this, w, cx| this.open_rail(rail, w, cx),
                 );
+                let website = rail_website(rail).map(|url| {
+                    gallery::icon(
+                        format!("private-website-{}", rail.key()),
+                        format!("Review {} website", spec.short_label),
+                        LucideIcon::ArrowUpRight,
+                    )
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.review_rail_website(url, w, cx);
+                    }))
+                });
                 let (badge, tone, detail, _) = self.rail_status(st, rail);
-                card.child(pf_row(
-                    rail.spec().title,
-                    detail,
-                    btn_pair(status_pill(badge, tone, cx), actions),
-                    cx,
-                ))
-                .into_any_element()
+                let heading = h_flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(private_rail_mark(rail, 22., cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.))
+                            .child(div().font_semibold().child(spec.short_label))
+                            .child(status_pill(badge, tone, cx)),
+                    );
+                let card = card
+                    .child(heading)
+                    .child(quiet_value(spec.summary, cx))
+                    .child(actions.mt_auto().justify_end().children(website))
+                    .tooltip(move |w, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(w, cx)
+                    });
+                (rail, badge, card)
             })
             .collect();
         let bkp = match &st.seal_backup_gate {
@@ -1273,27 +1491,31 @@ impl WorkspaceWindow {
                 || st.last_profile == Some(SecurityProfile::LocalOnly),
             cx.listener(|this, _, _, cx| this.refresh_private_rails_runtime_status(cx)),
         );
-        rail_stack(
-            None,
-            vec![
-                (
-                    "Observed Custody Summary",
-                    mask_if_shielded(&summary_val, h),
-                    "From local wallet records",
-                ),
-                ("SEAL Backup Gate", bkp.into(), "0600 encrypted archive"),
-            ],
-            "private-overview-positions",
-            pos_rows,
-            cx,
-        )
-        .child(header_bar(
-            "All 11 Private Rails",
-            Some("Rail switches trigger teardown & clipboard wipe.".into()),
-            Some(refresh.into_any_element()),
-            cx,
-        ))
-        .child(grouped_rows("private-overview-rails", rail_rows, cx))
+        col()
+            .gap_3()
+            .child(metrics_rows(
+                vec![
+                    (
+                        "Observed Custody Summary",
+                        mask_if_shielded(&summary_val, h),
+                        "From local wallet records",
+                    ),
+                    ("SEAL Backup Gate", bkp.into(), "0600 encrypted archive"),
+                ],
+                cx,
+            ))
+            .child(RailGallery {
+                generation: panel.session.service_generation,
+                cards,
+                preview: break_mode != BreakUiMode::Normal,
+            })
+            .child(header_bar(
+                "Wallet details",
+                None,
+                Some(refresh.into_any_element()),
+                cx,
+            ))
+            .child(grouped_rows("private-overview-positions", pos_rows, cx))
     }
 
     fn reconcile_button(

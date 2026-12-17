@@ -25,7 +25,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-fn private_rail_mark(rail: PrivateFundsRailId, size_px: f32, cx: &App) -> AnyElement {
+pub(super) fn private_rail_mark(rail: PrivateFundsRailId, size_px: f32, cx: &App) -> AnyElement {
     let is_dark = cx.theme().is_dark();
     use PrivateFundsRailId as R;
     match rail {
@@ -285,66 +285,55 @@ impl WorkspaceWindow {
         active: PrivateFundsRailId,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use PrivateFundsRailId as R;
-        const GROUPS: &[(&str, &[R])] = &[
-            ("Summary", &[R::Overview]),
-            ("Shielded Core", &[R::PrivacyPoolsV2, R::Railgun, R::Zcash]),
-            (
-                "Post-Quantum & Preview",
-                &[R::PqaiEthereum, R::Tacit, R::Seal, R::Aztec, R::Zama],
-            ),
-            ("Fiat & Mixnet", &[R::Monerium, R::GnosisVpn]),
-            ("Signer & DeFi", &[R::NativeSignerDefi]),
-        ];
-        let pinned_apps = self.command_wheel_state(cx).pinned_sphere_apps;
-        let mut sidebar = sidebar_rail("private-rail-sidebar", 180.0, cx);
-        for &(group, rails) in GROUPS {
-            sidebar = sidebar.child(
-                section_heading_xs(group)
-                    .px_2()
-                    .pt_2()
-                    .pb_0p5()
-                    .text_color(cx.theme().muted_foreground),
-            );
-            for &rail in rails {
-                let label = div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .font_medium()
-                    .truncate()
-                    .child(rail.spec().short_label);
-                let title = h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_1p5()
-                    .child(private_rail_mark(rail, 15.0, cx))
-                    .child(label);
-                let pinned = private_rail_pin_key(rail, &pinned_apps).is_some();
-                let content = h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
-                    .child(title)
-                    .when(pinned, |row| {
-                        row.child(
-                            lucide_icon(LucideIcon::Pin, 11.0)
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                    });
-                let button = Button::new(format!("private-rail-nav-{}", rail.key()))
-                    .xsmall()
-                    .w_full()
-                    .justify_start()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_private_rail(rail, window, cx);
-                    }))
-                    .child(content);
-                sidebar = sidebar.child(cloak_ui_kit::sidebar_button(button, active == rail, cx));
+        let pinned = self.command_wheel_state(cx).pinned_sphere_apps;
+        let mut sidebar = sidebar_rail("private-rail-sidebar", 196., cx)
+            .p(px(10.))
+            .gap(px(3.));
+        for &rail in PrivateFundsRailId::ALL {
+            let selected = active == rail;
+            if rail == PrivateFundsRailId::PrivacyPoolsV2 {
+                sidebar = sidebar.child(
+                    section_heading_xs("Private Rails")
+                        .px(px(10.))
+                        .pt(px(12.))
+                        .text_color(cx.theme().muted_foreground),
+                );
             }
+            let label = rail.spec().short_label;
+            let button = Button::new(format!("private-rail-nav-{}", rail.key()))
+                .w_full()
+                .h_auto()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(7.))
+                .accessibility_label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.select_private_rail(rail, window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(private_rail_mark(rail, 15., cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .truncate()
+                                .when(selected, |el| el.font_semibold())
+                                .child(label),
+                        )
+                        .when(private_rail_pin_key(rail, &pinned).is_some(), |row| {
+                            row.child(
+                                lucide_icon(LucideIcon::Pin, 11.)
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                        }),
+                );
+            sidebar = sidebar.child(cloak_ui_kit::sidebar_button(button, selected, cx));
         }
         sidebar
     }
@@ -517,18 +506,36 @@ impl WorkspaceWindow {
                     .child(navigation)
                     .child(actions),
             )
-            .when(!show_sidebar, |toolbar| {
+            .when(!show_sidebar && st.rail_sidebar_open, |toolbar| {
                 let buttons = PrivateFundsRailId::ALL.iter().copied().map(|rail| {
-                    choice_btn(
+                    div().flex_shrink_0().child(choice_btn(
                         format!("private-compact-{}", rail.key()),
                         rail.spec().short_label,
                         rail == active,
                         cx.listener(move |this, _, window, cx| {
                             this.select_private_rail(rail, window, cx)
                         }),
-                    )
+                    ))
                 });
-                toolbar.child(h_flex().w_full().gap_1().flex_wrap().children(buttons))
+                toolbar.child(
+                    h_flex()
+                        .id("private-compact-rails")
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .min_h(rems(2.1))
+                        .gap_1()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .on_scroll(|ev, w, cx| {
+                            // Keep a horizontal swipe from also scrolling the page vertically.
+                            let delta = ev.delta.pixel_delta(w.line_height());
+                            if delta.x.abs() > delta.y.abs() {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .children(buttons),
+                )
             })
             .child(self.render_posture_banner(st, sess, posture, cx))
     }
