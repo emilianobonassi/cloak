@@ -17,6 +17,7 @@ mod voice;
 mod websites;
 
 pub(crate) use break_ui::WORST_LONG_NAME;
+pub(crate) use content_tools::reject_windows_reparse_points;
 pub(crate) use registry::{adaptive_row, render_virtual_rows};
 pub(crate) use state::{ensure_local_inputs, local_ui_entity};
 

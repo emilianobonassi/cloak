@@ -15,6 +15,7 @@
 
 use super::pick;
 use super::state::{Cx, WorkWorkbenchView};
+use crate::spheres::local::reject_windows_reparse_points;
 use crate::state::AppSession;
 use cloak_core::storage::{read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_ui_kit::{
@@ -26,8 +27,6 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-#[cfg(windows)]
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -230,26 +229,6 @@ impl BioViewerState {
         self.molecule = Some(Arc::new(mol));
         self.reset_camera();
     }
-}
-
-#[cfg(windows)]
-fn reject_windows_reparse_points(path: &Path, err_msg: &str) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt as _;
-    let mut acc = PathBuf::new();
-    for comp in path.components() {
-        acc.push(comp.as_os_str());
-        if matches!(comp, std::path::Component::Normal(_))
-            && fs::symlink_metadata(&acc).is_ok_and(|m| m.file_attributes() & 0x400 != 0)
-        {
-            return Err(err_msg.to_owned());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn reject_windows_reparse_points(_path: &Path, _err_msg: &str) -> Result<(), String> {
-    Ok(())
 }
 
 fn sanitize_single_line(raw: &str, max_chars: usize) -> String {

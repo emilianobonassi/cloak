@@ -1058,7 +1058,10 @@ mod linux_hotkeys {
             ];
             let pr = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
             if pr < 0 {
-                continue;
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
             }
             if (pfds[0].revents & POLL_FATAL) != 0 {
                 x_disconnected = true;

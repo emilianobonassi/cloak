@@ -21,7 +21,7 @@ use cloak_desktop::window_frame::{
 use cloak_desktop::workspace::teardown_native_tray;
 use cloak_desktop::{CloakSphere, WorkspaceWindow};
 use cloak_desktop_service::{
-    DesktopService, HostReadOnlyError, SingleInstanceLock, current_process_rss_mib,
+    DesktopService, HostReadOnlyError, LifecycleEvent, SingleInstanceLock, current_process_rss_mib,
     sample_process_memory_mib,
 };
 use cloak_platform::{TrayAction, set_tray_action_observer};
@@ -54,6 +54,7 @@ struct MainWindowRegistry {
     opening: bool,
     quitting: bool,
     pending_urls: Vec<String>,
+    pending_tray_action: Option<TrayAction>,
     _close_sub: Subscription,
 }
 
@@ -130,13 +131,17 @@ fn finish_open_main_window(
         let _ = cx.update_window(win_handle, |_, window, _| window.remove_window());
         return false;
     }
-    let pending = cx.update_global::<MainWindowRegistry, Vec<String>>(|g, _| {
-        g.opening = false;
-        g.active = Some((win_handle, view_entity.downgrade()));
-        std::mem::take(&mut g.pending_urls)
-    });
+    let (pending, pending_action) = cx
+        .update_global::<MainWindowRegistry, (Vec<String>, Option<TrayAction>)>(|g, _| {
+            g.opening = false;
+            g.active = Some((win_handle, view_entity.downgrade()));
+            (
+                std::mem::take(&mut g.pending_urls),
+                g.pending_tray_action.take(),
+            )
+        });
     let urls: Vec<String> = initial_url.into_iter().chain(pending).collect();
-    if activate || !urls.is_empty() {
+    if activate || !urls.is_empty() || pending_action.is_some() {
         let _ = cx.update_window(win_handle, |_, window, cx| {
             if activate {
                 cx.activate(true);
@@ -145,6 +150,11 @@ fn finish_open_main_window(
             for url in &urls {
                 view_entity.update(cx, |view, cx| {
                     let _ = view.apply_deep_link(url, window, cx);
+                });
+            }
+            if let Some(action) = pending_action {
+                view_entity.update(cx, |view, cx| {
+                    view.dispatch_native_tray_action(action, window, cx);
                 });
             }
         });
@@ -167,6 +177,7 @@ fn spawn_reopened_main_window(cfg: MainWindowConfig, cx: &mut App) {
                     cx.update_global::<MainWindowRegistry, _>(|g, _| {
                         g.opening = false;
                         g.pending_urls.clear();
+                        g.pending_tray_action = None;
                     });
                 }
             });
@@ -202,14 +213,45 @@ fn reopen_main_window(cx: &mut App) {
     spawn_reopened_main_window(cfg, cx);
 }
 
-fn reopen_main_window_if_closed(cx: &mut App) {
-    let has_live = cx
-        .try_global::<MainWindowRegistry>()
-        .and_then(|g| g.active.as_ref().map(|(h, _)| *h))
-        .is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok());
-    if !has_live {
-        reopen_main_window(cx);
+fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
+    let Some((quitting, active, service, allow_reopen)) =
+        cx.try_global::<MainWindowRegistry>().map(|g| {
+            (
+                g.quitting,
+                g.active.as_ref().map(|(h, _)| *h),
+                g.config.service.clone(),
+                g.config.allow_reopen,
+            )
+        })
+    else {
+        return;
+    };
+    if quitting {
+        return;
     }
+    let has_live = active.is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok());
+    if has_live {
+        return;
+    }
+    if action == TrayAction::LockNow {
+        cx.update_global::<MainWindowRegistry, _>(|g, _| {
+            g.pending_tray_action = None;
+        });
+        cancel_active_update(None, cx);
+        cx.background_executor()
+            .spawn(async move {
+                let _ = service.handle_lifecycle_event(LifecycleEvent::SessionLock);
+            })
+            .detach();
+        return;
+    }
+    if !allow_reopen {
+        return;
+    }
+    cx.update_global::<MainWindowRegistry, _>(|g, _| {
+        g.pending_tray_action = Some(action);
+    });
+    reopen_main_window(cx);
 }
 
 fn deliver_or_reopen_url(url: String, cx: &mut App) {
@@ -919,6 +961,7 @@ fn main() {
                 cx.update_global::<MainWindowRegistry, _>(|g, _| {
                     g.quitting = true;
                     g.pending_urls.clear();
+                    g.pending_tray_action = None;
                 });
             }
             set_tray_action_observer(None);
@@ -963,6 +1006,7 @@ fn main() {
             opening: true,
             quitting: false,
             pending_urls: Vec::new(),
+            pending_tray_action: None,
             _close_sub: close_sub,
         });
 
@@ -1009,8 +1053,8 @@ fn main() {
             if let Some(tray_rx) = tray_reopen_rx {
                 cx.spawn(async move |cx| {
                     while let Ok(action) = tray_rx.recv().await {
-                        if !matches!(action, TrayAction::Quit | TrayAction::LockNow) {
-                            cx.update(reopen_main_window_if_closed);
+                        if action != TrayAction::Quit {
+                            cx.update(|cx| handle_tray_action_if_closed(action, cx));
                         }
                     }
                 })

@@ -446,6 +446,13 @@ impl WorkspaceWindow {
         }
     }
 
+    pub(crate) fn settings_play_notification_sound(&self, cx: &mut App) -> bool {
+        let db_path = self.service.db_path();
+        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
+            .1
+            .play_notification_sound
+    }
+
     pub(crate) fn settings_door_bootstrap_prefs(
         window_id: &str,
         db_path: &std::path::Path,

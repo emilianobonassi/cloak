@@ -833,6 +833,18 @@ fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
                 let sys_root = std::env::var_os("SystemRoot")
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from)
+                    .filter(|p| {
+                        p.is_absolute()
+                            && matches!(
+                                p.components().next(),
+                                Some(std::path::Component::Prefix(pref))
+                                    if matches!(
+                                        pref.kind(),
+                                        std::path::Prefix::Disk(_)
+                                            | std::path::Prefix::VerbatimDisk(_)
+                                    )
+                            )
+                    })
                     .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
                 Command::new(sys_root.join("System32").join("msiexec.exe"))
                     .arg("/i")

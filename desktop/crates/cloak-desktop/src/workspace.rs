@@ -17,8 +17,8 @@ use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, RegentsSubRoute, SettingsSubRoute, ShellCommand,
 };
 use cloak_platform::{
-    NativeNotificationSink, NativeTrayConfig, NativeTrayHandle, NotificationSink as _,
-    PlatformError, TrayAction, TrayMenuState, TrayStatus, evaluate_signed_updater_gate,
+    NativeNotificationSink, NativeTrayConfig, NativeTrayHandle, PlatformError, TrayAction,
+    TrayMenuState, TrayStatus, evaluate_signed_updater_gate,
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{
@@ -507,6 +507,8 @@ impl WorkspaceWindow {
                             if !cfg!(test) {
                                 cx.quit();
                             }
+                        } else if action == TrayAction::LockNow {
+                            crate::updater::cancel_active_update(None, cx);
                         } else {
                             cx.activate(true);
                         }
@@ -706,7 +708,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn dispatch_native_tray_action(
+    pub fn dispatch_native_tray_action(
         &mut self,
         action: TrayAction,
         window: &mut Window,
@@ -853,6 +855,7 @@ impl WorkspaceWindow {
         if !self.settings_notification_allowed(category, ignore_category_toggle, cx) {
             return None;
         }
+        let play_sound = self.settings_play_notification_sound(cx);
         let ident = crate::updater::current_bundle_identity(cx);
         let sink = NativeNotificationSink {
             app_id: ident.bundle_id,
@@ -860,8 +863,9 @@ impl WorkspaceWindow {
         };
         let (id, title, body) = (id.to_owned(), title.to_owned(), body.to_owned());
         Some(
-            cx.background_executor()
-                .spawn(async move { sink.post_redacted(&id, &title, &body) }),
+            cx.background_executor().spawn(async move {
+                sink.post_redacted_with_sound(&id, &title, &body, play_sound)
+            }),
         )
     }
 

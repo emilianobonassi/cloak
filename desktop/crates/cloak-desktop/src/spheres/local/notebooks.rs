@@ -393,7 +393,9 @@ impl NotebookRuntimeState {
     fn clear_editor(&mut self) {
         self.edit_doc_id = None;
         self.edit_cell_id = None;
-        self.edit_saved_code = None;
+        if let Some(mut saved) = self.edit_saved_code.take() {
+            wipe_secret_string(&mut saved);
+        }
         self.edit_status = None;
         self.edit_save_gen = self.edit_save_gen.saturating_add(1);
         self.edit_pending_sync = Some(String::new());
@@ -2402,11 +2404,11 @@ impl WorkspaceWindow {
                         return;
                     }
                     match res {
-                        Ok((snap, doc, notice)) => {
+                        Ok((snap, _doc, notice)) => {
                             s.notebook_library_loaded = true;
                             s.notebook_error_notice = None;
                             s.notebook_launch_notice = Some(notice);
-                            apply_notebook_snapshot(s, snap, Some(doc.document_id), ui_cx);
+                            apply_notebook_snapshot(s, snap, None, ui_cx);
                         }
                         Err(e) => s.notebook_error_notice = Some(e),
                     }
