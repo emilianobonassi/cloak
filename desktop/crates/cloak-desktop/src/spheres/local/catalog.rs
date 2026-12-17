@@ -6,14 +6,15 @@ use crate::runtime_packs::{
     catalog as runtime_pack_catalog,
 };
 use cloak_core::models::{
-    DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, OFFLINE_DATASETS_JSON,
-    TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
+    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, ModelRole,
+    OFFLINE_DATASETS_JSON, TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib,
+    load_curated_catalog,
 };
 use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     ExecutionBackendDescriptor, ExecutionHostBackendKind, current_host_has_execution_backend,
 };
 use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry, OfflinePackStatus};
-use cloak_ui_kit::{format_bytes, human_plural};
+use cloak_ui_kit::{format_bytes, human_plural, pick};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -129,12 +130,10 @@ pub(crate) fn detect_host_hardware() -> HostHardwareSummary {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct TestedModelCaps {
-    #[serde(default)]
     images: bool,
-    #[serde(default)]
     tools: bool,
 }
 
@@ -142,7 +141,6 @@ struct TestedModelCaps {
 #[serde(rename_all = "camelCase")]
 struct RawTestedModel {
     id: String,
-    #[serde(default)]
     built_in_model_name: Option<String>,
     name: String,
     role: String,
@@ -159,7 +157,6 @@ struct RawTestedModel {
     #[serde(rename = "minMacRAMGiB")]
     min_ram_gib: u32,
     capabilities: TestedModelCaps,
-    #[serde(default)]
     highlight_badge: Option<String>,
 }
 
@@ -175,36 +172,13 @@ fn map_tested_role(id: &str, role: &str, min_ram: u32) -> ModelCategoryTab {
     }
 }
 
-fn hf_tree_url(repo: &str, revision: &str) -> String {
-    let rev = if revision.is_empty() || revision.starts_with("pending") {
-        "main"
-    } else {
-        revision
-    };
-    format!("{DEFAULT_HUGGINGFACE_BASE_URL}/{repo}/tree/{rev}")
-}
-
-fn resolve_disk_flags(
-    host_inv: Option<&ModelInventoryEntry>,
-    observed: Option<&InstalledModelStatus>,
-) -> (bool, bool, u64) {
-    let installed = host_inv.is_some_and(|m| m.installed) || observed.is_some_and(|s| s.installed);
-    let saved = observed.map_or(0, |s| s.installed_bytes.saturating_add(s.partial_bytes));
-    let has_partials = !installed
-        && (observed.is_some_and(|s| s.has_partials || s.installed_bytes > 0)
-            || host_inv.is_some_and(|m| m.has_partials));
-    (installed, has_partials, if installed { 0 } else { saved })
-}
-
-fn catalog_download_url(
-    curated: Option<&cloak_core::models::CatalogModelSpec>,
-    repo: &str,
-    revision: &str,
-) -> String {
-    curated
-        .and_then(|spec| spec.files.first())
-        .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
-        .unwrap_or_else(|| hf_tree_url(repo, revision))
+fn catalog_download_url(curated: Option<&CatalogModelSpec>, repo: &str, revision: &str) -> String {
+    if let Some(file) = curated.and_then(|spec| spec.files.first()) {
+        return file.download_url(DEFAULT_HUGGINGFACE_BASE_URL);
+    }
+    let pending = revision.is_empty() || revision.starts_with("pending");
+    let revision = pick(pending, "main", revision);
+    format!("{DEFAULT_HUGGINGFACE_BASE_URL}/{repo}/tree/{revision}")
 }
 
 pub(crate) fn build_local_model_catalog(
@@ -214,44 +188,53 @@ pub(crate) fn build_local_model_catalog(
 ) -> Vec<LocalModelEntry> {
     let (mut entries, mut seen_keys) = (Vec::new(), BTreeSet::new());
     let curated_list = load_curated_catalog(None).unwrap_or_default();
-    let curated_by_manifest: BTreeMap<&str, &cloak_core::models::CatalogModelSpec> = curated_list
+    let curated_by_manifest: BTreeMap<_, _> = curated_list
         .iter()
-        .map(|s| (s.manifest_name.as_str(), s))
+        .map(|spec| (spec.manifest_name.as_str(), spec))
         .collect();
-    let find_observed = |id: &str, manifest: Option<&str>, curated_id: Option<&str>| {
-        curated_id
-            .and_then(|cid| observed_statuses.get(cid))
-            .or_else(|| observed_statuses.get(id))
-            .or_else(|| manifest.and_then(|m| observed_statuses.get(m)))
+    let disk_flags = |id: &str, manifest: Option<&str>, pinned: Option<&str>| {
+        let matches_id = |key: &str| key == id || manifest == Some(key) || pinned == Some(key);
+        let host = host_installed.iter().find(|model| matches_id(&model.id));
+        let observed = [pinned, Some(id), manifest]
+            .into_iter()
+            .flatten()
+            .find_map(|key| observed_statuses.get(key))
             .or_else(|| {
-                observed_statuses.values().find(|st| {
-                    st.spec.id == id
-                        || st.spec.manifest_name == id
-                        || manifest.is_some_and(|m| st.spec.manifest_name == m || st.spec.id == m)
-                        || curated_id.is_some_and(|c| st.spec.id == c)
+                observed_statuses.values().find(|status| {
+                    let spec = &status.spec;
+                    matches_id(&spec.id)
+                        || spec.manifest_name == id
+                        || manifest == Some(spec.manifest_name.as_str())
                 })
-            })
+            });
+        if host.is_some_and(|model| model.installed)
+            || observed.is_some_and(|status| status.installed)
+        {
+            return (true, false, 0);
+        }
+        let partial = host.is_some_and(|model| model.has_partials)
+            || observed.is_some_and(|status| status.has_partials || status.installed_bytes > 0);
+        let saved = observed.map_or(0, |status| {
+            status.installed_bytes.saturating_add(status.partial_bytes)
+        });
+        (false, partial, saved)
     };
 
     if let Ok(raw_list) = serde_json::from_str::<Vec<RawTestedModel>>(TESTED_LOCAL_MODELS_JSON) {
         for raw in raw_list {
-            let bn = raw.built_in_model_name.as_deref();
-            let curated_match = curated_by_manifest
+            let manifest = raw.built_in_model_name.as_deref();
+            let curated = curated_by_manifest
                 .get(raw.id.as_str())
-                .copied()
-                .or_else(|| bn.and_then(|b| curated_by_manifest.get(b).copied()));
-            let cid = curated_match.map(|c| c.id.as_str());
-            let match_inv = host_installed.iter().find(|m| {
-                m.id == raw.id || bn == Some(m.id.as_str()) || cid == Some(m.id.as_str())
-            });
+                .or_else(|| manifest.and_then(|name| curated_by_manifest.get(name)))
+                .copied();
+            let pinned_catalog_id = curated.map(|spec| spec.id.clone());
             let (installed, has_partials, partial_bytes) =
-                resolve_disk_flags(match_inv, find_observed(&raw.id, bn, cid));
-            let download_url = catalog_download_url(curated_match, &raw.repo, &raw.revision);
+                disk_flags(&raw.id, manifest, pinned_catalog_id.as_deref());
+            let download_url = catalog_download_url(curated, &raw.repo, &raw.revision);
+            // The matched manifest is always the tested ID or its built-in name.
             seen_keys.insert(raw.id.clone());
             seen_keys.extend(raw.built_in_model_name);
-            if let Some(c) = curated_match {
-                seen_keys.extend([c.id.clone(), c.manifest_name.clone()]);
-            }
+            seen_keys.extend(pinned_catalog_id.clone());
             entries.push(LocalModelEntry {
                 category: map_tested_role(&raw.id, &raw.role, raw.min_ram_gib),
                 opt_in_large: raw.min_ram_gib >= 64 || raw.download_gb >= 100.0,
@@ -270,7 +253,7 @@ pub(crate) fn build_local_model_catalog(
                 installed,
                 has_partials,
                 partial_bytes,
-                pinned_catalog_id: curated_match.map(|c| c.id.clone()),
+                pinned_catalog_id,
                 supports_vision: raw.capabilities.images,
                 supports_tools: raw.capabilities.tools,
                 recommended_for_host: false,
@@ -284,19 +267,13 @@ pub(crate) fn build_local_model_catalog(
             continue;
         }
         seen_keys.extend([spec.id.clone(), spec.manifest_name.clone()]);
-        let match_inv = host_installed
-            .iter()
-            .find(|m| m.id == spec.id || m.id == spec.manifest_name);
-        let (installed, has_partials, partial_bytes) = resolve_disk_flags(
-            match_inv,
-            find_observed(&spec.id, Some(&spec.manifest_name), Some(&spec.id)),
-        );
+        let (installed, has_partials, partial_bytes) =
+            disk_flags(&spec.id, Some(&spec.manifest_name), Some(&spec.id));
         let min_ram = spec.memory_gib.ceil().max(4.0) as u32;
         let category = match spec.role {
-            cloak_core::models::ModelRole::FastSmall => ModelCategoryTab::FastDecisions,
-            cloak_core::models::ModelRole::Everyday => ModelCategoryTab::EverydayAgentic,
-            cloak_core::models::ModelRole::CodingTools
-            | cloak_core::models::ModelRole::MoreModels => ModelCategoryTab::SmarterSlower,
+            ModelRole::FastSmall => ModelCategoryTab::FastDecisions,
+            ModelRole::Everyday => ModelCategoryTab::EverydayAgentic,
+            ModelRole::CodingTools | ModelRole::MoreModels => ModelCategoryTab::SmarterSlower,
         };
         let opt_in_large = spec.requires_engram_ssd_streaming() || min_ram >= 48;
         entries.push(LocalModelEntry {
@@ -344,37 +321,35 @@ pub(crate) fn append_adopted_local_models(
     picker_models: &[LocalPickerModel],
 ) {
     let mut existing: BTreeSet<String> = entries.iter().map(|e| e.id.clone()).collect();
-    for m in picker_models.iter().filter(|m| m.imported && m.installed) {
-        if !existing.insert(m.model_id.clone()) {
+    for model in picker_models {
+        if !model.imported || !model.installed || !existing.insert(model.model_id.clone()) {
             continue;
         }
-        let dl_gb = (m.total_bytes as f64) / 1_000_000_000.0;
-        let summary = if m.runnable_on_host {
-            format!(
-                "Verified local/Swarm bundle ({}) ready for on-device Local Chat.",
-                m.manifest_name
-            )
+        let download_gb = (model.total_bytes as f64) / 1_000_000_000.0;
+        let manifest = &model.manifest_name;
+        let summary = if model.runnable_on_host {
+            format!("Verified local/Swarm bundle ({manifest}) ready for on-device Local Chat.")
         } else {
             format!(
-                "Verified local/Swarm bundle ({}) — {} weights are not runnable on this host.",
-                m.manifest_name, m.engine
+                "Verified local/Swarm bundle ({manifest}) — {} weights are not runnable on this host.",
+                model.engine
             )
         };
         entries.push(LocalModelEntry {
-            id: m.model_id.clone(),
-            display_name: m.display_name.clone(),
+            id: model.model_id.clone(),
+            display_name: model.display_name.clone(),
             category: ModelCategoryTab::EverydayAgentic,
-            engine: m.engine.clone(),
-            repo: format!("local/{}", m.manifest_name),
+            engine: model.engine.clone(),
+            repo: format!("local/{manifest}"),
             revision: "sha256-verified".into(),
-            download_url: format!("local://{}", m.manifest_name),
+            download_url: format!("local://{manifest}"),
             license: "Verified local / Swarm".into(),
             summary,
-            download_gb: dl_gb,
-            working_memory_gb: (dl_gb * 1.2).max(1.0),
+            download_gb,
+            working_memory_gb: (download_gb * 1.2).max(1.0),
             min_ram_gib: 8,
-            context_tokens: if m.context_tokens > 0 {
-                m.context_tokens
+            context_tokens: if model.context_tokens > 0 {
+                model.context_tokens
             } else {
                 8_192
             },
@@ -418,38 +393,33 @@ impl OfflinePackGroup {
             Self::LocalAi => {
                 "Optional on-device engines and offline reference libraries searchable in Local chats."
             }
-            Self::PrivateCloudSandbox => {
-                if !current_host_has_execution_backend() {
-                    if cfg!(target_os = "macos") {
-                        concat!(
-                            "Isolated Linux checks are not supported on Intel macOS. ",
-                            "File review, apply, and undo stay available everywhere."
-                        )
-                    } else {
-                        concat!(
-                            "Isolated Linux checks are not supported on this architecture. ",
-                            "File review, apply, and undo stay available everywhere."
-                        )
-                    }
-                } else {
-                    match ExecutionBackendDescriptor::current().kind {
-                        ExecutionHostBackendKind::MacOsVirtualizationFramework => concat!(
-                            "Optional Linux guest and isolation runtimes. Execution-only Linux ",
-                            "checks run offline via Virtualization.framework once installed."
-                        ),
-                        ExecutionHostBackendKind::LinuxKvmFirecracker => concat!(
-                            "Optional Linux guest and isolation runtimes. Linux x86_64/aarch64 ",
-                            "uses KVM/Firecracker once a matching pinned guest pack is staged; ",
-                            "file review, apply, and undo stay available everywhere."
-                        ),
-                        ExecutionHostBackendKind::WindowsHyperVHcs => concat!(
-                            "Optional Linux guest and isolation runtimes. Windows 11 x64 uses ",
-                            "Hyper-V HCS once a matching pinned guest pack and helper are ",
-                            "staged; file review, apply, and undo stay available everywhere."
-                        ),
-                    }
-                }
-            }
+            Self::PrivateCloudSandbox if !current_host_has_execution_backend() => pick(
+                cfg!(target_os = "macos"),
+                concat!(
+                    "Isolated Linux checks are not supported on Intel macOS. ",
+                    "File review, apply, and undo stay available everywhere."
+                ),
+                concat!(
+                    "Isolated Linux checks are not supported on this architecture. ",
+                    "File review, apply, and undo stay available everywhere."
+                ),
+            ),
+            Self::PrivateCloudSandbox => match ExecutionBackendDescriptor::current().kind {
+                ExecutionHostBackendKind::MacOsVirtualizationFramework => concat!(
+                    "Optional Linux guest and isolation runtimes. Execution-only Linux ",
+                    "checks run offline via Virtualization.framework once installed."
+                ),
+                ExecutionHostBackendKind::LinuxKvmFirecracker => concat!(
+                    "Optional Linux guest and isolation runtimes. Linux x86_64/aarch64 ",
+                    "uses KVM/Firecracker once a matching pinned guest pack is staged; ",
+                    "file review, apply, and undo stay available everywhere."
+                ),
+                ExecutionHostBackendKind::WindowsHyperVHcs => concat!(
+                    "Optional Linux guest and isolation runtimes. Windows 11 x64 uses ",
+                    "Hyper-V HCS once a matching pinned guest pack and helper are ",
+                    "staged; file review, apply, and undo stay available everywhere."
+                ),
+            },
             Self::PrivateMoneyTor => concat!(
                 "Opt-in — only needed if you use Private Funds. Downloads strictly over Tor ",
                 "so GitHub and your ISP do not log opt-in."
@@ -484,7 +454,6 @@ struct RawOfflineDataset {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct RawOfflineFile {
     bytes: u64,
 }
@@ -517,10 +486,9 @@ pub(crate) fn build_categorized_offline_packs(
             group: map_runtime_pack_group(spec.group),
             name: spec.title.to_owned(),
             summary: spec.note.to_owned(),
-            source_url: meta.map_or_else(
-                || RELEASES_FALLBACK_URL.to_owned(),
-                |m| m.source_url.clone(),
-            ),
+            source_url: meta
+                .map_or(RELEASES_FALLBACK_URL, |card| card.source_url.as_str())
+                .to_owned(),
             installed_files: meta.map_or(0, |m| m.installed_files),
             total_files: meta.map_or(0, |m| m.total_files),
             size_label: format_bytes(size_bytes),
@@ -575,13 +543,13 @@ fn read_regular_file_capped(path: &Path) -> Option<String> {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PQC_AUDIT_FILE_BYTES {
         return None;
     }
-    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_PQC_AUDIT_FILE_BYTES as usize));
+    let mut buf = String::with_capacity(meta.len() as usize);
     File::open(path)
         .ok()?
         .take(MAX_PQC_AUDIT_FILE_BYTES)
-        .read_to_end(&mut buf)
+        .read_to_string(&mut buf)
         .ok()?;
-    String::from_utf8(buf).ok()
+    Some(buf)
 }
 
 pub(crate) fn ssh_config_has_active_pq_kex(raw_config: &str) -> bool {
@@ -614,16 +582,11 @@ pub(crate) fn run_offline_local_pqc_audit_in(ssh_dir: &Path) -> LocalPqcAuditRep
                 continue;
             };
             let first = raw.split_whitespace().next().unwrap_or("");
-            let name = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("key.pub")
-                .to_owned();
             if first.starts_with("ssh-rsa")
                 || first.starts_with("ssh-dss")
                 || first.starts_with("ecdsa-")
             {
-                legacy_keys.push(name);
+                legacy_keys.push(ent.file_name().to_str().unwrap_or("key.pub").to_owned());
             } else if first.starts_with("ssh-ed25519") || first.starts_with("sk-ssh-ed25519") {
                 modern_ed25519_keys += 1;
             }
@@ -678,7 +641,7 @@ pub(crate) fn run_offline_local_pqc_audit_in(ssh_dir: &Path) -> LocalPqcAuditRep
         mk(
             "pqc-ssh-kex",
             "SSH Hybrid Key Exchange",
-            if has_pq_kex { "Ready" } else { "Advisory" },
+            pick(has_pq_kex, "Ready", "Advisory"),
             if has_pq_kex {
                 "~/.ssh/config actively configures post-quantum hybrid KEX.".into()
             } else {

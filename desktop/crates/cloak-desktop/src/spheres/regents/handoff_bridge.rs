@@ -7,13 +7,14 @@ use cloak_core::storage::{
     ProcessJobObject, SecretStore, read_bounded_regular_file_if_present, reject_symlink_path,
     spawn_managed_child, write_owner_only_atomically,
 };
+use cloak_core::trust_bundle::{encode_standard_base64, sha256_hex};
 use cloak_desktop_service::domains::workspace_agent::execution_guest::manifest::resolve_non_symlink_path;
 use cloak_ui_kit::QrMatrix;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,21 +45,15 @@ pub(crate) struct CompanionPairedDevice {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub(crate) struct HandoffWireStatus {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub pending: Option<String>,
-    #[serde(rename = "requestID", default)]
+    #[serde(rename = "requestID")]
     pub request_id: Option<String>,
-    #[serde(default)]
     pub devices: Vec<CompanionPairedDevice>,
-    #[serde(default)]
     pub inviting: bool,
-    #[serde(default)]
     pub has_guardian_bundle: bool,
-    #[serde(default)]
     pub tailscale_origin: Option<String>,
 }
 
@@ -155,15 +150,10 @@ impl HandoffBridge {
     /// Searches `Contents/MacOS/cloak-handoff` (macOS), `binaries/cloak-handoff.exe` (Windows),
     /// and `usr/lib/regents-cloak/cloak-handoff` (Linux).
     pub(crate) fn locate_sidecar() -> Option<PathBuf> {
-        let bin = if cfg!(windows) {
-            "cloak-handoff.exe"
+        let (bin, dirs) = if cfg!(windows) {
+            ("cloak-handoff.exe", ["binaries", ""])
         } else {
-            "cloak-handoff"
-        };
-        let dirs = if cfg!(windows) {
-            ["binaries", ""]
-        } else {
-            ["", "binaries"]
+            ("cloak-handoff", ["", "binaries"])
         };
         locate_installed_sidecar(
             "CLOAK_HANDOFF_BIN",
@@ -207,19 +197,11 @@ impl HandoffBridge {
     }
 
     fn child_has_exited(&self) -> bool {
-        self.active_child
-            .lock()
-            .ok()
-            .is_none_or(|mut g| match g.as_mut() {
-                None => true,
-                Some(active) => match active.child.try_wait() {
-                    Ok(None) => false,
-                    _ => {
-                        *g = None;
-                        true
-                    }
-                },
-            })
+        let Ok(mut slot) = self.active_child.lock() else {
+            return true;
+        };
+        drop(slot.take_if(|active| !matches!(active.child.try_wait(), Ok(None))));
+        slot.is_none()
     }
 
     pub(crate) fn saved_tailscale_origin(&self) -> Option<String> {
@@ -250,14 +232,12 @@ impl HandoffBridge {
             let mut plain = store
                 .unprotect(&sealed, HANDOFF_KEY_DOMAIN)
                 .map_err(|e| format!("Could not unlock companion storage key: {e}"))?;
-            if plain.len() != 32 {
-                zeroize_bytes(&mut plain);
-                return Err("Companion storage key has unexpected length.".into());
-            }
-            let mut key = [0u8; 32];
-            key.copy_from_slice(&plain);
+            let key = plain
+                .as_slice()
+                .try_into()
+                .map_err(|_| "Companion storage key has unexpected length.".to_owned());
             zeroize_bytes(&mut plain);
-            return Ok(key);
+            return key;
         }
         if self.data_dir.join(HANDOFF_STORE_FILE).exists() {
             return Err("Companion pairing store exists but its sealed key is missing — refusing to overwrite.".into());
@@ -271,17 +251,14 @@ impl HandoffBridge {
         }
         let mut key = cloak_core::state::sha256(&seed);
         zeroize_bytes(&mut seed);
-        let result = store
+        store
             .protect(&key, HANDOFF_KEY_DOMAIN)
             .map_err(|e| format!("Could not seal companion storage key: {e}"))
             .and_then(|sealed| {
                 write_owner_only_atomically(&key_path, &sealed)
                     .map_err(|e| format!("Could not save companion storage key: {e}"))
-            });
-        if let Err(err) = result {
-            zeroize_bytes(&mut key);
-            return Err(err);
-        }
+            })
+            .inspect_err(|_| zeroize_bytes(&mut key))?;
         Ok(key)
     }
 
@@ -290,7 +267,7 @@ impl HandoffBridge {
         let mut pre = Vec::with_capacity(29 + key.len());
         pre.extend_from_slice(b"cloak-companion-public-fp-v1:");
         pre.extend_from_slice(&key);
-        let hex = cloak_core::trust_bundle::sha256_hex(&pre);
+        let hex = sha256_hex(&pre);
         zeroize_bytes(&mut pre);
         zeroize_bytes(&mut key);
         Ok(hex.chars().take(16).collect())
@@ -327,10 +304,9 @@ impl HandoffBridge {
     }
 
     fn spawn_and_open(self: &Arc<Self>, epoch: u64) -> Result<HandoffIo, String> {
-        let binary = Self::locate_sidecar().ok_or_else(|| {
-            "Bundled Phone Companion sidecar (`cloak-handoff`) is not installed in this build."
-                .to_owned()
-        })?;
+        let binary = Self::locate_sidecar().ok_or(
+            "Bundled Phone Companion sidecar (`cloak-handoff`) is not installed in this build.",
+        )?;
         let store_path = self.data_dir.join(HANDOFF_STORE_FILE);
         for path in [
             &binary,
@@ -382,18 +358,14 @@ impl HandoffBridge {
             format!("Could not start `cloak-handoff`: {e}")
         })?;
         let job = ProcessJobObject::attach_pid(child.id()).ok();
-        let abort = |child: &mut Child, key: &mut [u8], msg: &str| {
-            zeroize_bytes(key);
+        let mut abort = |child: &mut Child, message: &str| {
+            zeroize_bytes(&mut key);
             let _ = child.kill();
             let _ = child.wait();
-            msg.to_owned()
+            message.to_owned()
         };
         let (Some(input), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            return Err(abort(
-                &mut child,
-                &mut key,
-                "Phone Companion stdio unavailable.",
-            ));
+            return Err(abort(&mut child, "Phone Companion stdio unavailable."));
         };
         if let Some(mut stderr) = child.stderr.take() {
             let _ = std::thread::Builder::new()
@@ -404,22 +376,19 @@ impl HandoffBridge {
                 });
         }
         let spawn_id = self.next_spawn_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut active) = self.active_child.lock() {
+        {
+            let Ok(mut active) = self.active_child.lock() else {
+                return Err(abort(&mut child, "Phone Companion process lock poisoned."));
+            };
             if self.is_stale(epoch) {
                 drop(active);
-                return Err(abort(&mut child, &mut key, PAUSED_MSG));
+                return Err(abort(&mut child, PAUSED_MSG));
             }
             *active = Some(ActiveChild {
                 spawn_id,
                 child,
                 _job: job,
             });
-        } else {
-            return Err(abort(
-                &mut child,
-                &mut key,
-                "Phone Companion process lock poisoned.",
-            ));
         }
         let mut io = HandoffIo {
             spawn_id,
@@ -427,25 +396,21 @@ impl HandoffBridge {
             output: BufReader::new(stdout),
         };
         let mut open = json!({ "command": "open" });
-        open["key"] = Value::String(encode_base64_standard(&key));
+        open["key"] = Value::String(encode_standard_base64(&key));
         zeroize_bytes(&mut key);
         let open_res = self.exchange_io_bounded(&mut io, &open);
         if let Value::String(key) = &mut open["key"] {
-            zeroize_string(key);
+            let mut encoded = std::mem::take(key).into_bytes();
+            zeroize_bytes(&mut encoded);
         }
-        if let Err(err) = open_res {
-            drop(io);
-            self.terminate_child_now(spawn_id);
-            return Err(match err {
-                ExchangeError::App(m) | ExchangeError::Transport(m) => m,
-            });
-        }
-        if self.is_stale(epoch) {
-            drop(io);
-            self.terminate_child_now(spawn_id);
-            return Err(PAUSED_MSG.into());
-        }
-        Ok(io)
+        let error = match open_res {
+            Err(ExchangeError::App(message) | ExchangeError::Transport(message)) => message,
+            Ok(_) if self.is_stale(epoch) => PAUSED_MSG.into(),
+            Ok(_) => return Ok(io),
+        };
+        drop(io);
+        self.terminate_child_now(spawn_id);
+        Err(error)
     }
 
     pub(crate) fn exchange_at_epoch(
@@ -457,7 +422,7 @@ impl HandoffBridge {
         let mut io_slot = self
             .io
             .lock()
-            .map_err(|_| "Phone Companion helper lock poisoned.".to_owned())?;
+            .map_err(|_| "Phone Companion helper lock poisoned.")?;
         if self.is_stale(expected_epoch) {
             // This request may have waited behind a newer connection.
             return Err(PAUSED_MSG.into());
@@ -473,32 +438,29 @@ impl HandoffBridge {
         }
         let io = io_slot
             .as_mut()
-            .ok_or_else(|| "Phone Companion helper unavailable.".to_owned())?;
+            .ok_or("Phone Companion helper unavailable.")?;
         let spawn_id = io.spawn_id;
-        if self.is_stale(expected_epoch) {
-            *io_slot = None;
+        let stop = |slot: &mut Option<HandoffIo>, message| {
+            *slot = None;
             self.terminate_child_now(spawn_id);
-            return Err(PAUSED_MSG.into());
-        }
-        let res = self.exchange_io_bounded(io, req);
+            Err(message)
+        };
         if self.is_stale(expected_epoch) {
-            *io_slot = None;
-            self.terminate_child_now(spawn_id);
-            return Err(PAUSED_MSG.into());
+            return stop(&mut io_slot, PAUSED_MSG.into());
         }
-        match res {
-            Ok(val) => Ok(val),
-            Err(ExchangeError::App(msg)) => {
+        let response = self.exchange_io_bounded(io, req);
+        if self.is_stale(expected_epoch) {
+            return stop(&mut io_slot, PAUSED_MSG.into());
+        }
+        match response {
+            Err(ExchangeError::Transport(message)) => stop(&mut io_slot, message),
+            Err(ExchangeError::App(message)) => {
                 if self.child_has_exited() {
                     *io_slot = None;
                 }
-                Err(msg)
+                Err(message)
             }
-            Err(ExchangeError::Transport(msg)) => {
-                *io_slot = None;
-                self.terminate_child_now(spawn_id);
-                Err(msg)
-            }
+            Ok(value) => Ok(value),
         }
     }
 
@@ -571,34 +533,6 @@ fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
-fn zeroize_string(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
-    zeroize_bytes(&mut bytes);
-}
-
-fn encode_base64_standard(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        out.push(T[((n >> 18) & 0x3F) as usize] as char);
-        out.push(T[((n >> 12) & 0x3F) as usize] as char);
-        out.push(if c.len() > 1 {
-            T[((n >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if c.len() > 2 {
-            T[(n & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 pub(crate) fn detect_primary_lan_origin(port: u16) -> Option<String> {
     [
         "192.168.0.1:80",
@@ -613,17 +547,9 @@ pub(crate) fn detect_primary_lan_origin(port: u16) -> Option<String> {
         let SocketAddr::V4(addr) = sock.local_addr().ok()? else {
             return None;
         };
-        let ip: Ipv4Addr = *addr.ip();
-        let [a, b, _, _] = ip.octets();
-        let usable = !ip.is_loopback()
-            && !ip.is_link_local()
-            && !ip.is_unspecified()
-            && !ip.is_multicast()
-            && (a == 10
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && b == 168)
-                || (a == 100 && (64..=127).contains(&b)));
-        usable.then(|| format!("https://{ip}:{port}"))
+        let ip = addr.ip();
+        let carrier_nat = matches!(ip.octets(), [100, 64..=127, ..]);
+        (ip.is_private() || carrier_nat).then(|| format!("https://{ip}:{port}"))
     })
 }
 

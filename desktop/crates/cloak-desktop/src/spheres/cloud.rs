@@ -9,15 +9,15 @@ mod schema;
 mod state;
 
 use self::schema::{CloudProviderKey, CloudTab, build_provider_schemas, visible_cloud_tabs};
-use self::state::CloudSphereGlobal;
+use self::state::{CloudSphereGlobal, CloudUiState};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::provider_registry::ProviderRegistry;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BrandLogo, BreakUiMode, LucideIcon, NoticeTone, PrivacyBadgeTone, brand_logo, card_box,
-    dev_preview_banner, icon_choice_btn, lucide_icon, notice_banner, privacy_pill, quiet_value,
-    window_mount_hook, zk_api_circle_mark,
+    BrandLogo, BreakUiMode, LucideIcon, NoticeTone, PrivacyBadgeTone, banner, brand_logo, card_box,
+    col, dev_preview_banner, icon_choice_btn, lucide_icon, notice_banner, pick, privacy_pill,
+    quiet_value, section_heading_xs, window_mount_hook, wrap_bar, zk_api_circle_mark,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -77,53 +77,47 @@ fn cloud_provider_mark(key: CloudProviderKey, size_px: f32, cx: &App) -> AnyElem
     brand_logo(logo, size_px, is_dark)
 }
 
-const CLOUD_PROVIDER_TIERS: &[(&str, PrivacyBadgeTone, &str, &[CloudProviderKey])] = &[
-    (
-        "Anonymous & Unlinkable",
-        PrivacyBadgeTone::AnonymousTor,
-        "Unlinkable · Tor",
-        &[CloudProviderKey::Zkapi],
-    ),
-    (
-        "Encrypted & Attested",
-        PrivacyBadgeTone::LocalOnly,
-        "TEE · E2EE",
-        &[
-            CloudProviderKey::Near,
-            CloudProviderKey::Phala,
-            CloudProviderKey::Orbio,
-            CloudProviderKey::Blackthorn,
-        ],
-    ),
-    (
-        "Zero-Retention & Oblivious",
-        PrivacyBadgeTone::PrivateCloud,
-        "OHTTP / ZDR",
-        &[
-            CloudProviderKey::OpenGradient,
-            CloudProviderKey::Venice,
-            CloudProviderKey::Surplus,
-        ],
-    ),
-    (
-        "Direct & Gateway",
-        PrivacyBadgeTone::Neutral,
-        "Direct / Gateway",
-        &[
-            CloudProviderKey::Pearl,
-            CloudProviderKey::Boundless,
-            CloudProviderKey::Engy,
-            CloudProviderKey::OpenRouter,
-            CloudProviderKey::Gray,
-            CloudProviderKey::PrimeInference,
-            CloudProviderKey::DeepInfra,
-            CloudProviderKey::Chutes,
-            CloudProviderKey::AkashMl,
-            CloudProviderKey::Malibu,
-            CloudProviderKey::Antseed,
-        ],
-    ),
-];
+const CLOUD_PROVIDER_TIERS: &[(&str, PrivacyBadgeTone, &str, &[CloudProviderKey])] = {
+    use CloudProviderKey::*;
+    &[
+        (
+            "Anonymous & Unlinkable",
+            PrivacyBadgeTone::AnonymousTor,
+            "Unlinkable · Tor",
+            &[Zkapi],
+        ),
+        (
+            "Encrypted & Attested",
+            PrivacyBadgeTone::LocalOnly,
+            "TEE · E2EE",
+            &[Near, Phala, Orbio, Blackthorn],
+        ),
+        (
+            "Zero-Retention & Oblivious",
+            PrivacyBadgeTone::PrivateCloud,
+            "OHTTP / ZDR",
+            &[OpenGradient, Venice, Surplus],
+        ),
+        (
+            "Direct & Gateway",
+            PrivacyBadgeTone::Neutral,
+            "Direct / Gateway",
+            &[
+                Pearl,
+                Boundless,
+                Engy,
+                OpenRouter,
+                Gray,
+                PrimeInference,
+                DeepInfra,
+                Chutes,
+                AkashMl,
+                Malibu,
+                Antseed,
+            ],
+        ),
+    ]
+};
 
 impl WorkspaceWindow {
     pub(super) fn update_cloud_ui(
@@ -145,115 +139,97 @@ impl WorkspaceWindow {
         self.update_cloud_ui(cx, |st| st.apply_sub_route(sub, item_id));
     }
 
+    fn take_cloud_route(&self, cx: &mut App) -> Option<&'static str> {
+        match crate::router::consume_destination_for_window(&self.window_id, cx, |dest| {
+            matches!(dest, CloakDestination::Cloud { .. })
+        })? {
+            CloakDestination::Cloud { sub } => Some(sub.canonical_slug()),
+            _ => None,
+        }
+    }
+
     pub(crate) fn sync_cloud_from_router(&self, cx: &mut Context<Self>) -> bool {
-        let Some(CloakDestination::Cloud { sub }) =
-            crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
-                matches!(d, CloakDestination::Cloud { .. })
-            })
-        else {
+        let Some(sub) = self.take_cloud_route(cx) else {
             return false;
         };
-        self.update_cloud_ui(cx, |st| {
-            st.apply_sub_route(Some(sub.canonical_slug()), None)
-        });
+        self.update_cloud_ui(cx, |ui| ui.apply_sub_route(Some(sub), None));
         true
+    }
+
+    fn cloud_ui<'a>(&self, cx: &'a App) -> Option<&'a CloudUiState> {
+        let global = cx.try_global::<CloudSphereGlobal>()?;
+        global.0.windows.get(&self.window_id)
+    }
+
+    fn select_cloud_tab(&self, tab: CloudTab, cx: &mut Context<Self>) {
+        self.update_cloud_ui(cx, |ui| {
+            if ui.active_tab != tab || !matches!(tab, CloudTab::Provider(_)) {
+                ui.selected_item_id = None;
+            }
+            ui.active_tab = tab;
+            ui.providers_menu_open = false;
+            ui.status_notice = None;
+        });
     }
 
     pub(crate) fn cloud_back_to_overview(&self, cx: &mut Context<Self>) -> bool {
-        let on_sub = cx
-            .try_global::<CloudSphereGlobal>()
-            .and_then(|g| g.0.windows.get(&self.window_id))
-            .is_some_and(|st| st.active_tab != CloudTab::Overview);
-        if !on_sub {
-            return false;
+        let on_sub_tab = self
+            .cloud_ui(cx)
+            .is_some_and(|ui| ui.active_tab != CloudTab::Overview);
+        if on_sub_tab {
+            self.select_cloud_tab(CloudTab::Overview, cx);
         }
-        self.update_cloud_ui(cx, |st| {
-            st.active_tab = CloudTab::Overview;
-            st.providers_menu_open = false;
-            st.selected_item_id = None;
-            st.status_notice = None;
-        });
-        true
+        on_sub_tab
     }
 
     pub(crate) fn close_cloud_providers_menu(&self, cx: &mut Context<Self>) -> bool {
-        let open = cx
-            .try_global::<CloudSphereGlobal>()
-            .and_then(|g| g.0.windows.get(&self.window_id))
-            .is_some_and(|st| st.providers_menu_open);
-        if !open {
-            return false;
+        let open = self.cloud_ui(cx).is_some_and(|ui| ui.providers_menu_open);
+        if open {
+            self.update_cloud_ui(cx, |ui| ui.providers_menu_open = false);
         }
-        self.update_cloud_ui(cx, |st| st.providers_menu_open = false);
-        true
+        open
     }
 
     pub(crate) fn render_cloud_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let sess = self.session.read(cx).clone();
-        let host = self.host_readonly.read(cx).host.clone();
-        let offline = sess.offline_session_enforced;
-        let effective_profile = if offline {
+        let session = self.session.read(cx);
+        let epoch = session.policy_epoch;
+        let generation = session.service_generation;
+        let tor = session.tor_available;
+        let offline = session.offline_session_enforced;
+        let locked = session.locked;
+        let profile = if offline {
             SecurityProfile::LocalOnly
         } else {
-            sess.security_profile
+            session.security_profile
         };
-
-        let pending_sub = crate::router::consume_destination_for_window(&self.window_id, cx, |d| {
-            matches!(d, CloakDestination::Cloud { .. })
-        })
-        .and_then(|d| match d {
-            CloakDestination::Cloud { sub } => Some(sub.canonical_slug()),
-            _ => None,
-        });
-        let needs_write = pending_sub.is_some()
-            || cx
-                .try_global::<CloudSphereGlobal>()
-                .and_then(|g| g.0.windows.get(&self.window_id))
-                .is_none_or(|st| {
-                    st.needs_reconcile(
-                        sess.policy_epoch,
-                        sess.service_generation,
-                        effective_profile,
-                        offline,
-                        sess.tor_available,
-                    )
-                });
-
-        let (ui, stamp) = if needs_write {
-            let st = cx
+        let host = &self.host_readonly.read(cx).host;
+        let revision = host.catalog_revision.clone();
+        let model_count = host.catalog_model_count;
+        let pending_sub = self.take_cloud_route(cx);
+        let (ui, stamp) = if pending_sub.is_none()
+            && let Some(ui) = self.cloud_ui(cx)
+            && !ui.needs_reconcile(epoch, generation, profile, offline, tor)
+        {
+            (
+                ui.clone(),
+                ui.live_stamp(epoch, generation, profile, offline, tor),
+            )
+        } else {
+            let ui = cx
                 .default_global::<CloudSphereGlobal>()
                 .entry_mut(&self.window_id);
-            if !st.hydrated_from_config && !sess.locked {
-                st.hydrate_from_route_settings(&self.service.door_route_settings());
+            if !ui.hydrated_from_config && !locked {
+                ui.hydrate_from_route_settings(&self.service.door_route_settings());
             }
             if let Some(sub) = pending_sub {
-                st.apply_sub_route(Some(sub), None);
+                ui.apply_sub_route(Some(sub), None);
             }
-            let stamp = st.reconcile_posture_persistent(
-                sess.policy_epoch,
-                sess.service_generation,
-                effective_profile,
-                offline,
-                sess.tor_available,
-            );
-            (st.clone(), stamp)
-        } else {
-            let st = cx
-                .try_global::<CloudSphereGlobal>()
-                .map(|g| g.read_for(&self.window_id))
-                .unwrap_or_default();
-            let stamp = st.live_stamp(
-                sess.policy_epoch,
-                sess.service_generation,
-                effective_profile,
-                offline,
-                sess.tor_available,
-            );
-            (st, stamp)
+            let stamp = ui.reconcile_posture_persistent(epoch, generation, profile, offline, tor);
+            (ui.clone(), stamp)
         };
 
-        let tabs = visible_cloud_tabs(effective_profile, offline);
-        let privacy_ctx = ui.privacy_context(sess.tor_available);
+        let tabs = visible_cloud_tabs(profile, offline);
+        let privacy_ctx = ui.privacy_context(tor);
         let taxonomy = ProviderRegistry::bundled().evaluate_taxonomy(&privacy_ctx);
         let schemas = build_provider_schemas(&privacy_ctx, &taxonomy);
         let active_notice = ui
@@ -262,6 +238,7 @@ impl WorkspaceWindow {
             .and_then(|n| n.current(stamp))
             .map(str::to_owned);
         let win_id_evict = self.window_id.clone();
+        let preview = self.break_ui_mode(cx);
 
         v_flex()
             .id("cloud-sphere-surface")
@@ -270,10 +247,10 @@ impl WorkspaceWindow {
             .child(window_mount_hook(move |window, cx| {
                 CloudSphereGlobal::ensure_window_eviction(&win_id_evict, window, cx);
             }))
-            .child(self.render_cloud_header_bar(&ui, &tabs, cx))
-            .when(self.break_ui_mode(cx) != BreakUiMode::Normal, |el| {
+            .child(Self::render_cloud_header_bar(&ui, &tabs, cx))
+            .when(preview != BreakUiMode::Normal, |el| {
                 el.child(div().px_4().pt_2().child(dev_preview_banner(
-                    self.break_ui_mode(cx),
+                    preview,
                     "Synthetic preview fixture data is displayed (not live account balances or spend).",
                     cx,
                 )))
@@ -284,266 +261,203 @@ impl WorkspaceWindow {
             .when(tabs.is_empty(), |el| {
                 let names = CloudProviderKey::ALL
                     .iter()
-                    .map(|k| cloud_provider_display_label(*k))
+                    .copied()
+                    .map(cloud_provider_display_label)
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let title = pick(offline, "Strict Offline Session is active", "Local only mode is active");
+                let summary = format!(
+                    "Bundled provider catalog (rev {revision} · {} cloud groups · {model_count} catalog models)",
+                    CloudProviderKey::ALL.len()
+                );
                 el.child(
-                    v_flex()
-                        .p_4()
-                        .gap_3()
-                        .min_w_0()
-                        .child(notice_banner(
+                    v_flex().p_4().gap_3().min_w_0()
+                        .child(banner(
                             NoticeTone::SecurityOrange,
-                            if offline {
-                                "Strict Offline Session is active"
-                            } else {
-                                "Local only mode is active"
-                            },
-                            Some(
-                                concat!(
-                                    "All cloud inference providers, funding rails, and cross-rail ",
-                                    "bridges are disabled and cleared. Switch Security Profile in ",
-                                    "Settings to enable Anonymous cloud (Anon Inference) or Private cloud."
-                                )
-                                .into(),
+                            title,
+                            concat!(
+                                "All cloud inference providers, funding rails, and cross-rail ",
+                                "bridges are disabled and cleared. Switch Security Profile in ",
+                                "Settings to enable Anonymous cloud (Anon Inference) or Private cloud."
                             ),
                             cx,
                         ))
                         .child(
                             card_box("cloud-catalog-summary", cx)
                                 .gap_1p5()
-                                .child(div().text_xs().font_semibold().child(format!(
-                                    "Bundled provider catalog (rev {} · {} cloud groups · {} catalog models)",
-                                    host.catalog_revision, CloudProviderKey::ALL.len(), host.catalog_model_count
-                                )))
+                                .child(section_heading_xs(summary))
                                 .child(quiet_value(format!("All paused: {names}"), cx)),
                         ),
                 )
             })
             .when(!tabs.is_empty(), |el| {
-                el.child(div().flex_1().min_h_0().w_full().min_w_0().overflow_hidden().map(|pane| match ui.active_tab {
-                    CloudTab::Overview => pane.child(self.render_cloud_overview(&ui, &schemas, &taxonomy, stamp, cx)),
-                    CloudTab::Activity => pane.child(self.render_cloud_activity_tab(&ui, cx)),
-                    CloudTab::Provider(key) => {
-                        if let Some(schema) = schemas.iter().find(|s| s.key == key) {
-                            pane.child(self.render_provider_detail(schema, &ui, &taxonomy, stamp, cx))
-                        } else {
-                            pane.child(self.render_cloud_overview(&ui, &schemas, &taxonomy, stamp, cx))
-                        }
-                    }
-                }))
+                let pane = div().flex_1().min_h_0().w_full().min_w_0().overflow_hidden();
+                el.child(if ui.active_tab == CloudTab::Activity {
+                    pane.child(self.render_cloud_activity_tab(&ui, cx))
+                } else if let CloudTab::Provider(key) = ui.active_tab
+                    && let Some(schema) = schemas.iter().find(|schema| schema.key == key)
+                {
+                    pane.child(self.render_provider_detail(schema, &ui, &taxonomy, stamp, cx))
+                } else {
+                    pane.child(self.render_cloud_overview(&ui, &schemas, &taxonomy, stamp, cx))
+                })
             })
     }
 
     fn render_cloud_header_bar(
-        &self,
-        ui: &state::CloudUiState,
+        ui: &CloudUiState,
         tabs: &[CloudTab],
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
-        let active_provider = match ui.active_tab {
-            CloudTab::Provider(k) => Some(k),
-            _ => None,
+        let tab_button = |tab, id: &'static str, icon, label: &'static str| {
+            icon_choice_btn(
+                id,
+                icon,
+                label,
+                ui.active_tab == tab,
+                cx.listener(move |this, _, _, cx| this.select_cloud_tab(tab, cx)),
+            )
         };
-        let providers_trigger = {
-            let icon_el: AnyElement = match active_provider {
-                Some(key) => cloud_provider_mark(key, 14.0, cx),
-                None => lucide_icon(LucideIcon::Cloud, 13.0).into_any_element(),
-            };
-            let label = match active_provider {
-                Some(key) => cloud_provider_display_label(key),
-                None => "Providers",
-            };
-            let b = Button::new("cloud-providers-menu-toggle")
-                .xsmall()
-                .accessibility_label(match active_provider {
-                    Some(key) => format!("Provider: {}", cloud_provider_display_label(key)),
-                    None => "Providers".to_owned(),
-                })
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.update_cloud_ui(cx, |st| {
-                        st.providers_menu_open = !st.providers_menu_open;
-                    });
-                }))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(icon_el)
-                        .child(div().text_xs().font_medium().child(label))
-                        .child(lucide_icon(LucideIcon::ChevronDown, 12.0)),
-                );
-            if active_provider.is_some() || ui.providers_menu_open {
-                let accent = cx.theme().primary;
-                b.outline().custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(accent)
-                        .foreground(cx.theme().foreground)
-                        .hover(accent.opacity(0.22))
-                        .active(accent.opacity(0.28)),
-                )
-            } else {
-                b.ghost()
-            }
+        let row = wrap_bar().justify_between();
+        let row = if tabs.is_empty() {
+            row.child(quiet_value(
+                "Cloud providers paused in current privacy mode",
+                cx,
+            ))
+        } else {
+            row.child(
+                h_flex()
+                    .id("cloud-tab-strip")
+                    .max_w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .p(px(2.))
+                    .rounded(px(8.))
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .child(tab_button(
+                        CloudTab::Overview,
+                        "cloud-tab-overview",
+                        LucideIcon::LayoutGrid,
+                        "Overview",
+                    ))
+                    .child(Self::cloud_provider_button(ui, None, cx))
+                    .child(tab_button(
+                        CloudTab::Activity,
+                        "cloud-tab-activity",
+                        LucideIcon::Activity,
+                        "Activity",
+                    )),
+            )
         };
-
-        v_flex()
+        col()
             .id("cloud-sphere-tabs-header")
-            .w_full()
-            .min_w_0()
             .px_4()
             .py_2()
-            .gap_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .when(!tabs.is_empty(), |row| {
-                        row.child(
-                            h_flex()
-                                .id("cloud-tab-strip")
-                                .max_w_full()
-                                .min_w_0()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_1()
-                                .p(px(2.))
-                                .rounded(px(8.))
-                                .bg(cx.theme().secondary)
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .child(icon_choice_btn(
-                                    "cloud-tab-overview",
-                                    LucideIcon::LayoutGrid,
-                                    "Overview",
-                                    ui.active_tab == CloudTab::Overview,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.update_cloud_ui(cx, |st| {
-                                            st.active_tab = CloudTab::Overview;
-                                            st.providers_menu_open = false;
-                                            st.selected_item_id = None;
-                                            st.status_notice = None;
-                                        });
-                                    }),
-                                ))
-                                .child(providers_trigger)
-                                .child(icon_choice_btn(
-                                    "cloud-tab-activity",
-                                    LucideIcon::Activity,
-                                    "Activity",
-                                    ui.active_tab == CloudTab::Activity,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.update_cloud_ui(cx, |st| {
-                                            st.active_tab = CloudTab::Activity;
-                                            st.providers_menu_open = false;
-                                            st.selected_item_id = None;
-                                            st.status_notice = None;
-                                        });
-                                    }),
-                                )),
-                        )
-                    })
-                    .when(tabs.is_empty(), |row| {
-                        row.child(quiet_value(
-                            "Cloud providers paused in current privacy mode",
-                            cx,
-                        ))
-                    }),
-            )
+            .child(row)
             .when(!tabs.is_empty() && ui.providers_menu_open, |el| {
-                el.child(self.render_cloud_providers_menu(ui, tabs, cx))
+                el.child(Self::render_cloud_providers_menu(ui, tabs, cx))
             })
     }
 
+    // The trigger follows the active provider. Menu buttons always show their own provider.
+    fn cloud_provider_button(
+        ui: &CloudUiState,
+        target: Option<CloudProviderKey>,
+        cx: &Context<Self>,
+    ) -> Button {
+        let active = match ui.active_tab {
+            CloudTab::Provider(key) => Some(key),
+            _ => None,
+        };
+        let (icon, label) = match target.or(active) {
+            Some(key) => (
+                cloud_provider_mark(key, 14.0, cx),
+                cloud_provider_display_label(key),
+            ),
+            None => (
+                lucide_icon(LucideIcon::Cloud, 13.0).into_any_element(),
+                "Providers",
+            ),
+        };
+        let (button, selected) = if let Some(key) = target {
+            let button = Button::new(format!("cloud-tab-{}", key.id())).on_click(cx.listener(
+                move |this, _, _, cx| this.select_cloud_tab(CloudTab::Provider(key), cx),
+            ));
+            (button, active == Some(key))
+        } else {
+            let button = Button::new("cloud-providers-menu-toggle")
+                .accessibility_label(if active.is_some() {
+                    format!("Provider: {label}")
+                } else {
+                    label.to_owned()
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.update_cloud_ui(cx, |ui| ui.providers_menu_open = !ui.providers_menu_open);
+                }));
+            (button, active.is_some() || ui.providers_menu_open)
+        };
+        let button = button.xsmall().child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(icon)
+                .child(div().text_xs().font_medium().child(label))
+                .when(target.is_none(), |row| {
+                    row.child(lucide_icon(LucideIcon::ChevronDown, 12.0))
+                }),
+        );
+        if selected {
+            let accent = cx.theme().primary;
+            button.outline().custom(
+                ButtonCustomVariant::new(cx)
+                    .color(accent)
+                    .foreground(cx.theme().foreground)
+                    .hover(accent.opacity(0.22))
+                    .active(accent.opacity(0.28)),
+            )
+        } else {
+            button.ghost()
+        }
+    }
+
     fn render_cloud_providers_menu(
-        &self,
-        ui: &state::CloudUiState,
+        ui: &CloudUiState,
         tabs: &[CloudTab],
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
-        let mut sections: Vec<AnyElement> = Vec::new();
-        for &(tier_name, badge_tone, badge_label, keys) in CLOUD_PROVIDER_TIERS {
-            let allowed: Vec<CloudProviderKey> = keys
+        let mut sections = Vec::new();
+        for &(tier, tone, badge, keys) in CLOUD_PROVIDER_TIERS {
+            let mut allowed = keys
                 .iter()
                 .copied()
-                .filter(|k| tabs.contains(&CloudTab::Provider(*k)))
-                .collect();
-            if allowed.is_empty() {
+                .filter(|key| tabs.contains(&CloudTab::Provider(*key)))
+                .peekable();
+            if allowed.peek().is_none() {
                 continue;
             }
+            let buttons = allowed.map(|key| Self::cloud_provider_button(ui, Some(key), cx));
+            let heading = section_heading_xs(tier).text_color(cx.theme().muted_foreground);
+            let header = h_flex()
+                .items_center()
+                .gap_2()
+                .child(heading)
+                .child(privacy_pill(badge, tone, cx));
             sections.push(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
+                col()
                     .gap_1p5()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tier_name),
-                            )
-                            .child(privacy_pill(badge_label, badge_tone, cx)),
-                    )
-                    .child(h_flex().w_full().gap_1p5().flex_wrap().children(
-                        allowed.into_iter().map(|key| {
-                            let selected = ui.active_tab == CloudTab::Provider(key);
-                            let b = Button::new(format!("cloud-tab-{}", key.id()))
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.update_cloud_ui(cx, |st| {
-                                        if st.active_tab != CloudTab::Provider(key) {
-                                            st.selected_item_id = None;
-                                        }
-                                        st.active_tab = CloudTab::Provider(key);
-                                        st.providers_menu_open = false;
-                                        st.status_notice = None;
-                                    });
-                                }))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(cloud_provider_mark(key, 14.0, cx))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .child(cloud_provider_display_label(key)),
-                                        ),
-                                );
-                            if selected {
-                                let accent = cx.theme().primary;
-                                b.outline().custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(accent)
-                                        .foreground(cx.theme().foreground)
-                                        .hover(accent.opacity(0.22))
-                                        .active(accent.opacity(0.28)),
-                                )
-                            } else {
-                                b.ghost()
-                            }
-                        }),
-                    ))
-                    .into_any_element(),
+                    .child(header)
+                    .child(h_flex().w_full().gap_1p5().flex_wrap().children(buttons)),
             );
         }
 
-        v_flex()
+        col()
             .id("cloud-providers-menu")
-            .w_full()
-            .min_w_0()
             .max_h(px(360.))
             .overflow_y_scroll()
             .p_3()
