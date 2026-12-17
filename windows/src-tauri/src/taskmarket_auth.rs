@@ -475,6 +475,9 @@ pub(crate) async fn authorize_shared_action(
         | "pin_withdrawal"
         | "import_wallet"
         | "reuse_wallet"
+        | "tap_enrol"
+        | "tap_import_key"
+        | "tap_remove_key"
         | "apply_reintegration"
         | "set_display_name"
         | "update_agent_listing"
@@ -510,6 +513,28 @@ pub(crate) async fn authorize_shared_action(
                     } else {
                         "Seal imported Taskmarket signing wallet".to_string()
                     },
+                ),
+                "tap_enrol" => (
+                    json!({
+                        "chainId": c.config.chain_id,
+                        "walletAddress": c.config.wallet.wallet_address,
+                    }),
+                    "Enroll Visa TAP signing key for Taskmarket".to_string(),
+                ),
+                "tap_import_key" => (
+                    json!({
+                        "chainId": c.config.chain_id,
+                        "walletAddress": c.config.wallet.wallet_address,
+                        "keyId": params.get("keyId").cloned().unwrap_or(Value::Null),
+                    }),
+                    "Seal imported Visa TAP signing key".to_string(),
+                ),
+                "tap_remove_key" => (
+                    json!({
+                        "chainId": c.config.chain_id,
+                        "walletAddress": c.config.wallet.wallet_address,
+                    }),
+                    "Remove Visa TAP signing key from Cloak vault".to_string(),
                 ),
                 "apply_reintegration" => {
                     let session_id = params

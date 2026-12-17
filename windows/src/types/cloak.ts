@@ -387,15 +387,76 @@ export interface TaskmarketRichTaskSummaryDto {
   campaignUnitMicroUsd?: number | null;
   campaignBudgetMicroUsd?: number | null;
   campaignEntriesCount?: number;
+  verifiedBy?: string[];
+  requiredIdentity?: string[];
+  submitRequiresPayment?: boolean | null;
 }
 export interface TaskmarketRichTaskDetailDto extends TaskmarketRichTaskSummaryDto { description: string; feedback: string | null; checks: Array<Record<string, unknown>>; metricDescription: string | null; metricTarget: string | null; pendingActions: string[]; raw: unknown; }
 export interface TaskmarketWalletBalanceDto { chainId: number; walletAddress: string; nativeSymbol: string; nativeWei: string; stableSymbol: string; stableMicroUsd: number; rpcError: string | null; }
 export interface TaskmarketIsolatedWorkspaceDto { taskId: string; workspacePath: string; promptSeed: string; }
 export interface TaskmarketModelRecommendationDto { category: string; modelId: string; adapterId: string | null; rationale: string; fitsHardware: boolean; installed: boolean; missingCapability: string | null; }
 export interface TaskmarketPlaybookEntryDto { id: string; taskId: string; category: string; tags: string[]; harnessId?: string | null; modelId: string; adapterId: string | null; accepted: boolean; rating: number; netRewardMicroUsd: number; bonusMicroUsd: number; cloudSpendMicroUsd: number; feesMicroUsd: number; trueNetProfitMicroUsd: number; computeSecs: number; winningNotes: string; recordedAt: string; }
-export interface TaskmarketSubmissionSummaryDto { submissionId: string | null; workerAddress: string | null; status: string | null; rejectedAt?: string | null; isRejected?: boolean; submittedAt?: string | null; artifactCount: number; artifacts: Array<Record<string, unknown>>; }
+export interface TaskmarketTapReusableCardDto {
+  brand?: string | null;
+  last4?: string | null;
+  expMonth?: number | null;
+  expYear?: number | null;
+}
+export interface TaskmarketTapEnrolmentSessionDto {
+  sessionId: string;
+  verificationUrl: string;
+  expiresAt: number;
+  chainId: number;
+  status: string;
+  reusableCard?: TaskmarketTapReusableCardDto | null;
+  code?: string | null;
+  message?: string | null;
+}
+export interface TaskmarketTapStatusDto {
+  chainId: number;
+  tapSupportedOnChain: boolean;
+  walletAddress?: string | null;
+  hasLocalKey: boolean;
+  keyId?: string | null;
+  algorithm: string;
+  signatureAgent?: string | null;
+  localKeyVerified: boolean;
+  walletVerifiedOnChain?: boolean | null;
+  walletVerificationState?: string | null;
+  walletVerificationSource?: string | null;
+  keyResolves?: boolean | null;
+  keyMatchesLocal?: boolean | null;
+  reverificationRequired: boolean;
+  readyToSign: boolean;
+  pendingSession?: TaskmarketTapEnrolmentSessionDto | null;
+  publicKeyFingerprint?: string | null;
+  error?: string | null;
+}
+export interface TaskmarketSubmissionSummaryDto {
+  submissionId: string | null;
+  referenceCode?: string | null;
+  workerAddress: string | null;
+  workerDisplayName?: string | null;
+  status: string | null;
+  rejectedAt?: string | null;
+  isRejected?: boolean;
+  submittedAt?: string | null;
+  artifactCount: number;
+  artifacts: Array<Record<string, unknown>>;
+}
 export interface TaskmarketSubmissionListDto { taskId: string; count: number; submissions: TaskmarketSubmissionSummaryDto[]; raw?: unknown; }
-export interface TaskmarketSubmissionArtifactDto { key: string | null; fileName: string | null; mimeType: string | null; sizeBytes: number | null; role: string | null; kind?: string | null; sha256: string | null; keccak256?: string | null; hasSha256: boolean; }
+export interface TaskmarketSubmissionArtifactDto {
+  artifactId?: string | null;
+  key: string | null;
+  fileName: string | null;
+  mimeType: string | null;
+  sizeBytes: number | null;
+  role: string | null;
+  kind?: string | null;
+  sha256: string | null;
+  keccak256?: string | null;
+  hasSha256: boolean;
+}
 export interface TaskmarketSubmissionManifestDto { taskId: string; submissionId: string; artifacts: TaskmarketSubmissionArtifactDto[]; allArtifactsHaveSha256: boolean; deliverableHash?: string | null; computedManifestHash?: string | null; hashFunction?: string | null; submitTxHash?: string | null; commitmentVerified?: boolean; verificationLevel?: "localBytesChecked" | "apiManifestMatched" | "chainCommitmentVerified"; raw?: unknown; }
 export interface TaskmarketLegalPolicyLinkDto { key: string; url: string; version?: string | null; sha256?: string | null; }
 export interface TaskmarketLegalStatusDto { accepted: boolean; hasLocalReceipt: boolean; walletAddress: string | null; currentBundleVersion: string | null; currentBundleDigest: string | null; localBundleDigest: string | null; policies: TaskmarketLegalPolicyLinkDto[]; acceptanceAvailable?: boolean; enforcementEnabled?: boolean; bundleStatus?: string | null; acceptanceStatement?: string | null; cachedBundleVersion?: string | null; versionChanged?: boolean; enforcementActivated?: boolean; }
@@ -650,7 +711,12 @@ export interface TaskmarketActionGraphInputDto {
   stagedChecksFailed?: boolean;
   requiredEscrowMicroUsd?: number;
   requiredFeeMicroUsd?: number;
+  taskRequiresTap?: boolean;
+  tapVerified?: boolean | null;
+  tapEnrolmentPending?: boolean;
+  submitRequiresPayment?: boolean | null;
 }
+export type TaskmarketStagedArtifactDto = TaskmarketSnapshotDto["artifacts"][number];
 export interface TaskmarketActionGraphReportDto {
   overallReady: boolean;
   primaryBlocker?: TaskmarketActionBlockerDto | null;
