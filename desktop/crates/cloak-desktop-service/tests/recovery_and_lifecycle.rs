@@ -1538,8 +1538,8 @@ fn onefold_studio_fixture_and_stale_preview_recheck() {
         escape_only.is_err(),
         "isolated ../others overlay must be rejected, got {escape_only:?}"
     );
-    // Reject absolute and home-relative overlay specs as well.
-    for bad in ["[\"/etc\"]", "[\"~/outside\"]"] {
+    // Reject absolute, home-relative, and Windows-backslash overlay specs uniformly.
+    for bad in ["[\"/etc\"]", "[\"~/outside\"]", "[\"..\\\\others\"]"] {
         std::fs::write(
             studio.join("onefold.toml"),
             format!("schema = 1\noverlays = {bad}\n"),
@@ -1549,6 +1549,19 @@ fn onefold_studio_fixture_and_stale_preview_recheck() {
             svc.inspect_onefold_folder_root(&studio).is_err(),
             "unsafe overlay {bad} must be rejected"
         );
+    }
+    #[cfg(unix)]
+    {
+        let real_manifest = studio.join("real-manifest.toml");
+        std::fs::write(&real_manifest, "schema = 1\n").unwrap();
+        std::fs::remove_file(studio.join("onefold.toml")).unwrap();
+        std::os::unix::fs::symlink(&real_manifest, studio.join("onefold.toml")).unwrap();
+        assert!(
+            svc.inspect_onefold_folder_root(&studio).is_err(),
+            "symlinked onefold.toml must be rejected even when pointing inside the folder"
+        );
+        std::fs::remove_file(studio.join("onefold.toml")).unwrap();
+        std::fs::remove_file(&real_manifest).unwrap();
     }
 
     // Valid Studio copy (permitted `team` override + `pi`-only module + excluded reference):

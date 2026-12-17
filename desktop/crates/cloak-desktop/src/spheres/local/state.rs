@@ -471,6 +471,7 @@ pub(crate) struct LocalUiState {
     pub prefs_scroll: VirtualListScrollHandle,
     pub active_pending_guide_id: Option<String>,
     pub onefold_preview: Option<OnefoldImportPreviewWithConflicts>,
+    pub onefold_accept_busy: bool,
     pub onefold_selected_core: BTreeSet<usize>,
     pub onefold_selected_guides: BTreeSet<String>,
     pub onefold_import_error: Option<String>,
@@ -678,6 +679,7 @@ impl Default for LocalUiState {
             prefs_scroll: VirtualListScrollHandle::new(),
             active_pending_guide_id: None,
             onefold_preview: None,
+            onefold_accept_busy: false,
             onefold_selected_core: BTreeSet::new(),
             onefold_selected_guides: BTreeSet::new(),
             onefold_import_error: None,
@@ -752,6 +754,8 @@ impl LocalUiState {
         self.studio_searching = false;
         self.recipes_cloud_preview = None;
         self.recipes_cloud_error = None;
+        self.onefold_accept_busy = false;
+        self.import_gen = self.import_gen.saturating_add(1);
         self.engines.cancel_online_lora();
     }
 

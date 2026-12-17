@@ -117,6 +117,8 @@ fn reject_unsafe_overlay_spec(spec: &OverlaySpec) -> Result<(), PreferencesError
         || Path::new(trimmed).is_absolute()
         || trimmed.contains('$')
         || trimmed.contains(':')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
         || has_unsafe_component
     {
         return Err(PreferencesError::Onefold(format!(
@@ -146,6 +148,45 @@ fn ensure_path_within_root(
     Ok(canon)
 }
 
+fn reject_escaping_symlinks_under(dir: &Path, canon_root: &Path) -> Result<(), PreferencesError> {
+    const MAX_ENTRIES: usize = 4_096;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(cur) = stack.pop() {
+        let entries = fs::read_dir(&cur).map_err(|e| {
+            PreferencesError::Onefold(format!(
+                "Could not read Onefold folder '{}': {e}",
+                cur.display()
+            ))
+        })?;
+        for entry in entries {
+            seen = seen.saturating_add(1);
+            if seen > MAX_ENTRIES {
+                return Err(PreferencesError::Onefold(format!(
+                    "Onefold folder exceeds maximum inspectable entry count ({MAX_ENTRIES})."
+                )));
+            }
+            let path = entry
+                .map_err(|e| {
+                    PreferencesError::Onefold(format!("Could not inspect Onefold entry: {e}"))
+                })?
+                .path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                PreferencesError::Onefold(format!(
+                    "Could not stat Onefold entry '{}': {e}",
+                    path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                ensure_path_within_root(&path, canon_root, "symlink")?;
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Connects to an existing Onefold folder strictly READ-ONLY with explicit environment roots
 /// (automatic host discovery OFF; references excluded by default and surfaced for review).
 pub fn inspect_onefold_folder_readonly(
@@ -166,11 +207,17 @@ pub fn inspect_onefold_folder_readonly(
     let canon_root = fs::canonicalize(explicit_config_dir)
         .map_err(|e| PreferencesError::Onefold(format!("Could not resolve Onefold folder: {e}")))?;
     let manifest_candidate = explicit_config_dir.join("onefold.toml");
-    if let Ok(meta) = fs::symlink_metadata(&manifest_candidate)
-        && (meta.file_type().is_symlink() || meta.is_file())
-    {
-        ensure_path_within_root(&manifest_candidate, &canon_root, "manifest")?;
+    if let Ok(meta) = fs::symlink_metadata(&manifest_candidate) {
+        if meta.file_type().is_symlink() {
+            return Err(PreferencesError::Onefold(
+                "Refused symlink Onefold manifest inside the selected folder.".into(),
+            ));
+        }
+        if meta.is_file() {
+            ensure_path_within_root(&manifest_candidate, &canon_root, "manifest")?;
+        }
     }
+    reject_escaping_symlinks_under(explicit_config_dir, &canon_root)?;
     let env = OnefoldEnv::resolve(
         Some(explicit_home_dir),
         Some(explicit_config_dir),

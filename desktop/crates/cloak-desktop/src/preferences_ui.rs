@@ -62,6 +62,7 @@ fn apply_onefold_preview_selection(
         .map(|g| g.id.clone())
         .collect::<BTreeSet<_>>();
     s.onefold_preview = Some(preview);
+    s.onefold_accept_busy = false;
     s.onefold_import_error = None;
 }
 
@@ -1053,16 +1054,18 @@ impl WorkspaceWindow {
         store: &PreferencesStore,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (path_inp, onefold_preview, sel_core, sel_guides, onefold_error) = {
+        let (path_inp, onefold_preview, accept_busy, sel_core, sel_guides, onefold_error) = {
             let ui = local_ui_entity(&self.window_id, cx).read(cx);
             (
                 ui.onefold_path_input.clone(),
                 ui.onefold_preview.clone(),
+                ui.onefold_accept_busy,
                 ui.onefold_selected_core.clone(),
                 ui.onefold_selected_guides.clone(),
                 ui.onefold_import_error.clone(),
             )
         };
+        let locked_now = self.session.read(cx).locked;
         muted_card_box("pref-advanced-onefold-card", cx)
             .child(act_btn(
                 "pref-toggle-advanced-onefold",
@@ -1180,23 +1183,36 @@ impl WorkspaceWindow {
                     }))
                     .child(btn(
                         "onefold-accept-pending-btn",
-                        "Import Selected for Review",
+                        pick(accept_busy, "Importing...", "Import Selected for Review"),
                         Btn::Primary,
-                        nothing_selected,
+                        nothing_selected || accept_busy || locked_now,
                         cx.listener(move |this, _, window, cx| {
+                            if this.session.read(cx).locked
+                                || this.service.snapshot().is_ok_and(|s| s.locked)
+                            {
+                                return;
+                            }
+                            let captured_svc_gen = this
+                                .service
+                                .snapshot()
+                                .map_or(0, |s| s.service_generation);
                             let ent = local_ui_entity(&this.window_id, cx);
                             let (cores, guides, captured_gen) = ent.update(cx, |s, cx| {
+                                if s.onefold_accept_busy {
+                                    return (BTreeSet::new(), BTreeSet::new(), 0);
+                                }
                                 let c = s.onefold_selected_core.clone();
                                 let g = s.onefold_selected_guides.clone();
                                 if c.is_empty() && g.is_empty() {
                                     return (c, g, 0);
                                 }
+                                s.onefold_accept_busy = true;
                                 s.import_gen = s.import_gen.saturating_add(1);
                                 s.onefold_import_error = None;
                                 cx.notify();
                                 (c, g, s.import_gen)
                             });
-                            if cores.is_empty() && guides.is_empty() {
+                            if captured_gen == 0 || (cores.is_empty() && guides.is_empty()) {
                                 return;
                             }
                             let svc = this.service.clone();
@@ -1213,44 +1229,67 @@ impl WorkspaceWindow {
                                     })
                                     .await;
                                 let is_current = weak_ent
-                                    .read_with(cx, |s, _| s.import_gen == captured_gen)
+                                    .update(cx, |s, cx| {
+                                        if s.import_gen != captured_gen {
+                                            return false;
+                                        }
+                                        s.onefold_accept_busy = false;
+                                        cx.notify();
+                                        true
+                                    })
                                     .unwrap_or(false);
                                 if !is_current {
                                     return;
                                 }
                                 let _ = cx.update_window(win_handle, |_, window, cx| {
-                                    let _ = weak_self.update(cx, |this, cx| match res {
-                                        Ok(OnefoldAcceptOutcome::Imported { items, guides }) => {
-                                            this.update_local_ui(cx, |s| s.onefold_preview = None);
-                                            let msg = format!(
-                                                "Imported {} and {} as Pending review. Zero external files written.",
-                                                human_plural(
-                                                    items,
-                                                    "preference item",
-                                                    "preference items"
-                                                ),
-                                                human_plural(guides, "guide", "guides"),
-                                            );
-                                            this.finish_proposal_save(
-                                                Ok::<_, String>(msg),
-                                                false,
-                                                window,
-                                                cx,
-                                            );
+                                    let _ = weak_self.update(cx, |this, cx| {
+                                        let snap_ok = this.service.snapshot().is_ok_and(|s| {
+                                            !s.locked && s.service_generation == captured_svc_gen
+                                        });
+                                        if this.session.read(cx).locked || !snap_ok {
+                                            return;
                                         }
-                                        Ok(OnefoldAcceptOutcome::Stale { refreshed }) => {
-                                            this.update_local_ui(cx, |s| {
-                                                apply_onefold_preview_selection(s, *refreshed);
-                                            });
-                                            this.set_pref_notice(
-                                                "The Onefold folder changed during review. Review the updated preview before importing.",
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        }
-                                        Err(err) => {
-                                            this.set_pref_notice(err.to_string(), cx);
-                                            cx.notify();
+                                        match res {
+                                            Ok(OnefoldAcceptOutcome::Imported {
+                                                items,
+                                                guides,
+                                            }) => {
+                                                this.update_local_ui(cx, |s| {
+                                                    s.onefold_preview = None;
+                                                });
+                                                let msg = format!(
+                                                    "Imported {} and {} as Pending review. Zero external files written.",
+                                                    human_plural(
+                                                        items,
+                                                        "preference item",
+                                                        "preference items"
+                                                    ),
+                                                    human_plural(guides, "guide", "guides"),
+                                                );
+                                                this.finish_proposal_save(
+                                                    Ok::<_, String>(msg),
+                                                    false,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                            Ok(OnefoldAcceptOutcome::Stale { refreshed }) => {
+                                                this.update_local_ui(cx, |s| {
+                                                    apply_onefold_preview_selection(s, *refreshed);
+                                                });
+                                                this.set_pref_notice(
+                                                    concat!(
+                                                        "The Onefold folder changed during review. ",
+                                                        "Review the updated preview before importing."
+                                                    ),
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }
+                                            Err(err) => {
+                                                this.set_pref_notice(err.to_string(), cx);
+                                                cx.notify();
+                                            }
                                         }
                                     });
                                 });

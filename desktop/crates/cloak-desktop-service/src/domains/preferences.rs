@@ -316,11 +316,17 @@ impl DesktopService {
             .clone()
     }
 
-    fn commit_preferences<T>(
+    fn commit_preferences_checked<T>(
         &self,
+        require_unlocked: bool,
         mutate: impl FnOnce(&mut PreferencesDocument) -> Result<T, ServiceError>,
     ) -> Result<T, ServiceError> {
         let mut g = self.inner.lock().expect("service lock");
+        if require_unlocked && g.meta.locked {
+            return Err(ServiceError::Locked(
+                "Unlock Cloak before importing preferences.".into(),
+            ));
+        }
         let mut proposed = g.preferences.clone();
         let out = mutate(&mut proposed)?;
         g.ledger.save_preferences(&proposed)?;
@@ -328,6 +334,13 @@ impl DesktopService {
         g.pending_share_plan = None;
         broadcast_workspace_update(&mut g, None);
         Ok(out)
+    }
+
+    fn commit_preferences<T>(
+        &self,
+        mutate: impl FnOnce(&mut PreferencesDocument) -> Result<T, ServiceError>,
+    ) -> Result<T, ServiceError> {
+        self.commit_preferences_checked(false, mutate)
     }
 
     fn commit_rev(
@@ -1183,7 +1196,24 @@ impl DesktopService {
         selected_guide_ids: &BTreeSet<String>,
         auto_approve: bool,
     ) -> Result<(usize, usize), ServiceError> {
-        self.commit_preferences(|proposed| {
+        self.accept_onefold_import_inner(
+            preview,
+            selected_core_indices,
+            selected_guide_ids,
+            auto_approve,
+            false,
+        )
+    }
+
+    fn accept_onefold_import_inner(
+        &self,
+        preview: &OnefoldImportPreview,
+        selected_core_indices: &BTreeSet<usize>,
+        selected_guide_ids: &BTreeSet<String>,
+        auto_approve: bool,
+        require_unlocked: bool,
+    ) -> Result<(usize, usize), ServiceError> {
+        self.commit_preferences_checked(require_unlocked, |proposed| {
             // Separate >500-char core lines so they are preserved losslessly as full-length guides
             // instead of being truncated at 500 chars by `PreferenceItem::new_candidate`.
             let mut short_preview = preview.clone();
@@ -1264,17 +1294,23 @@ impl DesktopService {
         selected_guide_ids: &BTreeSet<String>,
         auto_approve: bool,
     ) -> Result<OnefoldAcceptOutcome, ServiceError> {
+        if self.inner.lock().expect("service lock").meta.locked {
+            return Err(ServiceError::Locked(
+                "Unlock Cloak before importing preferences.".into(),
+            ));
+        }
         let fresh = self.inspect_onefold_folder_root(Path::new(&preview.config_dir))?;
         if fresh.preview.input_sha256 != preview.input_sha256 {
             return Ok(OnefoldAcceptOutcome::Stale {
                 refreshed: Box::new(fresh),
             });
         }
-        let (items, guides) = self.accept_onefold_import(
+        let (items, guides) = self.accept_onefold_import_inner(
             preview,
             selected_core_indices,
             selected_guide_ids,
             auto_approve,
+            true,
         )?;
         Ok(OnefoldAcceptOutcome::Imported { items, guides })
     }

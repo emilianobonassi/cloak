@@ -695,6 +695,7 @@ fn load_or_init_checkpoint(part_path: &Path, ckpt_path: &Path, file: &ModelFileS
                 detail: format!("expected HTTP 200 for fallback download, got {}", resp.status()),
             });
         }
+        if is_cancelled(cancel) { return Err(ModelError::Cancelled); }
         let mut out = if downloaded > 0 && resp.status() == reqwest::StatusCode::PARTIAL_CONTENT { fs::OpenOptions::new().append(true).open(part_path)? } else {
             if replace_sparse_ckpt { let _ = fs::remove_file(&ckpt_path); }
             hasher = Sha256::new(); downloaded = 0; File::create(part_path)? };
