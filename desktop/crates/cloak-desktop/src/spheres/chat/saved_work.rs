@@ -1190,20 +1190,22 @@ impl SavedWork {
         if self.locked {
             return;
         }
-        let Some(review) = self.service.chat_get_thread(tid) else {
+        let Some(initial) = self.service.chat_get_thread(tid) else {
             return;
         };
         let editor = cx.entity();
-        let error = cx.new(|_| None::<&'static str>);
+        let checked = cx.new(|_| None::<SavedThreadView>);
+        let error = cx.new(|_| None::<String>);
         self.message = None;
         w.open_dialog(cx, move |d, w, cx| {
+            let review = checked.read(cx).as_ref().unwrap_or(&initial);
             let uncertain = delete && !review.unresolved_op_ids.is_empty();
             let apply = |action| {
                 let review = review.clone();
                 let error = error.clone();
                 w.listener_for(&editor, move |this, _, w, cx| {
                     let result = this.finish_removal(&review, delete, action, w, cx);
-                    error.update(cx, |msg, _| *msg = result.err());
+                    error.update(cx, |msg, _| *msg = result.err().map(String::from));
                     cx.notify();
                 })
             };
@@ -1238,7 +1240,36 @@ impl SavedWork {
                 } else {
                     "Messages, waiting questions and drafts will stay in this session only."
                 });
+            if checked.read(cx).is_some() {
+                body = body.child(if uncertain {
+                    "Files checked. Some changes still need review."
+                } else {
+                    "Files checked. No changes need recovery."
+                });
+            }
             if uncertain {
+                let tid = review.scope.thread_id.clone();
+                let ids = review.unresolved_op_ids.clone();
+                let checked = checked.clone();
+                let failure = error.clone();
+                actions = actions.child(
+                    Button::new("chat-remove-check-files")
+                        .label("Check files")
+                        .on_click(w.listener_for(&editor, move |this, _, _, cx| {
+                            let result = this
+                                .service
+                                .workspace_reconcile_uncertain_review_for_thread(&tid, &ids);
+                            if result.is_ok() {
+                                checked.update(cx, |view, _| {
+                                    *view = this.service.chat_get_thread(&tid)
+                                });
+                            }
+                            failure.update(cx, |msg, _| {
+                                *msg = result.err().map(|e| format!("Couldn’t check files. {e}"))
+                            });
+                            cx.notify();
+                        })),
+                );
                 body =
                     body.child("Keep the recovery record to review uncertain file changes later.");
                 if let Some(details) = review
@@ -1264,7 +1295,7 @@ impl SavedWork {
                         .on_click(apply(DeleteThreadAction::DiscardRecoveryRecord)),
                 );
             }
-            if let Some(msg) = *error.read(cx) {
+            if let Some(msg) = error.read(cx).clone() {
                 body = body.child(div().text_sm().text_color(cx.theme().danger).child(msg));
             }
             d.title(if delete {
