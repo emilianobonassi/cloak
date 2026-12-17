@@ -5,9 +5,11 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, PrivateFundsRailId, format_eur_cents, format_iban_display,
     format_zatoshis_exact,
 };
-use cloak_desktop_service::{ActivityOutcome, ClearSignActivityRecord};
+use cloak_desktop_service::{
+    ActivityOutcome, ClearSignActivityRecord, DesktopService, ServiceError,
+};
 use cloak_ui_kit::{BreakUiMode, NoticeTone, middle_truncate};
-use wallet_clear_sign_core::{UntrustedSource, UntrustedText};
+use wallet_clear_sign_core::{TxStatus, UntrustedSource, UntrustedText, parse_checked_decimal};
 
 use super::state::{AllowanceItem, PrivateFundsUiState};
 
@@ -24,6 +26,18 @@ pub struct PrivateListRow {
 }
 
 impl PrivateListRow {
+    pub fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || [
+                &self.primary,
+                &self.secondary,
+                &self.status_label,
+                &self.trailing_value,
+            ]
+            .iter()
+            .any(|field| field.to_ascii_lowercase().contains(query))
+    }
+
     fn new(
         id: impl Into<String>,
         primary: impl Into<String>,
@@ -54,15 +68,6 @@ pub struct HardwareDeviceRow {
     pub allowed: bool,
     pub verified: bool,
     pub note: &'static str,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PrivacyAuditRow {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub status: &'static str,
-    pub tone: NoticeTone,
-    pub detail: &'static str,
 }
 
 const fn hw(
@@ -147,75 +152,6 @@ pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {
         ],
         BreakUiMode::Huge => SAMPLE.to_vec(),
     }
-}
-
-pub fn privacy_audit_rows(tor_available: bool, offline: bool) -> [PrivacyAuditRow; 6] {
-    use NoticeTone as T;
-    let (tor_s, tor_t) = if offline {
-        ("Offline", T::Neutral)
-    } else if tor_available {
-        ("Active", T::LiveGreen)
-    } else {
-        ("Attention", T::SecurityOrange)
-    };
-    let (rpc_s, rpc_t) = if offline {
-        ("Offline", T::Neutral)
-    } else if tor_available {
-        ("Tor gated", T::InfoBlue)
-    } else {
-        ("Blocked (Tor off)", T::SecurityOrange)
-    };
-    [
-        (
-            "state-enc",
-            "Encrypted local state & 0600 permissions",
-            "Enforced",
-            T::LiveGreen,
-            "Owner-only 0600 vault policy and opaque local filenames.",
-        ),
-        (
-            "pinned-artifacts",
-            "Pinned ZK prover artifacts",
-            "On-demand",
-            T::InfoBlue,
-            "On-demand packs verify SHA-256 over Tor before first proof.",
-        ),
-        (
-            "tor-isolation",
-            "Private Funds Tor circuit policy",
-            tor_s,
-            tor_t,
-            "Separate from Cloud AI token Tor; blocks when Tor is down.",
-        ),
-        (
-            "rpc-quorum",
-            "Multi-provider RPC quorum",
-            rpc_s,
-            rpc_t,
-            "Pinned RPC quorum routes strictly over isolated Tor.",
-        ),
-        (
-            "poi-tls",
-            "PoI posture & TLS session isolation",
-            "Enforced",
-            T::LiveGreen,
-            "TLS resumption off · bulk-only ASP & local Merkle PoI.",
-        ),
-        (
-            "ephemeral-sep",
-            "Ephemeral funding vault & EOA separation",
-            "Enforced",
-            T::LiveGreen,
-            "Single-use vaults isolated from EOA; public 0x sweeps blocked.",
-        ),
-    ]
-    .map(|(id, label, status, tone, detail)| PrivacyAuditRow {
-        id,
-        label,
-        status,
-        tone,
-        detail,
-    })
 }
 
 fn mk_allowance(
@@ -333,8 +269,8 @@ pub fn activity_outcome_badge(outcome: ActivityOutcome) -> (&'static str, Notice
 pub fn live_clear_sign_row(rec: &ClearSignActivityRecord, hidden: bool) -> PrivateListRow {
     PrivateListRow::new(
         &rec.attempt_id,
-        &rec.headline,
-        &rec.detail,
+        mask_if_shielded(&rec.headline, hidden),
+        mask_if_shielded(&rec.detail, hidden),
         mask_if_shielded(&rec.amount_display, hidden),
         activity_outcome_badge(rec.outcome),
         None,
@@ -356,16 +292,116 @@ pub fn rail_rows_for_mode_with_live(
         BreakUiMode::Huge => huge_rows(rail, h),
     };
     let q = st.filter_query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return raw;
+    raw.into_iter().filter(|r| r.matches(&q)).collect()
+}
+
+pub struct ActivityEntry {
+    pub source: &'static str,
+    pub network: &'static str,
+    pub updated: String,
+    pub row: PrivateListRow,
+}
+
+pub fn wallet_activity(service: &DesktopService) -> Result<Vec<ActivityEntry>, ServiceError> {
+    let mut entries = Vec::new();
+    let snapshot = service.snapshot()?;
+    for item in snapshot.inbox {
+        let review = service.open_owner_review(&item.proposal_id)?;
+        let Some(op) = review.operation else { continue };
+        for (index, tx) in op.transactions.into_iter().enumerate() {
+            let badge = match tx.status {
+                TxStatus::PreparedNotSent => ("Prepared · Not sent", NoticeTone::Neutral),
+                TxStatus::Submitted | TxStatus::AwaitingConfirmation => {
+                    activity_outcome_badge(ActivityOutcome::Submitted)
+                }
+                TxStatus::Confirmed if tx.receipt_verified => {
+                    activity_outcome_badge(ActivityOutcome::Confirmed)
+                }
+                TxStatus::RevertedWithFees if tx.receipt_verified => {
+                    activity_outcome_badge(ActivityOutcome::RevertedWithFees)
+                }
+                TxStatus::Expired => activity_outcome_badge(ActivityOutcome::Expired),
+                _ => activity_outcome_badge(ActivityOutcome::OutcomeUnknown),
+            };
+            let network = review.plan.chain_context.network_class.persistent_badge();
+            entries.push(ActivityEntry {
+                source: "Transactions",
+                network,
+                updated: item.updated_at_rfc3339.clone(),
+                row: PrivateListRow::new(
+                    format!("activity-{}-{index}", item.proposal_id),
+                    format!("{network} · {}", sanitize_untrusted(&review.plan.headline)),
+                    sanitize_untrusted(&tx.tx_ref),
+                    tx.fee_charged
+                        .and_then(|f| {
+                            f.format_with_unit(wallet_clear_sign_core::DisplayLocale::EnUs)
+                                .ok()
+                        })
+                        .map(|fee| format!("Fee {fee}"))
+                        .unwrap_or_default(),
+                    badge,
+                    None,
+                ),
+            });
+        }
     }
-    raw.into_iter()
-        .filter(|r| {
-            [&r.primary, &r.secondary, &r.status_label, &r.trailing_value]
-                .iter()
-                .any(|f| f.to_ascii_lowercase().contains(&q))
-        })
-        .collect()
+    let review_network = if service.is_fixture_mode() {
+        "Fixture"
+    } else {
+        ""
+    };
+    for rec in service.list_clear_sign_outcomes() {
+        entries.push(ActivityEntry {
+            source: if rec.outcome == ActivityOutcome::PreviewDryRun {
+                "Previews"
+            } else {
+                "Reviews"
+            },
+            network: review_network,
+            row: live_clear_sign_row(&rec, false),
+            updated: rec.updated_at,
+        });
+    }
+    entries.sort_by(|a, b| b.updated.cmp(&a.updated));
+    Ok(entries)
+}
+
+// Export only typed fields. Titles, details, hashes and memos can all contain private data.
+pub fn activity_csv<'a>(entries: impl Iterator<Item = &'a ActivityEntry>) -> String {
+    use cloak_core::cloud_usage::csv_formula_safe;
+    fn amount_only(value: &str) -> &str {
+        match value.split_once(' ') {
+            Some((n, "USDC" | "ETH" | "USDC.e" | "ZEC" | "TAZ" | "EUR" | "xDAI"))
+                if parse_checked_decimal(n, 18).is_ok() =>
+            {
+                value
+            }
+            _ if value.is_empty() => "",
+            _ => "[REDACTED]",
+        }
+    }
+    let mut csv = String::from("updated,source,network,status,amount,fee\r\n");
+    for entry in entries {
+        let when = chrono::DateTime::parse_from_rfc3339(&entry.updated)
+            .map(|date| date.to_rfc3339())
+            .unwrap_or_default();
+        let value = entry.row.trailing_value.as_str();
+        let (amount, fee) = match value.strip_prefix("Fee ") {
+            Some(fee) => ("", fee),
+            None => (value, ""),
+        };
+        let fields = [
+            when.as_str(),
+            entry.source,
+            entry.network,
+            &entry.row.status_label,
+            amount_only(amount),
+            amount_only(fee),
+        ];
+        csv.push_str(&fields.map(csv_formula_safe).join(","));
+        csv.push_str("\r\n");
+    }
+    csv
 }
 
 fn live_honest_rows(
@@ -384,12 +420,12 @@ fn live_honest_rows(
     rows.extend(
         st.dry_run_records
             .iter()
-            .filter(|r| r.rail == rail)
+            .filter(|r| rail == PrivateFundsRailId::Overview || r.rail == rail)
             .map(|r| {
                 PrivateListRow::new(
                     &r.id,
-                    &r.headline,
-                    &r.detail,
+                    mask_if_shielded(&r.headline, h),
+                    mask_if_shielded(&r.detail, h),
                     mask_if_shielded(&r.amount_display, h),
                     activity_outcome_badge(ActivityOutcome::PreviewDryRun),
                     None,

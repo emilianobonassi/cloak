@@ -4,6 +4,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(any(test, feature = "fixture-pilot"))]
+use super::state::FixtureSweep;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
     LiveClearSignDispatchOutcome, ZeroizingText,
@@ -12,7 +14,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateClearSignPlan,
     PrivateFundsPostureDecision, PrivateFundsRailId, evaluate_safe_zodiac_policy,
 };
-use cloak_desktop_service::{PresenceEvidence, ServiceError};
+use cloak_desktop_service::{ActivityOutcome, DesktopService, PresenceEvidence, ServiceError};
 #[cfg(any(test, feature = "fixture-pilot"))]
 use cloak_ui_kit::act_btn;
 use cloak_ui_kit::{
@@ -21,7 +23,6 @@ use cloak_ui_kit::{
     middle_truncate, modal_frame, pick, quiet_value, section_kv, selectable_row, status_pill,
     virtual_list_frame, vlist_row, wrap_bar,
 };
-use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -30,14 +31,13 @@ use wallet_clear_sign_core::parse_eip55_or_hex_address;
 use crate::workspace::WorkspaceWindow;
 
 use super::RailClearSignSpec;
-use super::models::{allowances_for_mode, hardware_devices_for_mode, privacy_audit_rows};
+use super::models::{activity_outcome_badge, allowances_for_mode, hardware_devices_for_mode};
 use super::rail_panels::ppv2_chain_meta;
 use super::shell::{choice_bar, input_strip, pf_row};
 use super::state::{
-    ActivePrivateModal, AllowanceItem, LocalDryRunRecord, MoneriumEnvChoice, PrivateFundsUiState,
-    StagedConfirmEffect, copy_owned_secret_to_clipboard, ensure_window_inputs,
-    parse_nonzero_evm_addr, scrub_owned_clipboard_if_matching, wipe_opt_secret, wipe_secret_string,
-    with_window_state,
+    ActivePrivateModal, AllowanceItem, MoneriumEnvChoice, PrivateFundsUiState, StagedConfirmEffect,
+    copy_owned_secret_to_clipboard, ensure_window_inputs, parse_nonzero_evm_addr,
+    scrub_owned_clipboard_if_matching, wipe_opt_secret, wipe_secret_string, with_window_state,
 };
 
 // A late completion may release its own busy state, never a newer request's.
@@ -55,6 +55,8 @@ async fn receive_presence(
 }
 
 fn clear_wallet_reviews(s: &mut PrivateFundsUiState) {
+    s.clear_overview_data();
+    s.dry_run_records.clear();
     s.allowance_scan_gen = None;
     s.allowance_scan_status = None;
     s.allowances.clear();
@@ -146,17 +148,18 @@ fn is_live_custody_clear_sign_op(op: &str) -> bool {
     )
 }
 
-fn is_live_outcome_blocking_resubmit(
-    service: &cloak_desktop_service::DesktopService,
+fn plan_outcome<'a>(
+    service: &DesktopService,
     plan: &PrivateClearSignPlan,
-    receipt: Option<
-        &cloak_desktop_service::domains::wallet_review::custody_bridge::LiveClearSignDispatchOutcome,
-    >,
-) -> bool {
+    receipt: Option<&'a LiveClearSignDispatchOutcome>,
+) -> (
+    Option<ActivityOutcome>,
+    Option<&'a LiveClearSignDispatchOutcome>,
+) {
     let pid = cloak_desktop_service::clear_sign_proposal_id(plan.revision, &plan.plan_jcs_sha256);
+    let receipt = receipt.filter(|r| r.proposal_id == pid);
     let outcome = receipt
-        .filter(|r| r.proposal_id == pid)
-        .map(|r| cloak_desktop_service::ActivityOutcome::from_stage(&r.stage, r.receipt_verified))
+        .map(|r| ActivityOutcome::from_stage(&r.stage, r.receipt_verified))
         .or_else(|| {
             service
                 .list_clear_sign_outcomes()
@@ -164,14 +167,14 @@ fn is_live_outcome_blocking_resubmit(
                 .find(|r| r.proposal_id == pid)
                 .map(|r| r.outcome)
         });
+    (outcome, receipt)
+}
+
+fn blocks_resubmit(outcome: Option<ActivityOutcome>) -> bool {
+    use ActivityOutcome::*;
     matches!(
         outcome,
-        Some(
-            cloak_desktop_service::ActivityOutcome::AwaitingSignature
-                | cloak_desktop_service::ActivityOutcome::Submitted
-                | cloak_desktop_service::ActivityOutcome::Confirmed
-                | cloak_desktop_service::ActivityOutcome::OutcomeUnknown
-        )
+        Some(AwaitingSignature | Submitted | Confirmed | OutcomeUnknown)
     )
 }
 
@@ -197,7 +200,7 @@ impl WorkspaceWindow {
                     .into_any_element(),
             ),
             ActivePrivateModal::PrivacyAudit => Some(
-                self.render_privacy_audit_modal(tor_available, offline_or_local, cx)
+                self.render_privacy_audit_modal(st, tor_available, offline_or_local, cx)
                     .into_any_element(),
             ),
             ActivePrivateModal::SeedRecovery => Some(
@@ -247,6 +250,7 @@ impl WorkspaceWindow {
                 s.seed_status_note = None;
             }
             s.bump_generation();
+            s.discard_quote();
             s.pending_input_sync = Some(s.active_rail);
             s.active_modal = ActivePrivateModal::None;
             (true, revealed)
@@ -266,6 +270,43 @@ impl WorkspaceWindow {
         offline_or_local: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        if let Some(plan) = &st.clear_sign_plan
+            && plan.rail == PrivateFundsRailId::Overview
+        {
+            let expiry = &plan.approval_binding.expires_at_rfc3339;
+            let body = col()
+                .child(kv_sub(
+                    "Request",
+                    plan.headline.clone(),
+                    plan.amount_display.clone(),
+                    cx,
+                ))
+                .child(selectable_row(
+                    "pf-quote-recipient",
+                    "Destination",
+                    plan.target_display.clone(),
+                    true,
+                    div(),
+                    cx,
+                ))
+                .child(kv_sub(
+                    "Expires",
+                    "Editing any field cancels this preview.",
+                    expiry.clone(),
+                    cx,
+                ));
+            #[cfg(any(test, feature = "fixture-pilot"))]
+            let body = body.when(self.service.is_fixture_mode(), |body| {
+                body.child(self.fixture_quote(st, plan, cx))
+            });
+            return self.modal_chrome(
+                "private-clear-sign-modal",
+                "Review request",
+                "Preview only. No funds will move.",
+                body.into_any_element(),
+                cx,
+            );
+        }
         let body: AnyElement = match st.clear_sign_plan.as_ref() {
             None => banner(
                 NoticeTone::Neutral,
@@ -369,46 +410,14 @@ impl WorkspaceWindow {
                         cx,
                     ));
                 }
-                let can_confirm = all_acks
-                    && !g.stale
-                    && !offline_or_local
-                    && !g.posture_blocked
-                    && !dispatching
-                    && !st.clear_sign_dry_run_confirmed;
-                let plan_proposal_id = cloak_desktop_service::clear_sign_proposal_id(
-                    plan.revision,
-                    &plan.plan_jcs_sha256,
-                );
-                let plan_receipt = st
-                    .clear_sign_live_receipt
-                    .as_ref()
-                    .filter(|r| r.proposal_id == plan_proposal_id)
-                    .cloned();
-                let persisted_live_outcome = self
-                    .service
-                    .list_clear_sign_outcomes()
-                    .into_iter()
-                    .find(|r| r.proposal_id == plan_proposal_id)
-                    .map(|r| r.outcome);
-                let effective_live_outcome = plan_receipt
-                    .as_ref()
-                    .map(|r| {
-                        cloak_desktop_service::ActivityOutcome::from_stage(
-                            &r.stage,
-                            r.receipt_verified,
-                        )
-                    })
-                    .or(persisted_live_outcome);
-                let live_blocks_resubmit = matches!(
-                    effective_live_outcome,
-                    Some(
-                        cloak_desktop_service::ActivityOutcome::AwaitingSignature
-                            | cloak_desktop_service::ActivityOutcome::Submitted
-                            | cloak_desktop_service::ActivityOutcome::Confirmed
-                            | cloak_desktop_service::ActivityOutcome::OutcomeUnknown
-                    )
-                );
-                let can_confirm = can_confirm && !live_blocks_resubmit;
+                let (effective_live_outcome, receipt) =
+                    plan_outcome(&self.service, plan, st.clear_sign_live_receipt.as_ref());
+                let blocked = dispatching
+                    || offline_or_local
+                    || blocks_resubmit(effective_live_outcome)
+                    || g.stale
+                    || g.posture_blocked
+                    || st.clear_sign_dry_run_confirmed;
                 let confirm_lbl = if dispatching {
                     "Authorizing & Broadcasting…"
                 } else if let Some(outcome) = effective_live_outcome {
@@ -424,14 +433,14 @@ impl WorkspaceWindow {
                     "pf-cs-confirm-plan",
                     confirm_lbl,
                     Btn::Primary,
-                    !can_confirm,
+                    blocked || !all_acks,
                     cx.listener(|this, _, _, cx| this.confirm_staged_clear_sign(cx)),
                 )
                 .small();
-                let mut actions = wrap_bar();
+                let actions = wrap_bar().justify_end();
                 #[cfg(any(test, feature = "fixture-pilot"))]
-                if self.service.is_fixture_mode() {
-                    actions = actions.justify_between().child(act_btn(
+                let actions = actions.when(self.service.is_fixture_mode(), |actions| {
+                    actions.justify_between().child(act_btn(
                         "pf-cs-sim-mutation",
                         "Simulate Revision Mutation",
                         Btn::Ghost,
@@ -444,18 +453,17 @@ impl WorkspaceWindow {
                                 ));
                             });
                         }),
-                    ));
-                } else {
-                    actions = actions.justify_end();
-                }
-                #[cfg(not(any(test, feature = "fixture-pilot")))]
-                {
-                    actions = actions.justify_end();
-                }
-                actions = actions.child(confirm_btn);
+                    ))
+                });
+                let actions = actions.child(confirm_btn);
                 col()
                     .when_some(st.clear_sign_mutated_banner.clone(), |el, msg| {
-                        el.child(banner(NoticeTone::ErrorRed, "Plan mutated — acks cleared", msg, cx))
+                        el.child(banner(
+                            NoticeTone::ErrorRed,
+                            "Plan mutated — acks cleared",
+                            msg,
+                            cx,
+                        ))
                     })
                     .when(g.posture_blocked && !g.stale, |el| {
                         let (head, det) = if g.zama_revoked {
@@ -481,132 +489,62 @@ impl WorkspaceWindow {
                     .child(banner(
                         NoticeTone::Neutral,
                         "Privacy & Execution Boundary",
-                        format!("{} {}", plan.disclosure_note, plan.honest_execution_boundary),
+                        format!(
+                            "{} {}",
+                            plan.disclosure_note, plan.honest_execution_boundary
+                        ),
                         cx,
                     ))
-                    .child(v_flex().gap_1p5().children(plan.required_acks.iter().map(|(id, lbl)| {
-                        let aid = id.clone();
-                        labeled_checkbox(
-                            format!("pf-cs-ack-{id}"),
-                            lbl.clone(),
-                            st.clear_sign_acks.contains(id),
-                            dispatching
-                                || offline_or_local
-                                || live_blocks_resubmit
-                                || g.stale
-                                || g.posture_blocked
-                                || st.clear_sign_dry_run_confirmed,
-                            cx.listener(move |this, checked, _, cx| {
-                                let (id_c, c) = (aid.clone(), *checked);
-                                this.pf_update(cx, |s| {
-                                    if c {
-                                        s.clear_sign_acks.insert(id_c);
-                                    } else {
-                                        s.clear_sign_acks.remove(&id_c);
-                                    }
-                                });
-                            }),
-                        )
-                    })))
-                    .when_some(plan_receipt.clone(), |el, rec| {
-                        let (tone, head, detail) = match rec.stage.as_str() {
-                            "confirmed" if rec.receipt_verified => (
-                                NoticeTone::LiveGreen,
-                                "Sidecar Receipt Verified On Chain",
-                                rec.summary,
-                            ),
-                            "awaiting_hardware_signature" => (
-                                NoticeTone::InfoBlue,
-                                "Awaiting Hardware Device Signature (Not Broadcast)",
-                                format!(
-                                    "{} ({} USB HID packet(s) prepared.)",
-                                    rec.summary,
-                                    rec.hardware_packets_hex.len()
-                                ),
-                            ),
-                            "failed" => (
-                                NoticeTone::ErrorRed,
-                                "Execution Rejected Before Broadcast",
-                                rec.summary,
-                            ),
-                            "reverted_with_fees" => (
-                                NoticeTone::ErrorRed,
-                                "Transaction Reverted On Chain (Fee Charged)",
-                                rec.summary,
-                            ),
-                            "outcome_unknown" => (
-                                NoticeTone::SecurityOrange,
-                                "Outcome Unknown (Check Status Before Retrying)",
-                                rec.summary,
-                            ),
-                            "expired" => (
-                                NoticeTone::SecurityOrange,
-                                "Transaction Expired (Not Included On Chain)",
-                                rec.summary,
-                            ),
-                            _ => (
-                                NoticeTone::SecurityOrange,
-                                "Broadcast Submitted (Receipt Pending)",
-                                rec.summary,
-                            ),
-                        };
-                        el.child(banner(tone, head, detail, cx))
-                    })
+                    .child(v_flex().gap_1p5().children(plan.required_acks.iter().map(
+                        |(id, lbl)| {
+                            let aid = id.clone();
+                            labeled_checkbox(
+                                format!("pf-cs-ack-{id}"),
+                                lbl.clone(),
+                                st.clear_sign_acks.contains(id),
+                                blocked,
+                                cx.listener(move |this, checked, _, cx| {
+                                    let (id_c, c) = (aid.clone(), *checked);
+                                    this.pf_update(cx, |s| {
+                                        if c {
+                                            s.clear_sign_acks.insert(id_c);
+                                        } else {
+                                            s.clear_sign_acks.remove(&id_c);
+                                        }
+                                    });
+                                }),
+                            )
+                        },
+                    )))
                     .when_some(
-                        plan_receipt
-                            .is_none()
-                            .then_some(persisted_live_outcome)
-                            .flatten(),
+                        effective_live_outcome.or(st
+                            .clear_sign_dry_run_confirmed
+                            .then_some(ActivityOutcome::PreviewDryRun)),
                         |el, outcome| {
-                            use cloak_desktop_service::ActivityOutcome as O;
-                            let (tone, head, detail) = match outcome {
-                            O::Confirmed => (
-                                NoticeTone::LiveGreen,
-                                "Recorded Live Outcome: Confirmed",
-                                "A confirmed receipt is recorded in Activity for this plan.",
-                            ),
-                            O::AwaitingSignature => (
-                                NoticeTone::InfoBlue,
-                                "Recorded Live Outcome: Awaiting Signature",
-                                "Pending device signature in Activity — do not resubmit blindly.",
-                            ),
-                            O::Submitted => (
-                                NoticeTone::SecurityOrange,
-                                "Recorded Live Outcome: Submitted",
-                                "Broadcast submitted; check Activity before retrying.",
-                            ),
-                            O::OutcomeUnknown => (
-                                NoticeTone::SecurityOrange,
-                                "Recorded Live Outcome: Unknown",
-                                "Status uncertain; verify on-chain or in Activity before retrying.",
-                            ),
-                            O::RevertedWithFees => (
-                                NoticeTone::ErrorRed,
-                                "Recorded Live Outcome: Reverted (Fee Charged)",
-                                "Previous attempt reverted on chain; see Activity for details.",
-                            ),
-                            O::Expired => (
-                                NoticeTone::SecurityOrange,
-                                "Recorded Live Outcome: Expired",
-                                "Previous attempt expired without inclusion.",
-                            ),
-                            O::PreviewDryRun => (
-                                NoticeTone::InfoBlue,
-                                "Dry-run review recorded (not broadcast)",
-                                "ApprovalBindingV3 verified locally; not broadcast.",
-                            ),
-                        };
-                        el.child(banner(tone, head, detail, cx))
-                    })
-                    .when(
-                        st.clear_sign_dry_run_confirmed && effective_live_outcome.is_none(),
-                        |el| {
-                            el.child(banner(
-                                NoticeTone::InfoBlue,
-                                "Dry-run review recorded (not broadcast)",
-                                "ApprovalBindingV3 verified locally; attach verified custody sidecar to execute.",
-                                cx,
-                            ))
+                            let (label, tone) = activity_outcome_badge(outcome);
+                            let (title, detail) = match receipt {
+                                Some(r) if r.stage == "failed" => {
+                                    ("Rejected before broadcast", r.summary.clone())
+                                }
+                                Some(r) if r.stage == "awaiting_hardware_signature" => (
+                                    "Awaiting hardware signature · Not sent",
+                                    format!(
+                                        "{} ({} packets prepared)",
+                                        r.summary,
+                                        r.hardware_packets_hex.len()
+                                    ),
+                                ),
+                                Some(r) => (label, r.summary.clone()),
+                                None if outcome == ActivityOutcome::PreviewDryRun => {
+                                    (label, "Reviewed locally. Nothing was sent.".into())
+                                }
+                                None => (
+                                    label,
+                                    "Check the recorded outcome in Activity before retrying."
+                                        .into(),
+                                ),
+                            };
+                            el.child(banner(tone, title, detail, cx))
                         },
                     )
                     .child(actions)
@@ -620,6 +558,94 @@ impl WorkspaceWindow {
             body,
             cx,
         )
+    }
+
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    fn fixture_quote(
+        &self,
+        st: &PrivateFundsUiState,
+        plan: &PrivateClearSignPlan,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use wallet_clear_sign_core::format_exact_decimal;
+        let (src, dst) = (st.quote_source, st.quote_target);
+        let id = plan.approval_binding.approval_id;
+        let ai = plan.operation_kind == "preview.fund_ai";
+        // At 2,000 simulated dollars per ETH, one micro-dollar buys 500,000,000 wei.
+        let minimum = super::state::parse_positive_decimal_units(
+            &st.amount_draft,
+            src.relay_decimals() as u8,
+        )
+        .ok()
+        .and_then(|units| match (src.is_stablecoin(), dst.is_stablecoin()) {
+            (true, false) => units.checked_mul_u64(500_000_000),
+            (false, true) => Some(units.div_rem_u64(500_000_000).0),
+            _ => Some(units),
+        })
+        .and_then(|units| units.checked_mul_u64(10_000 - st.slippage_bps))
+        .map(|units| units.div_rem_u64(10_000).0)
+        .filter(|min| !min.is_zero());
+        let Some(min) = minimum else {
+            return col().child(quiet_value(
+                "Choose an amount with a nonzero simulated return.",
+                cx,
+            ));
+        };
+        let output = format_exact_decimal(min, dst.relay_decimals() as u8, true);
+        col()
+            .child(kv_sub(
+                "Simulated minimum",
+                "Sample rate of $2,000 per ETH and no fees.",
+                format!("{output} {}", dst.symbol()),
+                cx,
+            ))
+            .when(ai, |body| {
+                body.child(kv_sub(
+                    "One-time test address",
+                    "Cannot receive funds.",
+                    format!("fixture:{id}"),
+                    cx,
+                ))
+            })
+            .child(act_btn(
+                "pf-quote-simulate",
+                "Simulate settlement",
+                Btn::Ghost,
+                cx.listener(move |this, _, _, cx| {
+                    let Ok(now) = this.service.snapshot() else {
+                        return;
+                    };
+                    this.pf_update(cx, |s| {
+                        let Some(current) = &s.clear_sign_plan else {
+                            return;
+                        };
+                        let g = eval_clear_sign_guard(
+                            &this.service,
+                            s,
+                            current,
+                            now.service_generation,
+                            now.policy_epoch,
+                        );
+                        if current.approval_binding.approval_id != id
+                            || super::state::quote_lifetime(current).is_none()
+                            || g.stale
+                            || g.posture_blocked
+                            || s.active_modal != ActivePrivateModal::ClearSign
+                        {
+                            return;
+                        }
+                        if ai {
+                            s.fixture_vaults.insert(id, FixtureSweep::Ready);
+                        }
+                        s.discard_quote();
+                        s.set_status(pick(
+                            ai,
+                            "Simulation complete. Open Audit to review the test vault.",
+                            "Swap simulated. No funds moved.",
+                        ));
+                    });
+                }),
+            ))
     }
 
     fn confirm_staged_clear_sign(&mut self, cx: &mut Context<Self>) {
@@ -641,11 +667,12 @@ impl WorkspaceWindow {
                 .required_acks
                 .iter()
                 .all(|(id, _)| s.clear_sign_acks.contains(id));
-            if s.clear_sign_dry_run_confirmed
+            if p.rail == PrivateFundsRailId::Overview
+                || s.clear_sign_dry_run_confirmed
                 || s.clear_sign_dispatch_gen.is_some()
                 || s.clear_sign_mutated_banner.is_some()
                 || !all_acks
-                || is_live_outcome_blocking_resubmit(&svc, &p, s.clear_sign_live_receipt.as_ref())
+                || blocks_resubmit(plan_outcome(&svc, &p, s.clear_sign_live_receipt.as_ref()).0)
             {
                 return None;
             }
@@ -696,21 +723,7 @@ impl WorkspaceWindow {
                         }
                     }
                 }
-                s.dry_run_records.insert(
-                    0,
-                    LocalDryRunRecord {
-                        id: format!("dryrun-r{}-{}", p.revision, s.dry_run_records.len()),
-                        rail: p.rail,
-                        headline: p.headline.clone(),
-                        detail: format!(
-                            "JCS {} · Chain {} · Not broadcast",
-                            middle_truncate(&p.plan_jcs_sha256, 18),
-                            p.chain_id
-                        ),
-                        amount_display: p.amount_display.clone(),
-                    },
-                );
-                s.dry_run_records.truncate(64);
+                s.record_local_preview(&p);
                 s.clear_sign_dry_run_confirmed = true;
                 s.set_status("Clear-Sign dry-run recorded (not broadcast).");
                 return None;
@@ -799,10 +812,8 @@ impl WorkspaceWindow {
                             && all_acks
                             && !guard.stale
                             && !guard.posture_blocked
-                            && !is_live_outcome_blocking_resubmit(
-                                &svc,
-                                &plan,
-                                s.clear_sign_live_receipt.as_ref(),
+                            && !blocks_resubmit(
+                                plan_outcome(&svc, &plan, s.clear_sign_live_receipt.as_ref()).0,
                             )
                             && s.clear_sign_plan
                                 .as_ref()
@@ -2065,44 +2076,142 @@ impl WorkspaceWindow {
 
     fn render_privacy_audit_modal(
         &self,
+        st: &PrivateFundsUiState,
         tor_available: bool,
         offline_or_local: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let rows = privacy_audit_rows(tor_available, offline_or_local)
-            .into_iter()
-            .map(|r| {
-                div()
-                    .id(format!("audit-row-{}", r.id))
-                    .child(pf_row(
-                        r.label,
-                        r.detail,
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(rgb(r.tone.border_hex(cx.theme().is_dark())))
-                            .child(r.status),
-                        cx,
-                    ))
-                    .into_any_element()
-            });
-        let body = col()
-            .child(grouped_rows("private-audit-checklist", rows, cx))
-            .child(banner(
-                NoticeTone::Neutral,
-                "5-Layer Cryptographic Boundary",
-                "Account auth (EIP-191/712) · Proofs (BN254/PQ SNARK) · ML-KEM-768/AES-GCM · 0600 Backups · Tor.",
+        let connection = if offline_or_local {
+            "Offline"
+        } else {
+            pick(tor_available, "Active", "Tor required")
+        };
+        let blocked = offline_or_local || !tor_available || st.privacy_shield_hidden;
+        let fixture = self.service.is_fixture_mode();
+        let detail = if blocked {
+            "Unlock Private Funds, show balances and connect through Tor."
+        } else if fixture {
+            "Simulation only. Settle a Fund AI sample to add a one-time vault."
+        } else if st.wallet_chain_id.is_some() {
+            "Wallet connected. Live vault balances and sweeps are unavailable."
+        } else {
+            "No wallet connection verified. Refresh checks wallet status only."
+        };
+        let probing = st.rails_status_gen.is_some();
+        let body = col().child(pf_row(
+            "One-time vaults",
+            detail,
+            btn(
+                "pf-audit-refresh",
+                pick(
+                    probing,
+                    "Refreshing…",
+                    pick(fixture, "Refresh vaults", "Refresh wallet"),
+                ),
+                Btn::Ghost,
+                blocked || probing,
+                cx.listener(|this, _, _, cx| {
+                    #[cfg(any(test, feature = "fixture-pilot"))]
+                    if this.service.is_fixture_mode() {
+                        this.pf_update(cx, |s| {
+                            for state in s.fixture_vaults.values_mut() {
+                                if *state == FixtureSweep::ReadFailed {
+                                    *state = FixtureSweep::Pending;
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    this.refresh_private_rails_runtime_status(cx);
+                }),
+            ),
+            cx,
+        ));
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        let body = body.when(!blocked && fixture, |body| {
+            body.children(
+                st.fixture_vaults
+                    .iter()
+                    .map(|(&id, &state)| self.fixture_sweep_row(id, state, cx)),
+            )
+        });
+        let reads = pick(
+            tor_available && !offline_or_local,
+            "Tor available",
+            "Blocked",
+        );
+        let checks = [
+            ("Wallet storage", "Owner-only encrypted files", "Policy"),
+            ("Proof files", "Hash check before use", "On demand"),
+            ("Private Funds Tor", "Separate from AI traffic", connection),
+            ("Network reads", "Multiple providers over Tor", reads),
+            ("Proofs", "Local proofs and bulk screening", "Policy"),
+            (
+                "One-time addresses",
+                "Wallet audit unavailable",
+                "Not verified",
+            ),
+        ];
+        let body = body
+            .child(section_kv(
+                "private-audit-checklist",
+                "Privacy checks",
+                None,
+                checks,
                 cx,
             ))
             .into_any_element();
 
         self.modal_chrome(
             "private-audit-modal",
-            "Live Privacy Self-Audit",
-            "Local verification of vault encryption, pinned artifacts, Tor isolation, and EOA separation.",
+            "Vaults and privacy",
+            "Wallet status and privacy settings. Sweeps can only return funds to your own pool.",
             body,
             cx,
         )
+    }
+
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    fn fixture_sweep_row(
+        &self,
+        id: uuid::Uuid,
+        state: FixtureSweep,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use FixtureSweep::*;
+        let (status, actions): (_, &[(&str, FixtureSweep)]) = match state {
+            Ready => ("Ready", &[("Simulate sweep to my pool", Pending)]),
+            ReadFailed => ("Balance read failed", &[("Retry read", Pending)]),
+            Reverted => ("Reverted · Balance remains in vault", &[]),
+            Confirmed => ("Confirmed in your test pool", &[]),
+            Pending => (
+                "Pending",
+                &[
+                    ("Confirm", Confirmed),
+                    ("Revert", Reverted),
+                    ("Fail read", ReadFailed),
+                ],
+            ),
+        };
+        // One owner-pool simulation per one-time vault. A retry only re-reads that request.
+        let request = format!("sweep-{id}");
+        let buttons = wrap_bar().children(actions.iter().map(|&(label, next)| {
+            act_btn(
+                format!("{request}-{label}"),
+                label.to_owned(),
+                Btn::Ghost,
+                cx.listener(move |this, _, _, cx| {
+                    this.pf_update(cx, |s| {
+                        if let Some(current) = s.fixture_vaults.get_mut(&id)
+                            && *current == state
+                        {
+                            *current = next;
+                        }
+                    });
+                }),
+            )
+        }));
+        pf_row(format!("Simulated vault · {status}"), request, buttons, cx)
     }
 
     pub(super) fn stage_allowance_revoke(

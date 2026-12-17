@@ -1,5 +1,6 @@
 //! Ultra-lean, schema-driven rail panels for Overview + all 11 Private Funds rails.
 
+use cloak_core::bridge::BridgeAsset;
 use cloak_core::seal::{BACKUP_WARNING, SEAL_MAINNET_AUDITED, SEPOLIA_POOL, SEPOLIA_RFQ_ADAPTER};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::starfish::{QUANTUM_STATUS_NOTICE, STARFISH_MAINNET_LANDER};
@@ -63,14 +64,17 @@ use crate::state::{AppSession, FundsStore};
 use crate::workspace::WorkspaceWindow;
 
 use super::RailClearSignSpec;
-use super::models::{allowances_for_mode, mask_if_shielded};
+use super::models::{
+    ActivityEntry, activity_csv, allowances_for_mode, mask_if_shielded,
+    rail_rows_for_mode_with_live,
+};
 use super::shell::{choice_bar, input_strip, pf_row};
 use super::state::{
-    ActivePrivateModal, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab, PqaiDevnetChoice,
-    PrivateFundsUiState, SharedInputs, StagedConfirmEffect, copy_owned_secret_to_clipboard,
-    ensure_window_inputs, locate_and_verify_sidecar_binary, parse_nonzero_evm_addr,
-    parse_positive_decimal_units, parse_positive_micro_usd, scrub_owned_clipboard_if_matching,
-    wipe_opt_secret, with_window_state,
+    ActivePrivateModal, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab, OverviewTab,
+    PqaiDevnetChoice, PrivateFundsUiState, SharedInputs, StagedConfirmEffect,
+    copy_owned_secret_to_clipboard, ensure_window_inputs, locate_and_verify_sidecar_binary,
+    parse_nonzero_evm_addr, parse_positive_decimal_units, parse_positive_micro_usd,
+    scrub_owned_clipboard_if_matching, wipe_opt_secret, with_window_state,
 };
 
 pub(super) fn ppv2_chain_meta(chain: &str) -> (u64, bool) {
@@ -297,7 +301,36 @@ impl WorkspaceWindow {
         }
         use PrivateFundsRailId as R;
         match st.active_rail {
-            R::Overview => self.panel_overview(st, sess, funds, cx).into_any_element(),
+            R::Overview => {
+                use OverviewTab::*;
+                let tabs = choice_bar(
+                    "pf-overview",
+                    st.overview_tab,
+                    &[
+                        (Balances, "Balances"),
+                        (Activity, "Activity"),
+                        (FundAi, "Fund AI"),
+                        (Swaps, "Swaps"),
+                    ],
+                    &self.window_id,
+                    PrivateFundsUiState::select_overview,
+                    cx,
+                );
+                let content = match st.overview_tab {
+                    Balances => self.panel_overview(st, sess, funds, cx).into_any_element(),
+                    _ if qr_display_blocked(st, sess) => {
+                        let message = pick(
+                            st.privacy_shield_hidden,
+                            "Select Show Balances to view details.",
+                            &p.headline,
+                        );
+                        quiet_value(message.to_owned(), cx).into_any_element()
+                    }
+                    Activity => self.panel_activity(st, cx),
+                    FundAi | Swaps => self.panel_wallet_quote(st, p, cx),
+                };
+                col().gap_3().child(tabs).child(content).into_any_element()
+            }
             R::PrivacyPoolsV2 => self.panel_ppv2(st, sess, p, cx).into_any_element(),
             R::Railgun => self.panel_railgun(st, sess, p, cx).into_any_element(),
             R::Zcash => self.panel_zcash(st, sess, p, cx).into_any_element(),
@@ -493,52 +526,71 @@ impl WorkspaceWindow {
         rail: PrivateFundsRailId,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let overview = st.active_rail == PrivateFundsRailId::Overview;
         let probing = st.rails_status_gen.is_some();
-        let locked = self.service.snapshot().map(|s| s.locked).unwrap_or(true);
-        let rp = self
+        let prod = st.monerium_env == MoneriumEnvChoice::Production;
+        let p = self
             .service
-            .evaluate_rail_posture(rail, false, st.monerium_prod_opted_in, false);
+            .evaluate_rail_posture(rail, prod, st.monerium_prod_opted_in, false);
         let (badge, tone, detail) = match st.rail_runtime_status(rail) {
+            _ if !p.network_allowed => (p.short_human_status(), NoticeTone::Neutral, p.detail),
             Some(rt) => {
-                let (badge, tone) = if locked || !rp.network_allowed {
-                    (rp.short_human_status(), NoticeTone::Neutral)
-                } else {
-                    let t = match rt.connection {
-                        RailConnectionState::ConnectedSynced => NoticeTone::LiveGreen,
-                        RailConnectionState::StagedDisconnected => NoticeTone::InfoBlue,
-                        RailConnectionState::NotConnected => NoticeTone::SecurityOrange,
-                    };
-                    (rt.connection.label(), t)
+                let tone = match rt.connection {
+                    RailConnectionState::ConnectedSynced => NoticeTone::LiveGreen,
+                    RailConnectionState::StagedDisconnected => NoticeTone::InfoBlue,
+                    RailConnectionState::NotConnected => NoticeTone::SecurityOrange,
                 };
-                let mut d = if locked {
-                    "Unlock Private Funds to view live sidecar status.".into()
-                } else {
-                    rt.detail.clone()
-                };
-                if !locked && let Some(ref bal) = rt.balance_summary {
-                    d = format!("{} · {d}", mask_if_shielded(bal, st.privacy_shield_hidden));
+                let mut detail = rt.detail.clone();
+                if !overview && let Some(bal) = &rt.balance_summary {
+                    detail = format!(
+                        "{} · {detail}",
+                        mask_if_shielded(bal, st.privacy_shield_hidden)
+                    );
                 }
-                (badge, tone, d)
+                let label = match (rail, rt.connection) {
+                    (PrivateFundsRailId::PrivacyPoolsV2, RailConnectionState::ConnectedSynced) => {
+                        "Wallet connected"
+                    }
+                    _ => rt.connection.label(),
+                };
+                (label, tone, detail)
             }
             None => (
-                "Sidecar / daemon not connected",
+                "Not connected",
                 NoticeTone::Neutral,
-                "Click Refresh Status to inspect live custody sidecar & daemon state.".into(),
+                rail.spec().summary.to_owned(),
             ),
         };
+        let action = if overview {
+            act_btn(
+                format!("overview-open-{}", rail.key()),
+                "Open",
+                Btn::Ghost,
+                cx.listener(move |this, _, window, cx| {
+                    scrub_owned_clipboard_if_matching(cx, &this.window_id, None, &this.service);
+                    this.service
+                        .teardown_custody_sidecars("Switched Private Funds rail");
+                    this.switch_private_rail(rail, window, cx);
+                }),
+            )
+        } else {
+            btn(
+                format!("pf-rail-refresh-{}", rail.key()),
+                pick(probing, "Checking…", "Refresh"),
+                Btn::Ghost,
+                probing || p.requires_hard_teardown || st.last_locked,
+                cx.listener(move |this, _, _, cx| {
+                    if rail == PrivateFundsRailId::PrivacyPoolsV2 {
+                        this.refresh_all_stores(cx);
+                    }
+                    this.refresh_private_rails_runtime_status(cx);
+                }),
+            )
+        };
         pf_row(
-            format!("{} Live Runtime Status", rail.spec().short_label),
+            rail.spec().title,
             detail,
-            btn_pair(
-                status_pill(badge, tone, cx),
-                btn(
-                    format!("pf-rail-refresh-{}", rail.key()),
-                    pick(probing, "Checking…", "Refresh"),
-                    Btn::Ghost,
-                    probing,
-                    cx.listener(|this, _, _, cx| this.refresh_private_rails_runtime_status(cx)),
-                ),
-            ),
+            btn_pair(status_pill(badge, tone, cx), action),
             cx,
         )
     }
@@ -800,6 +852,277 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    fn panel_activity(&self, st: &PrivateFundsUiState, cx: &mut Context<Self>) -> AnyElement {
+        const PAGE: usize = 16;
+        let mode = self.break_ui_mode(cx);
+        let activity = &st.activity;
+        use super::state::ActivityLoad::*;
+        let saved = match &activity.load {
+            _ if mode != BreakUiMode::Normal => Arc::default(),
+            Ready(rows) => rows.clone(),
+            Failed => {
+                return self.srow(
+                    "Couldn’t read wallet activity",
+                    "Check the wallet connection.",
+                    ("pf-activity-retry", "Retry", false, false),
+                    |s| s.activity.load = Idle,
+                    cx,
+                );
+            }
+            Idle | Reading(_) => {
+                if matches!(activity.load, Idle) {
+                    self.load_wallet_activity(st, cx);
+                }
+                return quiet_value("Reading activity…", cx).into_any_element();
+            }
+        };
+        let previews = rail_rows_for_mode_with_live(st, st.active_rail, mode, &[])
+            .into_iter()
+            .map(|row| ActivityEntry {
+                source: "Previews",
+                network: "Local",
+                updated: String::new(),
+                row,
+            })
+            .collect::<Vec<_>>();
+        let query = st.filter_query.trim().to_ascii_lowercase();
+        let filter = activity.filter;
+        let matches = move |e: &&ActivityEntry| {
+            (filter.is_empty() || filter == e.source) && e.row.matches(&query)
+        };
+        let entries: Vec<_> = saved.iter().chain(&previews).filter(&matches).collect();
+        let count = entries.len();
+        let pages = count.div_ceil(PAGE).max(1);
+        let page = activity.page.min(pages - 1);
+        let rows = entries
+            .iter()
+            .skip(page * PAGE)
+            .take(PAGE)
+            .map(|entry| {
+                let mut row = entry.row.clone();
+                if !entry.updated.is_empty() {
+                    row.secondary = format!("{} · {}", entry.updated, row.secondary);
+                }
+                row
+            })
+            .collect();
+        let actions = wrap_bar()
+            .child(self.sbtn(
+                "pf-activity-refresh",
+                "Refresh",
+                false,
+                mode != BreakUiMode::Normal,
+                |s| s.activity.load = Idle,
+                cx,
+            ))
+            .child(btn(
+                "pf-activity-export",
+                "Export redacted CSV",
+                Btn::Ghost,
+                mode != BreakUiMode::Normal || count == 0,
+                cx.listener(move |this, _, _, cx| {
+                    let csv = activity_csv(saved.iter().chain(&previews).filter(&matches));
+                    this.export_wallet_activity(csv, cx);
+                }),
+            ))
+            .children(
+                [
+                    ("Previous", page.saturating_sub(1)),
+                    ("Next", (page + 1).min(pages - 1)),
+                ]
+                .map(|(label, target)| {
+                    btn(
+                        format!("pf-activity-{label}"),
+                        label,
+                        Btn::Ghost,
+                        target == page,
+                        cx.listener(move |this, _, _, cx| {
+                            this.pf_update(cx, |s| {
+                                s.activity.page = target;
+                                s.rail_list_scroll = UniformListScrollHandle::new();
+                            })
+                        }),
+                    )
+                }),
+            );
+        let filters = [
+            ("", "All"),
+            ("Reviews", "Reviews"),
+            ("Transactions", "Transactions"),
+            ("Previews", "Previews"),
+        ];
+        let chips = choice_bar(
+            "pf-activity-filter",
+            filter,
+            &filters,
+            &self.window_id,
+            |s, filter| {
+                s.activity.filter = filter;
+                s.activity.page = 0;
+                s.rail_list_scroll = UniformListScrollHandle::new();
+            },
+            cx,
+        );
+        let note = "Latest 64 reviews plus transactions and local previews. Export omits addresses, hashes and memos.";
+        col()
+            .child(chips)
+            .child(header_bar(
+                format!("{count} matches · Page {} of {pages}", page + 1),
+                Some(note.into()),
+                Some(actions.into_any_element()),
+                cx,
+            ))
+            .child(self.render_virtualized_rail_rows(
+                st,
+                "Activity",
+                "No matching activity",
+                rows,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn panel_wallet_quote(
+        &self,
+        st: &PrivateFundsUiState,
+        p: &PrivateFundsPostureDecision,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use BridgeAsset::{BaseUsdc, EthereumEth, TempoUsdce};
+        let assets = [BaseUsdc, EthereumEth, TempoUsdce].map(|asset| (asset, asset.short_label()));
+        let providers = [
+            (EthereumEth, "zkAPI"),
+            (BaseUsdc, "Venice"),
+            (TempoUsdce, "Boundless"),
+        ];
+        let ai = st.overview_tab == OverviewTab::FundAi;
+        let (src, dst) = (st.quote_source, st.quote_target);
+        let targets = if ai { &providers } else { &assets };
+        let decimals = src.relay_decimals() as u8;
+        let amount = parse_positive_decimal_units(&st.amount_draft, decimals);
+        let recipient = if st.recipient_draft.trim().is_empty() && ai {
+            Ok("No provider deposit address".into())
+        } else {
+            parse_nonzero_evm_addr(&st.recipient_draft)
+        };
+        let hint = if !p.network_allowed {
+            Some(p.headline.as_str())
+        } else if !ai && src == dst {
+            Some("Choose different assets for the swap.")
+        } else if amount.is_err() {
+            Some("Enter a positive amount in the source asset’s units.")
+        } else if recipient.is_err() {
+            Some("Enter a valid, nonzero Ethereum address. Check mixed-case spelling.")
+        } else {
+            None
+        };
+        let exact = amount
+            .map(|u| format_exact_decimal(u, decimals, true))
+            .unwrap_or_default();
+        let Some((_, destination)) = targets.iter().find(|(asset, _)| *asset == dst) else {
+            return quiet_value("Destination unavailable.", cx).into_any_element();
+        };
+        let route = if ai {
+            format!("{destination} ({})", dst.short_label())
+        } else {
+            dst.short_label().to_owned()
+        };
+        let mut spec = RailClearSignSpec::simple(
+            PrivateFundsRailId::Overview,
+            pick(ai, "preview.fund_ai", "preview.swap"),
+            pick(ai, "Fund AI", "Swap assets"),
+            (src.chain_id(), true),
+            recipient.unwrap_or_default(),
+            format!(
+                "{exact} {} → {route} · Max slippage {}.{:02}%",
+                src.short_label(),
+                st.slippage_bps / 100,
+                st.slippage_bps % 100
+            ),
+            "Preview only. No signature or transfer.",
+        );
+        spec.token = Some((src.symbol().into(), decimals));
+        let wid = &self.window_id;
+        let from = choice_bar(
+            "pf-quote-source",
+            src,
+            &assets,
+            wid,
+            |s, asset| {
+                s.quote_source = asset;
+                s.discard_quote();
+            },
+            cx,
+        );
+        let to = choice_bar(
+            "pf-quote-target",
+            dst,
+            targets,
+            wid,
+            |s, asset| {
+                s.quote_target = asset;
+                s.discard_quote();
+            },
+            cx,
+        );
+        let options = [(30, "0.3%"), (50, "0.5%"), (100, "1%"), (200, "2%")];
+        let slip = choice_bar(
+            "pf-quote-slip",
+            st.slippage_bps,
+            &options,
+            wid,
+            |s, bps| {
+                s.slippage_bps = bps;
+                s.discard_quote();
+            },
+            cx,
+        );
+        let input = self.two_input_strip(
+            st,
+            ("pf-quote-edit", "Enter amount and address"),
+            ("pf-quote-amount", 120., |i| &i.amount),
+            ("pf-quote-address", 180., |i| &i.recipient),
+            cx,
+        );
+        let review = self.cs_btn(
+            "pf-quote-preview",
+            "Review request",
+            (true, hint.is_some()),
+            spec,
+            None,
+            cx,
+        );
+        let destination_label = pick(ai, "Optional provider address", "Recipient address");
+        let note = if self.service.is_fixture_mode() {
+            "Simulation only. No funds move."
+        } else if ai {
+            "Mainnet preview only. Live quotes and one-time addresses are unavailable."
+        } else {
+            "Mainnet preview only. Live swap quotes are unavailable."
+        };
+        let rows = [
+            pf_row("From", "", from, cx),
+            pf_row(pick(ai, "Provider", "To"), dst.short_label(), to, cx),
+            pf_row("Max slippage", "", slip, cx),
+            input,
+            pf_row(
+                destination_label,
+                hint.unwrap_or("Preview expires after five minutes.")
+                    .to_owned(),
+                review,
+                cx,
+            ),
+        ];
+        action_group(
+            "pf-quote",
+            pick(ai, "Fund AI", "Swap assets"),
+            Some(note.into()),
+            rows,
+            cx,
+        )
+        .into_any_element()
+    }
+
     fn panel_overview(
         &self,
         st: &PrivateFundsUiState,
@@ -808,8 +1131,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let break_mode = self.break_ui_mode(cx);
-        let h = st.privacy_shield_hidden;
-        let is_prod = st.monerium_env == MoneriumEnvChoice::Production;
+        let h = st.privacy_shield_hidden || sess.locked;
         let mut pos_rows: Vec<AnyElement> = match break_mode {
             BreakUiMode::Empty => vec![kv_sub(
                 "Observed Local Positions",
@@ -855,7 +1177,7 @@ impl WorkspaceWindow {
                             p.observed_source,
                             mask_if_shielded(&holds, h)
                         ),
-                        p.account_id.clone(),
+                        mask_if_shielded(&p.account_id, h),
                         true,
                         quiet_value(mask_if_shielded(&obs, h), cx),
                         cx,
@@ -863,66 +1185,38 @@ impl WorkspaceWindow {
                 })
                 .collect(),
         };
-        if break_mode == BreakUiMode::Normal
-            && let Some(ref pub_addr) = st.wallet_public_address
-            && !pub_addr.trim().is_empty()
-        {
-            pos_rows.push(self.render_receive_qr_row(
-                "overview-wallet-eoa",
-                "Opened EVM Custody Address QR",
-                pub_addr.trim(),
-                st,
-                sess,
-                cx,
-            ));
-        }
-        if break_mode == BreakUiMode::Normal
-            && let Some(first_pos) = funds.positions.first()
-            && !first_pos.account_id.trim().is_empty()
-        {
-            pos_rows.push(self.render_receive_qr_row(
-                "overview-receive",
-                "Observed Receive Address QR",
-                first_pos.account_id.trim(),
-                st,
-                sess,
-                cx,
-            ));
-        }
-        let wallet_sc = st.rails_runtime.wallet_sidecar.as_ref();
-        let zcash_sc = st.rails_runtime.zcash_sidecar.as_ref();
-        pos_rows.push(kv_sub(
-            "EVM / RAILGUN / PPv2 Custody Sidecar (cloak-wallet)",
-            wallet_sc.map(|s| s.detail.clone()).unwrap_or_else(|| {
-                "Custody sidecar not staged — click Refresh Status to probe.".into()
-            }),
-            pick(
-                wallet_sc.is_some_and(|s| s.staged && s.verified),
-                pick(
-                    wallet_sc.is_some_and(|s| s.running),
-                    "Running · Verified",
-                    "Staged · Verified",
+        if break_mode == BreakUiMode::Normal {
+            let opened = st.wallet_public_address.as_deref();
+            let observed = funds.positions.first().map(|p| p.account_id.as_str());
+            for (id, title, address) in [
+                (
+                    "overview-wallet-eoa",
+                    "Opened EVM Custody Address QR",
+                    opened,
                 ),
-                "Not staged",
-            ),
-            cx,
-        ));
-        pos_rows.push(kv_sub(
-            "Zcash Orchard Sidecar (cloak-zcash-wallet)",
-            zcash_sc
-                .map(|s| s.detail.clone())
-                .unwrap_or_else(|| "Sidecar / daemon not connected.".into()),
-            pick(
-                zcash_sc.is_some_and(|s| s.staged && s.verified),
-                pick(
-                    zcash_sc.is_some_and(|s| s.running),
-                    "Running · Verified",
-                    "Staged · Verified",
-                ),
-                "Not connected",
-            ),
-            cx,
-        ));
+                ("overview-receive", "Observed Receive Address QR", observed),
+            ] {
+                if let Some(value) = address.map(str::trim).filter(|a| !a.is_empty()) {
+                    pos_rows.push(self.render_receive_qr_row(id, title, value, st, sess, cx));
+                }
+            }
+        }
+        let runtime = &st.rails_runtime;
+        for (name, status) in [
+            ("EVM wallet", &runtime.wallet_sidecar),
+            ("Zcash wallet", &runtime.zcash_sidecar),
+        ] {
+            let label = match status {
+                Some(s) if s.staged && s.verified => {
+                    pick(s.running, "Running · Verified", "Staged · Verified")
+                }
+                _ => "Not connected",
+            };
+            let detail = status
+                .as_ref()
+                .map_or("Refresh to check the wallet.", |s| &s.detail);
+            pos_rows.push(kv_sub(name, detail.to_owned(), label, cx));
+        }
         let summary_val = match break_mode {
             BreakUiMode::Empty => "0 positions".into(),
             BreakUiMode::One => "1 preview position".into(),
@@ -934,64 +1228,9 @@ impl WorkspaceWindow {
                 "observed positions",
             ),
         };
-        let rail_rows: Vec<AnyElement> = PrivateFundsRailId::RAILS_ONLY
+        let rail_rows: Vec<_> = PrivateFundsRailId::RAILS_ONLY
             .iter()
-            .copied()
-            .map(|rail| {
-                let sp = rail.spec();
-                let rp = self.service.evaluate_rail_posture(
-                    rail,
-                    is_prod,
-                    st.monerium_prod_opted_in,
-                    false,
-                );
-                let (rt_label, rt_tone, rt_sub) = match st.rail_runtime_status(rail) {
-                    Some(rt) => {
-                        let tone = match rt.connection {
-                            RailConnectionState::ConnectedSynced => NoticeTone::LiveGreen,
-                            RailConnectionState::StagedDisconnected => NoticeTone::InfoBlue,
-                            RailConnectionState::NotConnected => NoticeTone::Neutral,
-                        };
-                        (rt.connection.label(), tone, rt.detail.clone())
-                    }
-                    None => (
-                        "Sidecar / daemon not connected",
-                        NoticeTone::Neutral,
-                        sp.summary.to_owned(),
-                    ),
-                };
-                let tag = pick(rp.network_allowed, rt_label, rp.short_human_status());
-                let pill_tone = if rp.network_allowed {
-                    rt_tone
-                } else {
-                    NoticeTone::Neutral
-                };
-                let open = act_btn(
-                    format!("overview-open-{}", rail.key()),
-                    "Open",
-                    Btn::Ghost,
-                    cx.listener(move |this, _, w, cx| {
-                        let wid = this.window_id.clone();
-                        let prev = with_window_state(cx, &wid, |s| s.active_rail);
-                        if prev != rail {
-                            scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
-                            this.service
-                                .teardown_custody_sidecars("Switched Private Funds rail");
-                        }
-                        this.switch_private_rail(rail, w, cx);
-                    }),
-                );
-                pf_row(
-                    sp.title,
-                    rt_sub,
-                    row_wrap()
-                        .gap_1p5()
-                        .items_center()
-                        .child(status_pill(tag, pill_tone, cx))
-                        .child(open),
-                    cx,
-                )
-            })
+            .map(|&rail| self.rail_runtime_status_row(st, rail, cx))
             .collect();
         let bkp = match &st.seal_backup_gate {
             SealBackupGate::VerifiedByBinary { .. } => "Binary Verified",
@@ -999,52 +1238,23 @@ impl WorkspaceWindow {
             SealBackupGate::NotExported => "Not verified",
         };
         let probing = st.rails_status_gen.is_some();
-        let overview_actions = wrap_bar()
-            .child(btn(
-                "private-refresh-rails-status",
-                pick(probing, "Refreshing…", "Refresh Rail Status"),
-                Btn::Ghost,
-                probing,
-                cx.listener(|this, _, _, cx| this.refresh_private_rails_runtime_status(cx)),
-            ))
-            .child(act_btn(
-                "private-overview-seed-recovery",
-                "Vault & Seed…",
-                Btn::Ghost,
-                cx.listener(|this, _, w, cx| {
-                    let wid = this.window_id.clone();
-                    ensure_window_inputs(w, cx, &wid);
-                    this.pf_update(cx, |s| {
-                        s.active_modal = ActivePrivateModal::SeedRecovery;
-                        s.pending_modal_focus = true;
-                    });
-                }),
-            ))
-            .child(act_btn(
-                "private-switch-rail",
-                "Switch to Zcash rail (triggers teardown)",
-                Btn::Ghost,
-                cx.listener(|this, _, w, cx| {
-                    let wid = this.window_id.clone();
-                    scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
-                    this.service
-                        .teardown_custody_sidecars("Switched Private Funds rail");
-                    this.switch_private_rail(PrivateFundsRailId::Zcash, w, cx);
-                }),
-            ))
-            .into_any_element();
+        let refresh = btn(
+            "private-refresh-rails-status",
+            pick(probing, "Refreshing…", "Refresh wallet status"),
+            Btn::Ghost,
+            probing
+                || st.last_locked
+                || st.last_offline
+                || st.last_profile == Some(SecurityProfile::LocalOnly),
+            cx.listener(|this, _, _, cx| this.refresh_private_rails_runtime_status(cx)),
+        );
         rail_stack(
             None,
             vec![
                 (
                     "Observed Custody Summary",
                     mask_if_shielded(&summary_val, h),
-                    "Live DesktopService ledger · zero fabricated balances",
-                ),
-                (
-                    "Swaps · Fund AI · Bridge",
-                    "Coming in next wallet wave".into(),
-                    "CoW · Across · CCTP (ephemeral vaults isolated from EOA)",
+                    "From local wallet records",
                 ),
                 ("SEAL Backup Gate", bkp.into(), "0600 encrypted archive"),
             ],
@@ -1055,7 +1265,7 @@ impl WorkspaceWindow {
         .child(header_bar(
             "All 11 Private Rails",
             Some("Rail switches trigger teardown & clipboard wipe.".into()),
-            Some(overview_actions),
+            Some(refresh.into_any_element()),
             cx,
         ))
         .child(grouped_rows("private-overview-rails", rail_rows, cx))
@@ -1125,11 +1335,8 @@ impl WorkspaceWindow {
             } else {
                 format!(
                     "Amount: {} · Target: {}",
-                    amt_res
-                        .as_ref()
-                        .map(|u| format!("{} USDC", format_exact_decimal(*u, 6, true)))
-                        .unwrap_or_else(|e| e.clone()),
-                    addr_res.as_ref().cloned().unwrap_or_else(|e| e.clone()),
+                    amt_res.as_ref().err().unwrap_or(&amt_disp),
+                    addr_res.as_ref().unwrap_or_else(|e| e),
                 )
             };
         let ens_sub = st
@@ -1138,8 +1345,48 @@ impl WorkspaceWindow {
             .map(|(n, a)| format!("Resolved {n} → {a}"))
             .unwrap_or_else(|| "Bulk-only ASP; .eth lookups route strictly over Tor.".into());
         let ens_busy = st.ens_resolve_gen.is_some();
+        let connected = st.wallet_chain_id == Some(cid) && st.wallet_sidecar_ready();
+        let fixture = self.service.is_fixture_mode();
+        let pool_detail = if !net {
+            p.headline.clone()
+        } else if fixture {
+            "Test amounts fill the deposit review. No deposit is sent.".into()
+        } else if !connected {
+            format!("Pool unavailable. Open your {chain} wallet and refresh.")
+        } else {
+            "Choose a preset to fill the deposit amount. Live pool statistics and sync are unavailable.".into()
+        };
+        // USDC denominations from the wallet engine's CANONICAL_BUCKETS, never inferred crowd sizes.
+        let presets = wrap_bar().children(["100", "500", "1000", "5000"].map(|amount| {
+            let mut deposit = shield.clone();
+            deposit.amount_display = format!("{amount} USDC");
+            btn(
+                format!("ppv2-amount-{amount}"),
+                deposit.amount_display.clone(),
+                Btn::Ghost,
+                !net || (!connected && !fixture)
+                    || st.rails_status_gen.is_some()
+                    || st.clear_sign_dispatch_gen.is_some(),
+                cx.listener(move |this, _, window, cx| {
+                    ensure_window_inputs(window, cx, &this.window_id);
+                    let input = with_window_state(cx, &this.window_id, |s| {
+                        s.invalidate_clear_sign("Deposit amount changed.");
+                        s.amount_draft = amount.into();
+                        s.inputs.as_ref().map(|i| i.amount.clone())
+                    });
+                    if let Some(input) = input {
+                        input.update(cx, |i, cx| i.set_value(amount, window, cx));
+                    }
+                    if !deposit.target_address.is_empty() {
+                        this.stage_rail_clear_sign(deposit.clone(), None, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+        }));
         let mut rows = vec![
             self.rail_runtime_status_row(st, PrivateFundsRailId::PrivacyPoolsV2, cx),
+            pf_row(format!("{chain} pool"), pool_detail, presets, cx),
             pf_row(
                 "Runtime Pack (anon_funds_ppv2)",
                 "Opt-in SHA-256 verification over Tor before proving.",

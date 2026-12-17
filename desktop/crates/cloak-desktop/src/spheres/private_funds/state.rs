@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
+use cloak_core::bridge::BridgeAsset;
 use cloak_core::seal_exec::{verify_backup_file, verify_pinned_binary};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::sidecar_integrity::{
@@ -24,6 +25,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateClearSignPlan, PrivateFundsRailId, PrivateTransportPolicy, SealBackupGate,
     contains_banking_pii_or_secret,
 };
+use cloak_platform::chrome::PrivateFundsSubRoute;
 use cloak_ui_kit::BreakUiMode;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
@@ -33,6 +35,50 @@ use wallet_clear_sign_core::{
 
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverviewTab {
+    #[default]
+    Balances,
+    Activity,
+    FundAi,
+    Swaps,
+}
+
+#[derive(Clone, Default)]
+pub enum ActivityLoad {
+    #[default]
+    Idle,
+    Reading(u64),
+    Ready(std::sync::Arc<[super::models::ActivityEntry]>),
+    Failed,
+}
+
+#[derive(Clone, Default)]
+pub struct ActivityView {
+    pub load: ActivityLoad,
+    pub filter: &'static str,
+    pub page: usize,
+}
+
+#[cfg(any(test, feature = "fixture-pilot"))]
+#[derive(Clone, Copy, PartialEq)]
+pub enum FixtureSweep {
+    Ready,
+    Pending,
+    ReadFailed,
+    Reverted,
+    Confirmed,
+}
+
+pub fn quote_lifetime(plan: &PrivateClearSignPlan) -> Option<Duration> {
+    let expiry =
+        chrono::DateTime::parse_from_rfc3339(&plan.approval_binding.expires_at_rfc3339).ok()?;
+    (expiry.to_utc() - chrono::Utc::now())
+        .to_std()
+        .ok()
+        .filter(|d| !d.is_zero())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActivePrivateModal {
@@ -372,6 +418,13 @@ pub struct SharedInputs {
 #[derive(Clone)]
 pub struct PrivateFundsUiState {
     pub terms_accepted: bool,
+    pub overview_tab: OverviewTab,
+    pub activity: ActivityView,
+    pub quote_source: BridgeAsset,
+    pub quote_target: BridgeAsset,
+    pub slippage_bps: u64,
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    pub fixture_vaults: BTreeMap<uuid::Uuid, FixtureSweep>,
     pub active_rail: PrivateFundsRailId,
     pub rail_sidebar_open: bool,
     pub privacy_shield_hidden: bool,
@@ -502,6 +555,13 @@ impl Default for PrivateFundsUiState {
         };
         Self {
             terms_accepted: false,
+            overview_tab: OverviewTab::Balances,
+            activity: ActivityView::default(),
+            quote_source: BridgeAsset::BaseUsdc,
+            quote_target: BridgeAsset::EthereumEth,
+            slippage_bps: 50,
+            #[cfg(any(test, feature = "fixture-pilot"))]
+            fixture_vaults: BTreeMap::new(),
             active_rail: PrivateFundsRailId::Overview,
             rail_sidebar_open: true,
             privacy_shield_hidden: false,
@@ -640,54 +700,56 @@ impl Drop for PrivateFundsUiState {
 }
 
 impl PrivateFundsUiState {
+    pub fn select_overview(&mut self, tab: OverviewTab) {
+        if self.overview_tab != tab {
+            self.overview_tab = tab;
+            self.activity = ActivityView::default();
+            self.rail_list_scroll = UniformListScrollHandle::new();
+            self.filter_query.clear();
+            self.amount_draft.clear();
+            self.recipient_draft.clear();
+            self.pending_input_sync = Some(self.active_rail);
+            self.invalidate_clear_sign("Review the new request.");
+        }
+    }
+
     pub fn apply_sub_route(
         &mut self,
         sub: Option<&str>,
         item_id: Option<&str>,
     ) -> Option<PrivateFundsRailId> {
+        use ActivePrivateModal as Modal;
         let lower = sub.map(|s| s.trim().to_ascii_lowercase());
-        let target_rail = match lower.as_deref() {
-            Some("overview" | "summary" | "") => Some(PrivateFundsRailId::Overview),
-            Some("ppv2" | "privacy-pools" | "privacypools" | "privacy_pools_v2") => {
-                Some(PrivateFundsRailId::PrivacyPoolsV2)
-            }
-            Some("railgun") => Some(PrivateFundsRailId::Railgun),
-            Some("zcash" | "zec") => Some(PrivateFundsRailId::Zcash),
-            Some("pqai" | "pqai-ethereum" | "pqai_ethereum" | "hegota") => {
-                Some(PrivateFundsRailId::PqaiEthereum)
-            }
-            Some("tacit" | "starfish") => Some(PrivateFundsRailId::Tacit),
-            Some("seal") => Some(PrivateFundsRailId::Seal),
-            Some("aztec" | "zkmoney" | "aztec-zkmoney") => Some(PrivateFundsRailId::Aztec),
-            Some("zama") => Some(PrivateFundsRailId::Zama),
-            Some("monerium" | "sepa") => Some(PrivateFundsRailId::Monerium),
-            Some("gnosis-vpn" | "gnosis_vpn" | "gnosisvpn" | "hopr" | "vpn") => {
-                Some(PrivateFundsRailId::GnosisVpn)
-            }
-            Some("signer" | "defi" | "native-signer" | "native_signer_defi" | "safe") => {
-                Some(PrivateFundsRailId::NativeSignerDefi)
-            }
-            Some("allowances") => {
-                self.active_modal = ActivePrivateModal::AllowanceManager;
-                None
-            }
-            Some("hardware") => {
-                self.active_modal = ActivePrivateModal::HardwareSigner;
-                None
-            }
-            Some("audit") => {
-                self.active_modal = ActivePrivateModal::PrivacyAudit;
-                None
-            }
-            Some("clear-sign" | "clearsign") => {
-                self.active_modal = ActivePrivateModal::ClearSign;
-                None
-            }
-            Some("seed" | "vault" | "recovery" | "backup") => {
-                self.active_modal = ActivePrivateModal::SeedRecovery;
-                None
-            }
+        let slug = lower.as_deref();
+        let modal = match slug {
+            Some("allowances") => Some(Modal::AllowanceManager),
+            Some("hardware") => Some(Modal::HardwareSigner),
+            Some("audit" | "vaultsaudit" | "vaults-audit") => Some(Modal::PrivacyAudit),
+            Some("clear-sign" | "clearsign") => Some(Modal::ClearSign),
+            Some("seed" | "vault" | "recovery" | "backup") => Some(Modal::SeedRecovery),
             _ => None,
+        };
+        let target_rail = if let Some(modal) = modal {
+            self.active_modal = modal;
+            None
+        } else {
+            slug.and_then(|key| {
+                let route = match key {
+                    "summary" | "" | "activity" | "fundai" | "fund-ai" | "swaps" => {
+                        PrivateFundsSubRoute::Overview
+                    }
+                    "pool" | "privacy_pools_v2" => PrivateFundsSubRoute::PrivacyPools,
+                    "pqai_ethereum" => PrivateFundsSubRoute::PqaiEthereum,
+                    "sepa" => PrivateFundsSubRoute::Monerium,
+                    "gnosis_vpn" | "vpn" => PrivateFundsSubRoute::GnosisVpn,
+                    "native_signer_defi" => PrivateFundsSubRoute::HardwareCustody,
+                    _ => PrivateFundsSubRoute::from_alias(key)?,
+                };
+                PrivateFundsRailId::ALL
+                    .iter()
+                    .copied()
+                    .find(|r| r.key() == route.canonical_slug())
+            })
         };
         let mut switched_to = None;
         if let Some(target) = target_rail
@@ -701,6 +763,14 @@ impl PrivateFundsUiState {
             self.error_banner = None;
             self.active_rail = target;
             self.pending_input_sync = Some(target);
+        }
+        if target_rail == Some(PrivateFundsRailId::Overview) {
+            self.select_overview(match slug {
+                Some("activity") => OverviewTab::Activity,
+                Some("fundai" | "fund-ai") => OverviewTab::FundAi,
+                Some("swaps") => OverviewTab::Swaps,
+                _ => OverviewTab::Balances,
+            });
         }
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             self.selected_item_id = Some(id.to_owned());
@@ -728,6 +798,7 @@ impl PrivateFundsUiState {
     }
 
     pub fn on_break_ui_mode_changed(&mut self, prev: BreakUiMode, next: BreakUiMode) {
+        self.clear_overview_data();
         if Self::is_synthetic_preview_mode(prev) && !Self::is_synthetic_preview_mode(next) {
             self.reset_aztec_handoff();
             if matches!(
@@ -748,6 +819,7 @@ impl PrivateFundsUiState {
     }
 
     pub fn bump_generation(&mut self) -> u64 {
+        self.rails_status_gen = None;
         self.ui_generation = self.ui_generation.saturating_add(1);
         self.ui_generation
     }
@@ -1015,7 +1087,40 @@ impl PrivateFundsUiState {
         }
     }
 
+    pub fn record_local_preview(&mut self, p: &PrivateClearSignPlan) {
+        self.dry_run_records.insert(
+            0,
+            LocalDryRunRecord {
+                id: format!("dryrun-r{}-{}", p.revision, self.dry_run_records.len()),
+                rail: p.rail,
+                headline: p.headline.clone(),
+                detail: format!(
+                    "JCS {} · Chain {} · Not broadcast",
+                    cloak_ui_kit::middle_truncate(&p.plan_jcs_sha256, 18),
+                    p.chain_id
+                ),
+                amount_display: p.amount_display.clone(),
+            },
+        );
+        self.dry_run_records.truncate(64);
+    }
+
+    pub fn discard_quote(&mut self) {
+        if self
+            .clear_sign_plan
+            .as_ref()
+            .is_some_and(|p| p.rail == PrivateFundsRailId::Overview)
+        {
+            self.clear_sign_plan = None;
+            self.clear_sign_acks.clear();
+            if self.active_modal == ActivePrivateModal::ClearSign {
+                self.active_modal = ActivePrivateModal::None;
+            }
+        }
+    }
+
     pub fn invalidate_clear_sign(&mut self, reason: &str) {
+        self.discard_quote();
         self.staged_effect = None;
         self.clear_sign_live_receipt = None;
         self.clear_sign_dispatch_gen = None;
@@ -1027,6 +1132,15 @@ impl PrivateFundsUiState {
     }
 
     pub fn sync_with_session(&mut self, sess: &AppSession) {
+        if self.privacy_shield_hidden {
+            self.activity.load = ActivityLoad::Idle;
+            self.discard_quote();
+        } else if self.clear_sign_plan.as_ref().is_some_and(|plan| {
+            plan.rail == PrivateFundsRailId::Overview && quote_lifetime(plan).is_none()
+        }) {
+            self.discard_quote();
+            self.set_status("Preview expired. Review the request again.");
+        }
         let initial = self.last_profile.is_none();
         let restricted =
             sess.security_profile == SecurityProfile::LocalOnly || sess.offline_session_enforced;
@@ -1061,6 +1175,7 @@ impl PrivateFundsUiState {
                     Some("Posture or generation changed — acknowledgments cleared.".into());
             }
         } else if tor_dropped {
+            self.discard_quote();
             self.bump_generation();
             self.tor_probe_gen = None;
             self.ens_resolve_gen = None;
@@ -1142,7 +1257,15 @@ impl PrivateFundsUiState {
         self.last_tor_available = sess.tor_available;
     }
 
+    pub fn clear_overview_data(&mut self) {
+        self.discard_quote();
+        self.activity = ActivityView::default();
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        self.fixture_vaults.clear();
+    }
+
     pub fn force_volatile_teardown(&mut self, notice: Option<&str>, hard_disconnect: bool) {
+        self.clear_overview_data();
         self.bump_generation();
         self.tor_probe_gen = None;
         self.hw_scan_gen = None;
@@ -1151,7 +1274,6 @@ impl PrivateFundsUiState {
         self.ens_resolve_gen = None;
         self.seed_busy_gen = None;
         self.railgun_vk_busy_gen = None;
-        self.rails_status_gen = None;
         self.clear_revealed_secrets();
         if self.owned_clipboard_digest.is_some() {
             self.pending_clipboard_scrub = true;
@@ -1168,6 +1290,8 @@ impl PrivateFundsUiState {
         self.seal_quote_amount_exact.clear();
         self.reset_aztec_handoff();
         if hard_disconnect {
+            self.overview_tab = OverviewTab::Balances;
+            self.filter_query.clear();
             self.gnosis_connected = false;
             self.monerium_oauth_connected = false;
             self.monerium_prod_opted_in = false;
@@ -1326,10 +1450,13 @@ impl PrivateFundsUiState {
         };
         let subs = vec![
             sub(&filter, &wid, weak_win.clone(), cx, |s, v| {
+                s.activity.page = 0;
+                s.rail_list_scroll = UniformListScrollHandle::new();
                 s.filter_query = v.chars().take(120).collect();
             }),
             sub(&amount, &wid, weak_win.clone(), cx, |s, v| {
                 match s.active_rail {
+                    PrivateFundsRailId::PrivacyPoolsV2 if s.amount_draft == v => return,
                     PrivateFundsRailId::Monerium => s.monerium_eur_draft = v,
                     PrivateFundsRailId::Aztec => {
                         s.amount_draft = v;

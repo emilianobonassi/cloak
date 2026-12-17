@@ -15,7 +15,7 @@ use cloak_desktop_service::LifecycleEvent;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     HEGOTA_DEVNET_CHAIN_ID, PQAI_MAINNET_LOCKED, PrivateClearSignRequest, PrivateFundsRailId,
 };
-use cloak_platform::chrome::{CloakDestination, PrivateFundsSubRoute};
+use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{BreakUiMode, NoticeTone, dev_preview_banner, notice_banner, window_mount_hook};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -96,8 +96,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let win_id = self.window_id.clone();
-        let norm_sub = sub.map(normalize_private_funds_slug);
-        let switched = with_window_state(cx, &win_id, |s| s.apply_sub_route(norm_sub, item_id));
+        let switched = with_window_state(cx, &win_id, |s| s.apply_sub_route(sub, item_id));
         if let Some(target) = switched {
             self.apply_rail_change_lifecycle(target, cx);
             let sess = self.session.read(cx).clone();
@@ -124,7 +123,7 @@ impl WorkspaceWindow {
         else {
             return false;
         };
-        self.apply_private_funds_sub_route(Some(private_funds_state_slug(sub)), None, window, cx);
+        self.apply_private_funds_sub_route(Some(sub.canonical_slug()), None, window, cx);
         true
     }
 
@@ -168,7 +167,7 @@ impl WorkspaceWindow {
             matches!(d, CloakDestination::PrivateFunds { .. })
         })
         .and_then(|d| match d {
-            CloakDestination::PrivateFunds { sub } => Some(private_funds_state_slug(sub)),
+            CloakDestination::PrivateFunds { sub } => Some(sub.canonical_slug()),
             _ => None,
         });
         let switched_rail = pending_sub
@@ -229,23 +228,28 @@ impl WorkspaceWindow {
             .into_any_element();
         let modal_el = self.render_active_private_modal(&st, sess.tor_available, locked_or_off, cx);
         let content_el = self.render_active_rail_content(&st, &sess, &funds, &posture, cx);
-        let shared_list_el = st.active_rail.spec().list_heading.map(|heading| {
-            let live_outcomes = self.service.list_clear_sign_outcomes();
-            let rows = rail_rows_for_mode_with_live(
-                &st,
-                st.active_rail,
-                self.break_ui_mode(cx),
-                &live_outcomes,
-            );
-            self.render_virtualized_rail_rows(
-                &st,
-                heading,
-                st.active_rail.spec().list_empty,
-                rows,
-                cx,
-            )
-            .into_any_element()
-        });
+        let shared_list_el = st
+            .active_rail
+            .spec()
+            .list_heading
+            .filter(|_| !locked_or_off)
+            .map(|heading| {
+                let live_outcomes = self.service.list_clear_sign_outcomes();
+                let rows = rail_rows_for_mode_with_live(
+                    &st,
+                    st.active_rail,
+                    self.break_ui_mode(cx),
+                    &live_outcomes,
+                );
+                self.render_virtualized_rail_rows(
+                    &st,
+                    heading,
+                    st.active_rail.spec().list_empty,
+                    rows,
+                    cx,
+                )
+                .into_any_element()
+            });
 
         v_flex()
             .id("private-funds-surface")
@@ -360,6 +364,87 @@ impl WorkspaceWindow {
         {
             self.pf_update(cx, |s| s.on_break_ui_mode_changed(prev, next));
         }
+    }
+
+    pub(super) fn load_wallet_activity(&self, st: &PrivateFundsUiState, cx: &mut Context<Self>) {
+        use state::ActivityLoad::*;
+        let seq = with_window_state(cx, &self.window_id, |s| {
+            let seq = s.next_async_seq();
+            s.activity.load = Reading(seq);
+            seq
+        });
+        let (generation, epoch) = (st.last_service_generation, st.last_policy_epoch);
+        let service = self.service.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { models::wallet_activity(&service) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let stale = this.pf_posture_stale(generation, epoch);
+                this.pf_update(cx, |s| {
+                    if matches!(s.activity.load, Reading(current) if current == seq) {
+                        s.activity.load = match result {
+                            Ok(rows) if !stale => Ready(rows.into()),
+                            _ => Failed,
+                        };
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn export_wallet_activity(&self, csv: String, cx: &mut Context<Self>) {
+        use cloak_core::storage::{reject_symlink_path, set_owner_only_file_permissions};
+        use std::io::Write;
+        let (generation, epoch, ui) = with_window_state(cx, &self.window_id, |s| {
+            (
+                s.last_service_generation,
+                s.last_policy_epoch,
+                s.ui_generation,
+            )
+        });
+        let picker = cx.prompt_for_new_path(&self.service.data_dir(), Some("wallet-activity.csv"));
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(path))) = picker.await else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if this.pf_posture_stale(generation, epoch)
+                    || this.break_ui_mode(cx) != BreakUiMode::Normal
+                {
+                    return;
+                }
+                this.pf_update(cx, |s| {
+                    if s.ui_generation != ui
+                        || s.privacy_shield_hidden
+                        || s.overview_tab != state::OverviewTab::Activity
+                    {
+                        return;
+                    }
+                    let save = || -> std::io::Result<()> {
+                        reject_symlink_path(&path)?;
+                        let mut file = tempfile::NamedTempFile::new_in(
+                            path.parent().unwrap_or(Path::new(".")),
+                        )?;
+                        set_owner_only_file_permissions(file.path())?;
+                        file.write_all(csv.as_bytes())?;
+                        file.persist_noclobber(&path)?;
+                        Ok(())
+                    };
+                    match save() {
+                        Ok(()) => s.set_status(
+                            "Saved matching activity without addresses, hashes or memos.",
+                        ),
+                        Err(_) => s.set_error(
+                            "Couldn’t save activity. Choose a new filename in a writable folder.",
+                        ),
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub(super) fn switch_private_rail(
@@ -702,9 +787,23 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let res = self.service.build_private_clear_sign_review(req);
+        if let Ok(plan) = &res
+            && plan.rail == PrivateFundsRailId::Overview
+        {
+            let lifetime = state::quote_lifetime(plan).unwrap_or_default();
+            // Repaint at expiry. Session sync checks the current plan, including any replacement.
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(lifetime).await;
+                let _ = weak.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         self.pf_update(cx, |s| match res {
             Ok(plan) => {
                 let rev = plan.revision;
+                if plan.rail == PrivateFundsRailId::Overview {
+                    s.record_local_preview(&plan);
+                }
                 s.clear_sign_plan = Some(plan);
                 s.clear_sign_acks.clear();
                 s.clear_sign_mutated_banner = None;
@@ -715,6 +814,7 @@ impl WorkspaceWindow {
                 s.pending_modal_focus = true;
             }
             Err(err) => {
+                s.discard_quote();
                 s.staged_effect = None;
                 s.error_banner = Some(err.to_string());
             }
@@ -810,34 +910,5 @@ fn proposal_matches_rail(plan: &ReviewPlanV1, rail: PrivateFundsRailId) -> bool 
         PrivateFundsRailId::PrivacyPoolsV2 => op.starts_with("ppv2."),
         PrivateFundsRailId::Zcash => op.starts_with("zcash.") || caip2.starts_with("zcash:"),
         _ => op.starts_with(rail.key()),
-    }
-}
-
-const fn private_funds_state_slug(sub: PrivateFundsSubRoute) -> &'static str {
-    match sub {
-        PrivateFundsSubRoute::Overview => "overview",
-        PrivateFundsSubRoute::PrivacyPools => "privacy-pools",
-        PrivateFundsSubRoute::Railgun => "railgun",
-        PrivateFundsSubRoute::Zcash => "zcash",
-        PrivateFundsSubRoute::PqaiEthereum => "pqai-ethereum",
-        PrivateFundsSubRoute::Aztec => "aztec-zkmoney",
-        PrivateFundsSubRoute::Tacit => "tacit",
-        PrivateFundsSubRoute::Seal => "seal",
-        PrivateFundsSubRoute::Zama => "zama",
-        PrivateFundsSubRoute::Monerium => "monerium",
-        PrivateFundsSubRoute::GnosisVpn => "gnosis-vpn",
-        PrivateFundsSubRoute::HardwareCustody => "native-signer",
-    }
-}
-
-fn normalize_private_funds_slug(raw: &str) -> &str {
-    match raw.trim() {
-        "privacy-pools-v2" => "privacy-pools",
-        "seal-sepolia" => "seal",
-        "zama-sepolia" => "zama",
-        "monerium-sepa" => "monerium",
-        "gnosis-vpn-hopr" => "gnosis-vpn",
-        "native-signer-defi" => "native-signer",
-        other => other,
     }
 }
