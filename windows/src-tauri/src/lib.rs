@@ -1764,6 +1764,7 @@ async fn sync_model_share_policy(data_dir: &Path, cfg: &CloakConfig) {
 
 fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntime) {
     crate::pearl::cancel_active_playground(&runtime.data_dir);
+    monerium::abort_pending_oauth();
     if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() { sb.on_profile_changed(false); }
     cloak_core::visa::stop();
     runtime.phone_companion.shutdown();
@@ -1836,6 +1837,9 @@ async fn set_paranoid_mode(
     runtime.save_config_and_sync(&updated)?;
     sync_model_share_policy(&runtime.data_dir, &updated).await;
     teardown_if_cloud_restricted(&app, &runtime, &updated);
+    if !updated.effective_security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
+        gnosis_vpn::teardown_for_posture_async(runtime.data_dir.clone(), "paranoid_mode").await;
+    }
     if enabled && let Ok(mut guard) = cover_ctrl.lock() {
         guard.resume_protected_session();
     }

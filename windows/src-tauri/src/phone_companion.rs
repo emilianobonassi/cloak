@@ -437,6 +437,13 @@ async fn handle_companion_callback(runtime: &Arc<CloakRuntime>, req: &GoCompanio
                     runtime.phone_companion.lock_mesh_on_emergency();
                     runtime.phone_companion.shutdown();
                     runtime.tacit.shutdown();
+                    crate::monerium::abort_pending_oauth();
+                    crate::pearl::cancel_active_playground(&runtime.data_dir);
+                    crate::gnosis_vpn::teardown_for_posture_async(
+                        runtime.data_dir.clone(),
+                        "remote_lockdown",
+                    )
+                    .await;
                     runtime.door_nudge.notify_one();
                 }
                 return (200, None, true);
