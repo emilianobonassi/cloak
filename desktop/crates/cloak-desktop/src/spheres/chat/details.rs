@@ -7,12 +7,11 @@
 //! - NEVER displays hidden model reasoning.
 
 use super::state::{ChatViewCtx, DetailsTab, muted_xs, toggle_xsmall_btn};
-use crate::workspace::WorkspaceWindow;
-use cloak_desktop_service::{
-    ConversationThread, DesktopService, ProjectGrant, TurnReceipt, UsageKind,
-    WorkspaceAgentSnapshot,
+use cloak_desktop_service::{ConversationThread, ProjectGrant, TurnReceipt, UsageKind};
+use cloak_ui_kit::{
+    col, format_bytes, format_usd_micros, human_plural, middle_truncate, pick, section_card,
+    section_heading_xs,
 };
-use cloak_ui_kit::{format_bytes, format_usd_micros, human_plural, middle_truncate, section_card};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
@@ -29,8 +28,19 @@ pub(crate) fn render_details_drawer(
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
-    let (ws, ui, service, parent) = (view_ctx.ws, view_ctx.ui, view_ctx.service, view_ctx.parent);
-    let active_tab = ui.read(cx).details_tab;
+    let active_tab = view_ctx.ui.read(cx).details_tab;
+    let select = |tab: Option<DetailsTab>| {
+        let ui = view_ctx.ui.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+            ui.update(cx, |state, cx| {
+                match tab {
+                    Some(tab) => state.details_tab = tab,
+                    None => state.details_open = false,
+                }
+                cx.notify();
+            });
+        }
+    };
 
     v_flex()
         .id("chat-details-drawer")
@@ -48,20 +58,14 @@ pub(crate) fn render_details_drawer(
                 .items_center()
                 .justify_between()
                 .gap_1()
-                .child(div().text_xs().font_semibold().child("Details & Evidence"))
-                .child({
-                    let ui_c = ui.clone();
+                .child(section_heading_xs("Details & Evidence"))
+                .child(
                     Button::new("chat-details-close")
                         .xsmall()
                         .ghost()
                         .label("Close")
-                        .on_click(move |_, _, cx| {
-                            ui_c.update(cx, |u, cx| {
-                                u.details_open = false;
-                                cx.notify();
-                            });
-                        })
-                }),
+                        .on_click(select(None)),
+                ),
         )
         .child(
             h_flex()
@@ -69,15 +73,8 @@ pub(crate) fn render_details_drawer(
                 .gap_1()
                 .flex_wrap()
                 .children(DetailsTab::ALL.iter().copied().map(|tab| {
-                    let ui_c = ui.clone();
-                    toggle_xsmall_btn(tab.id(), tab.label(), active_tab == tab).on_click(
-                        move |_, _, cx| {
-                            ui_c.update(cx, |u, cx| {
-                                u.details_tab = tab;
-                                cx.notify();
-                            });
-                        },
-                    )
+                    toggle_xsmall_btn(tab.id(), tab.label(), active_tab == tab)
+                        .on_click(select(Some(tab)))
                 })),
         )
         .child(
@@ -87,45 +84,43 @@ pub(crate) fn render_details_drawer(
                 .min_h_0()
                 .gap_2()
                 .overflow_y_scroll()
-                .map(|el| match active_tab {
-                    DetailsTab::Summary => {
-                        el.child(render_summary_tab(thread, grant, ws, service, parent, cx))
-                    }
-                    DetailsTab::Preferences => el.child(render_preferences_tab(thread, cx)),
-                    DetailsTab::ToolsAndCloud => el.child(render_tools_cloud_tab(thread, cx)),
-                    DetailsTab::StorageAndGuest => {
-                        el.child(render_storage_guest_tab(ws, service, cx))
-                    }
+                .child(match active_tab {
+                    DetailsTab::Summary => render_summary_tab(thread, grant, view_ctx, cx),
+                    DetailsTab::Preferences => render_preferences_tab(thread, cx),
+                    DetailsTab::ToolsAndCloud => render_tools_cloud_tab(thread, cx),
+                    DetailsTab::StorageAndGuest => render_storage_guest_tab(view_ctx, cx),
                 }),
         )
+}
+
+fn metadata_card(
+    id: &'static str,
+    title: &'static str,
+    summary: Div,
+    lines: impl IntoIterator<Item = String>,
+    cx: &App,
+) -> Stateful<Div> {
+    section_card(id, title, None, cx)
+        .child(summary)
+        .children(lines.into_iter().map(|line| muted_xs(line, cx)))
 }
 
 fn render_summary_tab(
     thread: &ConversationThread,
     grant: Option<&ProjectGrant>,
-    ws: &WorkspaceAgentSnapshot,
-    service: &DesktopService,
-    parent: &Entity<WorkspaceWindow>,
+    view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Div {
-    let lock_text = match &thread.locked_route {
-        Some(l) => {
-            let label = if l.model_name.trim().is_empty() {
-                "No local model selected"
-            } else {
-                l.model_name.as_str()
-            };
-            format!("Locked to {label} ({})", l.privacy_label)
-        }
-        None => {
-            let label = if thread.selected_model.trim().is_empty() {
-                "No local model selected"
-            } else {
-                thread.selected_model.as_str()
-            };
-            format!("Unlocked · {label} ({})", thread.selected_route_id)
-        }
+    let (status, model, route) = match &thread.locked_route {
+        Some(lock) => ("Locked to", &lock.model_name, &lock.privacy_label),
+        None => (
+            "Unlocked ·",
+            &thread.selected_model,
+            &thread.selected_route_id,
+        ),
     };
+    let label = pick(model.trim().is_empty(), "No local model selected", model);
+    let lock_text = format!("{status} {label} ({route})");
     let binding_note = thread
         .staged_patch
         .as_ref()
@@ -140,33 +135,30 @@ fn render_summary_tab(
         })
         .unwrap_or_else(|| "No pending write/execution approval bound.".into());
 
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2()
-        .child(
-            section_card("details-model-card", "Model & Route Lock", None, cx)
-                .child(div().text_xs().child(lock_text))
-                .child(muted_xs(
-                    format!(
-                        "Mode: {} · Policy epoch: {} · Run gen: {}",
-                        thread.mode.label(),
-                        ws.active_policy_epoch,
-                        thread.active_run_generation
-                    ),
-                    cx,
-                ))
-                .child(muted_xs(
-                    "Hidden model reasoning is never stored or displayed.",
-                    cx,
-                )),
-        )
+    col()
+        .child(metadata_card(
+            "details-model-card",
+            "Model & Route Lock",
+            div().text_xs().child(lock_text),
+            [
+                format!(
+                    "Mode: {} · Policy epoch: {} · Run gen: {}",
+                    thread.mode.label(),
+                    view_ctx.ws.active_policy_epoch,
+                    thread.active_run_generation
+                ),
+                "Hidden model reasoning is never stored or displayed.".into(),
+            ],
+            cx,
+        ))
         .child(
             section_card("details-grant-card", "Folder Grant & Permissions", None, cx).map(|c| {
                 let Some(g) = grant else {
                     return c.child(muted_xs("No folder granted for this thread.", cx));
                 };
-                let (gid, svc, par) = (g.id.clone(), service.clone(), parent.clone());
+                let gid = g.id.clone();
+                let svc = view_ctx.service.clone();
+                let par = view_ctx.parent.clone();
                 c.child(div().text_xs().font_medium().child(format!(
                     "{} ({})",
                     g.name,
@@ -202,7 +194,7 @@ fn render_summary_tab(
 
 fn render_preferences_tab(thread: &ConversationThread, cx: &App) -> Div {
     let audit = &thread.preference_audit;
-    v_flex().w_full().min_w_0().gap_2().child(
+    col().child(
         section_card(
             "details-onefold-card",
             "Preferences used (Onefold)",
@@ -220,21 +212,13 @@ fn render_preferences_tab(thread: &ConversationThread, cx: &App) -> Div {
         )
         .when(thread.exclude_personal_context, |el| {
             el.child(
-                div()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(cx.theme().warning)
-                    .child(
-                        "Isolated Work thread: Personal AI Profile & local memory are excluded.",
-                    ),
+                section_heading_xs(
+                    "Isolated Work thread: Personal AI Profile & local memory are excluded.",
+                )
+                .text_color(cx.theme().warning),
             )
         })
-        .child(
-            div()
-                .text_xs()
-                .font_semibold()
-                .child("Included in this request:"),
-        )
+        .child(section_heading_xs("Included in this request:"))
         .when(audit.included_items.is_empty(), |el| {
             el.child(muted_xs("None included for this turn.", cx))
         })
@@ -244,7 +228,7 @@ fn render_preferences_tab(thread: &ConversationThread, cx: &App) -> Div {
                 .iter()
                 .map(|i| div().text_xs().child(format!("• {i}"))),
         )
-        .child(div().text_xs().font_semibold().pt_1().child("Excluded:"))
+        .child(section_heading_xs("Excluded:").pt_1())
         .when(audit.excluded_items.is_empty(), |el| {
             el.child(muted_xs("None excluded.", cx))
         })
@@ -257,11 +241,20 @@ fn render_preferences_tab(thread: &ConversationThread, cx: &App) -> Div {
     )
 }
 
-fn render_tools_cloud_tab(thread: &ConversationThread, cx: &App) -> Div {
+fn detail_entry(heading: String, cx: &App) -> Div {
     v_flex()
         .w_full()
         .min_w_0()
-        .gap_2()
+        .p_1p5()
+        .rounded_sm()
+        .bg(cx.theme().background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(div().text_xs().font_medium().child(heading))
+}
+
+fn render_tools_cloud_tab(thread: &ConversationThread, cx: &App) -> Div {
+    col()
         .child(
             section_card(
                 "details-cloud-inspector",
@@ -329,27 +322,13 @@ fn render_tools_cloud_tab(thread: &ConversationThread, cx: &App) -> Div {
                     .as_deref()
                     .map(|h| format!(" · {h}"))
                     .unwrap_or_default();
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .p_1p5()
-                    .rounded_sm()
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .child(format!("{model_line} · {}", r.timestamp)),
-                    )
-                    .child(muted_xs(
-                        format!(
-                            "{}{host_suffix} · {usage_line} · {cost_line}",
-                            r.verification_status
-                        ),
-                        cx,
-                    ))
+                detail_entry(format!("{model_line} · {}", r.timestamp), cx).child(muted_xs(
+                    format!(
+                        "{}{host_suffix} · {usage_line} · {cost_line}",
+                        r.verification_status
+                    ),
+                    cx,
+                ))
             })),
         )
         .child(
@@ -378,94 +357,85 @@ fn format_receipt_model_line(r: &TurnReceipt) -> String {
 }
 
 fn format_receipt_usage_line(r: &TurnReceipt) -> String {
-    let fmt_opt =
-        |v: Option<u64>, pfx: &str| v.map(|n| format!("{pfx}{n}")).unwrap_or_else(|| "—".into());
-    match r.usage_kind {
-        UsageKind::Observed => {
-            format!(
-                "Observed {} in / {} out",
-                fmt_opt(r.input_tokens, ""),
-                fmt_opt(r.output_tokens, "")
-            )
-        }
-        UsageKind::Estimated => {
-            format!(
-                "Estimated {} in / {} out",
-                fmt_opt(r.input_tokens, "~"),
-                fmt_opt(r.output_tokens, "~")
-            )
-        }
-        UsageKind::Unavailable => "Usage unavailable".into(),
-    }
+    let (kind, prefix) = match r.usage_kind {
+        UsageKind::Observed => ("Observed", ""),
+        UsageKind::Estimated => ("Estimated", "~"),
+        UsageKind::Unavailable => return "Usage unavailable".into(),
+    };
+    let tokens = |value: Option<u64>| {
+        value
+            .map(|n| format!("{prefix}{n}"))
+            .unwrap_or_else(|| "—".into())
+    };
+    format!(
+        "{kind} {} in / {} out",
+        tokens(r.input_tokens),
+        tokens(r.output_tokens)
+    )
 }
 
-fn render_storage_guest_tab(
-    ws: &WorkspaceAgentSnapshot,
-    service: &DesktopService,
-    cx: &App,
-) -> Div {
+fn render_storage_guest_tab(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Div {
+    let ws = view_ctx.ws;
     let (gs, eg, wc) = (
         &ws.active_gate_store,
         &ws.execution_guest,
         &ws.worker_contract,
     );
-    let orphaned = service.chat_list_orphaned_recovery();
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_2()
+    let storage_error = gs.last_error.as_ref().or(ws.storage_load_error.as_ref());
+    let orphaned = view_ctx.service.chat_list_orphaned_recovery();
+    let recovery_title = format!("Held File Recovery ({})", orphaned.len());
+    let recovery_note = "Retained from deleted chats with uncertain file outcomes.";
+    let empty_note = "No held file recovery records.";
+    col()
         .child(
-            section_card("details-gatestore-card", "GateStore Storage", None, cx)
-                .child(div().text_xs().font_medium().child(gs.backing_label.clone()))
-                .child(muted_xs(
+            metadata_card(
+                "details-gatestore-card",
+                "Encrypted Storage",
+                div().text_xs().font_medium().child(gs.backing_label.clone()),
+                [
                     format!(
                         "Records: {} · Seq: {} · Epoch: {} · Single writer: {}",
                         gs.record_count,
                         gs.last_seq,
                         gs.epoch,
-                        if gs.writer_locked { "Locked" } else { "Idle" }
+                        pick(gs.writer_locked, "Locked", "Idle")
                     ),
-                    cx,
-                ))
-                .child(muted_xs(
                     format!(
                         "RAM: {} / {} · Disk sealed: {}",
                         format_bytes(gs.ram_bytes_used as u64),
                         format_bytes(gs.ram_cap_bytes as u64),
                         format_bytes(gs.disk_bytes_written)
                     ),
-                    cx,
-                ))
-                .when_some(gs.last_error.clone().or_else(|| ws.storage_load_error.clone()), |el, err| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().danger)
-                            .child(format!("Storage error: {err}")),
-                    )
-                }),
+                ],
+                cx,
+            )
+            .when_some(storage_error, |el, err| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().danger)
+                        .child(format!("Storage error: {err}")),
+                )
+            }),
         )
         .child(
             section_card(
                 "details-orphaned-recovery-card",
-                format!("Held File Recovery ({})", orphaned.len()),
-                Some("Retained from deleted chats with uncertain file outcomes.".into()),
+                recovery_title.clone(),
+                Some(recovery_note.into()),
                 cx,
             )
             .role(Role::Region)
             .accessibility_id("details-orphaned-recovery-card")
-            .aria_label(format!(
-                "Held File Recovery ({}). Retained from deleted chats with uncertain file outcomes.",
-                orphaned.len()
-            ))
+            .aria_label(format!("{recovery_title}. {recovery_note}"))
             .when(orphaned.is_empty(), |el| {
                 el.child(
                     div()
                         .id("details-orphaned-recovery-empty")
                         .role(Role::Label)
-                        .aria_label("No held file recovery records.")
-                        .child(muted_xs("No held file recovery records.", cx)),
+                        .aria_label(empty_note)
+                        .child(muted_xs(empty_note, cx)),
                 )
             })
             .children(orphaned.into_iter().enumerate().map(|(ix, rec)| {
@@ -476,67 +446,53 @@ fn render_storage_guest_tab(
                     if rec.undo { "undo" } else { "apply" }
                 );
                 let ax_summary = format!("{heading}. Thread: {}. {}", rec.thread_id, rec.summary);
-                v_flex()
+                detail_entry(heading, cx)
                     .id(("details-orphaned-recovery-row", ix))
                     .role(Role::Group)
                     .aria_label(ax_summary)
-                    .w_full()
-                    .min_w_0()
                     .gap_0p5()
-                    .p_1p5()
-                    .rounded_sm()
-                    .bg(cx.theme().background)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(div().text_xs().font_medium().child(heading))
                     .child(muted_xs(format!("Thread: {}", rec.thread_id), cx))
                     .child(muted_xs(rec.summary, cx))
             })),
         )
-        .child(
-            section_card("details-worker-card", "Nanocode Worker Contract", None, cx)
-                .child(div().text_xs().child(format!(
-                    "Profile: {} · Alias: {} -> {}",
-                    wc.profile.as_str(),
-                    wc.model_alias.session_alias,
-                    middle_truncate(&wc.model_alias.real_model_id, 28)
-                )))
-                .child(muted_xs(
-                    format!(
-                        "without_defaults={} · direct_net={} · subtask_depth={} · tools={}",
-                        wc.tools_without_defaults,
-                        wc.direct_network,
-                        wc.max_subtask_depth,
-                        wc.allowed_tools.len()
-                    ),
-                    cx,
-                )),
-        )
-        .child(
-            section_card("details-guest-card", "Execution-Only Linux Guest", None, cx)
-                .child(div().text_xs().font_medium().child(eg.backend.display_name))
-                .child(muted_xs(
-                    format!(
-                        "3-OS backends: {} · Helper: {} · Initramfs: {}",
-                        eg.all_backends_count, eg.backend.helper_binary, eg.backend.initramfs_asset
-                    ),
-                    cx,
-                ))
-                .child(muted_xs(
-                    format!(
-                        "Pack verified: {} · NIC: off · Host shell fallback: never · Destroyed runs: {}",
-                        eg.pack.signature_verified, eg.destroyed_sessions_count
-                    ),
-                    cx,
-                ))
-                .child(muted_xs(
-                    format!(
-                        "Sealed VM floors preserved: {} MiB boot / {} MiB idle (Win {} MiB min)",
-                        eg.sealed_vm_boot_floor_mib,
-                        eg.sealed_vm_idle_floor_mib,
-                        eg.windows_min_dynamic_mib
-                    ),
-                    cx,
-                )),
-        )
+        .child(metadata_card(
+            "details-worker-card",
+            "Nanocode Worker Contract",
+            div().text_xs().child(format!(
+                "Profile: {} · Alias: {} -> {}",
+                wc.profile.as_str(),
+                wc.model_alias.session_alias,
+                middle_truncate(&wc.model_alias.real_model_id, 28)
+            )),
+            [format!(
+                "without_defaults={} · direct_net={} · subtask_depth={} · tools={}",
+                wc.tools_without_defaults,
+                wc.direct_network,
+                wc.max_subtask_depth,
+                wc.allowed_tools.len()
+            )],
+            cx,
+        ))
+        .child(metadata_card(
+            "details-guest-card",
+            "Execution-Only Linux Guest",
+            div().text_xs().font_medium().child(eg.backend.display_name),
+            [
+                format!(
+                    "3-OS backends: {} · Helper: {} · Initramfs: {}",
+                    eg.all_backends_count, eg.backend.helper_binary, eg.backend.initramfs_asset
+                ),
+                format!(
+                    "Pack verified: {} · NIC: off · Host shell fallback: never · Destroyed runs: {}",
+                    eg.pack.signature_verified, eg.destroyed_sessions_count
+                ),
+                format!(
+                    "Sealed VM floors preserved: {} MiB boot / {} MiB idle (Win {} MiB min)",
+                    eg.sealed_vm_boot_floor_mib,
+                    eg.sealed_vm_idle_floor_mib,
+                    eg.windows_min_dynamic_mib
+                ),
+            ],
+            cx,
+        ))
 }
