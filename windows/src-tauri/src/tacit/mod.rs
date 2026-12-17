@@ -312,7 +312,11 @@ mod tests {
         assert_eq!(reg["contracts"].as_array().unwrap().len(), 14);
         assert_eq!(reg["actionGraph"].as_array().unwrap().len(), 5);
 
-        // Default profile is LocalOnly -> live_status and staging must be blocked.
+        // Under LocalOnly -> live_status and staging must be blocked.
+        rt.door_state.update_config(|c| {
+            c.set_security_profile(SecurityProfile::LocalOnly);
+            c.offline_session_enforced = false;
+        });
         assert!(
             run_tacit_action(&rt, "live_status", json!({}))
                 .await
@@ -338,6 +342,20 @@ mod tests {
             c.set_security_profile(SecurityProfile::AnonCloud);
             c.offline_session_enforced = false;
         });
+        assert!(
+            run_tacit_action(
+                &rt,
+                "journal_stage_op",
+                json!({
+                    "kind": "proverPoolMiningLaunch",
+                    "asset": "ETH",
+                    "amountHuman": "0",
+                    "destination": "0x0000000000000c9e1d42cbd694a1dd3715e22d83"
+                }),
+            )
+            .await
+            .is_err()
+        );
         let staged = run_tacit_action(
             &rt,
             "journal_stage_op",
