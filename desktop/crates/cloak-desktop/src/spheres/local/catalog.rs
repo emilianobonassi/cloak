@@ -653,7 +653,7 @@ pub(crate) fn run_offline_local_pqc_audit_in(ssh_dir: &Path) -> LocalPqcAuditRep
             "pqc-local-storage",
             "Local Storage & KV Cache",
             "Ready",
-            "XChaCha20-Poly1305 (256-bit) KV cache + AES-256-GCM .cloaklibrary v2 archives + SHA-256 digests.".into(),
+            "XChaCha20-Poly1305 (256-bit) KV cache + AES-256-GCM .cloaklibrary v1 folder archives + SHA-256 digests.".into(),
             "256-bit symmetric AEAD retains 128-bit post-quantum security margin under Grover's algorithm.",
         ),
         mk(

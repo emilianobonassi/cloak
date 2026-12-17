@@ -1311,6 +1311,7 @@ mod linux_native_shell {
     const DBUS_HANDLER_RESULT_HANDLED: c_int = 0;
     const DBUS_HANDLER_RESULT_NOT_YET_HANDLED: c_int = 1;
     const DBUS_DISPATCH_DATA_REMAINS: c_int = 0;
+    const DBUS_TYPE_BYTE: c_int = b'y' as c_int;
     const DBUS_TYPE_BOOLEAN: c_int = b'b' as c_int;
     const DBUS_TYPE_INT32: c_int = b'i' as c_int;
     const DBUS_TYPE_UINT32: c_int = b'u' as c_int;
@@ -1341,6 +1342,7 @@ mod linux_native_shell {
         "<property name=\"Title\" type=\"s\" access=\"read\"/>",
         "<property name=\"Status\" type=\"s\" access=\"read\"/>",
         "<property name=\"IconName\" type=\"s\" access=\"read\"/>",
+        "<property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/>",
         "<property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/>",
         "<property name=\"Menu\" type=\"o\" access=\"read\"/>",
         "</interface></node>"
@@ -1458,6 +1460,8 @@ mod linux_native_shell {
     type IterGetBasicFn = unsafe extern "C" fn(*mut DBusMessageIter, *mut c_void);
     type IterAppendBasicFn =
         unsafe extern "C" fn(*mut DBusMessageIter, c_int, *const c_void) -> u32;
+    type IterAppendFixedArrayFn =
+        unsafe extern "C" fn(*mut DBusMessageIter, c_int, *const c_void, c_int) -> u32;
     type IterOpenFn = unsafe extern "C" fn(
         *mut DBusMessageIter,
         c_int,
@@ -1497,6 +1501,7 @@ mod linux_native_shell {
         iter_arg_type: IterArgTypeFn,
         iter_get_basic: IterGetBasicFn,
         iter_append_basic: IterAppendBasicFn,
+        iter_append_fixed_array: IterAppendFixedArrayFn,
         iter_open: IterOpenFn,
         iter_close: IterCloseFn,
     }
@@ -1599,6 +1604,12 @@ mod linux_native_shell {
                     iter_append_basic: std::mem::transmute::<*mut c_void, IterAppendBasicFn>(sym(
                         c"dbus_message_iter_append_basic",
                     )?),
+                    iter_append_fixed_array: std::mem::transmute::<
+                        *mut c_void,
+                        IterAppendFixedArrayFn,
+                    >(sym(
+                        c"dbus_message_iter_append_fixed_array",
+                    )?),
                     iter_open: std::mem::transmute::<*mut c_void, IterOpenFn>(sym(
                         c"dbus_message_iter_open_container",
                     )?),
@@ -1637,10 +1648,49 @@ mod linux_native_shell {
         unsafe { (d.iter_append_basic)(it, ty, ptr::from_ref(&p).cast()) };
     }
 
+    unsafe fn append_crown_pixmap(d: &LibDbus, it: &mut DBusMessageIter, paused: bool) {
+        // StatusNotifierItem uses network-order ARGB32. Match cloak-ui-kit CROWN_13_BLOCKS.
+        let mut pixels = [[[0u8; 4]; 32]; 32];
+        let ink = [if paused { 192 } else { 255 }, 255, 255, 255];
+        let rows: [&[usize]; 3] = [&[0, 2, 4], &[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4]];
+        for (row, columns) in rows.into_iter().enumerate() {
+            let y = 7 + row * 6;
+            for &col in columns {
+                let x = 1 + col * 6;
+                for line in &mut pixels[y..y + 5] {
+                    line[x..x + 5].fill(ink);
+                }
+            }
+        }
+
+        let size = 32i32;
+        let data = pixels.as_ptr().cast::<u8>();
+        let mut icons = zero_iter();
+        let mut icon = zero_iter();
+        let mut bytes = zero_iter();
+        unsafe {
+            (d.iter_open)(it, DBUS_TYPE_ARRAY, c"(iiay)".as_ptr(), &mut icons);
+            (d.iter_open)(&mut icons, DBUS_TYPE_STRUCT, ptr::null(), &mut icon);
+            (d.iter_append_basic)(&mut icon, DBUS_TYPE_INT32, ptr::from_ref(&size).cast());
+            (d.iter_append_basic)(&mut icon, DBUS_TYPE_INT32, ptr::from_ref(&size).cast());
+            (d.iter_open)(&mut icon, DBUS_TYPE_ARRAY, c"y".as_ptr(), &mut bytes);
+            (d.iter_append_fixed_array)(
+                &mut bytes,
+                DBUS_TYPE_BYTE,
+                ptr::from_ref(&data).cast(),
+                std::mem::size_of_val(&pixels) as c_int,
+            );
+            (d.iter_close)(&mut icon, &mut bytes);
+            (d.iter_close)(&mut icons, &mut icon);
+            (d.iter_close)(it, &mut icons);
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum TrayValue<'a> {
         Text(&'a str),
         ObjectPath(&'a str),
+        IconPixmap { paused: bool },
         Bool(bool),
         Uint(u32),
     }
@@ -1650,6 +1700,7 @@ mod linux_native_shell {
             let sig = match self {
                 Self::Text(_) => c"s",
                 Self::ObjectPath(_) => c"o",
+                Self::IconPixmap { .. } => c"a(iiay)",
                 Self::Bool(_) => c"b",
                 Self::Uint(_) => c"u",
             };
@@ -1659,6 +1710,7 @@ mod linux_native_shell {
                 match self {
                     Self::Text(s) => append_str(d, &mut sub, DBUS_TYPE_STRING, s),
                     Self::ObjectPath(s) => append_str(d, &mut sub, DBUS_TYPE_OBJECT_PATH, s),
+                    Self::IconPixmap { paused } => append_crown_pixmap(d, &mut sub, paused),
                     Self::Bool(b) => {
                         let value = u32::from(b);
                         (d.iter_append_basic)(
@@ -1791,13 +1843,19 @@ mod linux_native_shell {
         }
         match object {
             TrayObject::Item => {
-                let (_, model) = ctx.model();
+                let (state, model) = ctx.model();
                 let properties = [
                     ("Category", TrayValue::Text("ApplicationStatus")),
                     ("Id", TrayValue::Text(&model.id)),
                     ("Title", TrayValue::Text(&model.title)),
                     ("Status", TrayValue::Text(ksni_status_str(model.status))),
                     ("IconName", TrayValue::Text(&model.icon_name)),
+                    (
+                        "IconPixmap",
+                        TrayValue::IconPixmap {
+                            paused: state.door_paused || state.offline_session,
+                        },
+                    ),
                     ("ItemIsMenu", TrayValue::Bool(false)),
                     ("Menu", TrayValue::ObjectPath("/StatusNotifierMenu")),
                 ];

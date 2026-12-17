@@ -1385,6 +1385,16 @@ mod windows_native_shell {
         fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
         fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
         fn PostQuitMessage(n_exit_code: i32);
+        fn CreateIcon(
+            h_instance: *mut c_void,
+            width: i32,
+            height: i32,
+            planes: u8,
+            bits_per_pixel: u8,
+            and_bits: *const u8,
+            xor_bits: *const u8,
+        ) -> *mut c_void;
+        fn DestroyIcon(h_icon: *mut c_void) -> i32;
         fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
         fn CreatePopupMenu() -> *mut c_void;
         fn AppendMenuW(
@@ -1589,6 +1599,37 @@ mod windows_native_shell {
         }
     }
 
+    fn regents_crown_icon(hinst: *mut c_void) -> *mut c_void {
+        // CreateIcon takes top-down rows. The monochrome AND mask starts transparent, MSB first.
+        let mut and_mask = [0xffu8; 32 * 4];
+        let mut bgra = [[0u8; 4]; 32 * 32];
+        // cloak-ui-kit CROWN_13_BLOCKS, with 5 px squares and 1 px gaps.
+        let rows: [&[usize]; 3] = [&[0, 2, 4], &[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4]];
+        for (row, columns) in rows.into_iter().enumerate() {
+            let top = 7 + row * 6;
+            for &col in columns {
+                let left = 1 + col * 6;
+                for y in top..top + 5 {
+                    for x in left..left + 5 {
+                        and_mask[y * 4 + x / 8] &= !(0x80 >> (x % 8));
+                        bgra[y * 32 + x] = [255; 4];
+                    }
+                }
+            }
+        }
+        unsafe {
+            CreateIcon(
+                hinst,
+                32,
+                32,
+                1,
+                32,
+                and_mask.as_ptr(),
+                bgra.as_ptr().cast(),
+            )
+        }
+    }
+
     fn run_win32_tray_pump(
         shared: Arc<WinTrayShared>,
         ready_tx: mpsc::SyncSender<Result<usize, String>>,
@@ -1640,8 +1681,12 @@ mod windows_native_shell {
         }
         let init_state = shared.state.lock().map(|g| g.clone()).unwrap_or_default();
         let mut nid = NotifyIconDataW::new(hwnd, shared.u_id, NIF_MESSAGE | NIF_ICON | NIF_TIP);
-        let idi_app = ptr::without_provenance::<u16>(32512);
-        nid._h_icon = unsafe { LoadIconW(ptr::null_mut(), idi_app) };
+        nid._h_icon = regents_crown_icon(hinst);
+        let owned_icon = !nid._h_icon.is_null();
+        if !owned_icon {
+            let idi_app = ptr::without_provenance::<u16>(32512);
+            nid._h_icon = unsafe { LoadIconW(ptr::null_mut(), idi_app) };
+        }
         copy_wide_trunc(&mut nid.sz_tip, &format_tooltip(&shared, &init_state));
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         let cleanup = |delete_icon: bool| {
@@ -1651,6 +1696,9 @@ mod windows_native_shell {
             if delete_icon {
                 let del = NotifyIconDataW::new(hwnd, shared.u_id, 0);
                 unsafe { Shell_NotifyIconW(NIM_DELETE, &del) };
+            }
+            if owned_icon {
+                unsafe { DestroyIcon(nid._h_icon) };
             }
             if let Ok(mut m) = tray_map().lock() {
                 m.remove(&hwnd_raw);
