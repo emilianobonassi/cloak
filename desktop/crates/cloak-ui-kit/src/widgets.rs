@@ -19,7 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// Shared `/break-ui` worst-case stress strings reused across spheres.
 pub const WORST_NAME: &str = "Aleksandra Wiśniewska-Kowalczyk · 日本語ドキュメント · Tiếng Việt";
@@ -64,27 +64,83 @@ pub fn capped_input(
     )
 }
 
-/// Clamps a multi-line `TextareaState` entity to `max_chars` Unicode scalars on `InputEvent::Change`
-/// (`gpui-base` only exposes `InputState::validate` on single-line inputs).
+/// Tracks the last accepted text & Unicode scalar count for [`cap_textarea_entity`].
+#[derive(Clone, Default)]
+pub struct TextareaCapGuard(Arc<Mutex<(String, usize)>>);
+
+fn scalar_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+
+impl TextareaCapGuard {
+    /// Updates the guard to match a programmatic change (`set_value` does not emit `Change`)
+    /// and returns the previous buffer so callers can wipe sensitive drafts if needed.
+    pub fn sync(&self, value: &str) -> String {
+        let count = scalar_len(value);
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::mem::replace(&mut g.0, value.to_owned());
+        g.1 = count;
+        prev
+    }
+
+    /// Sets `textarea`'s value programmatically while keeping the cap guard synchronized,
+    /// returning the previous buffer for optional wiping.
+    pub fn set_value(
+        &self,
+        textarea: &Entity<TextareaState>,
+        value: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> String {
+        let prev = self.sync(&value);
+        textarea.update(cx, |st, cx| st.set_value(value, window, cx));
+        prev
+    }
+}
+
+/// Rejects multi-line `TextareaState` edits that grow past `max_chars` Unicode scalars by
+/// reverting to the last accepted text instead of truncating the tail (`gpui-base` only
+/// exposes `InputState::validate` on single-line inputs). Pre-existing oversized text can
+/// still be trimmed. Callers must sync programmatic `set_value` writes via the returned guard.
 pub fn cap_textarea_entity(
     textarea: &Entity<TextareaState>,
     max_chars: usize,
     window: &mut Window,
     cx: &mut App,
-) -> Subscription {
-    window.subscribe(textarea, cx, move |state, ev: &InputEvent, window, cx| {
+    mut on_change: impl FnMut(bool, &mut App) + 'static,
+) -> (Subscription, TextareaCapGuard) {
+    let guard = TextareaCapGuard::default();
+    let _ = guard.sync(textarea.read(cx).value().as_ref());
+    let sub_guard = guard.clone();
+    let sub = window.subscribe(textarea, cx, move |state, ev: &InputEvent, window, cx| {
         if !matches!(ev, InputEvent::Change) || state.read(cx).is_composing() {
             return;
         }
-        let clipped = {
-            let current = state.read(cx).value();
-            (current.len() > max_chars && current.chars().count() > max_chars)
-                .then(|| current.chars().take(max_chars).collect::<String>())
+        let current = state.read(cx).value();
+        let new_chars = scalar_len(current.as_ref());
+        let restore = {
+            let mut g = sub_guard.0.lock().unwrap_or_else(|e| e.into_inner());
+            if new_chars > max_chars && new_chars > g.1 {
+                Some(g.0.clone())
+            } else {
+                g.0.clear();
+                g.0.push_str(current.as_ref());
+                g.1 = new_chars;
+                None
+            }
         };
-        if let Some(next) = clipped {
-            state.update(cx, |st, cx| st.set_value(next, window, cx));
+        if let Some(prev) = restore {
+            state.update(cx, |st, cx| st.set_value(prev, window, cx));
+            on_change(true, cx);
+        } else {
+            on_change(false, cx);
         }
-    })
+    });
+    (sub, guard)
 }
 
 /// Parses pipe-delimited fixture rows with at least `min_cols` fields.

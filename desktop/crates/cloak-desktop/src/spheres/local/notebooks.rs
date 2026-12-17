@@ -290,6 +290,7 @@ struct NotebookRuntimeState {
     edit_saved_code: Option<String>,
     edit_drafts: BTreeMap<(String, String), String>,
     edit_cell_textarea: Option<Entity<TextareaState>>,
+    edit_cell_cap_guard: Option<cloak_ui_kit::TextareaCapGuard>,
     edit_pending_sync: Option<String>,
     edit_save_gen: u64,
     edit_status: Option<String>,
@@ -331,6 +332,7 @@ impl Default for NotebookRuntimeState {
             edit_saved_code: None,
             edit_drafts: BTreeMap::new(),
             edit_cell_textarea: None,
+            edit_cell_cap_guard: None,
             edit_pending_sync: None,
             edit_save_gen: 1,
             edit_status: None,
@@ -398,7 +400,13 @@ impl NotebookRuntimeState {
         }
         self.edit_status = None;
         self.edit_save_gen = self.edit_save_gen.saturating_add(1);
-        self.edit_pending_sync = Some(String::new());
+        if let Some(guard) = &self.edit_cell_cap_guard {
+            let mut prev = guard.sync("");
+            wipe_secret_string(&mut prev);
+        }
+        if let Some(mut old) = self.edit_pending_sync.replace(String::new()) {
+            wipe_secret_string(&mut old);
+        }
     }
 
     fn take_clipboard_digest(&mut self, expected_seq: Option<u64>) -> Option<ClipboardDigest> {
@@ -599,11 +607,20 @@ fn ensure_notebook_rt_window_bound(
     };
     if prev_win == Some(live_id) && has_textarea {
         if pending_sync {
-            let (ta, val) = ent.update(cx, |st, _| {
-                (st.edit_cell_textarea.clone(), st.edit_pending_sync.take())
+            let (ta, guard, val) = ent.update(cx, |st, _| {
+                (
+                    st.edit_cell_textarea.clone(),
+                    st.edit_cell_cap_guard.clone(),
+                    st.edit_pending_sync.take(),
+                )
             });
             if let (Some(ta), Some(val)) = (ta, val) {
-                ta.update(cx, |s, cx| s.set_value(val, window, cx));
+                if let Some(guard) = guard {
+                    let mut prev = guard.set_value(&ta, val, window, cx);
+                    wipe_secret_string(&mut prev);
+                } else {
+                    ta.update(cx, |s, cx| s.set_value(val, window, cx));
+                }
             }
         }
         return;
@@ -621,7 +638,21 @@ fn ensure_notebook_rt_window_bound(
             .placeholder("Edit Python or Markdown cell code, then stage in Diff or save to disk…")
             .soft_wrap(true)
     });
-    let ta_cap_sub = cloak_ui_kit::cap_textarea_entity(&ta, 262_144, window, cx);
+    const CELL_CAP_NOTICE: &str =
+        "Cell is at the 262,144-character limit; extra text was not inserted.";
+    let cap_ent = ent.downgrade();
+    let (ta_cap_sub, ta_cap_guard) =
+        cloak_ui_kit::cap_textarea_entity(&ta, 262_144, window, cx, move |rejected, cx| {
+            let _ = cap_ent.update(cx, |st, cx| {
+                if rejected {
+                    st.edit_status = Some(CELL_CAP_NOTICE.to_owned());
+                    cx.notify();
+                } else if st.edit_status.as_deref() == Some(CELL_CAP_NOTICE) {
+                    st.edit_status = None;
+                    cx.notify();
+                }
+            });
+        });
     let close_key = window_id.to_owned();
     let close_svc = service.clone();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
@@ -677,12 +708,14 @@ fn ensure_notebook_rt_window_bound(
     let pending = ent.update(cx, |st, cx| {
         st.bound_window_id = Some(live_id);
         st.edit_cell_textarea = Some(ta.clone());
+        st.edit_cell_cap_guard = Some(ta_cap_guard.clone());
         st._window_subs = vec![close_sub, quit_sub, ta_cap_sub];
         cx.notify();
         st.edit_pending_sync.take()
     });
     if let Some(val) = pending {
-        ta.update(cx, |s, cx| s.set_value(val, window, cx));
+        let mut prev = ta_cap_guard.set_value(&ta, val, window, cx);
+        wipe_secret_string(&mut prev);
     }
 }
 
@@ -2245,10 +2278,19 @@ impl WorkspaceWindow {
                 st.edit_pending_sync = None;
             }
             rt_cx.notify();
-            Some((st.edit_cell_textarea.clone(), next_text))
+            Some((
+                st.edit_cell_textarea.clone(),
+                st.edit_cell_cap_guard.clone(),
+                next_text,
+            ))
         });
-        if let Some((Some(ta), next_text)) = next_ta {
-            ta.update(cx, |s, cx| s.set_value(next_text, window, cx));
+        if let Some((Some(ta), guard, next_text)) = next_ta {
+            if let Some(guard) = guard {
+                let mut prev = guard.set_value(&ta, next_text, window, cx);
+                wipe_secret_string(&mut prev);
+            } else {
+                ta.update(cx, |s, cx| s.set_value(next_text, window, cx));
+            }
         }
     }
 

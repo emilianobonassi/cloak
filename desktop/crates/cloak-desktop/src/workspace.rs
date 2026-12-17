@@ -3196,7 +3196,7 @@ impl Render for WorkspaceWindow {
                             })),
                     ),
             )
-            .when(SHOW_BREAK_UI, |root| {
+            .when(SHOW_BREAK_UI && !self.session.read(cx).locked, |root| {
                 root.child(self.render_floating_break_ui_bar(cx))
             })
             .children(self.render_shell_overlays(window, cx))

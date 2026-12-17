@@ -1444,6 +1444,7 @@ impl WorkWorkbenchView {
             self.local.bio_viewer.on_break_ui_change(mode);
         }
         if mode == BreakUiMode::Normal
+            && !locked
             && let Some(dir) = self.data_dir()
         {
             self.darkbloom
