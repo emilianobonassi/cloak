@@ -46,6 +46,35 @@ use wallet_clear_sign_core::ReviewSemantics;
 
 const MAX_ACTIVATIONS_PER_WAKE: usize = 64;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LayoutTier {
+    Compact,
+    Medium,
+    Wide,
+}
+
+impl LayoutTier {
+    pub(crate) fn from_viewport(width: Pixels, rem_size: Pixels) -> Self {
+        let scale = (f32::from(rem_size) / 16.0).max(1.0);
+        let effective_width = f32::from(width) / scale;
+        if effective_width < 640.0 {
+            Self::Compact
+        } else if effective_width < 1024.0 {
+            Self::Medium
+        } else {
+            Self::Wide
+        }
+    }
+
+    pub(crate) fn is_compact(self) -> bool {
+        self == Self::Compact
+    }
+
+    pub(crate) fn is_narrow(self) -> bool {
+        self != Self::Wide
+    }
+}
+
 const CLOAKDOOR_AGENT_SPEC: AgentDetailsSpec = AgentDetailsSpec {
     element_id: "workspace.cloakdoor.status",
     tier: ElementTier::Action,
@@ -254,6 +283,7 @@ struct RailItemSpec {
     icon: AnyElement,
     selected: bool,
     compact: bool,
+    icon_only: bool,
     badge: Option<(usize, u32)>,
     unread_dot: bool,
 }
@@ -269,6 +299,7 @@ fn rail_item_button(
         icon,
         selected,
         compact,
+        icon_only,
         badge,
         unread_dot,
     } = spec;
@@ -321,23 +352,21 @@ fn rail_item_button(
             )
         });
 
-    let content = v_flex()
+    let content = h_flex()
         .w_full()
-        .items_center()
-        .justify_center()
-        .gap(px(2.5))
+        .when(icon_only, |row| row.justify_center())
+        .when(!icon_only, |row| row.px_2().gap_2())
         .py(px(if compact { 3.5 } else { 5.0 }))
         .child(icon_box)
-        .child(
+        .children((!icon_only).then(|| {
             div()
-                .text_size(px(10.))
-                .line_height(px(12.))
+                .text_sm()
                 .when(selected, |d| d.font_semibold())
                 .when(!selected, |d| d.font_medium())
                 .text_color(label_color)
                 .truncate()
-                .child(label),
-        );
+                .child(label)
+        }));
 
     Button::new(id)
         .ghost()
@@ -348,6 +377,7 @@ fn rail_item_button(
         .py(px(1.))
         .rounded(px(10.))
         .accessibility_label(label)
+        .when(icon_only, |b| b.tooltip(label))
         .on_click(on_click)
         .child(content)
         .when(selected, |b| {
@@ -394,6 +424,7 @@ pub struct WorkspaceWindow {
     pub(crate) presence_request_gen: u64,
     pub(crate) pending_presence_task: Option<Task<()>>,
     pub(crate) rail_peek_open: bool,
+    rail_peek_focus: FocusHandle,
     pub(crate) return_link: Option<(String, CloakDestination)>,
     pub(crate) chat_sidebar_toggle_seq: u64,
     has_unread_answer: bool,
@@ -820,6 +851,7 @@ impl WorkspaceWindow {
             presence_request_gen: 0,
             pending_presence_task: None,
             rail_peek_open: false,
+            rail_peek_focus: cx.focus_handle(),
             return_link: None,
             chat_sidebar_toggle_seq: 0,
             has_unread_answer: false,
@@ -2026,7 +2058,7 @@ impl WorkspaceWindow {
     fn render_sidebar(
         &self,
         door: &DoorGatewaySnapshot,
-        narrow_collapse: bool,
+        layout_tier: LayoutTier,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         const TOP_SPHERES: &[CloakSphere] = &[
@@ -2045,7 +2077,8 @@ impl WorkspaceWindow {
         let show_agent_tooltips = !sess.locked && self.settings_show_agent_tooltips(cx);
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let paranoid_endpoint = format!("http://127.0.0.1:{door_port}/v1/cloak/paranoid/status");
-        let rail_w = if compact { px(64.) } else { px(72.) };
+        let icon_only = layout_tier == LayoutTier::Medium && !self.rail_peek_open;
+        let rail_w = if icon_only { 56. } else { 184. };
 
         let (profile_label, profile_dot_hex) = if door.paranoid.enabled {
             (
@@ -2096,12 +2129,12 @@ impl WorkspaceWindow {
                         icon: Self::sphere_rail_icon(sphere, icon_color),
                         selected,
                         compact,
+                        icon_only,
                         badge,
                         unread_dot,
                     },
                     cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        this.traffic_inspector_open = false;
-                        this.agents_popover_open = false;
+                        this.close_transient_popovers();
                         if sphere == CloakSphere::Chat {
                             let is_double =
                                 ev.click_count() >= 2 && ev.click_count().is_multiple_of(2);
@@ -2127,9 +2160,6 @@ impl WorkspaceWindow {
                             this.return_link = None;
                             this.select_sphere(sphere, window, cx);
                         }
-                        if narrow_collapse {
-                            this.rail_peek_open = false;
-                        }
                     }),
                     cx,
                 )
@@ -2151,10 +2181,15 @@ impl WorkspaceWindow {
 
         v_flex()
             .id("cloak-sphere-rail")
-            .w(rail_w)
+            .w(rems(rail_w / 16.))
+            .min_w(px(rail_w))
+            .max_w_full()
+            .when(self.rail_peek_open, |rail| {
+                rail.absolute().top_0().left_0().occlude()
+            })
             .flex_shrink_0()
             .h_full()
-            .px(px(if compact { 4. } else { 6. }))
+            .px(px(if compact || icon_only { 4. } else { 6. }))
             .pt_2()
             .pb_2p5()
             .gap(px(if compact { 3. } else { 4. }))
@@ -2177,6 +2212,7 @@ impl WorkspaceWindow {
                             .h_auto()
                             .max_w_full()
                             .px(px(if compact { 5. } else { 7. }))
+                            .when(icon_only, |b| b.px(px(2.)))
                             .py(px(3.))
                             .rounded(px(999.))
                             .accessibility_label(format!("Security Profile: {profile_label}"))
@@ -2210,14 +2246,13 @@ impl WorkspaceWindow {
                                 } else {
                                     this.select_sphere(CloakSphere::Settings, window, cx);
                                 }
-                                if narrow_collapse {
-                                    this.rail_peek_open = false;
-                                }
+                                this.rail_peek_open = false;
                             }))
                             .child(
                                 h_flex()
                                     .max_w_full()
                                     .gap_1()
+                                    .when(icon_only, |row| row.flex_col().gap_0p5())
                                     .items_center()
                                     .justify_center()
                                     .overflow_hidden()
@@ -2260,14 +2295,13 @@ impl WorkspaceWindow {
                                 .into_any_element(),
                             selected: self.help_open,
                             compact,
+                            icon_only,
                             badge: None,
                             unread_dot: false,
                         },
                         cx.listener(move |this, _, window, cx| {
                             this.open_help_guide(None, window, cx);
-                            if narrow_collapse {
-                                this.rail_peek_open = false;
-                            }
+                            this.rail_peek_open = false;
                         }),
                         cx,
                     ))
@@ -2278,6 +2312,7 @@ impl WorkspaceWindow {
                             icon: Self::sphere_rail_icon(CloakSphere::Settings, settings_color),
                             selected: settings_selected,
                             compact,
+                            icon_only,
                             badge: None,
                             unread_dot: false,
                         },
@@ -2285,9 +2320,6 @@ impl WorkspaceWindow {
                             this.entered_chat_on_first_click = false;
                             this.return_link = None;
                             this.select_sphere(CloakSphere::Settings, window, cx);
-                            if narrow_collapse {
-                                this.rail_peek_open = false;
-                            }
                         }),
                         cx,
                     )),
@@ -2909,14 +2941,14 @@ impl WorkspaceWindow {
     fn render_top_status_strip(
         &self,
         door: &DoorGatewaySnapshot,
-        window: &Window,
+        layout_tier: LayoutTier,
         narrow_collapse: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let wheel_open = self.is_command_wheel_open(cx);
         let quick_bar_open = self.is_quick_bar_open(cx);
-        let compact_bar = window.viewport_size().width < px(640.);
+        let compact_bar = layout_tier.is_compact();
         let show_agent_tooltips = !sess.locked && self.settings_show_agent_tooltips(cx);
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let door_mcp_endpoint = format!("http://127.0.0.1:{door_port}/v1/context/mcp");
@@ -3016,13 +3048,16 @@ impl WorkspaceWindow {
                             Button::new("topbar-rail-peek")
                                 .xsmall()
                                 .ghost()
+                                .track_focus(&self.rail_peek_focus)
+                                .aria_expanded(self.rail_peek_open)
                                 .accessibility_label(if self.rail_peek_open {
                                     "Hide sidebar"
                                 } else {
                                     "Show sidebar"
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.rail_peek_open = !this.rail_peek_open;
+                                    window.focus(&this.rail_peek_focus, cx);
                                     cx.notify();
                                 }))
                                 .child(lucide_icon(LucideIcon::PanelLeft, 14.0)),
@@ -3214,12 +3249,16 @@ impl Render for WorkspaceWindow {
             }
         }
 
-        let narrow_collapse =
-            self.settings_sidebar_auto_collapse(cx) && window.viewport_size().width < px(940.);
-        if !narrow_collapse && self.rail_peek_open {
+        let layout_tier =
+            LayoutTier::from_viewport(window.viewport_size().width, window.rem_size());
+        let narrow_collapse = layout_tier.is_compact()
+            || (layout_tier == LayoutTier::Medium && self.settings_sidebar_auto_collapse(cx));
+        if !narrow_collapse {
             self.rail_peek_open = false;
+            if self.rail_peek_focus.is_focused(window) {
+                window.focus(&self.window_focus, cx);
+            }
         }
-        let show_rail = !narrow_collapse || self.rail_peek_open;
         let sess_snap = self.session.read(cx).clone();
         if self.last_locked_title_cleared != sess_snap.locked {
             self.last_locked_title_cleared = sess_snap.locked;
@@ -3331,6 +3370,13 @@ impl Render for WorkspaceWindow {
                     cx.stop_propagation();
                     return;
                 }
+                if ev.keystroke.key == "escape" && this.rail_peek_open {
+                    this.rail_peek_open = false;
+                    window.focus(&this.rail_peek_focus, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.session.read(cx).locked {
                     return;
                 }
@@ -3402,8 +3448,8 @@ impl Render for WorkspaceWindow {
                             ),
                         |row| row.pt(px(32.)),
                     )
-                    .when(show_rail, |row| {
-                        row.child(self.render_sidebar(&door_snap, narrow_collapse, cx))
+                    .when(!narrow_collapse, |row| {
+                        row.child(self.render_sidebar(&door_snap, layout_tier, cx))
                     })
                     .child(
                         v_flex()
@@ -3412,7 +3458,7 @@ impl Render for WorkspaceWindow {
                             .h_full()
                             .child(self.render_top_status_strip(
                                 &door_snap,
-                                window,
+                                layout_tier,
                                 narrow_collapse,
                                 cx,
                             ))
@@ -3421,7 +3467,7 @@ impl Render for WorkspaceWindow {
                             .when_some(tour_strip, |col, t| col.child(t))
                             .child(div().flex_1().overflow_hidden().map(|el| {
                                 let sess_now = self.session.read(cx);
-                                if sess_now.locked {
+                                let body = if sess_now.locked {
                                     let reason =
                                         sess_now.lock_reason.clone().unwrap_or_else(|| {
                                             "Locked. Re-authenticate to continue.".into()
@@ -3488,7 +3534,10 @@ impl Render for WorkspaceWindow {
                                             el.child(self.render_settings_sphere(cx))
                                         }
                                     }
-                                }
+                                };
+                                body.when(self.rail_peek_open, |body| {
+                                    body.child(self.render_sidebar(&door_snap, layout_tier, cx))
+                                })
                             }))
                             .when(SHOW_BREAK_UI && !self.session.read(cx).locked, |col| {
                                 col.child(self.render_floating_break_ui_bar(cx))

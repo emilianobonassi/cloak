@@ -9,6 +9,7 @@ use super::schema::{
 };
 use super::state::RegentsWorkbenchView;
 use crate::state::{AppSession, gallery};
+use crate::workspace::LayoutTier;
 use cloak_ui_kit::{
     BreakUiMode, Btn, LucideIcon, NoticeTone, act_btn, banner, btn, btn_pair, card_box,
     choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate,
@@ -32,7 +33,8 @@ impl Render for RegentsWorkbenchView {
         self.ensure_mounted(window, cx);
         let break_mode = self.break_ui_mode(cx);
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
-        let compact = window.viewport_size().width < px(900.);
+        let vp = window.viewport_size();
+        let compact = LayoutTier::from_viewport(vp.width, window.rem_size()).is_narrow();
         let rem_scale = (f32::from(window.rem_size()) / 16.0).max(1.0);
 
         h_flex()

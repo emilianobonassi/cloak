@@ -11,6 +11,7 @@ use super::schema::{
 };
 use super::state::{Cx, TaskDetailIntent, WorkWorkbenchView};
 use crate::state::AppSession;
+use crate::workspace::LayoutTier;
 use cloak_ui_kit::{
     BrandLogo, BreakUiMode, Btn, LucideIcon, NoticeTone, act_btn, adaptive_row, brand_logo,
     brand_logo_sized, btn, choice_btn, dev_preview_banner, empty_state_card, end_truncate,
@@ -96,7 +97,8 @@ impl Render for WorkWorkbenchView {
         let caps = self.service.platform_capabilities();
         let honesty = platform_honesty_notice(self.active_tab, caps);
         let vp = window.viewport_size();
-        let (compact, short) = (vp.width < px(960.), vp.height < px(700.));
+        let compact = LayoutTier::from_viewport(vp.width, window.rem_size()).is_narrow();
+        let short = vp.height < px(700.);
         let rem_scale = (f32::from(window.rem_size()) / 16.0).max(1.0);
 
         let is_local_refresh = matches!(
