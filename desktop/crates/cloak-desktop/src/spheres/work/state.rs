@@ -7,8 +7,8 @@
 
 use super::bio_viewer::BioViewerState;
 use super::darkbloom::{
-    DarkbloomState, DarkbloomUiSettings, LeaseKind, PendingSlot, darkbloom_model_to_work_row,
-    is_apple_silicon_host, posture_eq, probe_darkbloom_running_blocking, vb, vs, vu,
+    DarkbloomState, DarkbloomUiSettings, LeaseKind, darkbloom_model_to_work_row,
+    is_apple_silicon_host, probe_darkbloom_running_blocking, vb, vs, vu,
 };
 use super::pick;
 use super::schema::{
@@ -17,7 +17,9 @@ use super::schema::{
     check_visa_tempo_collision, evaluate_action_graph, is_arkhai_deal_in_flight,
 };
 use crate::spheres::local::local_ui_entity;
-use crate::state::{AppSession, CloakSphere, HostReadOnlyStore};
+use crate::state::{
+    AbortSlot, AppSession, CancelTask, CloakSphere, GuardToken, HostReadOnlyStore, spawn_guarded,
+};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agents::{DetectedCodingTool, LocalToolDetector};
 use cloak_core::antseed_mcp::{AntseedOperationalHealthSnapshot, dispatch_antseed_mcp_tool};
@@ -214,7 +216,7 @@ impl TaskmarketFetchOutcome {
 struct FetchSpec<'a> {
     snap: &'a ServiceSnapshot,
     msg: String,
-    abort: Option<Box<dyn FnOnce() + Send>>,
+    abort: Option<CancelTask>,
 }
 
 #[derive(Debug, Clone)]
@@ -424,11 +426,17 @@ pub(crate) struct WorkLiveDots {
     pub antseed_running: bool,
     pub malibu_running: bool,
     pub checked_at: Option<std::time::Instant>,
-    pub slot: PendingSlot,
+    slot: AbortSlot,
+    generation: u64,
 }
 impl WorkLiveDots {
-    pub fn clear(&mut self) {
+    fn cancel(&mut self) {
         self.slot.cancel();
+        self.generation = self.generation.saturating_add(1);
+    }
+
+    pub fn clear(&mut self) {
+        self.cancel();
         self.darkbloom_running = false;
         self.antseed_running = false;
         self.malibu_running = false;
@@ -504,7 +512,7 @@ pub struct WorkWorkbenchView {
     pub(crate) error_notice: Option<String>,
     pub(crate) refresh_busy: bool,
     pub(crate) fetch_token: AsyncToken,
-    pub(crate) in_flight_abort: Option<Box<dyn FnOnce() + Send>>,
+    in_flight_abort: AbortSlot,
     last_posture: PostureCache,
     pub(crate) pending_sync_search: Option<String>,
     pub(crate) scroll_handle: VirtualListScrollHandle,
@@ -515,12 +523,8 @@ pub struct WorkWorkbenchView {
 
 impl Drop for WorkWorkbenchView {
     fn drop(&mut self) {
-        self.live_dots.slot.cancel();
         self.darkbloom.cancel_in_flight();
         self.local.bio_viewer.clear_and_cancel();
-        if let Some(abort) = self.in_flight_abort.take() {
-            abort();
-        }
     }
 }
 
@@ -924,7 +928,7 @@ impl WorkWorkbenchView {
                 generation: 1,
                 revision: 1,
             },
-            in_flight_abort: None,
+            in_flight_abort: AbortSlot::default(),
             last_posture: PostureCache::from_session(&init_sess),
             pending_sync_search: None,
             scroll_handle: VirtualListScrollHandle::new(),
@@ -1118,6 +1122,7 @@ impl WorkWorkbenchView {
             self.tm.last_selected_id = self.selected_item_id.clone();
         }
         self.invalidate_in_flight();
+        self.live_dots.cancel();
         self.active_tab = target;
         if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             self.selected_item_id = Some(id.to_owned());
@@ -1172,6 +1177,9 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn select_row_id(&mut self, id: String, cx: &mut Cx) {
+        if self.active_tab == WorkTabId::Taskmarket && self.refresh_busy {
+            self.invalidate_in_flight();
+        }
         self.selected_item_id = Some(id.clone());
         if self.active_tab == WorkTabId::Taskmarket {
             self.tm.last_selected_id = Some(id);
@@ -1224,9 +1232,7 @@ impl WorkWorkbenchView {
 
     pub(crate) fn invalidate_in_flight(&mut self) -> AsyncToken {
         self.darkbloom.cancel_in_flight();
-        if let Some(abort) = self.in_flight_abort.take() {
-            abort();
-        }
+        self.in_flight_abort.cancel();
         self.fetch_token.generation = self.fetch_token.generation.saturating_add(1);
         self.fetch_token.revision = self.fetch_token.revision.saturating_add(1);
         self.refresh_busy = false;
@@ -1246,7 +1252,7 @@ impl WorkWorkbenchView {
         }
         self.is_visible = vis;
         if !vis {
-            self.live_dots.slot.cancel();
+            self.live_dots.cancel();
             self.invalidate_in_flight();
             self.darkbloom.clear_pending_confirmations();
             self.local.bio_viewer.cancel_in_flight();
@@ -1289,7 +1295,7 @@ impl WorkWorkbenchView {
             if s.locked {
                 self.live_dots.clear();
             } else {
-                self.live_dots.slot.cancel();
+                self.live_dots.cancel();
                 if down {
                     self.live_dots.darkbloom_running = false;
                 }
@@ -1828,8 +1834,7 @@ impl WorkWorkbenchView {
         self.tm.pending_detail_retry = None;
         if let Some(res) = self.cached_taskmarket_detail(&row) {
             self.cache_resolved_taskmarket_detail(&res, cx);
-            self.selected_item_id = Some(res.id.clone());
-            self.tm.last_selected_id = Some(res.id.clone());
+            self.select_row_id(res.id.clone(), cx);
             if intent == TaskDetailIntent::IsolatedChat && !is_locked {
                 self.launch_isolated_taskmarket_draft_ready(&res, w, cx);
             } else {
@@ -1882,100 +1887,63 @@ impl WorkWorkbenchView {
         Ok((dir, tp, tu))
     }
 
-    fn finish_if_live_private_cloud(
-        &mut self,
-        tok: AsyncToken,
-        ce: u64,
-        cg: u64,
-        on_td: impl FnOnce(&mut Self, &App),
-        cx: &mut Cx,
-    ) -> bool {
-        if self.fetch_token != tok || !self.is_visible {
-            return false;
+    fn work_guard(&self, domain_gen: u64, via_tor: bool, cx: &App) -> Option<GuardToken> {
+        if !self.is_visible || self.break_ui_mode(cx) != BreakUiMode::Normal {
+            return None;
         }
-        let ok = self.service.snapshot().ok().is_some_and(|l| {
-            !l.locked
-                && !l.offline_session_enforced
-                && l.security_profile == SecurityProfile::PrivateCloud
-                && l.policy_epoch == ce
-                && l.service_generation == cg
-        });
-        self.refresh_busy = false;
-        self.in_flight_abort = None;
-        if !ok {
-            if self
-                .status_notice
-                .as_deref()
-                .is_some_and(|s| s.starts_with("Loading "))
-            {
-                self.status_notice = None;
-            }
-            on_td(self, cx);
-            cx.notify();
-            return false;
-        }
-        true
+        GuardToken::from_session(
+            self.session.read(cx),
+            domain_gen,
+            Some(self.active_tab.slug()),
+            via_tor,
+        )
     }
 
-    fn spawn_cloud_raw<T, Fut>(
+    fn spawn_private_cloud_fetch<T: Send + 'static>(
         &mut self,
         spec: FetchSpec<'_>,
-        work: Fut,
-    ) -> (AsyncToken, u64, u64, smol::channel::Receiver<T>)
-    where
-        T: Send + 'static,
-        Fut: std::future::Future<Output = T> + Send + 'static,
-    {
-        let token = self.invalidate_in_flight();
-        self.refresh_busy = true;
-        self.error_notice = None;
-        self.status_notice = Some(spec.msg);
-        let (ce, cg, extra) = (
-            spec.snap.policy_epoch,
+        work: impl Future<Output = T> + Send + 'static,
+        on_res: impl FnOnce(&mut Self, T, &mut Cx) + 'static,
+        cx: &mut Cx,
+    ) {
+        let expected = (
             spec.snap.service_generation,
-            spec.abort,
+            spec.snap.policy_epoch,
+            spec.snap.tor_available,
         );
-        let (tx, rx) = smol::channel::bounded(1);
-        let h = self.service.runtime_bridge().spawn(async move {
-            let _ = tx.send(work.await).await;
-        });
-        self.in_flight_abort = Some(Box::new(move || {
-            if let Some(c) = extra {
-                c();
-            }
-            h.abort();
-        }));
-        (token, ce, cg, rx)
-    }
-
-    fn spawn_private_cloud_fetch<T, Fut, Apply, Teardown>(
-        &mut self,
-        spec: FetchSpec<'_>,
-        work: Fut,
-        on_td: Teardown,
-        on_res: Apply,
-        cx: &mut Cx,
-    ) where
-        T: Send + 'static,
-        Fut: std::future::Future<Output = T> + Send + 'static,
-        Apply: FnOnce(&mut Self, T, &mut Cx) + 'static,
-        Teardown: FnOnce(&mut Self, &App) + 'static,
-    {
-        let (token, ce, cg, rx) = self.spawn_cloud_raw(spec, work);
-        cx.spawn(async move |weak, cx| {
-            let Ok(out) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                if !this.finish_if_live_private_cloud(token, ce, cg, on_td, cx) {
-                    return;
-                }
+        self.invalidate_in_flight();
+        let started = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&self.in_flight_abort, spec.abort),
+            move |this, cx| {
+                let via_tor = match this.active_tab {
+                    WorkTabId::Taskmarket => this.taskmarket_via_tor,
+                    WorkTabId::Poidh => this.local.poidh_via_tor,
+                    WorkTabId::Imd => this.local.imd_via_tor,
+                    _ => false,
+                };
+                let token = this.work_guard(this.fetch_token.generation, via_tor, cx)?;
+                (!token.offline
+                    && token.profile == SecurityProfile::PrivateCloud
+                    && (!via_tor || token.tor_available)
+                    && (token.service_gen, token.policy_epoch, token.tor_available) == expected)
+                    .then_some(token)
+            },
+            work,
+            move |this, out, cx| {
+                this.refresh_busy = false;
                 on_res(this, out, cx);
                 cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
+        if started {
+            self.refresh_busy = true;
+            self.error_notice = None;
+            self.status_notice = Some(spec.msg);
+            cx.notify();
+        }
     }
 
     fn fetch_taskmarket_detail_for_row(
@@ -2024,50 +1992,52 @@ impl WorkWorkbenchView {
             tu,
             self.taskmarket_via_tor,
         );
-        let (token, ce, cg, rx) = self.spawn_cloud_raw(spec, work);
         let win_h = w.window_handle();
-        cx.spawn(async move |weak, cx| {
-            let Ok(out) = rx.recv().await else {
-                return;
-            };
-            let _ = cx.update_window(win_h, |_, w, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.finish_if_live_private_cloud(token, ce, cg, |_, _| {}, cx) {
-                        return;
-                    }
-                    if let Some(d) = out.resolved_detail {
-                        this.tm.pending_detail_retry = None;
-                        this.cache_resolved_taskmarket_detail(&d, cx);
-                        this.selected_item_id = Some(d.id.clone());
-                        this.tm.last_selected_id = Some(d.id.clone());
-                        if d.flagged_untrusted {
-                            let fb =
-                                "Refusing isolated draft launch for flagged/untrusted task brief."
-                                    .into();
-                            this.fail(out.error.unwrap_or(fb), cx);
-                        } else if intent == TaskDetailIntent::IsolatedChat {
-                            this.launch_isolated_taskmarket_draft_ready(&d, w, cx);
-                        } else {
-                            this.status_notice = out.notice;
-                            this.error_notice = out.error;
-                            cx.notify();
-                        }
+        self.spawn_private_cloud_fetch(
+            spec,
+            work,
+            move |this, out, cx| {
+                if !cx.windows().contains(&win_h) {
+                    return;
+                }
+                if let Some(d) = out.resolved_detail {
+                    this.tm.pending_detail_retry = None;
+                    this.cache_resolved_taskmarket_detail(&d, cx);
+                    this.selected_item_id = Some(d.id.clone());
+                    this.tm.last_selected_id = Some(d.id.clone());
+                    if d.flagged_untrusted {
+                        let fb = "Refusing isolated draft launch for flagged/untrusted task brief."
+                            .into();
+                        this.fail(out.error.unwrap_or(fb), cx);
+                    } else if intent == TaskDetailIntent::IsolatedChat {
+                        let Some(on_tab) = this.launch_isolated_taskmarket_draft_in_window(&d, cx)
+                        else {
+                            return;
+                        };
+                        let activated = cx
+                            .update_window(win_h, |_, w, cx| {
+                                on_tab && this.activate_taskmarket_draft(w, cx)
+                            })
+                            .unwrap_or(false);
+                        this.finish_isolated_taskmarket_draft_notice(&d.id, activated, cx);
                     } else {
-                        let e = out.error.unwrap_or_else(|| {
-                            format!("Could not load full brief for {}.", row.id)
-                        });
-                        this.tm.pending_detail_retry = Some(PendingTaskDetailRetry {
-                            row: row.clone(),
-                            intent,
-                            error: e.clone(),
-                        });
-                        this.fail(e, cx);
+                        this.status_notice = out.notice;
+                        this.error_notice = out.error;
                     }
-                });
-            });
-        })
-        .detach();
-        cx.notify();
+                } else {
+                    let e = out
+                        .error
+                        .unwrap_or_else(|| format!("Could not load full brief for {}.", row.id));
+                    this.tm.pending_detail_retry = Some(PendingTaskDetailRetry {
+                        row,
+                        intent,
+                        error: e.clone(),
+                    });
+                    this.fail(e, cx);
+                }
+            },
+            cx,
+        );
     }
 
     fn run_taskmarket_fetch(&mut self, op: TaskmarketFetchOp, cx: &mut Cx) {
@@ -2101,7 +2071,6 @@ impl WorkWorkbenchView {
         self.spawn_private_cloud_fetch(
             spec,
             work,
-            |_, _| {},
             move |this, out, cx| {
                 if is_all && (out.rows.is_some() || out.highlighted.is_some()) {
                     this.tm.resolved_details.clear();
@@ -2109,10 +2078,8 @@ impl WorkWorkbenchView {
                 }
                 if let Some(rows) = out.rows {
                     this.tm.live_rows = rows;
-                    if this.break_ui_mode(cx) == BreakUiMode::Normal {
-                        this.rows_by_tab
-                            .insert(WorkTabId::Taskmarket, this.tm.live_rows.clone());
-                    }
+                    this.rows_by_tab
+                        .insert(WorkTabId::Taskmarket, this.tm.live_rows.clone());
                 }
                 if let Some(d) = out.resolved_detail {
                     this.cache_resolved_taskmarket_detail(&d, cx);
@@ -2147,12 +2114,12 @@ impl WorkWorkbenchView {
             if in_break || s.locked {
                 self.live_dots.clear();
             } else {
-                self.live_dots.slot.cancel();
+                self.live_dots.cancel();
             }
             return;
         }
         if !force
-            && (self.live_dots.slot.busy
+            && (self.live_dots.slot.is_armed()
                 || self
                     .live_dots
                     .checked_at
@@ -2171,74 +2138,62 @@ impl WorkWorkbenchView {
             && !is_fixture
             && self.active_tab != WorkTabId::Darkbloom
             && (self.is_network_allowed(s) || allow_local_darkbloom);
-        let cap = (
-            s.policy_epoch,
-            s.service_generation,
-            s.security_profile,
-            s.offline_session_enforced,
-        );
-        let gen_id = self.live_dots.slot.cancel();
+        self.live_dots.cancel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel_bg = std::sync::Arc::clone(&cancel);
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let join = self
-            .service
-            .runtime_bridge()
-            .handle()
-            .spawn_blocking(move || {
-                use std::sync::atomic::Ordering;
-                if cancel_bg.load(Ordering::Acquire) {
-                    return;
-                }
-                let ant = data_dir.as_deref().is_some_and(|dir| {
-                    dispatch_antseed_mcp_tool(dir, "cloak_antseed_health", &json!({}), &ant_ctx)
-                        .ok()
-                        .and_then(|v| v.get("health").cloned())
-                        .and_then(|h| serde_json::from_value(h).ok())
-                        .is_some_and(|h| antseed_is_running(&h))
-                });
-                if cancel_bg.load(Ordering::Acquire) {
-                    return;
-                }
-                let mal = check_malibu && is_verified_malibu_owner_socket();
-                if cancel_bg.load(Ordering::Acquire) {
-                    return;
-                }
-                let db = if check_darkbloom
-                    && let (Some(dir), Some(home)) = (data_dir.as_deref(), home_dir.as_deref())
-                {
-                    Some(probe_darkbloom_running_blocking(dir, home, &db_ctx))
-                } else {
-                    None
-                };
-                if !cancel_bg.load(Ordering::Acquire) {
-                    let _ = tx.send((db, ant, mal));
-                }
-            });
-        let task = cx.spawn(async move |weak, cx| {
-            let out = loop {
-                match rx.try_recv() {
-                    Ok(v) => break Some(v),
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        let t = std::time::Duration::from_millis(12);
-                        cx.background_executor().timer(t).await;
-                    }
-                }
-            };
-            let _ = weak.update(cx, |this, cx| {
-                if this.live_dots.slot.gen_id != gen_id {
-                    return;
-                }
-                this.live_dots.slot.finish();
-                let live_ok = this
-                    .service
-                    .snapshot()
+        let handle = self.service.runtime_bridge().handle();
+        spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (
+                &self.live_dots.slot,
+                Some(Box::new(move || {
+                    cancel.store(true, std::sync::atomic::Ordering::Release);
+                })),
+            ),
+            |this, cx| this.work_guard(this.live_dots.generation, false, cx),
+            async move {
+                handle
+                    .spawn_blocking(move || {
+                        use std::sync::atomic::Ordering;
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let ant = data_dir.as_deref().is_some_and(|dir| {
+                            dispatch_antseed_mcp_tool(
+                                dir,
+                                "cloak_antseed_health",
+                                &json!({}),
+                                &ant_ctx,
+                            )
+                            .ok()
+                            .and_then(|v| v.get("health").cloned())
+                            .and_then(|h| serde_json::from_value(h).ok())
+                            .is_some_and(|h| antseed_is_running(&h))
+                        });
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let mal = check_malibu && is_verified_malibu_owner_socket();
+                        if cancel_bg.load(Ordering::Acquire) {
+                            return None;
+                        }
+                        let db = if check_darkbloom
+                            && let (Some(dir), Some(home)) =
+                                (data_dir.as_deref(), home_dir.as_deref())
+                        {
+                            Some(probe_darkbloom_running_blocking(dir, home, &db_ctx))
+                        } else {
+                            None
+                        };
+                        Some((db, ant, mal))
+                    })
+                    .await
                     .ok()
-                    .is_some_and(|l| posture_eq(&l, cap));
-                if !this.is_visible || this.break_ui_mode(cx) != BreakUiMode::Normal || !live_ok {
-                    return;
-                }
+                    .flatten()
+            },
+            |this, out, cx| {
                 let Some((db, ant, mal)) = out else {
                     return;
                 };
@@ -2253,12 +2208,8 @@ impl WorkWorkbenchView {
                 if changed {
                     cx.notify();
                 }
-            });
-        });
-        self.live_dots.slot.busy = true;
-        self.live_dots.slot.cancel = Some(cancel);
-        self.live_dots.slot.abort = Some(Box::new(move || join.abort()));
-        self.live_dots.slot.task = Some(task);
+            },
+        );
     }
 
     pub(crate) fn is_work_tab_live_running(
@@ -2713,16 +2664,20 @@ impl WorkWorkbenchView {
         let Some(on_tm_tab) = self.launch_isolated_taskmarket_draft_in_window(row, cx) else {
             return;
         };
-        let mut activated = false;
-        if let Some(ws) = self.workspace.upgrade() {
-            ws.update(cx, |ws, cx| {
-                if on_tm_tab && ws.should_activate_taskmarket_draft(cx) {
-                    ws.select_sphere(CloakSphere::Chat, w, cx);
-                    activated = true;
-                }
-            });
-        }
+        let activated = on_tm_tab && self.activate_taskmarket_draft(w, cx);
         self.finish_isolated_taskmarket_draft_notice(&row.id, activated, cx);
+    }
+
+    fn activate_taskmarket_draft(&self, w: &mut Window, cx: &mut App) -> bool {
+        self.workspace.upgrade().is_some_and(|ws| {
+            ws.update(cx, |ws, cx| {
+                if !ws.should_activate_taskmarket_draft(cx) {
+                    return false;
+                }
+                ws.select_sphere(CloakSphere::Chat, w, cx);
+                true
+            })
+        })
     }
 
     pub(crate) fn run_pearl_zero_dollar_egress_preview(&mut self, cx: &mut Cx) {
@@ -2846,7 +2801,6 @@ impl WorkWorkbenchView {
         self.spawn_private_cloud_fetch(
             spec,
             work,
-            |t, _| t.arkhai.orderbook = LiveLoadState::NotLoaded,
             |this, res, cx| match res {
                 Ok(b) => {
                     let n = human_plural(b.listings.len(), "listing", "listings");
@@ -3699,14 +3653,9 @@ impl WorkWorkbenchView {
                 .await
                 .map_err(|e| e.to_string())
         };
-        let td = |t: &mut Self, cx: &App| {
-            t.local.poidh_feed = LiveLoadState::NotLoaded;
-            t.sync_tab_rows(WorkTabId::Poidh, cx);
-        };
         self.spawn_private_cloud_fetch(
             spec,
             work,
-            td,
             |this, res, cx| match res {
                 Ok(f) => {
                     let n = human_plural(f.items.len(), "v3 bounty", "v3 bounties");
@@ -3847,7 +3796,6 @@ impl WorkWorkbenchView {
         self.spawn_private_cloud_fetch(
             spec,
             work,
-            |t, _| t.local.imd_live = LiveLoadState::NotLoaded,
             |this, res, cx| match res {
                 Ok(rep) => {
                     let s = rep.summary.clone();
@@ -3922,7 +3870,7 @@ impl WorkWorkbenchView {
             |t, s| t.local.malibu = s,
             cx,
         );
-        if !self.live_dots.slot.busy {
+        if !self.live_dots.slot.is_armed() {
             let sess = self.session.read(cx).clone();
             self.refresh_live_daemon_dots(&sess, true, false, cx);
         }

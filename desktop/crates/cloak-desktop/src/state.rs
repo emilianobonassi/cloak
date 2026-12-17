@@ -3,13 +3,14 @@
 
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
-    ChatReplayState, JuniperAgentRun, NotificationIntent, ReadOnlyHostSnapshot, ServiceSnapshot,
-    TrayStatusProjection,
+    ChatReplayState, DesktopService, JuniperAgentRun, NotificationIntent, ReadOnlyHostSnapshot,
+    ServiceSnapshot, TrayStatusProjection,
 };
 use cloak_preferences::{
     PreferencesDocument, PreferencesPreview, RemovePlanPreview, ShareApplyResult, ShareCheckReport,
     SharePlanPreview,
 };
+use gpui_kit::{App, Context};
 use std::collections::BTreeSet;
 use wallet_clear_sign_core::{
     DecimalParseError, DisplayLocale, InboxProposalRef, OwnerReviewProjection, Position, U256,
@@ -413,8 +414,54 @@ impl ReviewSession {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GuardToken {
+    pub service_gen: u64,
+    pub policy_epoch: u64,
+    pub domain_gen: u64,
+    pub profile: SecurityProfile,
+    pub offline: bool,
+    pub route: Option<&'static str>,
+    pub via_tor: bool,
+    pub tor_available: bool,
+}
+
+impl GuardToken {
+    pub(crate) fn from_session(
+        session: &AppSession,
+        domain_gen: u64,
+        route: Option<&'static str>,
+        via_tor: bool,
+    ) -> Option<Self> {
+        if session.locked {
+            return None;
+        }
+        Some(Self {
+            service_gen: session.service_generation,
+            policy_epoch: session.policy_epoch,
+            domain_gen,
+            profile: session.security_profile,
+            offline: session.offline_session_enforced,
+            route,
+            via_tor,
+            tor_available: session.tor_available,
+        })
+    }
+
+    fn matches_snapshot(&self, s: &ServiceSnapshot) -> bool {
+        !s.locked
+            && self.service_gen == s.service_generation
+            && self.policy_epoch == s.policy_epoch
+            && self.profile == s.security_profile
+            && self.offline == s.offline_session_enforced
+            && self.tor_available == s.tor_available
+    }
+}
+
+pub(crate) type CancelTask = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
-struct AbortSlotInner(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+struct AbortSlotInner(std::sync::Mutex<Option<CancelTask>>);
 
 impl Drop for AbortSlotInner {
     fn drop(&mut self) {
@@ -438,6 +485,10 @@ impl std::fmt::Debug for AbortSlot {
 }
 
 impl AbortSlot {
+    pub(crate) fn is_armed(&self) -> bool {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     pub fn new(cancel: impl FnOnce() + Send + 'static) -> Self {
         Self(std::sync::Arc::new(AbortSlotInner(std::sync::Mutex::new(
             Some(Box::new(cancel)),
@@ -470,4 +521,50 @@ impl AbortSlot {
     pub fn disarm(&self) {
         self.0.0.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
+}
+
+/// Callers advance their domain generation on replacement and invalidation.
+/// Only the current operation may disarm its slot or publish a result (including errors).
+pub(crate) fn spawn_guarded<V: 'static, T: Send + 'static>(
+    view: &V,
+    cx: &mut Context<V>,
+    service: &DesktopService,
+    (slot, cancel): (&AbortSlot, Option<CancelTask>),
+    current: impl Fn(&V, &App) -> Option<GuardToken> + 'static,
+    work: impl Future<Output = T> + Send + 'static,
+    apply: impl FnOnce(&mut V, T, &mut Context<V>) + 'static,
+) -> bool {
+    let live = service.clone();
+    let current = move |view: &V, cx: &App| {
+        let token = current(view, cx)?;
+        token
+            .matches_snapshot(&live.snapshot().ok()?)
+            .then_some(token)
+    };
+    let Some(initial) = current(view, cx) else {
+        return false;
+    };
+    slot.abort_now();
+    let join = service.runtime_bridge().spawn(work);
+    let abort = join.abort_handle();
+    slot.arm(move || {
+        if let Some(cancel) = cancel {
+            cancel();
+        }
+        abort.abort();
+    });
+    let slot = std::sync::Arc::downgrade(&slot.0);
+    cx.spawn(async move |weak, cx| {
+        let Ok(out) = join.await else { return };
+        let _ = weak.update(cx, |view, cx| {
+            if current(view, cx) == Some(initial)
+                && let Some(slot) = slot.upgrade()
+            {
+                AbortSlot(slot).disarm();
+                apply(view, out, cx);
+            }
+        });
+    })
+    .detach();
+    true
 }

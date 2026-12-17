@@ -15,6 +15,7 @@ use super::state::{
     ProviderHealthReport, ProviderVaultSnapshot, StampedNote, VeniceLiveRateRow,
     VeniceLiveSnapshot, discover_live_tor_proxy_in, mask_secret_hint,
 };
+use crate::state::{AbortSlot, CloakSphere, GuardToken, spawn_guarded};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::cloud_usage::VeniceAccountStatus;
 use cloak_core::credentials::{EncryptedCredentialStore, WalletSigningKey as SecretBuf};
@@ -63,6 +64,18 @@ use std::time::Duration;
 #[derive(Default)]
 struct CloudLinkTimer(Option<Task<()>>);
 impl Global for CloudLinkTimer {}
+
+// Vault reads and key changes can run independently of the provider's network slot.
+#[derive(Default)]
+struct CloudJobs {
+    scope: Option<GuardToken>,
+    scan: AbortSlot,
+    key: AbortSlot,
+}
+
+#[derive(Default)]
+struct CloudJobStore(BTreeMap<String, CloudJobs>);
+impl Global for CloudJobStore {}
 
 const MAX_CLOUD_HTTP_BYTES: usize = 2 * 1024 * 1024;
 const MAX_VAULT_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -1072,16 +1085,99 @@ fn static_provider_rows(
 }
 
 impl WorkspaceWindow {
+    fn cloud_state<'a>(&self, cx: &'a App) -> Option<&'a CloudUiState> {
+        cx.try_global::<CloudSphereGlobal>()?
+            .0
+            .windows
+            .get(&self.window_id)
+    }
+
+    fn cloud_scope(&self, cx: &App) -> Option<GuardToken> {
+        if self.active_sphere != CloakSphere::Cloud || self.is_any_break_ui_active(cx) {
+            return None;
+        }
+        let st = self.cloud_state(cx)?;
+        let session = self.session.read(cx);
+        if !is_cloud_tab_allowed(
+            st.active_tab,
+            session.security_profile,
+            session.offline_session_enforced,
+        ) {
+            return None;
+        }
+        let (route, via_tor) = match st.active_tab {
+            CloudTab::Provider(key) => (
+                key.active_route_id(st.orbio_mode, st.og_mode),
+                st.provider_uses_tor(key, session.security_profile),
+            ),
+            CloudTab::Overview => ("overview", false),
+            CloudTab::Activity => ("activity", false),
+        };
+        GuardToken::from_session(session, st.refresh_generation, Some(route), via_tor)
+    }
+
+    fn sync_cloud_jobs(&self, cx: &mut Context<Self>) {
+        let scope = self.cloud_scope(cx);
+        let jobs = cx
+            .default_global::<CloudJobStore>()
+            .0
+            .entry(self.window_id.clone())
+            .or_default();
+        if jobs.scope == scope {
+            return;
+        }
+        jobs.scope = scope;
+        jobs.scan.cancel();
+        jobs.key.cancel();
+        let Some(st) = cx
+            .default_global::<CloudSphereGlobal>()
+            .0
+            .windows
+            .get_mut(&self.window_id)
+        else {
+            return;
+        };
+        st.provider_health_abort.cancel();
+        st.provider_health_gen = st.provider_health_gen.saturating_add(1);
+        st.vault_scan_gen = st.vault_scan_gen.saturating_add(1);
+        st.provider_key_gen = st.provider_key_gen.saturating_add(1);
+        st.provider_health_busy = None;
+        st.vault_scan_busy = false;
+        if st.provider_key_busy {
+            st.vault_snapshot.loaded = false;
+        }
+        st.provider_key_busy = false;
+        cx.notify();
+    }
+
+    fn cloud_guard(
+        &self,
+        cx: &App,
+        start: CloudPostureStamp,
+        generation: fn(&CloudUiState) -> u64,
+    ) -> Option<GuardToken> {
+        let mut token = self.cloud_scope(cx)?;
+        let st = self.cloud_state(cx)?;
+        if st.live_stamp(
+            token.policy_epoch,
+            token.service_gen,
+            token.profile,
+            token.offline,
+            token.tor_available,
+        ) != start
+        {
+            return None;
+        }
+        token.domain_gen = generation(st);
+        Some(token)
+    }
+
     fn live_cloud_stamp(&self, cx: &App) -> Option<CloudPostureStamp> {
         if self.session.read(cx).locked {
             return None;
         }
         let s = self.service.snapshot().ok().filter(|s| !s.locked)?;
-        let st = cx
-            .try_global::<CloudSphereGlobal>()?
-            .0
-            .windows
-            .get(&self.window_id)?;
+        let st = self.cloud_state(cx)?;
         let profile = if s.offline_session_enforced {
             SecurityProfile::LocalOnly
         } else {
@@ -1283,15 +1379,26 @@ impl WorkspaceWindow {
                     st.last_observed_locked = Some(false);
                     changed = true;
                 }
+                this.sync_cloud_jobs(cx);
                 if changed {
                     cx.notify();
                 }
             });
+            let window = cx.observe_self(|this, cx| this.sync_cloud_jobs(cx));
+            let route = cx.observe_global::<CloudSphereGlobal>(|this, cx| this.sync_cloud_jobs(cx));
+            cx.on_release(|this, cx| {
+                cx.default_global::<CloudJobStore>()
+                    .0
+                    .remove(&this.window_id);
+            })
+            .detach();
             let g = cx.default_global::<CloudSphereGlobal>();
             let st = g.entry_mut(&self.window_id);
             st.session_observer_bound = true;
             st.last_observed_locked = Some(locked);
             g.add_subscription(&self.window_id, sub);
+            g.add_subscription(&self.window_id, window);
+            g.add_subscription(&self.window_id, route);
         }
         if locked {
             let needs_clear = cx
@@ -1314,44 +1421,43 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn trigger_cloud_vault_scan(&self, force: bool, cx: &mut Context<Self>) {
+        self.ensure_cloud_session_observer(cx);
+        self.sync_cloud_jobs(cx);
         let Some(start) = self.live_cloud_stamp(cx) else {
             return;
         };
+        let st = cx
+            .default_global::<CloudSphereGlobal>()
+            .entry_mut(&self.window_id);
+        if !force && st.vault_scan_busy {
+            return;
+        }
+        st.vault_scan_gen = st.vault_scan_gen.saturating_add(1);
+        let slot = cx.global::<CloudJobStore>().0[&self.window_id].scan.clone();
         let data_dir = self.service.data_dir();
-        let scan_gen = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            if !force && st.vault_scan_busy {
-                return;
-            }
-            st.vault_scan_gen = st.vault_scan_gen.saturating_add(1);
-            st.vault_scan_busy = true;
-            st.vault_scan_gen
-        };
-        cx.spawn(async move |weak, cx| {
-            let snap = cx
-                .background_executor()
-                .spawn(async move {
+        let bg = cx.background_executor().clone();
+        let started = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&slot, None),
+            move |this, cx| this.cloud_guard(cx, start, |st| st.vault_scan_gen),
+            async move {
+                bg.spawn(async move {
                     inspect_credentials_vault_readonly(&data_dir, start.effective_profile)
                 })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let live = this.live_cloud_stamp(cx);
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.vault_scan_gen != scan_gen {
-                    return;
-                }
-                st.vault_scan_busy = false;
-                if live.is_some_and(|s| s.service_generation == start.service_generation) {
+                .await
+            },
+            |this, snap, cx| {
+                this.update_cloud_ui(cx, |st| {
+                    st.vault_scan_busy = false;
                     st.vault_snapshot = snap;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                });
+            },
+        );
+        cx.default_global::<CloudSphereGlobal>()
+            .entry_mut(&self.window_id)
+            .vault_scan_busy = started;
     }
 
     fn change_provider_key_action(
@@ -1363,26 +1469,43 @@ impl WorkspaceWindow {
         let Some(start) = self.live_cloud_stamp(cx) else {
             return;
         };
+        self.sync_cloud_jobs(cx);
         let data_dir = self.service.data_dir();
         let svc = self.service.clone();
         let removing = key.is_none();
-        let op_gen = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.provider_key_gen = st.provider_key_gen.saturating_add(1);
-            st.provider_key_busy = true;
-            st.provider_key_gen
-        };
-        cx.notify();
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
+        let st = cx
+            .default_global::<CloudSphereGlobal>()
+            .entry_mut(&self.window_id);
+        st.provider_key_gen = st.provider_key_gen.saturating_add(1);
+        let jobs = &cx.global::<CloudJobStore>().0[&self.window_id];
+        let slot = jobs.key.clone();
+        let scan = jobs.scan.clone();
+        let bg = cx.background_executor().clone();
+        let started = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&slot, None),
+            move |this, cx| {
+                let st = this.cloud_state(cx)?;
+                let CloudTab::Provider(provider) = st.active_tab else {
+                    return None;
+                };
+                if provider_vault_route_id(provider, st) != route_id {
+                    return None;
+                }
+                this.cloud_guard(cx, start, |st| st.provider_key_gen)
+            },
+            async move {
+                bg.spawn(async move {
                     let session = svc
                         .snapshot()
                         .ok()
-                        .filter(|s| !s.locked && s.service_generation == start.service_generation)
+                        .filter(|s| {
+                            !s.locked
+                                && s.service_generation == start.service_generation
+                                && s.policy_epoch == start.policy_epoch
+                        })
                         .ok_or("Cloak locked or the session changed.")?;
                     let notice = match key {
                         Some(raw) => {
@@ -1399,40 +1522,35 @@ impl WorkspaceWindow {
                         inspect_credentials_vault_readonly(&data_dir, session.security_profile);
                     Ok::<_, String>((notice, snap))
                 })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let live = this.live_cloud_stamp(cx);
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.provider_key_gen != op_gen {
-                    return;
-                }
-                st.provider_key_busy = false;
-                let Some(live) = live.filter(|s| s.service_generation == start.service_generation)
-                else {
-                    return cx.notify();
-                };
-                match res {
-                    Ok((notice, snap)) => {
-                        st.vault_snapshot = snap;
-                        if removing && route_id == "venice" {
-                            st.venice_live = None;
+                .await
+            },
+            move |this, res, cx| {
+                this.update_cloud_ui(cx, |st| {
+                    st.provider_key_busy = false;
+                    match res {
+                        Ok((notice, snap)) => {
+                            // An older vault read must not replace the post-write snapshot.
+                            scan.cancel();
+                            st.vault_scan_gen = st.vault_scan_gen.saturating_add(1);
+                            st.vault_scan_busy = false;
+                            st.vault_snapshot = snap;
+                            if removing && route_id == "venice" {
+                                st.venice_live = None;
+                            }
+                            st.set_notice(notice, start);
                         }
-                        st.set_notice(notice, live);
+                        Err(err) => {
+                            let verb = pick(removing, "remove", "save");
+                            st.set_notice(
+                                format!("Could not {verb} the {route_id} API key: {err}"),
+                                start,
+                            );
+                        }
                     }
-                    Err(err) => {
-                        let verb = pick(removing, "remove", "save");
-                        st.set_notice(
-                            format!("Could not {verb} the {route_id} API key: {err}"),
-                            live,
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                });
+            },
+        );
+        self.update_cloud_ui(cx, |st| st.provider_key_busy = started);
     }
 
     fn trigger_provider_health_probe(
@@ -1470,22 +1588,6 @@ impl WorkspaceWindow {
         let data_dir = self.service.data_dir();
         let via_tor = snap_ui.provider_uses_tor(key, live.effective_profile);
         let tor_proxy = discover_live_tor_proxy_in(&data_dir, live.tor_available);
-        let chutes_e2ee = snap_ui.chutes_e2ee_enabled;
-        let blackthorn_port = snap_ui.blackthorn_loopback_port;
-        let blackthorn_rekor_index = snap_ui.blackthorn_rekor_index;
-
-        let (op_gen, abort_slot) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.provider_health_abort.abort_now();
-            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
-            st.provider_health_busy = Some(key);
-            (st.provider_health_gen, st.provider_health_abort.clone())
-        };
-        cx.notify();
-
-        let (tx, rx) = smol::channel::bounded(1);
         let probe_ctx = ProviderProbeContext {
             key,
             route_id,
@@ -1494,41 +1596,25 @@ impl WorkspaceWindow {
             stamp: live,
             via_tor,
             tor_proxy,
-            chutes_e2ee_enabled: chutes_e2ee,
-            blackthorn_port,
-            blackthorn_rekor_index,
+            chutes_e2ee_enabled: snap_ui.chutes_e2ee_enabled,
+            blackthorn_port: snap_ui.blackthorn_loopback_port,
+            blackthorn_rekor_index: snap_ui.blackthorn_rekor_index,
             near_model_hint,
         };
-        let join = self.service.runtime_bridge().spawn(async move {
-            let out = probe_provider_health_live(probe_ctx).await;
-            let _ = tx.send(out).await;
-        });
-        let ah = join.abort_handle();
-        abort_slot.arm(move || ah.abort());
-
-        cx.spawn(async move |weak, cx| {
-            let Ok(out) = rx.recv().await else {
-                return;
-            };
-            let _ = weak.update(cx, |this, cx| {
-                let current = this.live_cloud_stamp(cx);
+        self.spawn_cloud_provider_op(
+            key,
+            live,
+            probe_provider_health_live(probe_ctx),
+            move |this, out, cx| {
                 let refresh_vault = out.refresh_vault;
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);
-                if st.provider_health_gen != op_gen {
-                    return;
-                }
-                st.provider_health_abort.disarm();
-                st.provider_health_busy = None;
-                let Some(now_live) = current.filter(|&s| s == live) else {
-                    return cx.notify();
-                };
                 if let Some(venice) = out.venice_live {
                     st.venice_live = Some(venice);
                 }
                 if key == CloudProviderKey::Near {
-                    st.near_proof_verified_stamp = out.near_verified.then_some(now_live);
+                    st.near_proof_verified_stamp = out.near_verified.then_some(live);
                     if out.near_verified {
                         st.near_proof_inspector_open = true;
                     }
@@ -1536,30 +1622,63 @@ impl WorkspaceWindow {
                 if key == CloudProviderKey::Pearl {
                     if let Some(host) = out.pearl_verified_host {
                         st.pearl_residency_verified_host = Some(host);
-                        st.pearl_residency_verified_stamp = Some(now_live);
+                        st.pearl_residency_verified_stamp = Some(live);
                     } else {
                         st.pearl_residency_verified_host = None;
                         st.pearl_residency_verified_stamp = None;
                     }
                 }
                 if key == CloudProviderKey::Blackthorn {
-                    st.blackthorn_policy_verified_stamp =
-                        out.blackthorn_verified.then_some(now_live);
+                    st.blackthorn_policy_verified_stamp = out.blackthorn_verified.then_some(live);
                     if out.blackthorn_verified {
                         st.blackthorn_verify_details_open = true;
                     }
                 }
-                if st.active_tab == CloudTab::Provider(key) {
-                    st.set_notice(out.report.summary.clone(), now_live);
-                }
+                st.set_notice(out.report.summary.clone(), live);
                 st.provider_health.insert(key, out.report);
                 cx.notify();
                 if refresh_vault {
                     this.trigger_cloud_vault_scan(true, cx);
                 }
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
+    }
+
+    fn spawn_cloud_provider_op<T: Send + 'static>(
+        &self,
+        key: CloudProviderKey,
+        start: CloudPostureStamp,
+        work: impl Future<Output = T> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_cloud_jobs(cx);
+        let st = cx
+            .default_global::<CloudSphereGlobal>()
+            .entry_mut(&self.window_id);
+        st.provider_health_gen = st.provider_health_gen.saturating_add(1);
+        let slot = st.provider_health_abort.clone();
+        let started = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&slot, None),
+            move |this, cx| {
+                if this.cloud_state(cx)?.active_tab != CloudTab::Provider(key) {
+                    return None;
+                }
+                this.cloud_guard(cx, start, |st| st.provider_health_gen)
+            },
+            work,
+            move |this, out, cx| {
+                cx.default_global::<CloudSphereGlobal>()
+                    .entry_mut(&this.window_id)
+                    .provider_health_busy = None;
+                apply(this, out, cx);
+            },
+        );
+        self.update_cloud_ui(cx, |st| st.provider_health_busy = started.then_some(key));
     }
 
     fn spawn_cloud_oauth_op<T, Fut, OnDone>(
@@ -1580,49 +1699,25 @@ impl WorkspaceWindow {
                 &mut Context<WorkspaceWindow>,
             ) + 'static,
     {
-        let reload_tx = reload_on_ok.then(|| self.spawn_deferred_credential_reload(cx));
-        let (op_gen, abort_slot) = {
-            let st = cx
-                .default_global::<CloudSphereGlobal>()
-                .entry_mut(&self.window_id);
-            st.provider_health_abort.abort_now();
-            st.provider_health_gen = st.provider_health_gen.saturating_add(1);
-            st.provider_health_busy = Some(key);
-            (st.provider_health_gen, st.provider_health_abort.clone())
+        let Some(start) = required_live.or_else(|| self.live_cloud_stamp(cx)) else {
+            return;
         };
-        cx.notify();
-        let (tx, rx) = smol::channel::bounded(1);
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res = work.await;
-            if res.is_ok()
-                && let Some(rtx) = reload_tx
-            {
-                let _ = rtx.try_send(());
-            }
-            let _ = tx.send(res).await;
-        });
-        let ah = join.abort_handle();
-        abort_slot.arm(move || ah.abort());
-        cx.spawn(async move |weak, cx| {
-            let Ok(res) = rx.recv().await else { return };
-            let _ = weak.update(cx, |this, cx| {
-                let current = this.live_cloud_stamp(cx);
-                let st = cx
-                    .default_global::<CloudSphereGlobal>()
-                    .entry_mut(&this.window_id);
-                if st.provider_health_gen != op_gen {
-                    return;
+        let reload_tx = reload_on_ok.then(|| self.spawn_deferred_credential_reload(cx));
+        self.spawn_cloud_provider_op(
+            key,
+            start,
+            async move {
+                let res = work.await;
+                if res.is_ok()
+                    && let Some(rtx) = reload_tx
+                {
+                    let _ = rtx.try_send(());
                 }
-                st.provider_health_abort.disarm();
-                st.provider_health_busy = None;
-                let Some(now_live) = current.filter(|&s| required_live.is_none_or(|req| s == req))
-                else {
-                    return cx.notify();
-                };
-                on_done(this, res, now_live, cx);
-            });
-        })
-        .detach();
+                res
+            },
+            move |this, res, cx| on_done(this, res, start, cx),
+            cx,
+        );
     }
 
     fn start_orbio_oauth_action(&self, cx: &mut Context<Self>) {
@@ -1686,7 +1781,11 @@ impl WorkspaceWindow {
         let Some((snap_ui, live)) = self.live_cloud_ctx(cx) else {
             return;
         };
-        if live.offline || live.effective_profile != SecurityProfile::PrivateCloud {
+        if self.is_any_break_ui_active(cx)
+            || snap_ui.active_tab != CloudTab::Provider(CloudProviderKey::Orbio)
+            || live.offline
+            || live.effective_profile != SecurityProfile::PrivateCloud
+        {
             return;
         }
         let via_tor = snap_ui.orbio_tor;
@@ -1792,9 +1891,6 @@ impl WorkspaceWindow {
     }
 
     fn disconnect_orbio_oauth_action(&self, cx: &mut Context<Self>) {
-        if self.live_cloud_stamp(cx).is_none() {
-            return;
-        }
         let data_dir = self.service.data_dir();
         self.spawn_cloud_oauth_op(
             CloudProviderKey::Orbio,
@@ -1879,7 +1975,11 @@ impl WorkspaceWindow {
         let Some((snap_ui, live)) = self.live_cloud_ctx(cx) else {
             return;
         };
-        if live.offline || live.effective_profile != SecurityProfile::PrivateCloud {
+        if self.is_any_break_ui_active(cx)
+            || snap_ui.active_tab != CloudTab::Provider(CloudProviderKey::OpenRouter)
+            || live.offline
+            || live.effective_profile != SecurityProfile::PrivateCloud
+        {
             return;
         }
         let Some(pending) = snap_ui.openrouter_pending_pkce.clone() else {
@@ -2044,6 +2144,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sess_locked = self.session.read(cx).locked;
+        let live_disabled = sess_locked || self.is_any_break_ui_active(cx);
         let key = schema.key;
         let route_id = provider_vault_route_id(key, ui);
         let accepts_key = provider_accepts_api_key(key, def_opt);
@@ -2068,7 +2169,7 @@ impl WorkspaceWindow {
                 None,
             )
         };
-        let can_probe = !sess_locked
+        let can_probe = !live_disabled
             && !stamp.offline
             && stamp.effective_profile != SecurityProfile::LocalOnly
             && pearl_endpoint_err.is_none()
@@ -2139,7 +2240,7 @@ impl WorkspaceWindow {
                 format!("cloud-vault-refresh-{}", key.id()),
                 "Refresh Vault",
                 Btn::Ghost,
-                sess_locked || ui.provider_key_busy || ui.vault_scan_busy,
+                live_disabled || ui.provider_key_busy || ui.vault_scan_busy,
             ),
             cx.listener(|this, _, _, cx| this.trigger_cloud_vault_scan(true, cx)),
             cx,
@@ -2157,7 +2258,7 @@ impl WorkspaceWindow {
                         pick(saved_mask.is_some(), "Rotate API Key…", "Add API Key…"),
                     ),
                     Btn::Ghost,
-                    sess_locked || ui.provider_key_busy,
+                    live_disabled || ui.provider_key_busy,
                     cx.listener(move |this, _, window, cx| {
                         if this.live_cloud_stamp(cx).is_none() {
                             return;
@@ -2194,7 +2295,7 @@ impl WorkspaceWindow {
                         format!("cloud-key-clear-{}", key.id()),
                         "Clear Key",
                         Btn::Danger,
-                        sess_locked || ui.provider_key_busy,
+                        live_disabled || ui.provider_key_busy,
                         cx.listener(move |this, _, window, cx| {
                             if let Some(inp) = cx
                                 .default_global::<CloudSphereGlobal>()
@@ -2219,7 +2320,7 @@ impl WorkspaceWindow {
                 key_controls,
                 cx,
             ));
-            if let Some(inp) = existing_inp.filter(|_| !sess_locked) {
+            if let Some(inp) = existing_inp.filter(|_| !live_disabled) {
                 let inp_for_save = inp.clone();
                 let inp_for_cancel = inp.clone();
                 rows.push(
@@ -2361,7 +2462,11 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.ensure_cloud_session_observer(cx);
-        if !self.session.read(cx).locked && !ui.vault_snapshot.loaded && !ui.vault_scan_busy {
+        if !self.session.read(cx).locked
+            && !self.is_any_break_ui_active(cx)
+            && !ui.vault_snapshot.loaded
+            && !ui.vault_scan_busy
+        {
             self.trigger_cloud_vault_scan(false, cx);
         }
         let dark = cx.theme().is_dark();
@@ -2649,7 +2754,10 @@ impl WorkspaceWindow {
                             "Require Attested ML-KEM-768 E2EE",
                             "Standard HTTPS is active by default (selecting a TEE model over HTTPS does not add client-side E2EE).",
                             ui.chutes_e2ee_enabled,
-                            |st, v| st.chutes_e2ee_enabled = v,
+                            |st, v| {
+                                st.chutes_e2ee_enabled = v;
+                                st.refresh_generation = st.refresh_generation.saturating_add(1);
+                            },
                             cx,
                         )],
                         cx,
@@ -2664,8 +2772,8 @@ impl WorkspaceWindow {
         }
         let (group_id, rows): (&'static str, Vec<AnyElement>) = match schema.key {
             K::Orbio => {
-                let sess_locked = self.session.read(cx).locked;
-                let orbio_can = !sess_locked
+                let live_disabled = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
+                let orbio_can = !live_disabled
                     && !stamp.offline
                     && stamp.effective_profile == SecurityProfile::PrivateCloud;
                 let orbio_sub = ui
@@ -2728,7 +2836,7 @@ impl WorkspaceWindow {
                                     "orbio-disconnect-btn",
                                     "Disconnect",
                                     Btn::Danger,
-                                    sess_locked,
+                                    live_disabled,
                                     cx.listener(|this, _, _, cx| {
                                         this.disconnect_orbio_oauth_action(cx);
                                     }),
@@ -2825,8 +2933,8 @@ impl WorkspaceWindow {
                 ],
             ),
             K::OpenRouter => {
-                let sess_locked = self.session.read(cx).locked;
-                let or_can = !sess_locked
+                let live_disabled = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
+                let or_can = !live_disabled
                     && !stamp.offline
                     && stamp.effective_profile == SecurityProfile::PrivateCloud;
                 let or_sub = ui
@@ -2944,7 +3052,10 @@ impl WorkspaceWindow {
                             pick(verified, "Re-fetch Report", "Fetch Enclave Report"),
                         ),
                         Btn::Primary,
-                        sess_locked || tor_blocked || ui.provider_health_busy.is_some(),
+                        sess_locked
+                            || self.is_any_break_ui_active(cx)
+                            || tor_blocked
+                            || ui.provider_health_busy.is_some(),
                         cx.listener(move |this, _, _, cx| {
                             this.trigger_provider_health_probe(
                                 CloudProviderKey::Near,
@@ -3312,7 +3423,7 @@ impl WorkspaceWindow {
                             "Verify Residency",
                         ),
                         Btn::Primary,
-                        sess_locked || tor_blocked || ui.provider_health_busy.is_some(),
+                        sess_locked || self.is_any_break_ui_active(cx) || tor_blocked || ui.provider_health_busy.is_some(),
                         cx.listener(move |this, _, _, cx| {
                             let Some((snap, live)) = this.live_cloud_ctx(cx) else { return };
                             let d = pearl_draft_text(&snap, cx);
@@ -3789,6 +3900,7 @@ impl WorkspaceWindow {
                         ),
                         Btn::Primary,
                         sess_locked
+                            || self.is_any_break_ui_active(cx)
                             || tor_blocked
                             || !sha_matches
                             || ui.provider_health_busy.is_some(),
