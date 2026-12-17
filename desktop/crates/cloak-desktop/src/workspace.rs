@@ -1424,8 +1424,17 @@ impl WorkspaceWindow {
                 self.reconcile_active_review_on_resync(&snapshot, cx);
                 if snapshot.locked {
                     self.onboarding.close_for_lock();
+                    self.close_transient_popovers();
                     self.evict_private_funds_qr_slot(cx);
                     self.purge_shell_overlays_on_lock_event(cx);
+                    if !prev_locked {
+                        self.last_locked_title_cleared = true;
+                        self.on_settings_hard_lock(cx);
+                        crate::spheres::chat::popout::flush_all_locked_windows(
+                            self.service.clone(),
+                            cx,
+                        );
+                    }
                 }
                 self.clamp_overlays_for_posture(cx);
                 self.refresh_host_readonly_store(cx);
@@ -1514,9 +1523,18 @@ impl WorkspaceWindow {
                     self.refresh_host_readonly_store(cx);
                     if snap.locked || (locked && live_gen >= snap.service_generation) {
                         self.onboarding.close_for_lock();
+                        self.close_transient_popovers();
                         self.active_review = None;
                         self.evict_private_funds_qr_slot(cx);
                         self.purge_shell_overlays_on_lock_event(cx);
+                        if !prev_locked {
+                            self.last_locked_title_cleared = true;
+                            self.on_settings_hard_lock(cx);
+                            crate::spheres::chat::popout::flush_all_locked_windows(
+                                self.service.clone(),
+                                cx,
+                            );
+                        }
                     }
                 } else {
                     if locked {
@@ -1732,13 +1750,15 @@ impl WorkspaceWindow {
             );
         div()
             .id("global-break-ui-dock")
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom_2()
+            .flex_shrink_0()
+            .w_full()
             .flex()
             .justify_center()
-            .px_3()
+            .px_2()
+            .py_1()
+            .bg(cx.theme().background)
+            .border_t_1()
+            .border_color(cx.theme().border)
             .child(pill)
             .into_any_element()
     }
@@ -2613,6 +2633,7 @@ impl WorkspaceWindow {
                                             .xsmall()
                                             .disabled(
                                                 in_break_ui
+                                                    || sess.locked
                                                     || sess.offline_session_enforced
                                                     || door.suspended,
                                             )
@@ -2791,6 +2812,7 @@ impl WorkspaceWindow {
         let quick_bar_btn = {
             let b = Button::new("topbar-quick-bar")
                 .xsmall()
+                .disabled(sess.locked)
                 .accessibility_label("Toggle Quick Bar")
                 .on_click(cx.listener(|this, _, window, cx| {
                     let _ = this.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx);
@@ -2811,6 +2833,7 @@ impl WorkspaceWindow {
         let wheel_btn = {
             let b = Button::new("topbar-command-wheel")
                 .xsmall()
+                .disabled(sess.locked)
                 .accessibility_label("Toggle Command Wheel")
                 .on_click(cx.listener(|this, _, window, cx| {
                     let _ =
@@ -3141,7 +3164,8 @@ impl Render for WorkspaceWindow {
                     }
                     return;
                 }
-                if Self::is_explicit_shell_overlay_chord(&ev.keystroke)
+                if !this.session.read(cx).locked
+                    && Self::is_explicit_shell_overlay_chord(&ev.keystroke)
                     && this.handle_shell_shortcut(&ev.keystroke, window, cx)
                 {
                     cx.stop_propagation();
@@ -3158,7 +3182,9 @@ impl Render for WorkspaceWindow {
                     }
                     return;
                 }
-                if this.handle_shell_shortcut(&ev.keystroke, window, cx) {
+                if !this.session.read(cx).locked
+                    && this.handle_shell_shortcut(&ev.keystroke, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -3265,12 +3291,12 @@ impl Render for WorkspaceWindow {
                                         }
                                     }
                                 }
-                            })),
+                            }))
+                            .when(SHOW_BREAK_UI && !self.session.read(cx).locked, |col| {
+                                col.child(self.render_floating_break_ui_bar(cx))
+                            }),
                     ),
             )
-            .when(SHOW_BREAK_UI && !self.session.read(cx).locked, |root| {
-                root.child(self.render_floating_break_ui_bar(cx))
-            })
             .children(self.render_shell_overlays(window, cx))
             .when_some(onboarding_modal, |root, modal| root.child(modal))
     }

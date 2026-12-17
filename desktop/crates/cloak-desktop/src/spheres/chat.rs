@@ -771,7 +771,16 @@ fn build_live_announcement(thread: Option<&ConversationThread>) -> String {
         AgentRunState::Verified { summary } => summary.clone(),
         AgentRunState::NeedsReview { reason } => format!("Needs review: {reason}"),
         AgentRunState::Stopping => "Stopping active run.".into(),
-        AgentRunState::Stopped => "Stopped.".into(),
+        AgentRunState::Stopped => {
+            if t.messages
+                .last()
+                .is_some_and(|m| m.completion_status == Some(MessageCompletionStatus::Interrupted))
+            {
+                "Interrupted.".into()
+            } else {
+                "Stopped.".into()
+            }
+        }
         AgentRunState::Reconciling { reason } => format!("Reconciling: {reason}"),
     }
 }
@@ -792,15 +801,29 @@ fn render_top_workspace_bar(
     let door_snap = service.door_gateway_snapshot();
     let (posture_text, posture_tone) =
         build_posture_summary(thread, grant, sess, &door_snap, narrow_320);
+    let effective_route = thread
+        .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
+        .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
+        .unwrap_or("local")
+        .to_owned();
+    let is_cloud_route = effective_route != "local" && effective_route != "external_local";
+    let empty_local_label = || {
+        if !is_cloud_route {
+            cloak_desktop_service::domains::workspace_agent::runtime::configured_env_local_server_label()
+                .unwrap_or_else(|| "No local model".to_owned())
+        } else {
+            "No local model".to_owned()
+        }
+    };
     let model_label = thread
         .map(|t| {
             if t.selected_model.trim().is_empty() {
-                "No local model".to_owned()
+                empty_local_label()
             } else {
                 end_truncate(&t.selected_model, 26)
             }
         })
-        .unwrap_or_else(|| "No local model".into());
+        .unwrap_or_else(empty_local_label);
     let details_open = ui_read.details_open;
     let sidebar_open = ui_read.sidebar_open;
     let break_mode = break_ui_mode_for(&win_id, cx);
@@ -814,12 +837,6 @@ fn render_top_workspace_bar(
     let models_endpoint = format!("http://127.0.0.1:{door_port}/v1/models");
     let popout_hotkey =
         crate::spheres::settings::shortcut_display_for(&win_id, &db_path, "pop_out_chat", cx);
-    let effective_route = thread
-        .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
-        .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
-        .unwrap_or("local")
-        .to_owned();
-    let is_cloud_route = effective_route != "local" && effective_route != "external_local";
     let cloud_allowed = !sess.offline_session_enforced && sess.security_profile.allows_any_cloud();
     let project_label = match grant.filter(|g| !g.revoked) {
         Some(g) => format!("Project: {}", end_truncate(&g.name, 16)),

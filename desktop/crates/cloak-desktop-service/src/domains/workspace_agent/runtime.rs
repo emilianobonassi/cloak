@@ -770,6 +770,15 @@ struct ApprovedLocalEnginePref {
 /// Normalizes a plain-HTTP loopback server origin (`http://127.0.0.1:<port>`,
 /// `http://localhost:<port>`, or `http://[::1]:<port>`), stripping trailing `/` and an optional
 /// single trailing `/v1` suffix while rejecting any other path, credentials, query, or fragment.
+/// Returns a concise host:port label when `CLOAK_LOCAL_SERVER_URL` points to a valid loopback origin.
+pub fn configured_env_local_server_label() -> Option<String> {
+    let origin = std::env::var("CLOAK_LOCAL_SERVER_URL")
+        .ok()
+        .and_then(|u| normalize_strict_loopback_origin(&u))?;
+    let host = origin.strip_prefix("http://").unwrap_or(&origin);
+    Some(format!("Local server ({host})"))
+}
+
 pub(super) fn normalize_strict_loopback_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.chars().any(char::is_control) || trimmed.contains('\\') {

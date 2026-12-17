@@ -28,7 +28,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -65,7 +65,8 @@ struct PopOutLaunchSpec {
 #[derive(Default)]
 struct PopOutChatGlobal {
     entries: BTreeMap<String, PopOutEntry>,
-    opening_threads: BTreeSet<String>,
+    opening_threads: BTreeMap<String, u64>,
+    next_open_seq: u64,
     lock_generation: u64,
     quitting: bool,
     main_scroll_tops: BTreeMap<String, ListOffset>,
@@ -219,6 +220,57 @@ pub(crate) fn close_popout_for_thread(thread_id: &str, cx: &mut App) {
     }
 }
 
+/// Synchronously clears dialogs, sheets, notifications, focus, and cached GPU/AccessKit
+/// content for a locked window — even when occluded on macOS (where GPUI stops the display
+/// link) or when a dialog has a non-zero exit transition.
+pub(crate) fn flush_locked_window_surface(window: &mut Window, cx: &mut App) {
+    let prev_reduce = cx.reduce_motion();
+    cx.set_reduce_motion(true);
+    window.set_window_title("Cloak");
+    window.close_sheet(cx);
+    window.clear_notifications(cx);
+    window.close_all_dialogs(cx);
+    // Drop focus AFTER close_all_dialogs because it restores the prior focus handle.
+    window.blur(cx);
+    window.refresh();
+    window.draw(cx).clear(cx);
+    cx.set_reduce_motion(prev_reduce);
+}
+
+/// Defers a synchronous lock-surface flush across every open window while `service` is locked
+/// (call only on an unlocked -> locked transition so later locked Quit dialogs stay open).
+pub(crate) fn flush_all_locked_windows(service: DesktopService, cx: &mut App) {
+    cx.defer(move |cx| {
+        if service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
+        let handles = cx.windows();
+        for handle in handles {
+            let popout_view = cx.try_global::<PopOutChatGlobal>().and_then(|g| {
+                g.entries
+                    .values()
+                    .find(|e| e.window_id == handle.window_id())
+                    .and_then(|e| e.view.upgrade())
+            });
+            if let Some(ref view) = popout_view
+                && view.read(cx).locked_flushed
+            {
+                continue;
+            }
+            let _ = cx.update_window(handle, |_, window, cx| {
+                if let Some(ref view) = popout_view {
+                    view.update(cx, |v, cx| {
+                        v.last_title = "Cloak".into();
+                        v.locked_flushed = true;
+                        cx.notify();
+                    });
+                }
+                flush_locked_window_surface(window, cx);
+            });
+        }
+    });
+}
+
 /// Hides pop-out windows that still hold unsaved local work and closes the rest on lock.
 pub(crate) fn close_all_popouts_for_lock(cx: &mut App) {
     if !cx.has_global::<PopOutChatGlobal>() {
@@ -253,12 +305,18 @@ pub(crate) fn close_all_popouts_for_lock(cx: &mut App) {
     cx.defer(move |cx| {
         for (handle, view) in to_hide {
             let _ = cx.update_window(handle, |_, window, cx| {
-                window.set_window_title("Cloak");
-                window.close_all_dialogs(cx);
+                let mut should_flush = false;
                 let _ = view.update(cx, |v, cx| {
-                    v.last_title = "Cloak".into();
-                    cx.notify();
+                    if !v.locked_flushed || v.last_title != "Cloak" {
+                        v.last_title = "Cloak".into();
+                        v.locked_flushed = true;
+                        should_flush = true;
+                        cx.notify();
+                    }
                 });
+                if should_flush {
+                    flush_locked_window_surface(window, cx);
+                }
             });
         }
         for entry in to_close {
@@ -396,17 +454,40 @@ fn popout_or_focus_thread(
         .get(thread_id)
         .map(|e| e.handle)
     {
-        let _ = cx.update_window(existing_handle, |_, win, _| {
-            win.activate_window();
+        if cx
+            .update_window(existing_handle, |_, win, _| {
+                win.activate_window();
+            })
+            .is_ok()
+        {
+            return true;
+        }
+        cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+            if g.entries
+                .get(thread_id)
+                .is_some_and(|e| e.handle == existing_handle)
+            {
+                g.entries.remove(thread_id);
+            }
         });
-        return true;
     }
 
-    let (already_opening, lock_gen, initial_scroll) =
-        cx.update_global::<PopOutChatGlobal, _>(|g, _| {
-            let dup = !g.opening_threads.insert(thread_id.to_owned());
+    let (already_opening, open_seq, lock_gen, initial_scroll) = cx
+        .update_global::<PopOutChatGlobal, _>(|g, _| {
+            if g.quitting || g.opening_threads.contains_key(thread_id) {
+                return (
+                    true,
+                    0,
+                    g.lock_generation,
+                    g.main_scroll_tops.get(thread_id).copied(),
+                );
+            }
+            g.next_open_seq = g.next_open_seq.saturating_add(1);
+            let seq = g.next_open_seq;
+            g.opening_threads.insert(thread_id.to_owned(), seq);
             (
-                dup,
+                false,
+                seq,
                 g.lock_generation,
                 g.main_scroll_tops.get(thread_id).copied(),
             )
@@ -488,27 +569,39 @@ fn popout_or_focus_thread(
         let opened = open_task.await;
         cx.update(|cx| {
             PopOutChatGlobal::ensure(cx);
-            let stale_gen = cx.global::<PopOutChatGlobal>().lock_generation != lock_gen;
+            let (stale_gen, quitting_now, seq_matches) =
+                cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                    let matches = g.opening_threads.get(&tid).copied() == Some(open_seq);
+                    if matches {
+                        g.opening_threads.remove(&tid);
+                    }
+                    (g.lock_generation != lock_gen, g.quitting, matches)
+                });
             let still_exists = svc.workspace_thread_by_id(&tid).is_some();
-            let locked_now = svc.snapshot().is_ok_and(|s| s.locked);
-            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
-                g.opening_threads.remove(&tid);
-            });
+            let locked_now = svc.snapshot().map_or(true, |s| s.locked);
             let Ok((win_handle, view_entity)) = opened else {
                 return;
             };
-            if stale_gen || !still_exists || locked_now {
+            if stale_gen || quitting_now || !seq_matches || !still_exists || locked_now {
                 let _ = cx.update_window(win_handle, |_, w, _| {
                     w.remove_window();
                 });
                 return;
             }
-            let initial_frame = cx
-                .update_window(win_handle, |_, w, cx| {
-                    PersistedWindowFrame::capture_windowed(w, cx)
-                })
-                .ok()
-                .flatten();
+            if !cx.windows().contains(&win_handle) {
+                return;
+            }
+            let Ok((initial_frame, already_closed)) = cx.update_window(win_handle, |_, w, cx| {
+                (
+                    PersistedWindowFrame::capture_windowed(w, cx),
+                    view_entity.read(cx).closed_cleanly,
+                )
+            }) else {
+                return;
+            };
+            if already_closed {
+                return;
+            }
             let live_win_id = win_handle.window_id();
             let tid_close = tid.clone();
             let parent_close = parent_entity.clone();
@@ -583,6 +676,7 @@ struct PopOutChatWindow {
     focus_handle: FocusHandle,
     editor: Entity<SavedWork>,
     last_title: String,
+    locked_flushed: bool,
     scroller: Entity<MessageScrollerState>,
     scroller_count: usize,
     status_notice: Option<String>,
@@ -679,7 +773,7 @@ impl PopOutChatWindow {
                 let keep_going = cx.update_window(my_handle, |_, window, cx| {
                     weak_self.update(cx, |this, cx| {
                         let _ = this.service.drain_subscriber(&this.subscriber);
-                        let locked = this.service.snapshot().is_ok_and(|s| s.locked);
+                        let locked = this.service.snapshot().map_or(true, |s| s.locked);
                         let missing = this
                             .service
                             .workspace_thread_by_id(&this.thread_id)
@@ -723,6 +817,7 @@ impl PopOutChatWindow {
             focus_handle,
             editor,
             last_title,
+            locked_flushed: false,
             scroller,
             scroller_count: initial_count,
             status_notice: None,
@@ -875,13 +970,15 @@ impl Render for PopOutChatWindow {
             });
         }
 
-        if self.service.snapshot().is_ok_and(|s| s.locked) {
+        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
             set_pending_dock(&self.thread_id, false, cx);
             if self.editor.read(cx).has_local_work(cx) {
-                if self.last_title != "Cloak" {
+                if !self.locked_flushed || self.last_title != "Cloak" {
                     self.last_title = "Cloak".into();
+                    self.locked_flushed = true;
                     window.set_window_title("Cloak");
                     window.close_all_dialogs(cx);
+                    window.blur(cx);
                 }
                 return div()
                     .id("popout-chat-locked")
@@ -892,6 +989,7 @@ impl Render for PopOutChatWindow {
             window.remove_window();
             return div().id("popout-chat-locked").size_full();
         }
+        self.locked_flushed = false;
         let Some(thread) = self.service.workspace_thread_by_id(&self.thread_id) else {
             set_pending_dock(&self.thread_id, false, cx);
             self._stream_task = None;

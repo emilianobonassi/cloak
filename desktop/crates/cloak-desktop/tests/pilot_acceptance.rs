@@ -753,3 +753,69 @@ fn offline_help_guide_f1_search_navigation_and_settings_deep_link(cx: &mut TestA
     );
     assert_eq!(svc.snapshot().unwrap().security_profile, profile_before);
 }
+
+#[gpui_kit::test]
+fn lock_flushes_animated_dialog_immediately_and_restores_reduce_motion(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        ParentElement as _,
+        component::{WindowExt as _, dialog::DialogEntrance},
+    };
+    let dir = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).expect("open fixture pilot");
+    let (mut vcx, _view) = open_test_workspace(cx, svc.clone());
+
+    vcx.update(|window, cx| {
+        assert!(!cx.reduce_motion());
+        window.open_dialog(cx, |d, _, _| {
+            d.entrance(DialogEntrance::SlideDown)
+                .title("Sensitive waiting question")
+                .child("Half edited secret draft")
+        });
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+
+    svc.handle_lifecycle_event(LifecycleEvent::SessionLock)
+        .expect("lock");
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "animated dialog must be cleared immediately on lock even without waiting for frames"
+        );
+        assert!(!cx.reduce_motion());
+        let accepted = _view.update(cx, |v, cx| {
+            v.dispatch_shell_command(
+                cloak_platform::chrome::ShellCommand::ToggleQuickBar,
+                window,
+                cx,
+            ) || v.dispatch_shell_command(
+                cloak_platform::chrome::ShellCommand::ToggleCommandWheel,
+                window,
+                cx,
+            ) || v.dispatch_shell_command(
+                cloak_platform::chrome::ShellCommand::NewLocalChat,
+                window,
+                cx,
+            )
+        });
+        assert!(
+            !accepted,
+            "mutating/overlay shell commands must be blocked while locked"
+        );
+    });
+
+    // A quit-recovery dialog opened AFTER lock must survive an already-locked lifecycle event.
+    vcx.update(|window, cx| {
+        window.open_dialog(cx, |d, _, _| d.title("Unsaved work").child("Locked quit"));
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    });
+    svc.handle_lifecycle_event(LifecycleEvent::SessionLock)
+        .expect("repeat lock");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+    });
+}

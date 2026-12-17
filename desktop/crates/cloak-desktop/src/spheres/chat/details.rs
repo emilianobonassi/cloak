@@ -453,11 +453,33 @@ fn render_storage_guest_tab(
                 Some("Retained from deleted chats with uncertain file outcomes.".into()),
                 cx,
             )
+            .role(Role::Region)
+            .accessibility_id("details-orphaned-recovery-card")
+            .aria_label(format!(
+                "Held File Recovery ({}). Retained from deleted chats with uncertain file outcomes.",
+                orphaned.len()
+            ))
             .when(orphaned.is_empty(), |el| {
-                el.child(muted_xs("No held file recovery records.", cx))
+                el.child(
+                    div()
+                        .id("details-orphaned-recovery-empty")
+                        .role(Role::Label)
+                        .aria_label("No held file recovery records.")
+                        .child(muted_xs("No held file recovery records.", cx)),
+                )
             })
-            .children(orphaned.into_iter().map(|rec| {
+            .children(orphaned.into_iter().enumerate().map(|(ix, rec)| {
+                let heading = format!(
+                    "{} · {} ({})",
+                    rec.operation_id,
+                    human_plural(rec.file_count, "file", "files"),
+                    if rec.undo { "undo" } else { "apply" }
+                );
+                let ax_summary = format!("{heading}. Thread: {}. {}", rec.thread_id, rec.summary);
                 v_flex()
+                    .id(("details-orphaned-recovery-row", ix))
+                    .role(Role::Group)
+                    .aria_label(ax_summary)
                     .w_full()
                     .min_w_0()
                     .gap_0p5()
@@ -466,12 +488,7 @@ fn render_storage_guest_tab(
                     .bg(cx.theme().background)
                     .border_1()
                     .border_color(cx.theme().border)
-                    .child(div().text_xs().font_medium().child(format!(
-                        "{} · {} ({})",
-                        rec.operation_id,
-                        human_plural(rec.file_count, "file", "files"),
-                        if rec.undo { "undo" } else { "apply" }
-                    )))
+                    .child(div().text_xs().font_medium().child(heading))
                     .child(muted_xs(format!("Thread: {}", rec.thread_id), cx))
                     .child(muted_xs(rec.summary, cx))
             })),

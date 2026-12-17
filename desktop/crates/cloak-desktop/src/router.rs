@@ -794,6 +794,13 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> bool {
         self.bind_shell_overlay_window_close(window, cx);
+        let locked =
+            self.session.read(cx).locked || self.service.snapshot().map_or(true, |s| s.locked);
+        if locked && !matches!(cmd, ShellCommand::LockNow | ShellCommand::Navigate(_)) {
+            self.dismiss_command_wheel(window, cx);
+            self.dismiss_quick_bar(window, cx);
+            return false;
+        }
         match cmd {
             ShellCommand::Navigate(dest) => self.navigate_destination(dest, window, cx),
             ShellCommand::ToggleCommandWheel => {

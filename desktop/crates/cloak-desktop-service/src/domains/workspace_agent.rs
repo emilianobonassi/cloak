@@ -4243,6 +4243,14 @@ impl DesktopService {
     ) -> Result<TurnSubmissionOutcome, ServiceError> {
         let is_local_route = {
             let g = self.lock_inner();
+            if g.meta.locked {
+                return Err(ServiceError::Locked(
+                    g.meta
+                        .lock_reason
+                        .clone()
+                        .unwrap_or_else(|| "Cloak is locked.".into()),
+                ));
+            }
             if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
                 return Err(ServiceError::ExecutionBlocked(
                     "Conversation was deleted; late turn rejected.".into(),
@@ -4262,6 +4270,14 @@ impl DesktopService {
         };
 
         let mut g = self.lock_inner();
+        if g.meta.locked {
+            return Err(ServiceError::Locked(
+                g.meta
+                    .lock_reason
+                    .clone()
+                    .unwrap_or_else(|| "Cloak is locked.".into()),
+            ));
+        }
         if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
             return Err(ServiceError::ExecutionBlocked(
                 "Conversation was deleted; late turn rejected.".into(),
