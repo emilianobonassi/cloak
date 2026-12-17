@@ -12,7 +12,6 @@
 use crate::workspace::{WorkspaceWindow, is_headless_cli_probe};
 use cloak_core::TorSocksResolver;
 use cloak_core::diagnostics::redact_diagnostic_text;
-use cloak_core::security_profile::SecurityProfile;
 use cloak_core::state::constant_time_eq;
 #[cfg(windows)]
 use cloak_core::storage::set_owner_only_file_permissions;
@@ -21,8 +20,8 @@ use cloak_core::storage::{
     reject_symlink_path,
 };
 use cloak_core::trust_bundle::{
-    PINNED_TAURI_UPDATER_PUBKEY, read_capped, sha256_hex, verify_minisign_signature,
-    verify_minisign_signature_with_trusted_comment,
+    PINNED_TAURI_UPDATER_PUBKEY, encode_standard_base64 as b64_encode, read_capped, sha256_hex,
+    verify_minisign_signature, verify_minisign_signature_with_trusted_comment,
 };
 use cloak_platform::evaluate_signed_updater_gate;
 use cloak_ui_kit::format_bytes;
@@ -81,13 +80,16 @@ pub struct AppBundleIdentity {
 
 impl Global for AppBundleIdentity {}
 
+fn display_version(version: &str, build: Option<&str>) -> String {
+    match build {
+        Some(b) if !b.is_empty() && b != version => format!("{version} ({b})"),
+        _ => version.to_owned(),
+    }
+}
+
 impl AppBundleIdentity {
     pub fn display_version(&self) -> String {
-        if self.build_version.is_empty() || self.build_version == self.short_version {
-            self.short_version.clone()
-        } else {
-            format!("{} ({})", self.short_version, self.build_version)
-        }
+        display_version(&self.short_version, Some(&self.build_version))
     }
 
     pub fn fallback_from_env() -> Self {
@@ -164,10 +166,7 @@ pub struct UpdateRelease {
 
 impl UpdateRelease {
     pub fn display_version(&self) -> String {
-        match self.build.as_deref() {
-            Some(b) if !b.is_empty() && b != self.version => format!("{} ({b})", self.version),
-            _ => self.version.clone(),
-        }
+        display_version(&self.version, self.build.as_deref())
     }
 }
 
@@ -256,6 +255,46 @@ impl UpdaterGlobal {
     fn set_error(&mut self, message: String) {
         self.state = UpdaterState::Error(message.clone());
         self.status_notice = Some(message);
+    }
+
+    fn finish_transfer(&mut self, outcome: Result<UpdaterState, String>) -> bool {
+        self.active_cancel = None;
+        self.active_abort = None;
+        let next = match outcome {
+            Ok(state) => state,
+            Err(err) => {
+                self.set_error(redact_diagnostic_text(&err));
+                return false;
+            }
+        };
+        let mut notify = false;
+        self.status_notice = match &next {
+            UpdaterState::UpToDate { latest, .. } => Some(format!(
+                "Up to date (latest {}: {latest}).",
+                self.channel.label()
+            )),
+            UpdaterState::UpdateAvailable(release) => {
+                let version = release.display_version();
+                let notice = format!("Signed release {version} is available.");
+                if self.last_notified_version.as_ref() != Some(&version) {
+                    self.last_notified_version = Some(version);
+                    notify = true;
+                }
+                Some(notice)
+            }
+            UpdaterState::Verified {
+                release, sha256, ..
+            } => {
+                let prefix: String = sha256.chars().take(12).collect();
+                Some(format!(
+                    "Signature verified for {} (sha256:{prefix}…).",
+                    release.display_version()
+                ))
+            }
+            _ => None,
+        };
+        self.state = next;
+        notify
     }
 
     fn transfer_active(&self) -> bool {
@@ -347,18 +386,10 @@ pub fn cancel_active_update_if_busy(
     })
 }
 
-fn profile_wire(profile: SecurityProfile) -> &'static str {
-    match profile {
-        SecurityProfile::LocalOnly => "localOnly",
-        SecurityProfile::AnonCloud => "anonCloud",
-        SecurityProfile::PrivateCloud => "privateCloud",
-    }
-}
-
-enum DownloadEvent {
+enum UpdateEvent {
     Progress { bytes_done: u64, total_bytes: u64 },
-    Verifying,
-    Finished(Result<(PathBuf, String), String>),
+    Verifying(UpdateRelease),
+    Finished(Result<UpdaterState, String>),
 }
 
 impl WorkspaceWindow {
@@ -376,7 +407,7 @@ impl WorkspaceWindow {
             return Some("Unlock Regents Cloak before checking or installing updates.".into());
         }
         let gate = evaluate_signed_updater_gate(
-            profile_wire(sess.security_profile),
+            sess.security_profile.as_str(),
             sess.offline_session_enforced,
             false,
         );
@@ -400,7 +431,7 @@ impl WorkspaceWindow {
             Ok(sess) if sess.locked => ("Update cancelled because Cloak locked.".into(), true),
             Ok(sess) => {
                 let gate = evaluate_signed_updater_gate(
-                    profile_wire(sess.security_profile),
+                    sess.security_profile.as_str(),
                     sess.offline_session_enforced,
                     false,
                 );
@@ -422,107 +453,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn trigger_live_update_check(&mut self, cx: &mut Context<Self>) {
-        UpdaterGlobal::ensure(cx);
-        if let Some(reason) = self.updater_policy_block_reason(cx) {
-            cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                g.status_notice = Some(reason);
-            });
-            cx.notify();
-            return;
-        }
-        let identity = current_bundle_identity(cx);
-        let channel = cx.global::<UpdaterGlobal>().channel;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel);
-        let (tx, rx) = smol::channel::bounded::<Result<UpdaterState, String>>(1);
-        let ident_worker = identity.clone();
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res = fetch_and_compare_updates(channel, &ident_worker, &cancel_worker).await;
-            let _ = tx.send(res).await;
-        });
-        let op_gen = cx.update_global::<UpdaterGlobal, u64>(|g, _| {
-            g.cancel_active_locked(None);
-            g.state = UpdaterState::Checking;
-            g.status_notice = Some(format!("Checking {} signed release feed…", channel.label()));
-            g.active_cancel = Some(cancel);
-            g.active_abort = Some(Box::new(move || join.abort()));
-            g.op_gen
-        });
-        cx.notify();
-
-        cx.spawn(async move |weak, cx| {
-            let outcome = rx
-                .recv()
-                .await
-                .unwrap_or_else(|_| Err("Update check stopped before completing.".into()));
-            cx.update(|cx| {
-                let current_gen = cx
-                    .try_global::<UpdaterGlobal>()
-                    .map(|g| g.op_gen)
-                    .unwrap_or(0);
-                if current_gen != op_gen {
-                    return;
-                }
-                let Some(host) = weak
-                    .upgrade()
-                    .or_else(|| crate::workspace::any_workspace_entity(cx))
-                else {
-                    cancel_active_update(None, cx);
-                    return;
-                };
-                let block_reason = host.update(cx, |this, cx| this.updater_policy_block_reason(cx));
-                if let Some(reason) = block_reason {
-                    cancel_active_update(Some(reason), cx);
-                    host.update(cx, |this, cx| this.sync_native_tray_state(cx));
-                    cx.refresh_windows();
-                    return;
-                }
-                let mut should_notify = false;
-                cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                    g.active_cancel = None;
-                    g.active_abort = None;
-                    match outcome {
-                        Ok(next_state) => {
-                            if let UpdaterState::UpdateAvailable(ref rel) = next_state {
-                                let key = rel.display_version();
-                                if g.last_notified_version.as_deref() != Some(key.as_str()) {
-                                    g.last_notified_version = Some(key);
-                                    should_notify = true;
-                                }
-                            }
-                            g.status_notice = match &next_state {
-                                UpdaterState::UpToDate { latest, .. } => Some(format!(
-                                    "Up to date (latest {}: {latest}).",
-                                    channel.label()
-                                )),
-                                UpdaterState::UpdateAvailable(rel) => Some(format!(
-                                    "Signed release {} is available.",
-                                    rel.display_version()
-                                )),
-                                _ => None,
-                            };
-                            g.state = next_state;
-                        }
-                        Err(err) => g.set_error(redact_diagnostic_text(&err)),
-                    }
-                });
-                host.update(cx, |this, cx| {
-                    if should_notify {
-                        this.post_redacted_os_notification(
-                            "sh.regents.cloak.update",
-                            "updates",
-                            "Cloak",
-                            "Update available",
-                            false,
-                            cx,
-                        );
-                    }
-                    this.sync_native_tray_state(cx);
-                });
-                cx.refresh_windows();
-            });
-        })
-        .detach();
+        self.start_update_transfer(None, cx);
     }
 
     pub(crate) fn trigger_update_download_and_verify(
@@ -530,163 +461,151 @@ impl WorkspaceWindow {
         release: UpdateRelease,
         cx: &mut Context<Self>,
     ) {
+        self.start_update_transfer(Some(release), cx);
+    }
+
+    fn start_update_transfer(&self, release: Option<UpdateRelease>, cx: &mut Context<Self>) {
         UpdaterGlobal::ensure(cx);
         if let Some(reason) = self.updater_policy_block_reason(cx) {
-            cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                g.status_notice = Some(reason);
-            });
+            cx.global_mut::<UpdaterGlobal>().status_notice = Some(reason);
             cx.notify();
             return;
         }
-        let data_dir = self.service.data_dir();
+        let channel = cx.global::<UpdaterGlobal>().channel;
+        let checking = release.is_none();
         let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel);
-        let (tx, rx) = smol::channel::bounded::<DownloadEvent>(16);
-        let tx_done = tx.clone();
-        let rel_worker = release.clone();
-        let rt_bridge = self.service.runtime_bridge().clone();
-        let join = self.service.runtime_bridge().spawn(async move {
-            let res = download_and_verify_release(
-                &rel_worker,
-                &data_dir,
-                &cancel_worker,
-                &tx,
-                &rt_bridge,
-            )
-            .await;
-            let _ = tx_done.send(DownloadEvent::Finished(res)).await;
-        });
-        let total = release.expected_bytes.unwrap_or(0);
-        let rel_state = release.clone();
-        let op_gen = cx.update_global::<UpdaterGlobal, u64>(|g, _| {
-            g.cancel_active_locked(None);
-            g.state = UpdaterState::Downloading {
-                release: rel_state,
-                bytes_done: 0,
-                total_bytes: total,
-            };
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = smol::channel::bounded(if checking { 1 } else { 16 });
+        let runtime = self.service.runtime_bridge();
+        let join = if let Some(release) = release.clone() {
+            let data_dir = self.service.data_dir();
+            let bridge = runtime.clone();
+            runtime.spawn(async move {
+                let result =
+                    download_and_verify_release(&release, &data_dir, &worker_cancel, &tx, &bridge)
+                        .await
+                        .map(|(path, sha256)| UpdaterState::Verified {
+                            release,
+                            path,
+                            sha256,
+                        });
+                let _ = tx.send(UpdateEvent::Finished(result)).await;
+            })
+        } else {
+            let identity = current_bundle_identity(cx);
+            runtime.spawn(async move {
+                let result = fetch_and_compare_updates(channel, &identity, &worker_cancel).await;
+                let _ = tx.send(UpdateEvent::Finished(result)).await;
+            })
+        };
+        let g = cx.global_mut::<UpdaterGlobal>();
+        g.cancel_active_locked(None);
+        if let Some(release) = release {
             g.status_notice = Some(format!(
                 "Downloading release {}…",
                 release.display_version()
             ));
-            g.active_cancel = Some(cancel);
-            g.active_abort = Some(Box::new(move || join.abort()));
-            g.op_gen
-        });
+            g.state = UpdaterState::Downloading {
+                total_bytes: release.expected_bytes.unwrap_or(0),
+                bytes_done: 0,
+                release,
+            };
+        } else {
+            g.state = UpdaterState::Checking;
+            g.status_notice = Some(format!("Checking {} signed release feed…", channel.label()));
+        }
+        g.active_cancel = Some(cancel);
+        g.active_abort = Some(Box::new(move || join.abort()));
+        let op_gen = g.op_gen;
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
-            let mut finished = false;
-            while let Ok(ev) = rx.recv().await {
-                let mut done = false;
-                cx.update(|cx| {
-                    let cur = cx
+            loop {
+                let event = match rx.recv().await {
+                    Ok(event) => Some(event),
+                    Err(_) if checking => Some(UpdateEvent::Finished(Err(
+                        "Update check stopped before completing.".into(),
+                    ))),
+                    Err(_) => None,
+                };
+                let done = cx.update(|cx| {
+                    if cx
                         .try_global::<UpdaterGlobal>()
-                        .map(|g| g.op_gen)
-                        .unwrap_or(0);
-                    if cur != op_gen {
-                        done = true;
-                        finished = true;
-                        return;
+                        .is_none_or(|g| g.op_gen != op_gen)
+                    {
+                        return true;
                     }
-                    let Some(host) = weak
+                    let host = weak
                         .upgrade()
-                        .or_else(|| crate::workspace::any_workspace_entity(cx))
-                    else {
-                        cancel_active_update(None, cx);
-                        done = true;
-                        finished = true;
-                        return;
-                    };
-                    let block_reason =
-                        host.update(cx, |this, cx| this.updater_policy_block_reason(cx));
-                    if let Some(reason) = block_reason {
-                        cancel_active_update(Some(reason), cx);
-                        host.update(cx, |this, cx| this.sync_native_tray_state(cx));
-                        cx.refresh_windows();
-                        done = true;
-                        finished = true;
-                        return;
-                    }
-                    match ev {
-                        DownloadEvent::Progress {
-                            bytes_done,
-                            total_bytes,
-                        } => {
-                            cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                                if let UpdaterState::Downloading {
-                                    bytes_done: bd,
-                                    total_bytes: tb,
-                                    ..
-                                } = &mut g.state
-                                {
-                                    *bd = bytes_done;
-                                    *tb = total_bytes;
-                                }
-                            });
-                            cx.refresh_windows();
-                        }
-                        DownloadEvent::Verifying => {
-                            let rel_c = release.clone();
-                            cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                                g.state = UpdaterState::Verifying { release: rel_c };
-                                g.status_notice =
-                                    Some("Verifying cryptographic signature and SHA-256…".into());
-                            });
-                            cx.refresh_windows();
-                        }
-                        DownloadEvent::Finished(res) => {
-                            done = true;
-                            finished = true;
-                            let rel_c = release.clone();
-                            cx.update_global::<UpdaterGlobal, _>(|g, _| {
-                                g.active_cancel = None;
-                                g.active_abort = None;
-                                match res {
-                                    Ok((path, sha256)) => {
-                                        let prefix: String = sha256.chars().take(12).collect();
-                                        g.status_notice = Some(format!(
-                                            "Signature verified for {} (sha256:{prefix}…).",
-                                            rel_c.display_version()
-                                        ));
-                                        g.state = UpdaterState::Verified {
-                                            release: rel_c,
-                                            path,
-                                            sha256,
-                                        };
-                                    }
-                                    Err(err) => g.set_error(redact_diagnostic_text(&err)),
-                                }
-                            });
-                            host.update(cx, |this, cx| this.sync_native_tray_state(cx));
-                            cx.refresh_windows();
-                        }
-                    }
-                });
-                if done {
-                    break;
-                }
-            }
-            if !finished {
-                cx.update(|cx| {
-                    let cur = cx
-                        .try_global::<UpdaterGlobal>()
-                        .map(|g| g.op_gen)
-                        .unwrap_or(0);
-                    if cur == op_gen {
+                        .or_else(|| crate::workspace::any_workspace_entity(cx));
+                    let Some(event) = event else {
                         cancel_active_update(
                             Some("Update download stopped unexpectedly.".into()),
                             cx,
                         );
-                        if let Some(host) = weak
-                            .upgrade()
-                            .or_else(|| crate::workspace::any_workspace_entity(cx))
-                        {
+                        if let Some(host) = host {
                             host.update(cx, |this, cx| this.sync_native_tray_state(cx));
                         }
                         cx.refresh_windows();
+                        return true;
+                    };
+                    let Some(host) = host else {
+                        cancel_active_update(None, cx);
+                        return true;
+                    };
+                    if let Some(reason) =
+                        host.update(cx, |this, cx| this.updater_policy_block_reason(cx))
+                    {
+                        cancel_active_update(Some(reason), cx);
+                        host.update(cx, |this, cx| this.sync_native_tray_state(cx));
+                        cx.refresh_windows();
+                        return true;
                     }
+                    let g = cx.global_mut::<UpdaterGlobal>();
+                    let finished = matches!(event, UpdateEvent::Finished(_));
+                    match event {
+                        UpdateEvent::Progress {
+                            bytes_done,
+                            total_bytes,
+                        } => {
+                            if let UpdaterState::Downloading {
+                                bytes_done: done,
+                                total_bytes: total,
+                                ..
+                            } = &mut g.state
+                            {
+                                *done = bytes_done;
+                                *total = total_bytes;
+                            }
+                        }
+                        UpdateEvent::Verifying(release) => {
+                            g.state = UpdaterState::Verifying { release };
+                            g.status_notice =
+                                Some("Verifying cryptographic signature and SHA-256…".into());
+                        }
+                        UpdateEvent::Finished(result) => {
+                            let notify = g.finish_transfer(result);
+                            host.update(cx, |this, cx| {
+                                if notify {
+                                    this.post_redacted_os_notification(
+                                        "sh.regents.cloak.update",
+                                        "updates",
+                                        "Cloak",
+                                        "Update available",
+                                        false,
+                                        cx,
+                                    );
+                                }
+                                this.sync_native_tray_state(cx);
+                            });
+                        }
+                    }
+                    cx.refresh_windows();
+                    finished
                 });
+                if done {
+                    break;
+                }
             }
         })
         .detach();
@@ -831,28 +750,30 @@ fn windows_msiexec() -> std::io::Result<PathBuf> {
     Ok(msiexec)
 }
 
-fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn launch_verified_installer(path: &Path, _release: &UpdateRelease) -> String {
+    use std::process::{Command, Stdio};
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let launch = |command: &mut Command| {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    };
     #[cfg(target_os = "macos")]
     {
-        use std::process::{Command, Stdio};
-        let _ = release;
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
         if !matches!(ext.as_deref(), Some("dmg" | "pkg")) {
             return format!(
                 "Verified & staged at {} — open manually to install.",
                 path.display()
             );
         }
-        match Command::new("/usr/bin/open")
-            .arg(path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+        match launch(Command::new("/usr/bin/open").arg(path)) {
             Ok(_) => format!(
                 "Opened verified installer ({}). Drag Cloak to Applications to finish updating.",
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("DMG")
@@ -865,27 +786,10 @@ fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::process::{Command, Stdio};
-        let _ = release;
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
         let spawned = match ext.as_deref() {
-            Some("msi") => windows_msiexec().and_then(|msiexec| {
-                Command::new(msiexec)
-                    .arg("/i")
-                    .arg(path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-            }),
-            Some("exe") => Command::new(path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn(),
+            Some("msi") => windows_msiexec()
+                .and_then(|msiexec| launch(Command::new(msiexec).arg("/i").arg(path))),
+            Some("exe") => launch(&mut Command::new(path)),
             _ => {
                 return format!("Verified & staged at {} — launch to apply.", path.display());
             }
@@ -898,14 +802,15 @@ fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
             ),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        format!(
-            "Verified {} & staged at {} — launch to apply.",
-            release.display_version(),
-            path.display()
-        )
-    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn launch_verified_installer(path: &Path, release: &UpdateRelease) -> String {
+    format!(
+        "Verified {} & staged at {} — launch to apply.",
+        release.display_version(),
+        path.display()
+    )
 }
 
 struct TempFileGuard {
@@ -931,24 +836,12 @@ impl Drop for TempFileGuard {
 }
 
 fn feed_url_for_host(channel: UpdateChannel) -> Option<&'static str> {
-    #[cfg(target_os = "macos")]
-    {
-        Some(match channel {
-            UpdateChannel::Stable => MACOS_STABLE_APPCAST_URL,
-            UpdateChannel::Beta => MACOS_BETA_APPCAST_URL,
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Some(match channel {
-            UpdateChannel::Stable => WINDOWS_STABLE_FEED_URL,
-            UpdateChannel::Beta => WINDOWS_BETA_FEED_URL,
-        })
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = channel;
-        None
+    match (std::env::consts::OS, channel) {
+        ("macos", UpdateChannel::Stable) => Some(MACOS_STABLE_APPCAST_URL),
+        ("macos", UpdateChannel::Beta) => Some(MACOS_BETA_APPCAST_URL),
+        ("windows", UpdateChannel::Stable) => Some(WINDOWS_STABLE_FEED_URL),
+        ("windows", UpdateChannel::Beta) => Some(WINDOWS_BETA_FEED_URL),
+        _ => None,
     }
 }
 
@@ -1057,14 +950,10 @@ async fn download_and_verify_release(
     release: &UpdateRelease,
     data_dir: &Path,
     cancel: &Arc<AtomicBool>,
-    tx: &smol::channel::Sender<DownloadEvent>,
+    tx: &smol::channel::Sender<UpdateEvent>,
     rt_bridge: &cloak_desktop_service::RuntimeBridge,
 ) -> Result<(PathBuf, String), String> {
-    validate_https_url(
-        &release.download_url,
-        ALLOWED_DOWNLOAD_HOSTS,
-        Some(RELEASE_DOWNLOAD_PREFIX),
-    )?;
+    validate_release_url(&release.download_url)?;
     if let Some(exp) = release.expected_bytes
         && (exp == 0 || exp > MAX_UPDATE_ARCHIVE_BYTES)
     {
@@ -1149,10 +1038,13 @@ async fn download_and_verify_release(
 
     let mut written = 0u64;
     let mut last_reported = 0u64;
-    let _ = tx.try_send(DownloadEvent::Progress {
-        bytes_done: 0,
-        total_bytes: expected_total,
-    });
+    let report_progress = |bytes_done| {
+        let _ = tx.try_send(UpdateEvent::Progress {
+            bytes_done,
+            total_bytes: expected_total,
+        });
+    };
+    report_progress(0);
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -1169,19 +1061,13 @@ async fn download_and_verify_release(
             .map_err(|e| format!("Failed writing staged update file: {e}"))?;
         if written.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES {
             last_reported = written;
-            let _ = tx.try_send(DownloadEvent::Progress {
-                bytes_done: written,
-                total_bytes: expected_total,
-            });
+            report_progress(written);
         }
     }
     file.flush()
         .map_err(|e| format!("Failed flushing staged update file: {e}"))?;
     drop(file);
-    let _ = tx.try_send(DownloadEvent::Progress {
-        bytes_done: written,
-        total_bytes: expected_total,
-    });
+    report_progress(written);
     if let Some(exp) = release.expected_bytes
         && written != exp
     {
@@ -1191,15 +1077,10 @@ async fn download_and_verify_release(
             format_bytes(written)
         ));
     }
-    let _ = tx.send(DownloadEvent::Verifying).await;
+    let _ = tx.send(UpdateEvent::Verifying(release.clone())).await;
 
     let part_c = part_path.clone();
-    let sig_kind = release.signature_kind;
-    let sig_c = release.signature.clone();
-    let expected_sha = release.sha256.clone();
-    let expected_file = filename.clone();
-    let expected_ver = release.version.clone();
-    let expected_url = release.download_url.clone();
+    let release = release.clone();
     let cancel_v = Arc::clone(cancel);
     let actual_sha = rt_bridge
         .handle()
@@ -1213,7 +1094,7 @@ async fn download_and_verify_release(
                     return Err("Update verification cancelled.".into());
                 }
                 let digest = sha256_hex(&bytes).to_ascii_lowercase();
-                if let Some(ref exp) = expected_sha {
+                if let Some(exp) = &release.sha256 {
                     let norm = exp.trim().to_ascii_lowercase();
                     if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err("Manifest published malformed SHA-256 — discarded.".into());
@@ -1224,14 +1105,7 @@ async fn download_and_verify_release(
                         );
                     }
                 }
-                verify_release_signature_for_release(
-                    sig_kind,
-                    &sig_c,
-                    &bytes,
-                    &expected_file,
-                    &expected_ver,
-                    &expected_url,
-                )?;
+                verify_release_signature_for_release(&release, &bytes, &filename)?;
                 Ok(digest)
             };
             let res = verify_inner();
@@ -1261,24 +1135,22 @@ async fn download_and_verify_release(
 }
 
 fn verify_release_signature_for_release(
-    kind: SignatureKind,
-    signature_b64: &str,
+    release: &UpdateRelease,
     data: &[u8],
     expected_file: &str,
-    expected_version: &str,
-    download_url: &str,
 ) -> Result<(), String> {
+    let signature_b64 = &release.signature;
     if signature_b64.trim().is_empty() {
         return Err("Release entry is missing a cryptographic signature.".into());
     }
-    let clean_ver = expected_version.trim().trim_start_matches('v');
+    let clean_ver = release.version.trim().trim_start_matches('v');
     if !clean_ver.is_empty()
-        && !download_url.contains(clean_ver)
+        && !release.download_url.contains(clean_ver)
         && !expected_file.contains(clean_ver)
     {
         return Err("Release download URL does not match the declared version.".into());
     }
-    match kind {
+    match release.signature_kind {
         SignatureKind::TauriMinisign => {
             let tc = verify_minisign_signature_with_trusted_comment(
                 PINNED_TAURI_UPDATER_PUBKEY,
@@ -1390,6 +1262,10 @@ pub fn validate_https_url(
     Ok(())
 }
 
+fn validate_release_url(url: &str) -> Result<(), String> {
+    validate_https_url(url, ALLOWED_DOWNLOAD_HOSTS, Some(RELEASE_DOWNLOAD_PREFIX))
+}
+
 fn resolve_redirect_url(base: &str, location: &str) -> Result<String, String> {
     if location.starts_with("https://") || location.starts_with("http://") {
         return Ok(location.to_owned());
@@ -1475,13 +1351,7 @@ pub fn parse_appcast_xml(xml: &str, channel: UpdateChannel) -> Result<UpdateRele
         let Some(signature) = xml_attr(enc_tag, "sparkle:edSignature") else {
             continue;
         };
-        if validate_https_url(
-            &download_url,
-            ALLOWED_DOWNLOAD_HOSTS,
-            Some(RELEASE_DOWNLOAD_PREFIX),
-        )
-        .is_err()
-        {
+        if validate_release_url(&download_url).is_err() {
             continue;
         }
         let build =
@@ -1582,11 +1452,7 @@ pub fn parse_tauri_update_json(raw: &str, os: &str, arch: &str) -> Result<Update
         } else {
             return Err(format!("No signed update artifact listed for {os}/{arch}."));
         };
-    validate_https_url(
-        &download_url,
-        ALLOWED_DOWNLOAD_HOSTS,
-        Some(RELEASE_DOWNLOAD_PREFIX),
-    )?;
+    validate_release_url(&download_url)?;
     if signature.is_empty() {
         return Err("Update manifest entry is missing a Minisign signature.".into());
     }
@@ -1822,10 +1688,6 @@ fn decode_xml_entities(raw: &str) -> String {
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
-}
-
-fn b64_encode(bytes: &[u8]) -> String {
-    cloak_core::trust_bundle::encode_standard_base64(bytes)
 }
 
 fn b64_decode(raw: &str) -> Result<Vec<u8>, String> {

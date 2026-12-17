@@ -10,6 +10,7 @@
 //! 4. Offline Translate — per-OS offline translation engine selector.
 
 use crate::spheres::local::catalog::friendly_os_name;
+use crate::spheres::local::content_tools::{read_input_raw, read_input_trimmed};
 use crate::spheres::local::registry::{
     direct_downloads_allowed, local_boundary_pill, local_page_shell, render_inline_mode_switch_bar,
     render_virtual_or_empty, vrow_line,
@@ -23,14 +24,16 @@ use cloak_desktop_service::domains::voice::{
     VoiceNote, VoiceNoteSource, VoicePackState,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, WORST_CJK_RTL, WORST_NAME, act_btn,
-    adaptive_row, btn, card_box, col, end_truncate, ensure_global_window_eviction, format_bytes,
-    grouped_rows, human_plural, kv_sub, middle_truncate, notice_banner, page_header, pick,
-    quiet_value, row_wrap, section_header, status_pill, window_mount_hook, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, WORST_CJK_RTL, WORST_NAME, act_btn, banner,
+    btn, card_box, col, end_truncate, ensure_global_window_eviction, format_bytes, grouped_rows,
+    human_plural, kv_sub, middle_truncate, page_header, pick, progress_bar_toned, quiet_value,
+    row_sub, row_wrap, section_sub, status_pill, window_mount_hook, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, VirtualListScrollHandle, h_flex,
+    ActiveTheme as _, VirtualListScrollHandle,
+    button::Button,
+    h_flex,
     input::{Input, InputState},
     v_flex,
 };
@@ -90,6 +93,33 @@ impl Default for VoiceUiState {
             note_wav_path_input: None,
             note_search_input: None,
         }
+    }
+}
+
+impl VoiceUiState {
+    fn apply_note_list(&mut self, revision: u64, result: Result<Vec<VoiceNote>, String>) {
+        self.notes_loaded = true;
+        self.last_notes_revision = revision;
+        match result {
+            Ok(notes) => {
+                self.notes = notes;
+                self.notes_error = None;
+            }
+            Err(err) => self.notes_error = Some(err),
+        }
+    }
+
+    fn refresh_selected_note(&mut self) {
+        if let Some(selected) = &self.selected_note {
+            self.selected_note = self.notes.iter().find(|n| n.id == selected.id).cloned();
+        }
+    }
+
+    fn owns_dictation(&self, snap: &VoiceDomainSnapshot) -> bool {
+        matches!(
+            snap.dictation_state,
+            DictationState::Listening { generation, .. } if self.note_dictation_gen == Some(generation)
+        )
     }
 }
 
@@ -153,15 +183,7 @@ fn ensure_voice_ui_mounted(
             st.note_transcript_input = Some(transcript_inp);
             st.note_wav_path_input = Some(wav_inp);
             st.note_search_input = Some(search_inp);
-            st.notes_loaded = true;
-            st.last_notes_revision = snap.notes_revision;
-            match loaded_notes {
-                Ok(list) => {
-                    st.notes = list;
-                    st.notes_error = None;
-                }
-                Err(err) => st.notes_error = Some(err),
-            }
+            st.apply_note_list(snap.notes_revision, loaded_notes);
             cx.notify();
         }
     });
@@ -191,17 +213,9 @@ fn sync_voice_note_dictation_and_notes(
     if needs_reload {
         let list_res = service.voice_list_notes();
         ent.update(cx, |st, cx| {
-            st.last_notes_revision = snap.notes_revision;
-            match list_res {
-                Ok(items) => {
-                    st.notes = items;
-                    st.notes_error = None;
-                    if let Some(sel) = st.selected_note.as_ref() {
-                        let id = sel.id;
-                        st.selected_note = st.notes.iter().find(|n| n.id == id).cloned();
-                    }
-                }
-                Err(err) => st.notes_error = Some(err),
+            st.apply_note_list(snap.notes_revision, list_res);
+            if st.notes_error.is_none() {
+                st.refresh_selected_note();
             }
             cx.notify();
         });
@@ -304,10 +318,6 @@ fn notes_for_break_mode(live: &[VoiceNote], mode: BreakUiMode) -> Vec<VoiceNote>
     }
 }
 
-fn progress_bar(percent: u64, tone: NoticeTone, cx: &App) -> Div {
-    cloak_ui_kit::progress_bar_toned(percent, tone, cx)
-}
-
 fn dismissible_notice_row(
     tone: NoticeTone,
     title: &'static str,
@@ -316,44 +326,17 @@ fn dismissible_notice_row(
     on_dismiss: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
     cx: &App,
 ) -> Div {
-    let row = h_flex().w_full().min_w_0().gap_2().items_start().child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .child(notice_banner(tone, title, Some(msg.into()), cx)),
-    );
+    let row = h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_2()
+        .items_start()
+        .child(div().flex_1().min_w_0().child(banner(tone, title, msg, cx)));
     if let (Some(id), Some(cb)) = (dismiss_id, on_dismiss) {
         row.child(act_btn(id, "Dismiss", Btn::Ghost, cb))
     } else {
         row
     }
-}
-
-struct VoiceNoteComposerArgs<'a> {
-    snap: &'a VoiceDomainSnapshot,
-    wav_importing: bool,
-    is_note_dictating: bool,
-    break_mode: BreakUiMode,
-    title_inp: Option<Entity<InputState>>,
-    transcript_inp: Option<Entity<InputState>>,
-    wav_inp: Option<Entity<InputState>>,
-}
-
-struct VoiceNotesSectionArgs<'a> {
-    snap: &'a VoiceDomainSnapshot,
-    live_notes: &'a [VoiceNote],
-    notes_error: Option<&'a str>,
-    selected_note: Option<&'a VoiceNote>,
-    summarizing_id: Option<Uuid>,
-    wav_importing: bool,
-    note_dictation_gen: Option<u64>,
-    notes_scroll: &'a VirtualListScrollHandle,
-    title_inp: Option<Entity<InputState>>,
-    transcript_inp: Option<Entity<InputState>>,
-    wav_inp: Option<Entity<InputState>>,
-    search_inp: Option<Entity<InputState>>,
-    break_mode: BreakUiMode,
-    narrow_320: bool,
 }
 
 impl WorkspaceWindow {
@@ -366,20 +349,11 @@ impl WorkspaceWindow {
         let reopened = select_id.and_then(|id| self.service.voice_reopen_note(id).ok());
         let ent = voice_ui_entity(&self.window_id, cx);
         ent.update(cx, |st, cx| {
-            st.notes_loaded = true;
-            st.last_notes_revision = rev;
-            match list_res {
-                Ok(items) => {
-                    st.notes = items;
-                    st.notes_error = None;
-                }
-                Err(err) => st.notes_error = Some(err),
-            }
+            st.apply_note_list(rev, list_res);
             if let Some(note) = reopened {
                 st.selected_note = Some(note);
-            } else if let Some(sel) = st.selected_note.as_ref() {
-                let sel_id = sel.id;
-                st.selected_note = st.notes.iter().find(|n| n.id == sel_id).cloned();
+            } else {
+                st.refresh_selected_note();
             }
             cx.notify();
         });
@@ -397,12 +371,10 @@ impl WorkspaceWindow {
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
 
-        let (break_mode, translate_pair) = {
-            let break_mode = self.break_ui_mode(cx);
-            let local_ui = local_ui_entity(&self.window_id, cx);
-            let u = local_ui.read(cx);
-            (break_mode, u.voice_translate_pair)
-        };
+        let break_mode = self.break_ui_mode(cx);
+        let translate_pair = local_ui_entity(&self.window_id, cx)
+            .read(cx)
+            .voice_translate_pair;
 
         let voice_ui = voice_ui_entity(&self.window_id, cx);
         if voice_ui.read(cx).last_policy_epoch != sess.policy_epoch {
@@ -411,35 +383,6 @@ impl WorkspaceWindow {
         }
 
         let snap = self.service.voice_snapshot();
-
-        let (
-            notes_raw,
-            notes_error,
-            selected_note,
-            summarizing_id,
-            wav_importing,
-            note_dictation_gen,
-            notes_scroll,
-            title_inp,
-            transcript_inp,
-            wav_inp,
-            search_inp,
-        ) = {
-            let st = voice_ui.read(cx);
-            (
-                st.notes.clone(),
-                st.notes_error.clone(),
-                st.selected_note.clone(),
-                st.summarizing_note_id,
-                st.wav_importing,
-                st.note_dictation_gen,
-                st.notes_scroll.clone(),
-                st.note_title_input.clone(),
-                st.note_transcript_input.clone(),
-                st.note_wav_path_input.clone(),
-                st.note_search_input.clone(),
-            )
-        };
 
         let routed_to_notes = host_link
             .as_deref()
@@ -482,26 +425,8 @@ impl WorkspaceWindow {
                 cx,
             ))
             .child(self.render_speech_output_section(&snap, &sess, online_ok, cx))
-            .child(self.render_dictation_section(&snap, note_dictation_gen, &transcript_inp, cx))
-            .child(self.render_voice_notes_section(
-                VoiceNotesSectionArgs {
-                    snap: &snap,
-                    live_notes: &notes_raw,
-                    notes_error: notes_error.as_deref(),
-                    selected_note: selected_note.as_ref(),
-                    summarizing_id,
-                    wav_importing,
-                    note_dictation_gen,
-                    notes_scroll: &notes_scroll,
-                    title_inp,
-                    transcript_inp,
-                    wav_inp,
-                    search_inp,
-                    break_mode,
-                    narrow_320,
-                },
-                cx,
-            ))
+            .child(self.render_dictation_section(&snap, voice_ui.read(cx), cx))
+            .child(self.render_voice_notes_section(&snap, &voice_ui, break_mode, narrow_320, cx))
             .child(self.render_offline_translate_section(translate_engine, translate_pair, cx))
     }
 
@@ -513,6 +438,12 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pack_ready = snap.pack_installed;
+        let percent = |done: u64, total: u64| {
+            (u128::from(done) * 100)
+                .checked_div(u128::from(total))
+                .unwrap_or(0)
+                .min(100) as u64
+        };
         let (pack_badge, pack_tone, pack_detail, bar_pct) = match &snap.pack_state {
             VoicePackState::NotInstalled => (
                 "Not installed".to_owned(),
@@ -530,12 +461,7 @@ impl WorkspaceWindow {
                 total_bytes,
                 current_file,
             } => {
-                let pct = if *total_bytes > 0 {
-                    (((u128::from(*downloaded_bytes)) * 100) / u128::from(*total_bytes)).min(100)
-                        as u64
-                } else {
-                    0
-                };
+                let pct = percent(*downloaded_bytes, *total_bytes);
                 let cur = current_file
                     .as_deref()
                     .map(|f| format!(" · {}", middle_truncate(f, 34)))
@@ -555,12 +481,7 @@ impl WorkspaceWindow {
                 downloaded_bytes,
                 total_bytes,
             } => {
-                let pct = if *total_bytes > 0 {
-                    (((u128::from(*downloaded_bytes)) * 100) / u128::from(*total_bytes)).min(100)
-                        as u64
-                } else {
-                    0
-                };
+                let pct = percent(*downloaded_bytes, *total_bytes);
                 (
                     format!("Paused ({pct}%)"),
                     NoticeTone::SecurityOrange,
@@ -635,30 +556,18 @@ impl WorkspaceWindow {
             }
         };
 
-        v_flex()
+        col()
             .id("voice-section-tts")
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(section_header(
+            .child(section_sub(
                 "1. Speech Output · Supertonic 3 Offline TTS",
-                Some(
-                    "Verified 7-file SHA-256 neural read-aloud pack. Already-installed packs \
-                     keep working 100% offline in Local only and Offline Session."
-                        .into(),
-                ),
+                "Verified 7-file SHA-256 neural read-aloud pack. Already-installed packs \
+                     keep working 100% offline in Local only and Offline Session.",
                 cx,
             ))
             .child(grouped_rows(
                 "voice-tts-group",
                 [
-                    adaptive_row(
-                        "Supertonic 3 Voice Pack",
-                        Some(pack_detail.into()),
-                        controls,
-                        cx,
-                    )
-                    .into_any_element(),
+                    row_sub("Supertonic 3 Voice Pack", pack_detail, controls, cx),
                     kv_sub(
                         "Audio Backend & Synthesis Runtime",
                         format!(
@@ -672,7 +581,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(bar_pct, |el, (pct, tone)| {
-                el.child(progress_bar(pct, tone, cx))
+                el.child(progress_bar_toned(pct, tone, cx))
             })
             .when(pack_ready && !snap.synthesis_available, |el| {
                 let msg = snap
@@ -682,10 +591,10 @@ impl WorkspaceWindow {
                     .unwrap_or_else(|| {
                         "Offline synthesis playback is not ready on this host yet.".to_owned()
                     });
-                el.child(notice_banner(
+                el.child(banner(
                     NoticeTone::Neutral,
                     "Local Audio Output Unavailable",
-                    Some(msg.into()),
+                    msg,
                     cx,
                 ))
             })
@@ -727,25 +636,33 @@ impl WorkspaceWindow {
         let base = row_wrap()
             .flex_shrink_0()
             .child(status_pill(pack_badge, pack_tone, cx));
+        let download = |id: &'static str, label: &'static str, notice: Option<&'static str>| {
+            btn(
+                id,
+                label,
+                Btn::Primary,
+                !online_ok,
+                cx.listener(move |this, _, _, cx| {
+                    if !this.require_local_downloads_allowed(cx) {
+                        return;
+                    }
+                    match this.service.voice_start_supertonic_download() {
+                        Ok(_) => {
+                            if let Some(msg) = notice {
+                                this.set_local_status_notice(msg.into(), cx);
+                            }
+                        }
+                        Err(err) => this.set_local_status_notice(err, cx),
+                    }
+                }),
+            )
+        };
         match &snap.pack_state {
             VoicePackState::NotInstalled => base
-                .child(btn(
+                .child(download(
                     "voice-supertonic-install",
                     "Install Voice Pack",
-                    Btn::Primary,
-                    !online_ok,
-                    cx.listener(|this, _, _, cx| {
-                        if !this.require_local_downloads_allowed(cx) {
-                            return;
-                        }
-                        match this.service.voice_start_supertonic_download() {
-                            Ok(_) => this.set_local_status_notice(
-                                "Started verified SHA-256 Supertonic 3 voice pack download.".into(),
-                                cx,
-                            ),
-                            Err(err) => this.set_local_status_notice(err, cx),
-                        }
-                    }),
+                    Some("Started verified SHA-256 Supertonic 3 voice pack download."),
                 ))
                 .into_any_element(),
             VoicePackState::Downloading { .. } => base
@@ -775,23 +692,10 @@ impl WorkspaceWindow {
                 ))
                 .into_any_element(),
             VoicePackState::Paused { .. } => base
-                .child(btn(
+                .child(download(
                     "voice-supertonic-resume",
                     "Resume",
-                    Btn::Primary,
-                    !online_ok,
-                    cx.listener(|this, _, _, cx| {
-                        if !this.require_local_downloads_allowed(cx) {
-                            return;
-                        }
-                        match this.service.voice_start_supertonic_download() {
-                            Ok(_) => this.set_local_status_notice(
-                                "Resumed verified SHA-256 Supertonic 3 download.".into(),
-                                cx,
-                            ),
-                            Err(err) => this.set_local_status_notice(err, cx),
-                        }
-                    }),
+                    Some("Resumed verified SHA-256 Supertonic 3 download."),
                 ))
                 .child(act_btn(
                     "voice-supertonic-cancel",
@@ -872,20 +776,7 @@ impl WorkspaceWindow {
                 ))
                 .into_any_element(),
             VoicePackState::Failed { .. } => base
-                .child(btn(
-                    "voice-supertonic-retry",
-                    "Retry Install",
-                    Btn::Primary,
-                    !online_ok,
-                    cx.listener(|this, _, _, cx| {
-                        if !this.require_local_downloads_allowed(cx) {
-                            return;
-                        }
-                        if let Err(err) = this.service.voice_start_supertonic_download() {
-                            this.set_local_status_notice(err, cx);
-                        }
-                    }),
-                ))
+                .child(download("voice-supertonic-retry", "Retry Install", None))
                 .child(act_btn(
                     "voice-supertonic-clear-failed",
                     "Clear Partial",
@@ -899,25 +790,95 @@ impl WorkspaceWindow {
         }
     }
 
+    fn note_dictation_button(
+        snap: &VoiceDomainSnapshot,
+        st: &VoiceUiState,
+        in_composer: bool,
+        cx: &Context<Self>,
+    ) -> Button {
+        let owned = st.owns_dictation(snap);
+        let stop = owned
+            || (!in_composer && matches!(snap.dictation_state, DictationState::Listening { .. }));
+        let linux = snap.dictation_capability.os == "linux";
+        let id = if in_composer {
+            "voice-note-dictate-btn"
+        } else {
+            pick(stop, "voice-dictation-stop", "voice-dictation-test")
+        };
+        let label = if stop {
+            pick(in_composer, "Stop Dictating", "Stop")
+        } else if snap.live_mic_available {
+            "Dictate Note"
+        } else if in_composer {
+            pick(linux, "Dictate (Linux N/A)", "Dictate (Runtime N/A)")
+        } else {
+            pick(linux, "Unavailable on Linux", "Runtime not bundled")
+        };
+        let transcript = st.note_transcript_input.clone();
+        btn(
+            id,
+            label,
+            if stop { Btn::Primary } else { Btn::Ghost },
+            !stop && !snap.live_mic_available,
+            cx.listener(move |this, _, window, cx| {
+                if stop {
+                    let draft = this.service.voice_stop_dictation();
+                    if owned && let Some(input) = &transcript {
+                        input.update(cx, |i, cx| i.set_value(draft.clone(), window, cx));
+                    }
+                    voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
+                        if owned {
+                            st.last_synced_note_draft = draft;
+                        }
+                        st.note_dictation_gen = None;
+                    });
+                    let notice = pick(
+                        in_composer,
+                        "Stopped note dictation; transcript preserved.",
+                        "On-device dictation stopped.",
+                    );
+                    return this.set_local_status_notice(notice.into(), cx);
+                }
+                let prefix = read_input_raw(&transcript, cx);
+                match this.service.voice_start_dictation(&prefix) {
+                    Ok(DictationState::Listening {
+                        generation,
+                        composed_draft,
+                        ..
+                    }) => {
+                        voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
+                            st.note_dictation_gen = Some(generation);
+                            st.last_synced_note_draft = composed_draft;
+                            st.pending_source = VoiceNoteSource::LiveMic;
+                        });
+                        let notice = pick(
+                            in_composer,
+                            "Listening on device for encrypted Voice Note...",
+                            "Listening on device — streaming into Voice Note transcript.",
+                        );
+                        this.set_local_status_notice(notice.into(), cx);
+                    }
+                    Ok(_) => {}
+                    Err(err) => this.set_local_status_notice(err, cx),
+                }
+            }),
+        )
+    }
+
     fn render_dictation_section(
         &self,
         snap: &VoiceDomainSnapshot,
-        note_dictation_gen: Option<u64>,
-        transcript_inp: &Option<Entity<InputState>>,
-        cx: &mut Context<Self>,
+        st: &VoiceUiState,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
         let cap = &snap.dictation_capability;
-        let (listening, live_preview, is_note_owned) = match &snap.dictation_state {
+        let listening = matches!(snap.dictation_state, DictationState::Listening { .. });
+        let is_note_owned = st.owns_dictation(snap);
+        let live_preview = match &snap.dictation_state {
             DictationState::Listening {
-                live_transcript,
-                generation,
-                ..
-            } => (
-                true,
-                (!live_transcript.is_empty()).then(|| live_transcript.clone()),
-                note_dictation_gen == Some(*generation),
-            ),
-            _ => (false, None, false),
+                live_transcript, ..
+            } if !live_transcript.is_empty() => Some(live_transcript),
+            _ => None,
         };
         let (pill_label, pill_tone) = if listening {
             ("Listening on device", NoticeTone::InfoBlue)
@@ -928,38 +889,13 @@ impl WorkspaceWindow {
         } else {
             ("Runtime not bundled", NoticeTone::Neutral)
         };
-        let unavailable_btn_label = if cap.os == "linux" {
-            "Unavailable on Linux"
-        } else {
-            "Runtime not bundled"
-        };
-
-        let tr_for_start = transcript_inp.clone();
-        let tr_for_stop = transcript_inp.clone();
-        let tr_for_cancel = transcript_inp.clone();
+        let tr_for_cancel = st.note_transcript_input.clone();
         let controls = row_wrap()
             .flex_shrink_0()
             .child(status_pill(pill_label, pill_tone, cx))
+            .child(Self::note_dictation_button(snap, st, false, cx))
             .when(listening, |row| {
                 row.child(act_btn(
-                    "voice-dictation-stop",
-                    "Stop",
-                    Btn::Primary,
-                    cx.listener(move |this, _, window, cx| {
-                        let final_draft = this.service.voice_stop_dictation();
-                        if is_note_owned && let Some(tr) = &tr_for_stop {
-                            tr.update(cx, |i, cx| i.set_value(final_draft.clone(), window, cx));
-                        }
-                        voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
-                            if is_note_owned {
-                                st.last_synced_note_draft = final_draft.clone();
-                            }
-                            st.note_dictation_gen = None;
-                        });
-                        this.set_local_status_notice("On-device dictation stopped.".into(), cx);
-                    }),
-                ))
-                .child(act_btn(
                     "voice-dictation-cancel",
                     "Cancel",
                     Btn::Ghost,
@@ -978,44 +914,6 @@ impl WorkspaceWindow {
                         );
                     }),
                 ))
-            })
-            .when(!listening, |row| {
-                row.child(btn(
-                    "voice-dictation-test",
-                    pick(
-                        snap.live_mic_available,
-                        "Dictate Note",
-                        unavailable_btn_label,
-                    ),
-                    Btn::Ghost,
-                    !snap.live_mic_available,
-                    cx.listener(move |this, _, _, cx| {
-                        let prefix = tr_for_start
-                            .as_ref()
-                            .map(|i| i.read(cx).value().to_string())
-                            .unwrap_or_default();
-                        match this.service.voice_start_dictation(&prefix) {
-                            Ok(DictationState::Listening {
-                                generation,
-                                composed_draft,
-                                ..
-                            }) => {
-                                voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
-                                    st.note_dictation_gen = Some(generation);
-                                    st.last_synced_note_draft = composed_draft;
-                                    st.pending_source = VoiceNoteSource::LiveMic;
-                                });
-                                this.set_local_status_notice(
-                                    "Listening on device — streaming into Voice Note transcript."
-                                        .into(),
-                                    cx,
-                                );
-                            }
-                            Ok(_) => {}
-                            Err(err) => this.set_local_status_notice(err, cx),
-                        }
-                    }),
-                ))
             });
 
         let dictation_err = match &snap.dictation_state {
@@ -1023,36 +921,29 @@ impl WorkspaceWindow {
             _ => None,
         };
 
-        v_flex()
+        col()
             .id("voice-section-dictation")
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(section_header(
+            .child(section_sub(
                 "2. On-Device Dictation · Chat Composer & Voice Notes",
-                Some(
-                    "Captures your active draft before listening so dictated text appends \
-                     cleanly and never clobbers existing text."
-                        .into(),
-                ),
+                "Captures your active draft before listening so dictated text appends \
+                     cleanly and never clobbers existing text.",
                 cx,
             ))
             .child(grouped_rows(
                 "voice-dictation-group",
-                [adaptive_row(
+                [row_sub(
                     cap.engine_name.clone(),
-                    Some(cap.detail.clone().into()),
+                    cap.detail.clone(),
                     controls,
                     cx,
-                )
-                .into_any_element()],
+                )],
                 cx,
             ))
             .when_some(live_preview, |el, preview| {
-                el.child(notice_banner(
+                el.child(banner(
                     NoticeTone::InfoBlue,
                     "Live On-Device Transcript",
-                    Some(end_truncate(&preview, 180).into()),
+                    end_truncate(preview, 180),
                     cx,
                 ))
             })
@@ -1060,10 +951,10 @@ impl WorkspaceWindow {
                 let reason = cap.unavailable_reason.clone().unwrap_or_else(|| {
                     "On-device dictation is not yet available on Linux.".to_owned()
                 });
-                el.child(notice_banner(
+                el.child(banner(
                     NoticeTone::SecurityOrange,
                     "Linux On-Device Dictation Status",
-                    Some(reason.into()),
+                    reason,
                     cx,
                 ))
             })
@@ -1084,30 +975,19 @@ impl WorkspaceWindow {
 
     fn render_voice_notes_section(
         &self,
-        args: VoiceNotesSectionArgs<'_>,
+        snap: &VoiceDomainSnapshot,
+        voice_ui: &Entity<VoiceUiState>,
+        break_mode: BreakUiMode,
+        narrow_320: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let VoiceNotesSectionArgs {
-            snap,
-            live_notes,
-            notes_error,
-            selected_note,
-            summarizing_id,
-            wav_importing,
-            note_dictation_gen,
-            notes_scroll,
-            title_inp,
-            transcript_inp,
-            wav_inp,
-            search_inp,
-            break_mode,
-            narrow_320,
-        } = args;
-        let query = search_inp
+        let st = voice_ui.read(cx);
+        let query = st
+            .note_search_input
             .as_ref()
-            .map(|inp| inp.read(cx).value().trim().to_ascii_lowercase())
+            .map(|input| input.read(cx).value().trim().to_ascii_lowercase())
             .unwrap_or_default();
-        let filtered: Vec<VoiceNote> = notes_for_break_mode(live_notes, break_mode)
+        let filtered: Vec<VoiceNote> = notes_for_break_mode(&st.notes, break_mode)
             .into_iter()
             .filter(|n| {
                 query.is_empty()
@@ -1118,7 +998,10 @@ impl WorkspaceWindow {
                         .is_some_and(|s| s.to_ascii_lowercase().contains(&query))
             })
             .collect();
-        let selected_id = selected_note.map(|n| n.id);
+        let selected_note = st.selected_note.clone();
+        let selected_id = selected_note.as_ref().map(|n| n.id);
+        let summarizing_id = st.summarizing_note_id;
+        let notes_scroll = st.notes_scroll.clone();
         let active_playback_turn = match &snap.playback_state {
             PlaybackState::Synthesizing { turn_id } | PlaybackState::Playing { turn_id } => {
                 Some(turn_id.clone())
@@ -1126,53 +1009,31 @@ impl WorkspaceWindow {
             _ => None,
         };
         let synthesis_ready = snap.synthesis_available;
-        let is_note_dictating = matches!(
-            snap.dictation_state,
-            DictationState::Listening { generation, .. } if note_dictation_gen == Some(generation)
-        );
-
-        v_flex()
+        col()
             .id("voice-section-notes")
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(section_header(
+            .child(section_sub(
                 format!(
                     "3. Encrypted Voice Notes ({})",
                     human_plural(filtered.len(), "note", "notes")
                 ),
-                Some(
-                    format!(
-                        "Encrypted at rest in {} using SecretStore (zero plaintext in SQLite). \
+                format!(
+                    "Encrypted at rest in {} using SecretStore (zero plaintext in SQLite). \
                          Local summaries run strictly on 127.0.0.1.",
-                        middle_truncate(&snap.voice_notes_db_path.to_string_lossy(), 54)
-                    )
-                    .into(),
+                    middle_truncate(&snap.voice_notes_db_path.to_string_lossy(), 54)
                 ),
                 cx,
             ))
-            .when_some(notes_error, |el, err| {
-                el.child(notice_banner(
+            .when_some(st.notes_error.clone(), |el, err| {
+                el.child(banner(
                     NoticeTone::ErrorRed,
                     "Voice Notes Storage Error",
-                    Some(err.to_owned().into()),
+                    err,
                     cx,
                 ))
             })
-            .child(self.render_voice_note_composer_card(
-                VoiceNoteComposerArgs {
-                    snap,
-                    wav_importing,
-                    is_note_dictating,
-                    break_mode,
-                    title_inp,
-                    transcript_inp,
-                    wav_inp,
-                },
-                cx,
-            ))
-            .when_some(search_inp, |el, inp| {
-                el.child(Input::new(&inp).id("voice-notes-search-input").w_full())
+            .child(self.render_voice_note_composer_card(snap, st, break_mode, cx))
+            .when_some(st.note_search_input.as_ref(), |el, inp| {
+                el.child(Input::new(inp).id("voice-notes-search-input").w_full())
             })
             .child(render_virtual_or_empty(
                 filtered,
@@ -1185,7 +1046,7 @@ impl WorkspaceWindow {
                 ),
                 "voice-notes-virtual-list",
                 (if narrow_320 { 156.0 } else { 86.0 }, 300.0),
-                notes_scroll,
+                &notes_scroll,
                 cx,
                 move |_this, note, _ix, _win, cx| {
                     let note_clone = note.clone();
@@ -1305,27 +1166,22 @@ impl WorkspaceWindow {
                     )
                 },
             ))
-            .when_some(selected_note.cloned(), |el, note| {
+            .when_some(selected_note, |el, note| {
                 el.child(self.render_selected_voice_note_card(note, summarizing_id, break_mode, cx))
             })
     }
 
     fn render_voice_note_composer_card(
         &self,
-        args: VoiceNoteComposerArgs<'_>,
-        cx: &mut Context<Self>,
+        snap: &VoiceDomainSnapshot,
+        st: &VoiceUiState,
+        break_mode: BreakUiMode,
+        cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let VoiceNoteComposerArgs {
-            snap,
-            wav_importing,
-            is_note_dictating,
-            break_mode,
-            title_inp,
-            transcript_inp,
-            wav_inp,
-        } = args;
         let locked = self.session.read(cx).locked;
-        let tr_for_dictate = transcript_inp.clone();
+        let wav_importing = st.wav_importing;
+        let title_inp = st.note_title_input.clone();
+        let transcript_inp = st.note_transcript_input.clone();
         card_box("voice-note-create-card", cx)
             .child(
                 wrap_bar()
@@ -1349,24 +1205,19 @@ impl WorkspaceWindow {
             .when_some(transcript_inp.clone(), |c, inp| {
                 c.child(Input::new(&inp).id("voice-note-transcript-input").w_full())
             })
-            .when_some(wav_inp, |c, inp| {
+            .when_some(st.note_wav_path_input.as_ref(), |c, inp| {
                 let wav_inp_click = inp.clone();
                 let wav_inp_browse = inp.clone();
                 let title_for_wav = title_inp.clone();
                 let trans_for_wav = transcript_inp.clone();
                 let browse_disabled = wav_importing || locked || break_mode != BreakUiMode::Normal;
                 c.child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
+                    wrap_bar()
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(160.))
-                                .child(Input::new(&inp).id("voice-note-wav-path-input").w_full()),
+                                .child(Input::new(inp).id("voice-note-wav-path-input").w_full()),
                         )
                         .child(btn(
                             "voice-note-browse-wav-btn",
@@ -1425,7 +1276,7 @@ impl WorkspaceWindow {
                             Btn::Ghost,
                             wav_importing
                                 || !snap.local_wav_import_available
-                                || self.session.read(cx).locked
+                                || locked
                                 || self.is_any_break_ui_active(cx),
                             cx.listener(move |this, _, window, cx| {
                                 if this.service.snapshot().is_ok_and(|s| s.locked)
@@ -1467,14 +1318,8 @@ impl WorkspaceWindow {
                                 {
                                     return;
                                 }
-                                let title = t_save
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().trim().to_owned())
-                                    .unwrap_or_default();
-                                let transcript = tr_save
-                                    .as_ref()
-                                    .map(|i| i.read(cx).value().to_string())
-                                    .unwrap_or_default();
+                                let title = read_input_trimmed(&t_save, cx);
+                                let transcript = read_input_raw(&tr_save, cx);
                                 let title = if title.is_empty() {
                                     format!(
                                         "Voice Note · {}",
@@ -1494,11 +1339,8 @@ impl WorkspaceWindow {
                                 {
                                     Ok(saved) => {
                                         let _ = this.service.voice_stop_dictation();
-                                        if let Some(i) = &t_save {
-                                            i.update(cx, |s, cx| s.set_value("", window, cx));
-                                        }
-                                        if let Some(i) = &tr_save {
-                                            i.update(cx, |s, cx| s.set_value("", window, cx));
+                                        for input in [&t_save, &tr_save].into_iter().flatten() {
+                                            input.update(cx, |s, cx| s.set_value("", window, cx));
                                         }
                                         voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
                                             st.pending_source = VoiceNoteSource::LiveMic;
@@ -1523,66 +1365,7 @@ impl WorkspaceWindow {
                             }),
                         )
                     })
-                    .child(btn(
-                        "voice-note-dictate-btn",
-                        if is_note_dictating {
-                            "Stop Dictating"
-                        } else if snap.live_mic_available {
-                            "Dictate Note"
-                        } else if snap.dictation_capability.os == "linux" {
-                            "Dictate (Linux N/A)"
-                        } else {
-                            "Dictate (Runtime N/A)"
-                        },
-                        if is_note_dictating {
-                            Btn::Primary
-                        } else {
-                            Btn::Ghost
-                        },
-                        !snap.live_mic_available && !is_note_dictating,
-                        cx.listener(move |this, _, window, cx| {
-                            if is_note_dictating {
-                                let final_draft = this.service.voice_stop_dictation();
-                                if let Some(tr) = &tr_for_dictate {
-                                    tr.update(cx, |i, cx| {
-                                        i.set_value(final_draft.clone(), window, cx);
-                                    });
-                                }
-                                voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
-                                    st.last_synced_note_draft = final_draft.clone();
-                                    st.note_dictation_gen = None;
-                                });
-                                this.set_local_status_notice(
-                                    "Stopped note dictation; transcript preserved.".into(),
-                                    cx,
-                                );
-                                return;
-                            }
-                            let prefix = tr_for_dictate
-                                .as_ref()
-                                .map(|i| i.read(cx).value().to_string())
-                                .unwrap_or_default();
-                            match this.service.voice_start_dictation(&prefix) {
-                                Ok(DictationState::Listening {
-                                    generation,
-                                    composed_draft,
-                                    ..
-                                }) => {
-                                    voice_ui_entity(&this.window_id, cx).update(cx, |st, _| {
-                                        st.note_dictation_gen = Some(generation);
-                                        st.last_synced_note_draft = composed_draft;
-                                        st.pending_source = VoiceNoteSource::LiveMic;
-                                    });
-                                    this.set_local_status_notice(
-                                        "Listening on device for encrypted Voice Note...".into(),
-                                        cx,
-                                    );
-                                }
-                                Ok(_) => {}
-                                Err(err) => this.set_local_status_notice(err, cx),
-                            }
-                        }),
-                    ))
+                    .child(Self::note_dictation_button(snap, st, true, cx))
                     .child(act_btn(
                         "voice-note-reload-btn",
                         "Reload from Disk",
@@ -1685,10 +1468,10 @@ impl WorkspaceWindow {
                     .as_deref()
                     .map(|m| format!("Local Summary · {m} (127.0.0.1)"))
                     .unwrap_or_else(|| "Local Summary (127.0.0.1)".to_owned());
-                card.child(notice_banner(
+                card.child(banner(
                     NoticeTone::LiveGreen,
                     model_lbl,
-                    Some(summary.into()),
+                    summary,
                     cx,
                 ))
                 .when(!note.action_items.is_empty(), |c| {
@@ -1897,17 +1680,11 @@ impl WorkspaceWindow {
         translate_pair: &'static str,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        v_flex()
+        col()
             .id("voice-section-translate")
-            .w_full()
-            .min_w_0()
-            .gap_2()
-            .child(section_header(
+            .child(section_sub(
                 "4. Offline Translate",
-                Some(
-                    "Separate from speech output and voice notes — uses on-device language packs."
-                        .into(),
-                ),
+                "Separate from speech output and voice notes — uses on-device language packs.",
                 cx,
             ))
             .child(grouped_rows(
