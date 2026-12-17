@@ -618,8 +618,10 @@ impl TaskmarketController {
             .map_err(|e| tap_seal_err("write tap key seal", e))
     }
 
+    /// Strictly side-effect free read (atomic via `write_owner_only_atomically` in mutators;
+    /// never creates or deletes a lockfile on disk during read-only inspection).
     fn load_tap_vault_file(&self) -> Result<TapKeyVaultFile, TaskmarketError> {
-        with_taskmarket_lock(&self.dir, || self.load_tap_vault_file_unlocked())
+        self.load_tap_vault_file_unlocked()
     }
 
     fn upsert_tap_record(&self, key: String, rec: &TapKeyRecord) -> Result<(), TaskmarketError> {

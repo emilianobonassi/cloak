@@ -143,6 +143,8 @@ function useTaskmarketController(props: TaskmarketWorkbenchProps) {
   const lastChainRef = useRef<number | null>(null);
   const retainTaskIdRef = useRef<string | null>(null);
   const tapSeq = useSeqGuard();
+  const tapOpSeq = useSeqGuard();
+  const tapBusyRef = useRef(0);
   const balSeq = useSeqGuard();
   const snapshotSeq = useSeqGuard();
   const subsSeq = useSeqGuard();
@@ -200,6 +202,8 @@ function useTaskmarketController(props: TaskmarketWorkbenchProps) {
       dirtyRef.current.delete("pinAddr");
       detailSeq.invalidate();
       detailEpochRef.current += 1;
+      tapSeq.invalidate();
+      tapOpSeq.invalidate();
       setTapStatus(null);
       const keepId = retainTaskIdRef.current;
       retainTaskIdRef.current = null;
@@ -240,7 +244,7 @@ function useTaskmarketController(props: TaskmarketWorkbenchProps) {
       }
       return changed ? next : p;
     });
-  }, [snapshotSeq, detailSeq]);
+  }, [snapshotSeq, detailSeq, tapSeq, tapOpSeq]);
 
   const refresh = useCallback(async (reloadEarn = false, opts?: { bypassCache?: boolean; preserveError?: boolean }) => {
     const seq = snapshotSeq.next();
@@ -949,15 +953,22 @@ function useTaskmarketController(props: TaskmarketWorkbenchProps) {
   }, [act, detail.brief?.task.chainId, detail.brief?.task.id]);
 
   const refreshTapStatus = useCallback(async (refreshRemote = true, silent = false) => {
+    if (silent && tapBusyRef.current > 0) return;
     const seq = tapSeq.next();
-    if (!silent) setTapLoading(true);
+    if (!silent) {
+      tapBusyRef.current += 1;
+      setTapLoading(true);
+    }
     try {
       const st = await tmIpc<Cloak.TaskmarketTapStatusDto>("tap_status", { refreshRemote });
-      if (tapSeq.isCurrent(seq)) setTapStatus(st);
+      if (mountedRef.current && tapSeq.isCurrent(seq) && (!silent || tapBusyRef.current === 0)) setTapStatus(st);
     } catch (e) {
-      if (!silent && tapSeq.isCurrent(seq)) setError(errText(e));
+      if (mountedRef.current && !silent && tapSeq.isCurrent(seq)) setError(errText(e));
     } finally {
-      if (!silent && tapSeq.isCurrent(seq)) setTapLoading(false);
+      if (!silent) {
+        tapBusyRef.current = Math.max(0, tapBusyRef.current - 1);
+        if (mountedRef.current) setTapLoading(tapBusyRef.current > 0);
+      }
     }
   }, [tapSeq]);
 
@@ -968,12 +979,14 @@ function useTaskmarketController(props: TaskmarketWorkbenchProps) {
 
   const canBrowseRef = useRef(canBrowse);
   canBrowseRef.current = canBrowse;
-  const tapPollEnabled = Boolean(canBrowse && tapStatus?.pendingSession && !tapStatus.readyToSign);
+  const pendingTap = tapStatus?.pendingSession;
+  const tapPollEnabled = Boolean(canBrowse && !tapLoading && pendingTap && pendingTap.status !== "refused" && !tapStatus?.readyToSign);
   usePolling(tapPollEnabled, 5000, async () => {
+    if (tapBusyRef.current > 0) return;
     const seq = tapSeq.next();
     try {
       const st = await tmIpc<Cloak.TaskmarketTapStatusDto>("tap_poll_enrolment", {});
-      if (!mountedRef.current || !canBrowseRef.current || !tapSeq.isCurrent(seq)) return;
+      if (!mountedRef.current || !canBrowseRef.current || tapBusyRef.current > 0 || !tapSeq.isCurrent(seq)) return;
       setTapStatus(st);
       if (st.readyToSign) {
         onAnnounce("Visa TAP verification completed! Ready for TAP bounties.");
@@ -987,13 +1000,15 @@ function useTaskmarketController(props: TaskmarketWorkbenchProps) {
     params: Record<string, unknown> = {},
     opts?: TapOpOpts,
   ): Promise<Cloak.TaskmarketTapStatusDto | undefined> => {
-    const seq = tapSeq.next();
+    tapSeq.invalidate();
+    const opSeq = tapOpSeq.next();
+    tapBusyRef.current += 1;
     setTapLoading(true);
     try {
       const st = opts?.withEpoch
         ? await actWithEpoch<Cloak.TaskmarketTapStatusDto>(action, params, opts.notice)
         : await tmIpc<Cloak.TaskmarketTapStatusDto>(action, params);
-      if (!mountedRef.current || !tapSeq.isCurrent(seq)) return undefined;
+      if (!mountedRef.current || !tapOpSeq.isCurrent(opSeq)) return undefined;
       if (st) {
         setTapStatus(st);
         if (st.readyToSign) {
@@ -1005,10 +1020,11 @@ function useTaskmarketController(props: TaskmarketWorkbenchProps) {
       }
       return st;
     } catch (e) {
-      if (mountedRef.current && tapSeq.isCurrent(seq) && !opts?.withEpoch) setError(errText(e));
+      if (mountedRef.current && tapOpSeq.isCurrent(opSeq) && !opts?.withEpoch) setError(errText(e));
       return undefined;
     } finally {
-      if (mountedRef.current && tapSeq.isCurrent(seq)) setTapLoading(false);
+      tapBusyRef.current = Math.max(0, tapBusyRef.current - 1);
+      if (mountedRef.current) setTapLoading(tapBusyRef.current > 0);
     }
   };
   const enrolTapKey = () => void runTapOp("tap_enrol", {}, {

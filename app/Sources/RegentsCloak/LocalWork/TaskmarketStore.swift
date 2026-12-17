@@ -1012,17 +1012,20 @@ final class TaskmarketStore {
     }
     private func startTapPollingIfPending() {
         stopTapPolling()
-        guard isWorkbenchVisible, networkPolicyAllowsWatcher, tapStatus?.pendingSession != nil else { return }
+        let hasActivePending = { [weak self] in
+            guard let s = self?.tapStatus?.pendingSession else { return false }
+            return s.status != "refused"
+        }
+        guard isWorkbenchVisible, networkPolicyAllowsWatcher, hasActivePending() else { return }
         let expectedChain = activeChainID
         tapPollTask = Task { [weak self] in
             for _ in 0..<60 {
                 try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled, let self else { return }
                 guard self.isWorkbenchVisible, self.networkPolicyAllowsWatcher,
-                      self.activeChainID == expectedChain,
-                      self.tapStatus?.pendingSession != nil else { return }
+                      self.activeChainID == expectedChain, hasActivePending() else { return }
                 await self.pollTapEnrolment(background: true)
-                if self.tapStatus?.readyToSign == true || self.tapStatus?.pendingSession == nil { return }
+                if self.tapStatus?.readyToSign == true || !hasActivePending() { return }
             }
         }
     }

@@ -171,10 +171,12 @@ export async function convertVideoFileToMemeGif(file: File, opts: VideoToGifOpti
     for (let i = 0; i < frameCount; i += 1) {
       const target = Math.max(0, Math.min(total - 0.02, start + i / fps));
       if (Math.abs(video.currentTime - target) >= 0.001 || video.readyState < 2) {
+        const waitForDataOnly = Math.abs(video.currentTime - target) < 0.001 && video.readyState < 2;
         await new Promise<void>((res, rej) => {
           const cleanup = () => {
             window.clearTimeout(timer);
             video.removeEventListener("seeked", onDone);
+            video.removeEventListener("loadeddata", onDone);
             video.removeEventListener("error", onErr);
           };
           const onDone = () => {
@@ -190,6 +192,7 @@ export async function convertVideoFileToMemeGif(file: File, opts: VideoToGifOpti
             rej(new Error("Timed out waiting for video frame seek."));
           }, 5000);
           video.addEventListener("seeked", onDone);
+          if (waitForDataOnly) video.addEventListener("loadeddata", onDone);
           video.addEventListener("error", onErr);
           video.currentTime = target;
         });
