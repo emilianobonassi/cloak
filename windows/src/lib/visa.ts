@@ -15,7 +15,7 @@ export function visaPreview(task: TaskmarketRichTaskSummaryDto): VisaBriefDto {
   };
 }
 
-export type VisaPage = "overview" | "tasks" | "wallet" | "activity";
+export type VisaPage = "overview" | "tasks" | "activity";
 export type VisaSubmissionOutcome = "unknown" | "waiting" | "submitted" | "declined";
 
 export interface VisaBriefDto {

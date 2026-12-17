@@ -171,7 +171,6 @@ final class VisaWorkspace {
     enum Page: String, CaseIterable, Identifiable {
         case overview = "Overview"
         case tasks = "Tasks"
-        case wallet = "Wallet"
         case activity = "Activity"
         var id: Self { self }
     }
