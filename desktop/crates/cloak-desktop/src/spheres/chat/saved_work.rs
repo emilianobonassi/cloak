@@ -133,6 +133,7 @@ enum CloseIntent {
 pub(crate) struct SavedWork {
     service: DesktopService,
     secondary: bool,
+    compact_input: bool,
     pub(crate) chat_visible: bool,
     window: AnyWindowHandle,
     input: Entity<TextareaState>,
@@ -295,6 +296,7 @@ impl SavedWork {
             let mut editor = Self {
                 service,
                 secondary,
+                compact_input: false,
                 chat_visible: secondary,
                 input,
                 window: window.window_handle(),
@@ -1321,6 +1323,14 @@ impl Render for SavedWork {
             return v_flex().w_full().into_any_element();
         };
         let running = v.thread.run_state.is_active();
+        let tight = w.viewport_size().width < cx.theme().font_size * 28.;
+        if self.compact_input != tight {
+            self.compact_input = tight;
+            self.input.update(cx, |input, cx| {
+                input.set_auto_grow(1, if tight { 2 } else { 6 }, cx);
+            });
+        }
+        let stack = running && tight;
         let tid = v.scope.thread_id.clone();
         let generation = v.thread.active_run_generation;
         let run = v.active_run_id.clone();
@@ -1424,11 +1434,13 @@ impl Render for SavedWork {
             bar = bar.child(div().min_w_0().child(end_truncate(msg, 240)));
         }
         let actions = h_flex()
+            .when(stack, |row| row.w_full().justify_end())
             .gap_1()
             .items_center()
             .child(
                 Button::new(send)
                     .small()
+                    .when(tight, |b| b.xsmall())
                     .primary()
                     .label(if running { "Queue" } else { "Send" })
                     .tooltip("Enter to submit · Shift+Enter for a new line")
@@ -1459,6 +1471,7 @@ impl Render for SavedWork {
                 row.child(
                     Button::new("chat-stop-run")
                         .small()
+                        .when(tight, |b| b.xsmall())
                         .danger()
                         .label("Stop")
                         .on_click(cx.listener(move |this, _, w, cx| {
@@ -1482,6 +1495,7 @@ impl Render for SavedWork {
                     .min_w_0()
                     .items_center()
                     .gap_2()
+                    .when(stack, |row| row.flex_col().gap_1())
                     .child(
                         Textarea::new(&self.input)
                             .readonly(quitting)
@@ -1492,7 +1506,8 @@ impl Render for SavedWork {
                                 "Message"
                             })
                             .min_w_0()
-                            .flex_1(),
+                            .when(tight, |e| e.small())
+                            .map(|e| if stack { e.w_full() } else { e.flex_1() }),
                     )
                     .child(actions),
             )

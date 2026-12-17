@@ -454,22 +454,10 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
         .or_else(|| (!ws.active_thread_id.is_empty()).then(|| ws.active_thread_id.clone()));
     let url = rec.download_url.clone();
 
-    v_flex()
-        .id("chat-missing-model-card")
+    let details = v_flex()
         .w_full()
         .min_w_0()
-        .p_3()
         .gap_2()
-        .rounded(px(10.))
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .child("No local model ready yet"),
-        )
         .child(
             div()
                 .text_xs()
@@ -522,57 +510,85 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                         .child(url.clone()),
                 )
                 .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(
-                            Button::new("chat-missing-model-copy-url")
-                                .xsmall()
-                                .ghost()
-                                .label("Copy full URL")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        url_copy.clone(),
-                                    ));
-                                    ui_c.update(cx, |u, cx| {
-                                        u.bump_gen_and_toast("Copied verified model URL.");
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                        .child({
-                            let par = parent.clone();
-                            Button::new("chat-missing-model-open-local")
-                                .xsmall()
-                                .primary()
-                                .disabled(offline)
-                                .label(if offline {
-                                    "Download blocked (Offline)"
-                                } else {
-                                    "Open Local Models to install"
-                                })
-                                .on_click(move |_, window, cx| {
-                                    par.update(cx, |v, cx| {
-                                        let _ =
-                                            v.apply_deep_link("cloak://local-models", window, cx);
-                                    });
-                                })
-                        })
-                        .child({
-                            let ui_i = ui.clone();
-                            Button::new("chat-missing-model-import-toggle")
-                                .xsmall()
-                                .ghost()
-                                .label("Import local file")
-                                .on_click(move |_, _, cx| {
-                                    ui_i.update(cx, |u, cx| {
-                                        u.show_model_import = !u.show_model_import;
-                                        cx.notify();
-                                    });
-                                })
-                        }),
+                    h_flex().gap_2().flex_wrap().child(
+                        Button::new("chat-missing-model-copy-url")
+                            .xsmall()
+                            .ghost()
+                            .label("Copy full URL")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                                ui_c.update(cx, |u, cx| {
+                                    u.bump_gen_and_toast("Copied verified model URL.");
+                                    cx.notify();
+                                });
+                            }),
+                    ),
                 )
-        })
+        });
+
+    v_flex()
+        .id("chat-missing-model-card")
+        .w_full()
+        .min_w_0()
+        .p_3()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .text_sm()
+                .font_semibold()
+                .child("No local model ready yet"),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .flex_wrap()
+                .child({
+                    let par = parent.clone();
+                    Button::new("chat-missing-model-open-local")
+                        .xsmall()
+                        .primary()
+                        .disabled(offline)
+                        .accessibility_label(if offline {
+                            "Download blocked (Offline)"
+                        } else {
+                            "Open Local Models to install"
+                        })
+                        .label(if offline { "Offline" } else { "Local Models" })
+                        .tooltip(if offline {
+                            "Downloads are off during Offline Session"
+                        } else {
+                            "Open Local Models to install"
+                        })
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                let _ = v.apply_deep_link("cloak://local-models", window, cx);
+                            });
+                        })
+                })
+                .child({
+                    let ui_i = ui.clone();
+                    Button::new("chat-missing-model-import-toggle")
+                        .xsmall()
+                        .ghost()
+                        .label(if show_import {
+                            "Hide import"
+                        } else {
+                            "Import local file"
+                        })
+                        .on_click(move |_, _, cx| {
+                            ui_i.update(cx, |u, cx| {
+                                u.show_model_import = !u.show_model_import;
+                                cx.notify();
+                            });
+                        })
+                }),
+        )
         .when(offline, |el| {
             el.child(
                 div()
@@ -803,4 +819,5 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                     ),
             )
         })
+        .child(details)
 }

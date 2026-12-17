@@ -165,6 +165,22 @@ impl RenderOnce for ChatSphereSurface {
             st.sidebar_open = saved_sidebar_open;
             st
         });
+        // Leave room for the rail, thread list, details and a usable editor.
+        let viewport = window.viewport_size();
+        let narrow_320 = is_chat_narrow_320(&win_id, cx);
+        let compact = narrow_320
+            || viewport.width < px(626.) + cx.theme().font_size * 18.
+            || viewport.height < cx.theme().font_size * 33.;
+        let tight = narrow_320 || viewport.width < px(72.) + cx.theme().font_size * 28.;
+        let was_compact = window.use_keyed_state("cloak-chat-was-compact", cx, |_, _| false);
+        if *was_compact.read(cx) != compact {
+            was_compact.update(cx, |v, _| *v = compact);
+            ui.update(cx, |u, _| {
+                u.sidebar_open = !compact && saved_sidebar_open;
+                u.details_open = false;
+                u.compact_controls_open = false;
+            });
+        }
         let live_toggle_seq = self.parent.read(cx).chat_sidebar_toggle_seq;
         let last_toggle_seq =
             window.use_keyed_state("cloak-chat-sidebar-toggle-seq", cx, |_, _| live_toggle_seq);
@@ -172,9 +188,15 @@ impl RenderOnce for ChatSphereSurface {
             last_toggle_seq.update(cx, |seq, _| *seq = live_toggle_seq);
             let next = ui.update(cx, |u, _| {
                 u.sidebar_open = !u.sidebar_open;
+                if compact {
+                    u.details_open = false;
+                    u.compact_controls_open = false;
+                }
                 u.sidebar_open
             });
-            set_sidebar_open(&win_id, next, window, cx);
+            if !compact {
+                set_sidebar_open(&win_id, next, window, cx);
+            }
         }
         let find_input = window.use_keyed_state("cloak-chat-guest-find-input", cx, |window, cx| {
             capped_input(
@@ -214,19 +236,6 @@ impl RenderOnce for ChatSphereSurface {
                 .into_any_element();
         }
         let break_mode = break_ui_mode_for(&win_id, cx);
-        let narrow_320 = is_chat_narrow_320(&win_id, cx);
-        let compact = narrow_320 || window.viewport_size().width <= px(480.);
-        let was_compact = window.use_keyed_state("cloak-chat-was-compact", cx, |_, _| false);
-        if *was_compact.read(cx) != compact {
-            was_compact.update(cx, |v, _| *v = compact);
-            if compact {
-                ui.update(cx, |u, _| {
-                    u.sidebar_open = false;
-                    u.details_open = false;
-                    u.compact_controls_open = false;
-                });
-            }
-        }
         let raw_sidebar_open = ui.read(cx).sidebar_open;
         let raw_details_open = ui.read(cx).details_open;
         let compact_controls_open = ui.read(cx).compact_controls_open;
@@ -454,7 +463,7 @@ impl RenderOnce for ChatSphereSurface {
             parent: &self.parent,
         };
 
-        let top_bar = render_top_workspace_bar(active_thread, active_grant, &view_ctx, cx);
+        let top_bar = render_top_workspace_bar(active_thread, active_grant, &view_ctx, compact, cx);
         let prefs_header = self.prefs_header;
         let compact_title = active_thread
             .map(|t| end_truncate(&t.title, 20))
@@ -463,7 +472,6 @@ impl RenderOnce for ChatSphereSurface {
             let ui_s = ui.clone();
             let ui_d = ui.clone();
             let ui_t = ui.clone();
-            let wid_s = win_id.clone();
             let has_thread = active_thread.is_some();
             h_flex()
                 .id("chat-compact-header")
@@ -495,17 +503,15 @@ impl RenderOnce for ChatSphereSurface {
                                 "Threads",
                                 raw_sidebar_open,
                             )
-                            .on_click(move |_, window, cx| {
-                                let next = ui_s.update(cx, |u, cx| {
+                            .on_click(move |_, _, cx| {
+                                ui_s.update(cx, |u, cx| {
                                     u.sidebar_open = !u.sidebar_open;
                                     if u.sidebar_open {
                                         u.details_open = false;
                                         u.compact_controls_open = false;
                                     }
                                     cx.notify();
-                                    u.sidebar_open
                                 });
-                                set_sidebar_open(&wid_s, next, window, cx);
                             }),
                         )
                         .child(
@@ -613,6 +619,7 @@ impl RenderOnce for ChatSphereSurface {
                     active_grant,
                     &find_input,
                     &view_ctx,
+                    tight,
                     cx,
                 ));
             }
@@ -636,6 +643,7 @@ impl RenderOnce for ChatSphereSurface {
                     active_grant,
                     &find_input,
                     &view_ctx,
+                    tight,
                     cx,
                 ))
                 .when(details_open, |el| {
@@ -652,6 +660,8 @@ impl RenderOnce for ChatSphereSurface {
                     div().px_3().pt_1().child(
                         div()
                             .id("chat-status-toast")
+                            .max_h(viewport.height * 0.16)
+                            .overflow_y_scroll()
                             .px_2p5()
                             .py_1()
                             .rounded_sm()
@@ -851,6 +861,7 @@ fn render_top_workspace_bar(
     thread: Option<&ConversationThread>,
     grant: Option<&ProjectGrant>,
     view_ctx: &ChatViewCtx<'_>,
+    compact: bool,
     cx: &mut App,
 ) -> Stateful<Div> {
     let sess = view_ctx.sess;
@@ -859,10 +870,9 @@ fn render_top_workspace_bar(
     let parent = view_ctx.parent;
     let ui_read = ui.read(cx);
     let win_id = parent.read(cx).window_id.clone();
-    let narrow_320 = is_chat_narrow_320(&win_id, cx);
     let door_snap = service.door_gateway_snapshot();
     let (posture_text, posture_tone) =
-        build_posture_summary(thread, grant, sess, &door_snap, narrow_320);
+        build_posture_summary(thread, grant, sess, &door_snap, compact);
     let effective_route = thread
         .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
         .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
@@ -937,7 +947,9 @@ fn render_top_workspace_bar(
                                 cx.notify();
                                 u.sidebar_open
                             });
-                            set_sidebar_open(&win_id_sb, next, window, cx);
+                            if !compact {
+                                set_sidebar_open(&win_id_sb, next, window, cx);
+                            }
                         })
                 })
                 .child({
@@ -992,7 +1004,8 @@ fn render_top_workspace_bar(
                                 svc_p.workspace_refresh_local_models_async();
                             }
                             ui_c.update(cx, |u, cx| {
-                                u.picker_open = !u.picker_open;
+                                u.picker_open = opening;
+                                u.compact_controls_open = false;
                                 cx.notify();
                             });
                         })
@@ -1212,7 +1225,23 @@ fn render_top_workspace_bar(
                         btn.ghost()
                     };
                     btn
-                }),
+                })
+                .when(SHOW_BREAK_UI, |row| {
+                        let svc = service.clone();
+                        let par = parent.clone();
+                        row.child(
+                            Button::new("chat-composer-demo-run")
+                                .xsmall()
+                                .ghost()
+                                .label("Test Stop")
+                                .on_click(move |_, _, cx| {
+                                    let _ =
+                                        svc.workspace_begin_running_activity("Reading event notes");
+                                    par.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                    },
+                ),
         )
 }
 
@@ -1324,6 +1353,7 @@ fn render_center_column(
     grant: Option<&ProjectGrant>,
     find_input: &Entity<InputState>,
     view_ctx: &ChatViewCtx<'_>,
+    tight: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let ws = view_ctx.ws;
@@ -1341,14 +1371,104 @@ fn render_center_column(
         .as_ref()
         .or_else(|| thread.and_then(|t| t.staged_patch.as_ref()));
 
-    v_flex()
-        .id("chat-center-column")
-        .flex_1()
+    let recovery = thread.and_then(|t| match t.review_state.as_ref() {
+        Some(ReviewState::Uncertain(rows)) => Some((t.id.as_str(), rows.as_slice())),
+        _ => None,
+    });
+    let reviewing = active_patch.is_some() || recovery.is_some();
+    let welcome = data.virtual_message_count == 0 && !reviewing;
+    let guidance = v_flex()
+        .id(if folder_picker_open {
+            "chat-folder-guidance"
+        } else if picker_open {
+            "chat-picker-guidance"
+        } else {
+            "chat-guidance"
+        })
+        .w_full()
         .min_w_0()
-        .h_full()
-        .p_3()
+        .min_h_0()
         .gap_2p5()
-        .overflow_hidden()
+        .overflow_y_scroll()
+        .when(welcome, |el| el.flex_1())
+        .when(!welcome, |el| el.flex_shrink_0().max_h(relative(0.4)))
+        // Optional Folder Grant Input row
+        .when(folder_picker_open, |el| {
+            let folder_inp = ui.read(cx).folder_input.clone();
+            let svc = service.clone();
+            let par = parent.clone();
+            let par_browse = parent.clone();
+            let ui_c = ui.clone();
+            let ui_browse = ui.clone();
+            let f_inp = folder_inp.clone();
+            let f_inp_browse = folder_inp.clone();
+            let browse_disabled =
+                view_ctx.sess.locked || parent.read(cx).is_any_break_ui_active(cx);
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        Input::new(&folder_inp)
+                            .id("chat-folder-path-input")
+                            .flex_1()
+                            .min_w(px(160.)),
+                    )
+                    .child(
+                        Button::new("chat-folder-browse-btn")
+                            .xsmall()
+                            .ghost()
+                            .disabled(browse_disabled)
+                            .label("Browse…")
+                            .on_click(move |_, window, cx| {
+                                prompt_chat_path_into_input(
+                                    PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some("Choose a project folder".into()),
+                                    },
+                                    f_inp_browse.clone(),
+                                    ui_browse.clone(),
+                                    par_browse.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("chat-folder-grant-submit")
+                            .xsmall()
+                            .primary()
+                            .label("Grant folder")
+                            .on_click(move |_, window, cx| {
+                                let raw = f_inp.read(cx).value().to_string();
+                                match svc.workspace_grant_folder_path(&raw) {
+                                    Ok(_) => {
+                                        f_inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                        ui_c.update(cx, |u, cx| {
+                                            u.folder_picker_open = false;
+                                            u.bump_gen_and_toast("Granted scoped folder access.");
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(err) => {
+                                        ui_c.update(cx, |u, cx| {
+                                            u.bump_gen_and_toast(format!(
+                                                "Folder grant refused: {err}"
+                                            ));
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                                par.update(cx, |_, cx| cx.notify());
+                            }),
+                    ),
+            )
+        })
         // Optional 2-part Cloud Provider / Model Picker with bundled provider brand marks
         .when(picker_open, |el| {
             if let Some(t) = thread {
@@ -1630,7 +1750,20 @@ fn render_center_column(
             ws.missing_local_model && thread.is_none_or(|t| t.selected_route_id == "local"),
             |el| el.child(render_missing_model_card(view_ctx, cx)),
         )
-        // Main Transcript Area: Empty state OR Virtualized `MessageScroller` (handles 10k rows!)
+        .when(welcome, |el| {
+            el.child(render_empty_welcome_state(view_ctx, tight, cx))
+        });
+
+    // Long setup and diagnostic text can scroll without displacing the draft or the transcript.
+    v_flex()
+        .id("chat-center-column")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .p_3()
+        .gap_2p5()
+        .overflow_hidden()
         .child(
             v_flex()
                 .id("chat-transcript-scroll")
@@ -1638,46 +1771,37 @@ fn render_center_column(
                 .min_h_0()
                 .min_w_0()
                 .gap_2()
-                .overflow_hidden()
-                .map(|area| {
-                    if data.virtual_message_count == 0 {
-                        area.child(render_empty_welcome_state(view_ctx, cx))
-                    } else {
-                        area.child(render_virtualized_transcript(data, thread, view_ctx, cx))
-                    }
+                .overflow_y_scroll()
+                .child(guidance)
+                .when(data.virtual_message_count > 0, |area| {
+                    area.child(
+                        render_virtualized_transcript(data, thread, view_ctx, cx)
+                            .when(reviewing, |el| el.min_h(px(148.))),
+                    )
                 })
-                .when_some(
-                    thread.and_then(|t| match t.review_state.as_ref() {
-                        Some(ReviewState::Uncertain(rows)) => {
-                            Some((t.id.as_str(), rows.as_slice()))
-                        }
-                        _ => None,
-                    }),
-                    |area, (tid, statuses)| {
-                        area.child(render_uncertain_recovery_banner(
-                            tid, statuses, ui, service, parent, cx,
-                        ))
-                    },
-                )
+                .when_some(recovery, |area, (tid, statuses)| {
+                    area.child(
+                        render_uncertain_recovery_banner(tid, statuses, ui, service, parent, cx)
+                            .flex_shrink_0(),
+                    )
+                })
                 .when_some(active_patch, |area, patch| {
                     if let Some(t) = thread {
-                        area.child(render_review_card(t, patch, grant, view_ctx, cx))
-                            .child(render_guest_check_comparison_card(
-                                t, patch, grant, find_input, service, parent, cx,
-                            ))
+                        area.child(
+                            render_review_card(t, patch, grant, view_ctx, cx)
+                                .flex_shrink_0()
+                                .min_h(px(240.)),
+                        )
+                        .child(render_guest_check_comparison_card(
+                            t, patch, grant, find_input, service, parent, cx,
+                        ))
                     } else {
                         area
                     }
                 }),
         )
         // ONE Predictable Composer Bar at the bottom (`PRD §4.1`)
-        .child(render_unified_composer(
-            thread,
-            grant,
-            folder_picker_open,
-            view_ctx,
-            cx,
-        ))
+        .child(render_unified_composer(thread, grant, tight, view_ctx, cx))
 }
 
 fn render_running_activity_bar(thread: &ConversationThread, cx: &App) -> Stateful<Div> {
@@ -1708,7 +1832,7 @@ fn render_running_activity_bar(thread: &ConversationThread, cx: &App) -> Statefu
         )
 }
 
-fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<Div> {
+fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, tight: bool, cx: &App) -> Stateful<Div> {
     let svc_sample = view_ctx.service.clone();
     let par_sample = view_ctx.parent.clone();
     let sw_sample = view_ctx.saved_work.clone();
@@ -1719,15 +1843,17 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
 
     v_flex()
         .id("chat-empty-state")
-        .flex_1()
+        .flex_grow(1.)
+        .flex_shrink_0()
         .w_full()
         .min_w_0()
         .items_center()
         .justify_center()
-        .p_6()
+        .map(|el| if tight { el.p_2() } else { el.p_6() })
         .gap_3()
         .child(
             div()
+                .max_w_full()
                 .text_xl()
                 .font_semibold()
                 .text_color(cx.theme().foreground)
@@ -1746,6 +1872,7 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
         )
         .child(
             h_flex()
+                .w_full()
                 .gap_2()
                 .flex_wrap()
                 .justify_center()
@@ -1753,7 +1880,8 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
                     Button::new("chat-try-sample-juniper")
                         .small()
                         .primary()
-                        .label("Try a sample (Juniper Pottery)")
+                        .label(if tight { "Try Juniper" } else { "Try a sample (Juniper Pottery)" })
+                        .when(tight, |btn| btn.xsmall().accessibility_label("Try a sample (Juniper Pottery)"))
                         .on_click(move |_, window, cx| {
                             if let Ok(snap) = svc_sample.workspace_try_juniper_sample() {
                                 sw_sample.update(cx, |e, cx| {
@@ -1774,6 +1902,7 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
                         .small()
                         .ghost()
                         .label("Choose a folder")
+                        .when(tight, |btn| btn.xsmall())
                         .on_click(move |_, _, cx| {
                             ui_folder.update(cx, |u, cx| {
                                 u.folder_picker_open = true;
@@ -1789,7 +1918,7 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
                             .label(if missing_now {
                                 "Restore local model"
                             } else {
-                                "Preview missing-model state"
+                                "Preview missing model"
                             })
                             .on_click(move |_, _, cx| {
                                 let _ = svc_missing.workspace_set_missing_local_model(!missing_now);
@@ -2133,7 +2262,7 @@ fn dictation_toggle(view: &ChatViewCtx<'_>) -> impl Fn(&mut Window, &mut App) + 
 fn render_unified_composer(
     thread: Option<&ConversationThread>,
     grant: Option<&ProjectGrant>,
-    folder_picker_open: bool,
+    tight: bool,
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
@@ -2146,7 +2275,6 @@ fn render_unified_composer(
     let files_disabled = parent.read(cx).session.read(cx).locked
         || parent.read(cx).is_any_break_ui_active(cx)
         || file_target.is_none();
-    let folder_inp = ui.read(cx).folder_input.clone();
     let dict_cap = &view_ctx.voice.dictation_capability;
     let owned_dict_gen = ui.read(cx).dictation_generation;
     let is_chat_dictating = matches!(
@@ -2163,10 +2291,12 @@ fn render_unified_composer(
 
     v_flex()
         .id("chat-unified-composer")
+        .flex_shrink_0()
+        .max_h(relative(0.82))
+        .overflow_y_scroll()
         .w_full()
         .min_w_0()
-        .p_2p5()
-        .gap_2()
+        .map(|el| if tight { el.p(px(6.)).gap(px(4.)) } else { el.p_2p5().gap_2() })
         .rounded(px(10.))
         .bg(cx.theme().secondary)
         .border_1()
@@ -2182,7 +2312,7 @@ fn render_unified_composer(
                 .flex_wrap()
                 .child(
                     h_flex()
-                        .gap_1()
+                        .map(|row| if tight { row.gap(px(2.)) } else { row.gap_1() })
                         .items_center()
                         .flex_wrap()
                         .child({
@@ -2224,7 +2354,11 @@ fn render_unified_composer(
                             Button::new("chat-composer-folder-btn")
                                 .xsmall()
                                 .ghost()
-                                .label("Folder")
+                                .map(|b| if tight {
+                                    b.icon(LucideIcon::Folder).tooltip("Choose a folder").accessibility_label("Folder")
+                                } else {
+                                    b.label("Folder")
+                                })
                                 .on_click(move |_, _, cx| {
                                     ui_c.update(cx, |u, cx| {
                                         u.folder_picker_open = !u.folder_picker_open;
@@ -2240,7 +2374,11 @@ fn render_unified_composer(
                             Button::new("chat-composer-attach-btn")
                                 .xsmall()
                                 .ghost()
-                                .label("Attach")
+                                .map(|b| if tight {
+                                    b.icon(LucideIcon::Paperclip).tooltip("Attach a file").accessibility_label("Attach")
+                                } else {
+                                    b.label("Attach")
+                                })
                                 .disabled(files_disabled)
                                 .on_click(move |_, window, cx| {
                                     let Some((scope, rev)) = target.clone() else {
@@ -2339,7 +2477,11 @@ fn render_unified_composer(
                                 .xsmall()
                                 .disabled((!dict_avail || is_any_dictating) && !is_chat_dictating)
                                 .tooltip(tip)
-                                .label(lbl)
+                                .map(|b| if tight {
+                                    b.icon(if is_chat_dictating { LucideIcon::Square } else { LucideIcon::Mic }).accessibility_label(lbl)
+                                } else {
+                                    b.label(lbl)
+                                })
                                 .on_click(move |_, window, cx| dictate(window, cx));
                             b = if is_chat_dictating {
                                 b.primary()
@@ -2364,98 +2506,7 @@ fn render_unified_composer(
                             )
                         }),
                 )
-                .when(SHOW_BREAK_UI, |row| {
-                        let svc = service.clone();
-                        let par = parent.clone();
-                        row.child(
-                            Button::new("chat-composer-demo-run")
-                                .xsmall()
-                                .ghost()
-                                .label("Test Stop")
-                                .on_click(move |_, _, cx| {
-                                    let _ =
-                                        svc.workspace_begin_running_activity("Reading event notes");
-                                    par.update(cx, |_, cx| cx.notify());
-                                }),
-                        )
-                    },
-                ),
         )
-        // Optional Folder Grant Input row
-        .when(folder_picker_open, |el| {
-            let svc = service.clone();
-            let par = parent.clone();
-            let par_browse = parent.clone();
-            let ui_c = ui.clone();
-            let ui_browse = ui.clone();
-            let f_inp = folder_inp.clone();
-            let f_inp_browse = folder_inp.clone();
-            let browse_disabled =
-                view_ctx.sess.locked || parent.read(cx).is_any_break_ui_active(cx);
-            el.child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        Input::new(&folder_inp)
-                            .id("chat-folder-path-input")
-                            .flex_1()
-                            .min_w_0(),
-                    )
-                    .child(
-                        Button::new("chat-folder-browse-btn")
-                            .xsmall()
-                            .ghost()
-                            .disabled(browse_disabled)
-                            .label("Browse…")
-                            .on_click(move |_, window, cx| {
-                                prompt_chat_path_into_input(
-                                    PathPromptOptions {
-                                        files: false,
-                                        directories: true,
-                                        multiple: false,
-                                        prompt: Some("Choose a project folder".into()),
-                                    },
-                                    f_inp_browse.clone(),
-                                    ui_browse.clone(),
-                                    par_browse.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    )
-                    .child(
-                        Button::new("chat-folder-grant-submit")
-                            .xsmall()
-                            .primary()
-                            .label("Grant folder")
-                            .on_click(move |_, window, cx| {
-                                let raw = f_inp.read(cx).value().to_string();
-                                match svc.workspace_grant_folder_path(&raw) {
-                                    Ok(_) => {
-                                        f_inp.update(cx, |s, cx| s.set_value("", window, cx));
-                                        ui_c.update(cx, |u, cx| {
-                                            u.folder_picker_open = false;
-                                            u.bump_gen_and_toast("Granted scoped folder access.");
-                                            cx.notify();
-                                        });
-                                    }
-                                    Err(err) => {
-                                        ui_c.update(cx, |u, cx| {
-                                            u.bump_gen_and_toast(format!(
-                                                "Folder grant refused: {err}"
-                                            ));
-                                            cx.notify();
-                                        });
-                                    }
-                                }
-                                par.update(cx, |_, cx| cx.notify());
-                            }),
-                    ),
-            )
-        })
         // Active on-device dictation bar (only restores Chat draft when Chat owns the session!)
         .when(is_any_dictating, |el| {
             let svc_stop = service.clone();
@@ -2738,7 +2789,7 @@ fn render_guest_check_comparison_card(
         .id("chat-guest-check-comparison-card")
         .w_full()
         .min_w_0()
-        .max_h(px(230.))
+        .flex_shrink_0()
         .p_2p5()
         .gap_1p5()
         .rounded(px(10.))
@@ -2756,6 +2807,7 @@ fn render_guest_check_comparison_card(
                 .flex_wrap()
                 .child(
                     div()
+                        .max_w_full()
                         .text_xs()
                         .font_semibold()
                         .child("Isolated Linux Check · Original vs Proposed"),
@@ -2766,7 +2818,7 @@ fn render_guest_check_comparison_card(
                     let mut btn = Button::new("chat-guest-toggle-compare")
                         .xsmall()
                         .label(if compare_on {
-                            "Compare Original vs Proposed: On"
+                            "Comparing both"
                         } else {
                             "Proposed only"
                         })
@@ -2849,8 +2901,7 @@ fn render_guest_check_comparison_card(
         .child(
             v_flex()
                 .id("chat-guest-check-comparison-body")
-                .flex_1()
-                .min_h_0()
+                .max_h(px(200.))
                 .w_full()
                 .min_w_0()
                 .overflow_y_scroll()
