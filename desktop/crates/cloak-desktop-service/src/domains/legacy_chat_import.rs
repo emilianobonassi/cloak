@@ -29,7 +29,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -242,6 +242,8 @@ pub struct LegacyChatImportReport {
 /// Lossless `GateRecordKind::Snapshot` payload wire-compatible with `workspace_agent.rs`'s
 /// `PersistedThreadSnapshot`, extended with legacy continuity fields (`draft`, `continued_from`,
 /// `attachments`, original profile/ID, and original creation timestamp).
+/// Derived equality compares all 24 deterministic fields for repeat-import drift detection,
+/// including every field added to the snapshot in the future.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedThreadSnapshot {
     pub id: String,
@@ -414,7 +416,7 @@ impl DesktopService {
                 .collect();
             let committed = commit_batch_to_gate_store(batch, store);
 
-            let mut existing_thread_ids: BTreeSet<String> = g
+            let mut existing_thread_ids: HashSet<String> = g
                 .workspace_agent
                 .threads
                 .iter()
@@ -486,65 +488,10 @@ fn seed_save_chat_history_if_absent(workspace_root: &Path, saving: bool) -> io::
     })
 }
 
-/// Exhaustively compares all 24 deterministic fields of `ImportedThreadSnapshot` for drift
-/// detection. Destructuring without `..` ensures any future field is explicitly classified.
-fn snapshots_content_equal(a: &ImportedThreadSnapshot, b: &ImportedThreadSnapshot) -> bool {
-    let ImportedThreadSnapshot {
-        id,
-        title,
-        mode,
-        pinned,
-        parent_thread_id,
-        selected_route_id,
-        selected_model_id,
-        selected_model,
-        locked_route,
-        exclude_personal_context,
-        return_destination,
-        work_task_id,
-        work_source_context,
-        updated_at,
-        messages,
-        compacted_summary,
-        turn_receipts,
-        estimated_cost_micros,
-        draft,
-        continued_from,
-        attachments,
-        legacy_profile,
-        legacy_conversation_id,
-        legacy_created_at,
-    } = a;
-    id == &b.id
-        && title == &b.title
-        && mode == &b.mode
-        && pinned == &b.pinned
-        && parent_thread_id == &b.parent_thread_id
-        && selected_route_id == &b.selected_route_id
-        && selected_model_id == &b.selected_model_id
-        && selected_model == &b.selected_model
-        && locked_route == &b.locked_route
-        && exclude_personal_context == &b.exclude_personal_context
-        && return_destination == &b.return_destination
-        && work_task_id == &b.work_task_id
-        && work_source_context == &b.work_source_context
-        && updated_at == &b.updated_at
-        && messages == &b.messages
-        && compacted_summary == &b.compacted_summary
-        && turn_receipts == &b.turn_receipts
-        && estimated_cost_micros == &b.estimated_cost_micros
-        && draft == &b.draft
-        && continued_from == &b.continued_from
-        && attachments == &b.attachments
-        && legacy_profile == &b.legacy_profile
-        && legacy_conversation_id == &b.legacy_conversation_id
-        && legacy_created_at == &b.legacy_created_at
-}
-
 type CommitBatchResult = (
     LegacyChatImportReport,
-    BTreeSet<String>,
-    BTreeMap<String, ImportedThreadSnapshot>,
+    HashSet<String>,
+    HashMap<String, ImportedThreadSnapshot>,
     Option<bool>,
 );
 
@@ -563,9 +510,9 @@ fn commit_batch_to_gate_store(
     let mut continued_links_preserved = 0usize;
     let mut imported_thread_ids = Vec::with_capacity(batch.snapshots.len());
     let mut drifted_thread_ids = Vec::new();
-    let mut inserted_ids = BTreeSet::new();
-    let mut inserted_snapshots = BTreeMap::new();
-    let mut seen_ids = BTreeSet::new();
+    let mut inserted_ids = HashSet::new();
+    let mut inserted_snapshots = HashMap::new();
+    let mut seen_ids = HashSet::new();
 
     for snap in batch.snapshots {
         if !seen_ids.insert(snap.id.clone()) {
@@ -573,7 +520,6 @@ fn commit_batch_to_gate_store(
         }
         let has_draft = snap.draft.as_deref().is_some_and(|d| !d.trim().is_empty());
         let att_count = snap.attachments.len();
-        let has_link = snap.continued_from.is_some();
         let msg_count = snap.messages.len();
 
         let snap_json = serde_json::to_string(&snap)
@@ -600,13 +546,9 @@ fn commit_batch_to_gate_store(
                 records_imported = records_imported.saturating_add(logical_recs);
                 inserted_ids.insert(snap.id.clone());
                 imported_thread_ids.push(snap.id.clone());
-                if has_draft {
-                    drafts_preserved += 1;
-                }
+                drafts_preserved += usize::from(has_draft);
                 attachments_preserved += att_count;
-                if has_link {
-                    continued_links_preserved += 1;
-                }
+                continued_links_preserved += usize::from(snap.continued_from.is_some());
                 inserted_snapshots.insert(snap.id.clone(), snap);
             }
             ImportedSessionOutcome::AlreadyPresent => {
@@ -639,25 +581,19 @@ fn commit_batch_to_gate_store(
                 });
                 let drifted = has_post_import_events
                     || live_draft != incoming_draft
-                    || existing_snap
-                        .as_ref()
-                        .is_none_or(|prev| !snapshots_content_equal(prev, &snap));
+                    || existing_snap.as_ref() != Some(&snap);
                 if drifted {
                     conversations_drifted += 1;
                     drifted_thread_ids.push(snap.id.clone());
                 }
                 // Count only what actually exists in the winning destination (never un-imported
                 // additions from the incoming source snapshot).
-                if !live_draft.trim().is_empty() {
-                    drafts_preserved += 1;
-                }
+                drafts_preserved += usize::from(!live_draft.trim().is_empty());
                 if let Some(prev) = existing_snap.as_ref() {
                     attachments_preserved += existing_thread
                         .as_ref()
                         .map_or(prev.attachments.len(), |t| t.attachments.len());
-                    if prev.continued_from.is_some() {
-                        continued_links_preserved += 1;
-                    }
+                    continued_links_preserved += usize::from(prev.continued_from.is_some());
                 }
             }
             ImportedSessionOutcome::SkippedTombstoned => {
@@ -730,7 +666,7 @@ fn verified_import_report(
 fn verify_relaunch_visibility(
     workspace_root: &Path,
     expected_thread_ids: &[String],
-    expected_inserted: &BTreeMap<String, ImportedThreadSnapshot>,
+    expected_inserted: &HashMap<String, ImportedThreadSnapshot>,
 ) -> usize {
     if expected_thread_ids.is_empty() {
         return 0;
@@ -1210,7 +1146,7 @@ where
     D: Deserializer<'de>,
 {
     let val = Value::deserialize(deserializer)?;
-    parse_swift_timestamp(&val)
+    parse_timestamp(&val, true)
         .ok_or_else(|| serde::de::Error::custom("invalid Swift Date timestamp"))
 }
 
@@ -1218,11 +1154,8 @@ fn deserialize_opt_swift_date<'de, D>(deserializer: D) -> Result<Option<DateTime
 where
     D: Deserializer<'de>,
 {
-    let opt = Option::<Value>::deserialize(deserializer)?;
-    match opt {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => Ok(parse_swift_timestamp(&v)),
-    }
+    let val = Value::deserialize(deserializer)?;
+    Ok(parse_timestamp(&val, true))
 }
 
 fn unix_f64_to_utc(unix_secs: f64) -> Option<DateTime<Utc>> {
@@ -1239,7 +1172,7 @@ fn unix_f64_to_utc(unix_secs: f64) -> Option<DateTime<Utc>> {
     Utc.timestamp_opt(secs, nanos).single()
 }
 
-fn parse_swift_timestamp(val: &Value) -> Option<DateTime<Utc>> {
+fn parse_timestamp(val: &Value, swift_date: bool) -> Option<DateTime<Utc>> {
     match val {
         Value::String(s) => DateTime::parse_from_rfc3339(s.trim())
             .ok()
@@ -1251,30 +1184,9 @@ fn parse_swift_timestamp(val: &Value) -> Option<DateTime<Utc>> {
             }
             let unix_secs = if f.abs() >= 1_000_000_000_000.0 {
                 f / 1000.0
-            } else if f >= 1_500_000_000.0 {
-                f
-            } else {
+            } else if swift_date && f < 1_500_000_000.0 {
                 // Default Swift `JSONEncoder` encodes `Date` as seconds since 2001-01-01T00:00:00Z.
                 f + APPLE_REFERENCE_EPOCH_UNIX_SECS
-            };
-            unix_f64_to_utc(unix_secs)
-        }
-        _ => None,
-    }
-}
-
-fn parse_unix_timestamp(val: &Value) -> Option<DateTime<Utc>> {
-    match val {
-        Value::String(s) => DateTime::parse_from_rfc3339(s.trim())
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc)),
-        Value::Number(n) => {
-            let f = n.as_f64()?;
-            if !f.is_finite() {
-                return None;
-            }
-            let unix_secs = if f.abs() >= 1_000_000_000_000.0 {
-                f / 1000.0
             } else {
                 f
             };
@@ -1609,8 +1521,19 @@ fn convert_swift_conversation(
     let mut messages = Vec::new();
     let mut attachments = Vec::new();
     let mut receipts = Vec::new();
-    let mut next_id = 1u64;
     let mut last_ts = created_rfc3339.clone();
+    let mut add_message = |role: &str, content: &str, created_at: &str| {
+        messages.push(WorkspaceMessage {
+            id: messages.len() as u64 + 1,
+            role: role.into(),
+            content: content.into(),
+            mode,
+            citations: Vec::new(),
+            streaming: false,
+            created_at: created_at.into(),
+            completion_status: None,
+        });
+    };
 
     for turn in &conv.turns {
         let turn_ts = turn
@@ -1618,37 +1541,17 @@ fn convert_swift_conversation(
             .map(|d| d.to_rfc3339())
             .unwrap_or_else(|| last_ts.clone());
         if turn.handoff_assistant_only != Some(true) {
-            let prompt_text = if !turn.original.is_empty() {
-                turn.original.clone()
+            let prompt = if turn.original.is_empty() {
+                turn.reworded.as_deref().unwrap_or_default()
             } else {
-                turn.reworded.clone().unwrap_or_default()
+                turn.original.as_str()
             };
-            if !prompt_text.is_empty() {
-                messages.push(WorkspaceMessage {
-                    id: next_id,
-                    role: "user".into(),
-                    content: prompt_text,
-                    mode,
-                    citations: Vec::new(),
-                    streaming: false,
-                    created_at: last_ts.clone(),
-                    completion_status: None,
-                });
-                next_id += 1;
+            if !prompt.is_empty() {
+                add_message("user", prompt, &last_ts);
             }
         }
-        if let Some(ref ans) = turn.answer {
-            messages.push(WorkspaceMessage {
-                id: next_id,
-                role: "assistant".into(),
-                content: ans.clone(),
-                mode,
-                citations: Vec::new(),
-                streaming: false,
-                created_at: turn_ts.clone(),
-                completion_status: None,
-            });
-            next_id += 1;
+        if let Some(answer) = &turn.answer {
+            add_message("assistant", answer, &turn_ts);
             last_ts = turn_ts.clone();
         }
         if let Some(ref atts) = turn.attachments {
@@ -1767,39 +1670,44 @@ fn derive_swift_title(
     draft: Option<&str>,
     first_attachment: Option<&LegacyAttachmentMeta>,
 ) -> String {
-    if let Some(ref t) = conv.taskmarket_title
-        && !t.trim().is_empty()
+    for title in [&conv.taskmarket_title, &conv.handoff_title]
+        .into_iter()
+        .flatten()
     {
-        return t.trim().to_owned();
+        if !title.trim().is_empty() {
+            return title.trim().to_owned();
+        }
     }
-    if let Some(ref t) = conv.handoff_title
-        && !t.trim().is_empty()
-    {
-        return t.trim().to_owned();
-    }
-    if let Some(first) = conv.turns.first() {
-        let raw = if first.handoff_assistant_only == Some(true) {
-            first.answer.as_deref().unwrap_or("")
+    let first = conv.turns.first().and_then(|turn| {
+        if turn.handoff_assistant_only == Some(true) {
+            turn.answer.as_deref()
         } else {
-            first.original.as_str()
-        };
-        let words: Vec<&str> = raw.split_whitespace().take(16).collect();
-        if !words.is_empty() {
-            return words.join(" ");
+            Some(turn.original.as_str())
+        }
+    });
+    imported_title(first, draft, None, first_attachment, "Imported macOS chat")
+}
+
+fn imported_title(
+    first: Option<&str>,
+    draft: Option<&str>,
+    parent: Option<&LegacyContinuedFrom>,
+    attachment: Option<&LegacyAttachmentMeta>,
+    default_title: &str,
+) -> String {
+    for (text, prefix, limit) in [(first, "", 16), (draft, "Draft: ", 12)] {
+        if let Some(text) = text.filter(|s| !s.trim().is_empty()) {
+            let words: Vec<_> = text.split_whitespace().take(limit).collect();
+            return format!("{prefix}{}", words.join(" "));
         }
     }
-    if let Some(d) = draft {
-        let words: Vec<&str> = d.split_whitespace().take(12).collect();
-        if !words.is_empty() {
-            return format!("Draft: {}", words.join(" "));
-        }
+    if let Some(link) = parent {
+        return format!("Continued from {}", link.title);
     }
-    if let Some(att) = first_attachment
-        && !att.name.trim().is_empty()
-    {
+    if let Some(att) = attachment.filter(|a| !a.name.trim().is_empty()) {
         return format!("Attachment: {}", att.name.trim());
     }
-    "Imported macOS chat".into()
+    default_title.into()
 }
 
 // MARK: - Windows / Linux `chat-history.sqlite3` Reader
@@ -2029,42 +1937,29 @@ fn read_winlinux_sqlite_readonly(
         }
     };
 
-    let mut msgs_by_chat: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-    let msg_rows_res = db
+    let mut msgs_by_chat: HashMap<String, Vec<(String, Vec<u8>)>> = HashMap::new();
+    let messages = db
         .prepare("SELECT chat, id, sealed FROM chat_messages ORDER BY rowid ASC")
         .and_then(|mut stmt| {
-            let mut out = Vec::new();
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
-            })? {
-                out.push(row?);
-            }
-            Ok(out)
-        });
-    match msg_rows_res {
-        Ok(rows) => {
-            for (chat_id, msg_id, sealed) in rows {
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
                 msgs_by_chat
-                    .entry(chat_id)
+                    .entry(row.get(0)?)
                     .or_default()
-                    .push((msg_id, sealed));
+                    .push((row.get(1)?, row.get(2)?));
             }
-        }
-        Err(e) => {
-            batch.unreadable_entries.push(unreadable(
-                kind,
-                db_path,
-                "chat_messages".into(),
-                batch.bytes_preserved,
-                format!("Could not read chat_messages table: {e}"),
-                "Keep the SQLite file intact and verify backup integrity before retrying.",
-            ));
-            return Ok(batch);
-        }
+            Ok(())
+        });
+    if let Err(e) = messages {
+        batch.unreadable_entries.push(unreadable(
+            kind,
+            db_path,
+            "chat_messages".into(),
+            batch.bytes_preserved,
+            format!("Could not read chat_messages table: {e}"),
+            "Keep the SQLite file intact and verify backup integrity before retrying.",
+        ));
+        return Ok(batch);
     }
 
     for (chat_id, created_raw, sealed_link) in chats {
@@ -2079,87 +1974,69 @@ fn read_winlinux_sqlite_readonly(
                     .sum::<u64>(),
             );
 
-        let continued_from = match sealed_link {
-            None => None,
-            Some(blob) => {
-                match unprotect_legacy_sqlite_blob_readonly(
-                    &key_dir,
-                    &secret_store,
-                    &blob,
-                    &sqlite_entropy(&chat_id, LEGACY_WIN_LINUX_LINK_KEY),
-                )
-                .ok()
-                .and_then(|plain| serde_json::from_slice::<LegacySqliteChatLink>(&plain).ok())
-                {
-                    Some(link) => Some(LegacyContinuedFrom {
-                        deterministic_thread_id: deterministic_legacy_thread_id(
-                            original_profile,
-                            &link.id,
-                        ),
-                        legacy_id: link.id,
-                        title: link.title,
-                    }),
-                    None => {
-                        batch.unreadable_entries.push(unreadable(
-                            kind,
-                            db_path.clone(),
-                            chat_id,
-                            entry_bytes,
-                            concat!(
-                                "Could not decrypt sealed continued_from metadata ",
-                                "(OS secret store locked, wrong key, or corrupted blob)."
-                            ),
-                            concat!(
-                                "Sign into the original Windows account (DPAPI) or unlock your ",
-                                "Linux Secret Service keyring and retry. No replacement key was ",
-                                "generated."
-                            ),
-                        ));
-                        continue;
-                    }
-                }
-            }
-        };
-
-        let mut decoded_msgs: Vec<Value> = Vec::with_capacity(raw_messages.len());
-        let mut msg_failed: Option<String> = None;
-        for (msg_id, blob) in &raw_messages {
-            match unprotect_legacy_sqlite_blob_readonly(
+        let decrypt = |item_id: &str, blob: &[u8]| {
+            unprotect_legacy_sqlite_blob_readonly(
                 &key_dir,
                 &secret_store,
                 blob,
-                &sqlite_entropy(&chat_id, msg_id),
-            ) {
-                Ok(plain) => match serde_json::from_slice::<Value>(&plain) {
-                    Ok(v) => decoded_msgs.push(v),
-                    Err(e) => {
-                        msg_failed = Some(format!(
-                            "Decrypted message '{msg_id}' JSON was invalid: {e}"
-                        ));
-                        break;
-                    }
-                },
-                Err(e) => {
-                    msg_failed = Some(format!("Could not decrypt sealed message '{msg_id}': {e}"));
-                    break;
-                }
+                &sqlite_entropy(&chat_id, item_id),
+            )
+        };
+        let continued_from = if let Some(blob) = sealed_link {
+            let Some(link) = decrypt(LEGACY_WIN_LINUX_LINK_KEY, &blob)
+                .ok()
+                .and_then(|plain| serde_json::from_slice::<LegacySqliteChatLink>(&plain).ok())
+            else {
+                batch.unreadable_entries.push(unreadable(
+                    kind,
+                    db_path.clone(),
+                    chat_id,
+                    entry_bytes,
+                    concat!(
+                        "Could not decrypt sealed continued_from metadata ",
+                        "(OS secret store locked, wrong key, or corrupted blob)."
+                    ),
+                    concat!(
+                        "Sign into the original Windows account (DPAPI) or unlock your ",
+                        "Linux Secret Service keyring and retry. No replacement key was ",
+                        "generated."
+                    ),
+                ));
+                continue;
+            };
+            Some(LegacyContinuedFrom {
+                deterministic_thread_id: deterministic_legacy_thread_id(original_profile, &link.id),
+                legacy_id: link.id,
+                title: link.title,
+            })
+        } else {
+            None
+        };
+
+        let decoded = raw_messages.into_iter().map(|(msg_id, blob)| {
+            let plain = decrypt(&msg_id, &blob)
+                .map_err(|e| format!("Could not decrypt sealed message '{msg_id}': {e}"))?;
+            serde_json::from_slice::<Value>(&plain)
+                .map_err(|e| format!("Decrypted message '{msg_id}' JSON was invalid: {e}"))
+        });
+        let decoded_msgs = match decoded.collect::<Result<Vec<_>, _>>() {
+            Ok(messages) => messages,
+            Err(reason) => {
+                batch.unreadable_entries.push(unreadable(
+                    kind,
+                    db_path.clone(),
+                    chat_id,
+                    entry_bytes,
+                    reason,
+                    concat!(
+                        "Unlock your OS secret store (DPAPI / Secret Service / original ",
+                        ".cloak-secret-key) and retry. Existing SQLite records were kept untouched ",
+                        "without generating a replacement key."
+                    ),
+                ));
+                continue;
             }
-        }
-        if let Some(reason) = msg_failed {
-            batch.unreadable_entries.push(unreadable(
-                kind,
-                db_path.clone(),
-                chat_id,
-                entry_bytes,
-                reason,
-                concat!(
-                    "Unlock your OS secret store (DPAPI / Secret Service / original ",
-                    ".cloak-secret-key) and retry. Existing SQLite records were kept untouched ",
-                    "without generating a replacement key."
-                ),
-            ));
-            continue;
-        }
+        };
 
         if let Some(snap) = convert_winlinux_chat(
             original_profile,
@@ -2196,7 +2073,6 @@ fn convert_winlinux_chat(
     let mut total_cost_micros = 0u64;
     let mut last_ts = created_rfc3339.clone();
 
-    let mut next_msg_id = 1u64;
     for (ix, v) in raw_messages.iter().enumerate() {
         if v.get("agent").and_then(Value::as_bool) == Some(true)
             || v.get("steps")
@@ -2205,33 +2081,25 @@ fn convert_winlinux_chat(
         {
             mode = ChatMode::Agent;
         }
-        if let Some(r) = v.get("route").and_then(Value::as_str)
-            && !r.trim().is_empty()
-        {
-            route_id = r.trim().to_owned();
+        let nonblank = |key: &str| {
+            v.get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
+        if let Some(route) = nonblank("route") {
+            route_id = route.trim().to_owned();
         }
-        if let Some(m) = v.get("model").and_then(Value::as_str)
-            && !m.trim().is_empty()
-        {
-            model_name = m.trim().to_owned();
+        if let Some(model) = nonblank("model") {
+            model_name = model.trim().to_owned();
         }
         if v.get("source").and_then(Value::as_str) == Some("taskmarket") {
             exclude_personal = true;
         }
-        if let Some(d) = v
-            .get("draft")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            draft = Some(d.to_owned());
+        if let Some(value) = nonblank("draft") {
+            draft = Some(value.to_owned());
         }
 
-        let role = v
-            .get("role")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("user")
-            .to_owned();
+        let role = nonblank("role").unwrap_or("user").to_owned();
         let text = v
             .get("text")
             .or_else(|| v.get("content"))
@@ -2243,33 +2111,24 @@ fn convert_winlinux_chat(
             .or_else(|| v.get("created_at"))
             .or_else(|| v.get("timestamp"))
             .or_else(|| v.get("created"))
-            .and_then(parse_unix_timestamp)
+            .and_then(|ts| parse_timestamp(ts, false))
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_else(|| created_rfc3339.clone());
         last_ts = msg_ts.clone();
 
         if let Some(atts) = v.get("attachments").and_then(Value::as_array) {
             for att in atts {
+                let field = |key: &str, default: &str| {
+                    att.get(key)
+                        .and_then(Value::as_str)
+                        .unwrap_or(default)
+                        .to_owned()
+                };
                 attachments.push(LegacyAttachmentMeta {
-                    id: att
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("att")
-                        .to_owned(),
-                    name: att
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("attachment")
-                        .to_owned(),
-                    kind: att
-                        .get("kind")
-                        .and_then(Value::as_str)
-                        .unwrap_or("file")
-                        .to_owned(),
-                    truncated: att
-                        .get("truncated")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
+                    id: field("id", "att"),
+                    name: field("name", "attachment"),
+                    kind: field("kind", "file"),
+                    truncated: att.get("truncated").and_then(Value::as_bool) == Some(true),
                     detail: att.get("detail").and_then(Value::as_str).map(str::to_owned),
                 });
             }
@@ -2282,23 +2141,21 @@ fn convert_winlinux_chat(
             continue;
         }
 
-        let citations: Vec<String> = v
+        let citations = v
             .get("citations")
             .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| {
-                        c.as_str().map(str::to_owned).or_else(|| {
-                            c.get("citation")
-                                .or_else(|| c.get("path"))
-                                .or_else(|| c.get("label"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                    })
-                    .collect()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                c.as_str().or_else(|| {
+                    c.get("citation")
+                        .or_else(|| c.get("path"))
+                        .or_else(|| c.get("label"))
+                        .and_then(Value::as_str)
+                })
             })
-            .unwrap_or_default();
+            .map(str::to_owned)
+            .collect();
 
         let in_tok = v.pointer("/tokens/input").and_then(Value::as_u64);
         let out_tok = v.pointer("/tokens/output").and_then(Value::as_u64);
@@ -2334,7 +2191,7 @@ fn convert_winlinux_chat(
         }
 
         messages.push(WorkspaceMessage {
-            id: next_msg_id,
+            id: messages.len() as u64 + 1,
             role,
             content: text,
             mode,
@@ -2343,7 +2200,6 @@ fn convert_winlinux_chat(
             created_at: msg_ts,
             completion_status: None,
         });
-        next_msg_id = next_msg_id.saturating_add(1);
     }
 
     if messages.is_empty() && draft.is_none() && continued_from.is_none() && attachments.is_empty()
@@ -2351,31 +2207,13 @@ fn convert_winlinux_chat(
         return None;
     }
 
-    let title = messages
-        .first()
-        .and_then(|m| {
-            let words: Vec<&str> = m.content.split_whitespace().take(16).collect();
-            (!words.is_empty()).then(|| words.join(" "))
-        })
-        .or_else(|| {
-            draft.as_deref().and_then(|d| {
-                let words: Vec<&str> = d.split_whitespace().take(12).collect();
-                (!words.is_empty()).then(|| format!("Draft: {}", words.join(" ")))
-            })
-        })
-        .or_else(|| {
-            continued_from
-                .as_ref()
-                .map(|c| format!("Continued from {}", c.title))
-        })
-        .or_else(|| {
-            attachments
-                .first()
-                .filter(|a| !a.name.trim().is_empty())
-                .map(|a| format!("Attachment: {}", a.name.trim()))
-        })
-        .unwrap_or_else(|| "Imported SQLite chat".to_owned());
-
+    let title = imported_title(
+        messages.first().map(|m| m.content.as_str()),
+        draft.as_deref(),
+        continued_from.as_ref(),
+        attachments.first(),
+        "Imported SQLite chat",
+    );
     let is_cloud = route_id != "local";
     let privacy_label = winlinux_route_privacy_label(&route_id).to_owned();
     let effective_model = if model_name.is_empty() {

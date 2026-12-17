@@ -26,12 +26,10 @@ impl ShellSecurityProfile {
     }
 
     pub fn from_wire(raw: &str) -> Option<Self> {
-        match raw.trim() {
-            "localOnly" => Some(Self::LocalOnly),
-            "anonCloud" => Some(Self::AnonCloud),
-            "privateCloud" => Some(Self::PrivateCloud),
-            _ => None,
-        }
+        let wire = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.as_wire() == wire)
     }
 
     pub fn from_alias(raw: &str) -> Option<Self> {
@@ -89,6 +87,14 @@ fn strip_and_validate_cloak_url(raw: &str) -> Result<&str, String> {
         })
 }
 
+fn cloak_route_parts(rest: &str) -> impl Iterator<Item = &str> {
+    rest.split(['#', '?'])
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .filter(|part| !part.is_empty())
+}
+
 impl ShellCommand {
     /// Parses any `0.11.5` Command Wheel action ID or legacy alias into a typed `ShellCommand`.
     pub fn from_wheel_action(action_id: &str) -> Option<Self> {
@@ -144,42 +150,16 @@ impl ShellCommand {
     /// them into `CloakDestination::Chat`, and rejecting privileged policy/lifecycle mutations.
     pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {
         let rest = strip_and_validate_cloak_url(raw)?;
-        let route = rest
-            .split('#')
-            .next()
-            .unwrap_or("")
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .trim_matches('/');
-        let parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
-        let host = parts
-            .first()
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let sub = parts.get(1).map(|s| s.to_ascii_lowercase());
+        let mut parts = cloak_route_parts(rest);
+        let host = parts.next().unwrap_or_default().to_ascii_lowercase();
         match host.as_str() {
-            "wheel" | "command-wheel" => match sub.as_deref() {
+            "wheel" | "command-wheel" => match parts.next().map(str::to_ascii_lowercase).as_deref()
+            {
                 None => Ok(Self::ToggleCommandWheel),
-                Some("ask") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
-                    WheelSector::Ask,
-                ))),
-                Some("local") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
-                    WheelSector::Local,
-                ))),
-                Some("cloud") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
-                    WheelSector::Cloud,
-                ))),
-                Some("private") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
-                    WheelSector::Private,
-                ))),
-                Some("work") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
-                    WheelSector::Work,
-                ))),
-                Some("regents") => Ok(Self::Navigate(CloakDestination::from_wheel_sector(
-                    WheelSector::Regents,
-                ))),
                 Some(action) => {
+                    if let Some(sector) = WheelSector::from_slug(action) {
+                        return Ok(Self::Navigate(CloakDestination::from_wheel_sector(sector)));
+                    }
                     let cmd = Self::from_wheel_action(action)
                         .ok_or_else(|| format!("Unsupported command wheel target '{action}'."))?;
                     if !cmd.is_allowed_from_deep_link() {
@@ -592,12 +572,7 @@ impl CloakDestination {
             }
             None => (rest, None),
         };
-        let route = before_frag
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .trim_matches('/');
-        let raw_parts: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
+        let raw_parts: Vec<_> = cloak_route_parts(before_frag).collect();
         let host = raw_parts
             .first()
             .map(|s| s.to_ascii_lowercase())
@@ -626,16 +601,10 @@ impl CloakDestination {
             }
             "wheel" | "command-wheel" => {
                 let target = sub.as_deref().unwrap_or("ask");
-                match target {
-                    "ask" => Ok(Self::from_wheel_sector(WheelSector::Ask)),
-                    "local" => Ok(Self::from_wheel_sector(WheelSector::Local)),
-                    "cloud" => Ok(Self::from_wheel_sector(WheelSector::Cloud)),
-                    "private" => Ok(Self::from_wheel_sector(WheelSector::Private)),
-                    "work" => Ok(Self::from_wheel_sector(WheelSector::Work)),
-                    "regents" => Ok(Self::from_wheel_sector(WheelSector::Regents)),
-                    other => Self::from_wheel_action(other)
-                        .ok_or_else(|| format!("Unsupported command wheel target '{other}'.")),
-                }
+                WheelSector::from_slug(target)
+                    .map(Self::from_wheel_sector)
+                    .or_else(|| Self::from_wheel_action(target))
+                    .ok_or_else(|| format!("Unsupported command wheel target '{target}'."))
             }
             "local" => {
                 let slug = sub.as_deref().unwrap_or("models");
@@ -1132,15 +1101,14 @@ impl WheelSector {
     }
 
     pub fn from_mnemonic(ch: char) -> Option<Self> {
-        match ch.to_ascii_lowercase() {
-            'a' => Some(Self::Ask),
-            'l' => Some(Self::Local),
-            'c' => Some(Self::Cloud),
-            'p' => Some(Self::Private),
-            'w' => Some(Self::Work),
-            'r' => Some(Self::Regents),
-            _ => None,
-        }
+        let mnemonic = ch.to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|sector| sector.mnemonic() == mnemonic)
+    }
+
+    fn from_slug(slug: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|sector| sector.slug() == slug)
     }
 
     pub const fn uses_regents_logo(self) -> bool {
@@ -1313,69 +1281,59 @@ fn select_wheel_apps(
     catalog: &[(&str, &str, &str)],
     is_pinned: impl Fn(&str) -> bool,
 ) -> Vec<WheelAppDescriptor> {
-    let mut ordered: Vec<&(&str, &str, &str)> = catalog
+    let mut ordered: Vec<_> = catalog
         .iter()
-        .filter(|(slug, _, _)| is_pinned(slug))
+        .map(|entry| (is_pinned(entry.0), entry))
         .collect();
-    ordered.extend(catalog.iter().filter(|(slug, _, _)| !is_pinned(slug)));
+    ordered.sort_by_key(|(pinned, _)| !pinned);
     ordered
         .into_iter()
         .take(4)
-        .map(|&(slug, title, detail)| WheelAppDescriptor {
+        .map(|(is_pinned, &(slug, title, detail))| WheelAppDescriptor {
             slug: slug.to_owned(),
             title: title.to_owned(),
             detail: detail.to_owned(),
-            is_pinned: is_pinned(slug),
+            is_pinned,
         })
         .collect()
 }
 
-#[derive(Clone, Copy)]
-struct WheelItemFlags<'a> {
-    is_active: bool,
-    visible: bool,
-    is_enabled: bool,
-    disabled_reason: Option<&'a str>,
-}
+impl WheelSector {
+    fn command(self, id: &str) -> ShellCommand {
+        ShellCommand::from_wheel_action(id)
+            .unwrap_or_else(|| ShellCommand::Navigate(CloakDestination::from_wheel_sector(self)))
+    }
 
-impl Default for WheelItemFlags<'_> {
-    fn default() -> Self {
-        Self {
+    fn item(
+        self,
+        id: impl Into<String>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> WheelActionItem {
+        let id = id.into();
+        WheelActionItem {
+            command: self.command(&id),
+            id,
+            sector: self,
+            title: title.into(),
+            detail: Some(detail.into()),
             is_active: false,
-            visible: true,
-            is_enabled: true,
+            enabled: true,
             disabled_reason: None,
         }
     }
 }
 
-fn make_wheel_item(
-    sector: WheelSector,
-    id: impl Into<String>,
-    title: impl Into<String>,
-    detail: impl Into<String>,
-    flags: WheelItemFlags<'_>,
-) -> WheelActionItem {
-    let id_str = id.into();
-    let command = ShellCommand::from_wheel_action(&id_str)
-        .unwrap_or_else(|| ShellCommand::Navigate(CloakDestination::from_wheel_sector(sector)));
-    let enabled = flags.visible && flags.is_enabled;
-    let reason = if !flags.visible {
-        Some("Hidden in Sidebar".to_owned())
-    } else if !flags.is_enabled {
-        flags.disabled_reason.map(ToOwned::to_owned)
-    } else {
-        None
-    };
-    WheelActionItem {
-        id: id_str,
-        sector,
-        command,
-        title: title.into(),
-        detail: Some(detail.into()),
-        is_active: flags.is_active,
-        enabled,
-        disabled_reason: reason,
+impl WheelActionItem {
+    fn active(mut self, active: bool) -> Self {
+        self.is_active = active;
+        self
+    }
+
+    fn disabled(mut self, reason: Option<&str>) -> Self {
+        self.enabled = reason.is_none();
+        self.disabled_reason = reason.map(str::to_owned);
+        self
     }
 }
 
@@ -1387,8 +1345,6 @@ fn make_sector_state(
     badge_count: usize,
     is_hidden_in_sidebar: bool,
 ) -> (WheelSector, WheelSectorState) {
-    let primary_command = ShellCommand::from_wheel_action(primary_action_id)
-        .unwrap_or_else(|| ShellCommand::Navigate(CloakDestination::from_wheel_sector(sector)));
     (
         sector,
         WheelSectorState {
@@ -1397,7 +1353,7 @@ fn make_sector_state(
             badge_tint,
             badge_count,
             primary_action_id: primary_action_id.to_owned(),
-            primary_command,
+            primary_command: sector.command(primary_action_id),
             is_hidden_in_sidebar,
         },
     )
@@ -1459,6 +1415,8 @@ impl RadialCommandWheelSnapshot {
 
     /// Builds the `0.11.5`-parity 6-sector 2-ring Radial Command Wheel snapshot.
     pub fn build(ctx: &CommandWheelContext) -> Self {
+        use WheelSector::{Ask, Cloud, Local, Private, Regents, Work};
+
         let offline = ctx.offline_session_enforced;
         let effective = if offline {
             ShellSecurityProfile::LocalOnly
@@ -1466,25 +1424,13 @@ impl RadialCommandWheelSnapshot {
             ctx.profile
         };
         let cloud_allowed = effective.allows_any_cloud();
-        let hub_title = if offline {
-            "Offline"
-        } else {
-            match effective {
-                ShellSecurityProfile::LocalOnly => "Local only",
-                ShellSecurityProfile::AnonCloud => "Anon only",
-                ShellSecurityProfile::PrivateCloud => "All modes",
-            }
-        }
-        .to_owned();
-        let hub_tint = if offline {
-            WheelTint::Amber
-        } else {
-            match effective {
-                ShellSecurityProfile::LocalOnly => WheelTint::Green,
-                ShellSecurityProfile::AnonCloud => WheelTint::Purple,
-                ShellSecurityProfile::PrivateCloud => WheelTint::Accent,
-            }
+        let (hub_title, hub_tint) = match effective {
+            _ if offline => ("Offline", WheelTint::Amber),
+            ShellSecurityProfile::LocalOnly => ("Local only", WheelTint::Green),
+            ShellSecurityProfile::AnonCloud => ("Anon only", WheelTint::Purple),
+            ShellSecurityProfile::PrivateCloud => ("All modes", WheelTint::Accent),
         };
+        let balance = ctx.balance_summary.as_deref().filter(|_| cloud_allowed);
         let app_part = if ctx.apps_paused {
             "Apps paused".to_owned()
         } else if ctx.connected_apps_count == 1 {
@@ -1496,318 +1442,187 @@ impl RadialCommandWheelSnapshot {
         } else {
             "Ready".to_owned()
         };
-        let hub_subtitle =
-            if let Some(bal) = ctx.balance_summary.as_deref().filter(|_| cloud_allowed) {
-                format!("{app_part} · {bal}")
-            } else if ctx.local_ready && ctx.connected_apps_count > 0 && !ctx.apps_paused {
-                format!("Local ready · {app_part}")
-            } else {
-                app_part
-            };
-
-        let work_apps = Self::select_work_apps(
-            &ctx.pinned_sphere_apps,
-            ctx.darkbloom_available,
-            ctx.platform,
-        );
-        let regents_apps = Self::select_regents_apps(&ctx.pinned_sphere_apps);
-        let pinned_work = work_apps.iter().filter(|a| a.is_pinned).count();
-        let pinned_regents = regents_apps.iter().filter(|a| a.is_pinned).count();
-
-        let cloud_blocked_reason = if offline {
-            Some("Off in Offline Session")
-        } else if !cloud_allowed {
-            Some("Off in Local only")
+        let hub_subtitle = if let Some(bal) = balance {
+            format!("{app_part} · {bal}")
+        } else if ctx.local_ready && ctx.connected_apps_count > 0 && !ctx.apps_paused {
+            format!("Local ready · {app_part}")
         } else {
-            None
+            app_part
         };
+
+        let hidden = |visible: bool| (!visible).then_some("Hidden in Sidebar");
         let offline_reason = offline.then_some("Off in Offline Session");
-
-        let def = WheelItemFlags::default();
-        let vis = |visible: bool| WheelItemFlags { visible, ..def };
-        let active = |is_active: bool| WheelItemFlags { is_active, ..def };
-        let off_gate = |is_active: bool| WheelItemFlags {
-            is_active,
-            is_enabled: !offline,
-            disabled_reason: offline_reason,
-            ..def
+        let cloud_blocked_reason =
+            offline_reason.or((!cloud_allowed).then_some("Off in Local only"));
+        let local_chat_detail = if ctx.local_ready {
+            format!("Free · on this {}", ctx.platform.device_noun())
+        } else {
+            "Choose a local model".into()
         };
-
+        let cloud_chat_detail = if effective == ShellSecurityProfile::AnonCloud {
+            "Anon Inference via Tor"
+        } else {
+            "Private cloud chat"
+        };
         let ask_items = vec![
-            make_wheel_item(
-                WheelSector::Ask,
-                "quickBar",
-                "Quick Bar",
-                "Ask Cloak anywhere",
-                def,
-            ),
-            make_wheel_item(
-                WheelSector::Ask,
-                "newLocalChat",
-                "Local Chat",
-                if ctx.local_ready {
-                    format!("Free · on this {}", ctx.platform.device_noun())
-                } else {
-                    "Choose a local model".into()
-                },
-                active(ctx.local_ready),
-            ),
-            make_wheel_item(
-                WheelSector::Ask,
-                "newCloudChat",
-                "Cloud Chat",
-                if effective == ShellSecurityProfile::AnonCloud {
-                    "Anon Inference via Tor"
-                } else {
-                    "Private cloud chat"
-                },
-                WheelItemFlags {
-                    is_enabled: cloud_allowed,
-                    disabled_reason: cloud_blocked_reason,
-                    ..def
-                },
-            ),
-            make_wheel_item(
-                WheelSector::Ask,
-                "openChat",
-                "Open Chat",
-                "Resume active thread",
-                def,
-            ),
-            make_wheel_item(
-                WheelSector::Ask,
-                "settings",
-                "Settings",
-                "Preferences, Tor & hotkeys",
-                def,
-            ),
+            Ask.item("quickBar", "Quick Bar", "Ask Cloak anywhere"),
+            Ask.item("newLocalChat", "Local Chat", local_chat_detail)
+                .active(ctx.local_ready),
+            Ask.item("newCloudChat", "Cloud Chat", cloud_chat_detail)
+                .disabled(cloud_blocked_reason),
+            Ask.item("openChat", "Open Chat", "Resume active thread"),
+            Ask.item("settings", "Settings", "Preferences, Tor & hotkeys"),
         ];
 
-        let lv = vis(ctx.local_visible);
+        let local = |id, title, detail| {
+            Local
+                .item(id, title, detail)
+                .disabled(hidden(ctx.local_visible))
+        };
+        let model_detail = if ctx.local_ready {
+            "Installed & ready"
+        } else {
+            "Download local models"
+        };
         let mut local_items = vec![
-            make_wheel_item(
-                WheelSector::Local,
-                "localModels",
-                "Models",
-                if ctx.local_ready {
-                    "Installed & ready"
-                } else {
-                    "Download local models"
-                },
-                WheelItemFlags {
-                    is_active: ctx.local_ready,
-                    visible: ctx.local_visible,
-                    ..def
-                },
-            ),
-            make_wheel_item(
-                WheelSector::Local,
-                "localLibrary",
-                "Files",
-                "Search folders & Obsidian",
-                lv,
-            ),
+            local("localModels", "Models", model_detail).active(ctx.local_ready),
+            local("localLibrary", "Files", "Search folders & Obsidian"),
         ];
         match ctx.platform {
-            WheelPlatform::MacOs => {
-                local_items.extend([
-                    make_wheel_item(
-                        WheelSector::Local,
-                        "localNotebooks",
-                        "Notebooks",
-                        "Local Marimo notebooks",
-                        lv,
-                    ),
-                    make_wheel_item(
-                        WheelSector::Local,
-                        "localVoiceNotes",
-                        "Voice Notes",
-                        "Offline record & transcribe",
-                        lv,
-                    ),
-                    make_wheel_item(
-                        WheelSector::Local,
-                        "localMemory",
-                        "Memory",
-                        "AI profile, memory & Swarm",
-                        lv,
-                    ),
-                ]);
-            }
+            WheelPlatform::MacOs => local_items.extend([
+                local("localNotebooks", "Notebooks", "Local Marimo notebooks"),
+                local(
+                    "localVoiceNotes",
+                    "Voice Notes",
+                    "Offline record & transcribe",
+                ),
+                local("localMemory", "Memory", "AI profile, memory & Swarm"),
+            ]),
             WheelPlatform::Windows | WheelPlatform::Linux => {
-                let (voice_title, voice_detail) = if ctx.platform == WheelPlatform::Linux {
+                let (title, detail) = if ctx.platform == WheelPlatform::Linux {
                     ("Translate", "Offline translation")
                 } else {
                     ("Voice & Media", "Offline voice & media")
                 };
                 local_items.extend([
-                    make_wheel_item(
-                        WheelSector::Local,
-                        "localVoiceNotes",
-                        voice_title,
-                        voice_detail,
-                        lv,
-                    ),
-                    make_wheel_item(
-                        WheelSector::Local,
-                        "localMemory",
-                        "Memory",
-                        "AI profile, memory & projects",
-                        lv,
-                    ),
-                    make_wheel_item(
-                        WheelSector::Local,
-                        "localSecrets",
-                        "Secrets & SSH",
-                        "Local secrets broker",
-                        lv,
-                    ),
+                    local("localVoiceNotes", title, detail),
+                    local("localMemory", "Memory", "AI profile, memory & projects"),
+                    local("localSecrets", "Secrets & SSH", "Local secrets broker"),
                 ]);
             }
         }
 
-        let cloud_detail = ctx
-            .balance_summary
-            .as_deref()
-            .filter(|_| cloud_allowed)
-            .unwrap_or("Providers & credits");
+        let apps_detail = if ctx.connected_apps_count == 0 {
+            "Wire coding agents".into()
+        } else {
+            format!("{} connected", ctx.connected_apps_count)
+        };
+        let (pause_title, pause_detail) = if ctx.apps_paused {
+            ("Resume Apps", "Allow connected app traffic")
+        } else {
+            ("Pause Apps", "Pause all connected apps")
+        };
+        let pending = (ctx.pending_proposals_count > 0)
+            .then(|| format!("{} awaiting review", ctx.pending_proposals_count));
         let cloud_items = vec![
-            make_wheel_item(
-                WheelSector::Cloud,
-                "cloudProviders",
-                "Cloud AI",
-                cloud_detail,
-                vis(ctx.cloud_visible),
-            ),
-            make_wheel_item(
-                WheelSector::Cloud,
-                "connectedApps",
-                "External Apps",
-                if ctx.connected_apps_count == 0 {
-                    "Wire coding agents".into()
-                } else {
-                    format!("{} connected", ctx.connected_apps_count)
-                },
-                active(ctx.connected_apps_count > 0 && !ctx.apps_paused),
-            ),
-            make_wheel_item(
-                WheelSector::Cloud,
-                "togglePauseApps",
-                if ctx.apps_paused {
-                    "Resume Apps"
-                } else {
-                    "Pause Apps"
-                },
-                if ctx.apps_paused {
-                    "Allow connected app traffic"
-                } else {
-                    "Pause all connected apps"
-                },
-                active(ctx.apps_paused),
-            ),
-            make_wheel_item(
-                WheelSector::Cloud,
+            Cloud
+                .item(
+                    "cloudProviders",
+                    "Cloud AI",
+                    balance.unwrap_or("Providers & credits"),
+                )
+                .disabled(hidden(ctx.cloud_visible)),
+            Cloud
+                .item("connectedApps", "External Apps", apps_detail)
+                .active(ctx.connected_apps_count > 0 && !ctx.apps_paused),
+            Cloud
+                .item("togglePauseApps", pause_title, pause_detail)
+                .active(ctx.apps_paused),
+            Cloud.item(
                 "liveActivity",
                 "Live Activity",
                 "Requests, masks & receipts",
-                def,
             ),
-            make_wheel_item(
-                WheelSector::Cloud,
-                "trustProofs",
-                "Trust & Proofs",
-                if ctx.pending_proposals_count > 0 {
-                    format!("{} awaiting review", ctx.pending_proposals_count)
-                } else {
-                    "Enclave & Tor checks".into()
-                },
-                active(ctx.pending_proposals_count > 0),
-            ),
+            Cloud
+                .item(
+                    "trustProofs",
+                    "Trust & Proofs",
+                    pending.as_deref().unwrap_or("Enclave & Tor checks"),
+                )
+                .active(pending.is_some()),
         ];
 
+        let local_only_detail = if offline {
+            "Offline Session active"
+        } else {
+            "Zero cloud traffic"
+        };
         let private_items = vec![
-            make_wheel_item(
-                WheelSector::Private,
-                "privateWallet",
-                "Private Wallet",
-                "Shielded EVM & Zcash",
-                vis(ctx.private_visible),
-            ),
-            make_wheel_item(
-                WheelSector::Private,
-                "profileLocalOnly",
-                "Local Only",
-                if offline {
-                    "Offline Session active"
-                } else {
-                    "Zero cloud traffic"
-                },
-                active(offline || ctx.profile == ShellSecurityProfile::LocalOnly),
-            ),
-            make_wheel_item(
-                WheelSector::Private,
-                "profileAnonOnly",
-                "Anon Only",
-                "Tor + Anon Inference",
-                off_gate(!offline && ctx.profile == ShellSecurityProfile::AnonCloud),
-            ),
-            make_wheel_item(
-                WheelSector::Private,
-                "profileAllModes",
-                "All Modes",
-                "Local + private cloud",
-                off_gate(!offline && ctx.profile == ShellSecurityProfile::PrivateCloud),
-            ),
-            make_wheel_item(
-                WheelSector::Private,
-                "scrubClipboard",
-                "Scrub Clipboard",
-                "Strip leaked keys now",
-                def,
-            ),
+            Private
+                .item("privateWallet", "Private Wallet", "Shielded EVM & Zcash")
+                .disabled(hidden(ctx.private_visible)),
+            Private
+                .item("profileLocalOnly", "Local Only", local_only_detail)
+                .active(effective == ShellSecurityProfile::LocalOnly),
+            Private
+                .item("profileAnonOnly", "Anon Only", "Tor + Anon Inference")
+                .active(effective == ShellSecurityProfile::AnonCloud)
+                .disabled(offline_reason),
+            Private
+                .item("profileAllModes", "All Modes", "Local + private cloud")
+                .active(effective == ShellSecurityProfile::PrivateCloud)
+                .disabled(offline_reason),
+            Private.item("scrubClipboard", "Scrub Clipboard", "Strip leaked keys now"),
         ];
 
-        let mut work_items = vec![make_wheel_item(
-            WheelSector::Work,
-            "workOverview",
-            "All Work",
-            "Browse earning & research apps",
-            vis(ctx.work_visible),
-        )];
-        work_items.extend(work_apps.into_iter().map(|app| {
-            make_wheel_item(
-                WheelSector::Work,
-                format!("workApp:{}", app.slug),
-                app.title,
-                app.detail,
-                WheelItemFlags {
-                    is_active: app.is_pinned,
-                    visible: ctx.work_visible,
-                    ..def
-                },
-            )
-        }));
-
-        let mut regents_items = vec![make_wheel_item(
-            WheelSector::Regents,
-            "regentsHome",
-            "All Apps",
-            "Regents apps & overview",
-            vis(ctx.regents_visible),
-        )];
-        regents_items.extend(regents_apps.into_iter().map(|app| {
-            make_wheel_item(
-                WheelSector::Regents,
-                format!("regentsApp:{}", app.slug),
-                app.title,
-                app.detail,
-                WheelItemFlags {
-                    is_active: app.is_pinned,
-                    visible: ctx.regents_visible,
-                    ..def
-                },
-            )
-        }));
+        let app_sector = |overview: WheelActionItem,
+                          apps: Vec<WheelAppDescriptor>,
+                          visible: bool,
+                          default_sub: &str| {
+            let sector = overview.sector;
+            let reason = hidden(visible);
+            let pinned = apps.iter().filter(|app| app.is_pinned).count();
+            let (subtitle, tint) = if let Some(reason) = reason {
+                (reason.to_owned(), WheelTint::None)
+            } else if pinned > 0 {
+                (
+                    format!("{pinned} pinned · {} apps", sector.title()),
+                    WheelTint::Accent,
+                )
+            } else {
+                (default_sub.to_owned(), WheelTint::None)
+            };
+            let state = make_sector_state(sector, subtitle, &overview.id, tint, 0, !visible);
+            let mut items = vec![overview.disabled(reason)];
+            items.extend(apps.into_iter().map(|app| {
+                let id = format!("{}App:{}", sector.slug(), app.slug);
+                sector
+                    .item(id, app.title, app.detail)
+                    .active(app.is_pinned)
+                    .disabled(reason)
+            }));
+            (state, items)
+        };
+        let (work_state, work_items) = app_sector(
+            Work.item("workOverview", "All Work", "Browse earning & research apps"),
+            Self::select_work_apps(
+                &ctx.pinned_sphere_apps,
+                ctx.darkbloom_available,
+                ctx.platform,
+            ),
+            ctx.work_visible,
+            if ctx.platform == WheelPlatform::MacOs {
+                "Taskmarket, Yukon, Bio & Pearl"
+            } else {
+                "Taskmarket, Yukon & Arkhai"
+            },
+        );
+        let (regents_state, regents_items) = app_sector(
+            Regents.item("regentsHome", "All Apps", "Regents apps & overview"),
+            Self::select_regents_apps(&ctx.pinned_sphere_apps),
+            ctx.regents_visible,
+            "All Apps, Keyfleet, Patchbay & SIWA",
+        );
 
         let cloud_tint = if ctx.apps_paused || ctx.pending_proposals_count > 0 {
             WheelTint::Amber
@@ -1830,36 +1645,17 @@ impl RadialCommandWheelSnapshot {
             "Models, files & memory"
         };
         let cloud_sub = if ctx.apps_paused {
-            "External apps paused".to_owned()
-        } else if ctx.pending_proposals_count > 0 {
-            format!("{} awaiting review", ctx.pending_proposals_count)
+            "External apps paused"
         } else {
-            ctx.balance_summary
+            pending
                 .as_deref()
-                .filter(|_| cloud_allowed)
+                .or(balance)
                 .unwrap_or("Cloud AI & external apps")
-                .to_owned()
-        };
-        let work_sub = if !ctx.work_visible {
-            "Hidden in Sidebar".to_owned()
-        } else if pinned_work > 0 {
-            format!("{pinned_work} pinned · Work apps")
-        } else if ctx.platform == WheelPlatform::MacOs {
-            "Taskmarket, Yukon, Bio & Pearl".to_owned()
-        } else {
-            "Taskmarket, Yukon & Arkhai".to_owned()
-        };
-        let regents_sub = if !ctx.regents_visible {
-            "Hidden in Sidebar".to_owned()
-        } else if pinned_regents > 0 {
-            format!("{pinned_regents} pinned · Regents apps")
-        } else {
-            "All Apps, Keyfleet, Patchbay & SIWA".to_owned()
         };
 
         let sector_states = BTreeMap::from([
             make_sector_state(
-                WheelSector::Ask,
+                Ask,
                 "Quick Bar, Chat & Settings",
                 "quickBar",
                 WheelTint::None,
@@ -1867,7 +1663,7 @@ impl RadialCommandWheelSnapshot {
                 false,
             ),
             make_sector_state(
-                WheelSector::Local,
+                Local,
                 local_sub,
                 "localModels",
                 if ctx.local_visible && ctx.local_ready {
@@ -1879,7 +1675,7 @@ impl RadialCommandWheelSnapshot {
                 !ctx.local_visible,
             ),
             make_sector_state(
-                WheelSector::Cloud,
+                Cloud,
                 cloud_sub,
                 if ctx.cloud_visible {
                     "cloudProviders"
@@ -1891,7 +1687,7 @@ impl RadialCommandWheelSnapshot {
                 !ctx.cloud_visible,
             ),
             make_sector_state(
-                WheelSector::Private,
+                Private,
                 if ctx.private_visible {
                     "Wallet, posture & scrub"
                 } else {
@@ -1906,43 +1702,21 @@ impl RadialCommandWheelSnapshot {
                 0,
                 false,
             ),
-            make_sector_state(
-                WheelSector::Work,
-                work_sub,
-                "workOverview",
-                if ctx.work_visible && pinned_work > 0 {
-                    WheelTint::Accent
-                } else {
-                    WheelTint::None
-                },
-                0,
-                !ctx.work_visible,
-            ),
-            make_sector_state(
-                WheelSector::Regents,
-                regents_sub,
-                "regentsHome",
-                if ctx.regents_visible && pinned_regents > 0 {
-                    WheelTint::Accent
-                } else {
-                    WheelTint::None
-                },
-                0,
-                !ctx.regents_visible,
-            ),
+            work_state,
+            regents_state,
         ]);
 
         let sectors = BTreeMap::from([
-            (WheelSector::Ask, ask_items),
-            (WheelSector::Local, local_items),
-            (WheelSector::Cloud, cloud_items),
-            (WheelSector::Private, private_items),
-            (WheelSector::Work, work_items),
-            (WheelSector::Regents, regents_items),
+            (Ask, ask_items),
+            (Local, local_items),
+            (Cloud, cloud_items),
+            (Private, private_items),
+            (Work, work_items),
+            (Regents, regents_items),
         ]);
 
         Self {
-            hub_title,
+            hub_title: hub_title.to_owned(),
             hub_subtitle,
             hub_tint,
             offline_session_enforced: offline,
