@@ -274,14 +274,33 @@ pub(crate) struct RecipePreviewResult {
     pub truncated_preview: bool,
 }
 
-/// Per-window UI state entity for `CloakSphere::Local`.
-pub(crate) struct LocalUiState {
+// Keep nonstandard defaults beside their fields so a new field only needs one declaration.
+macro_rules! local_ui_state {
+    ($(pub $field:ident: $ty:ty $(= $initial:expr)?,)*) => {
+        /// Per-window UI state entity for `CloakSphere::Local`.
+        pub(crate) struct LocalUiState {
+            $(pub $field: $ty,)*
+        }
+
+        impl Default for LocalUiState {
+            fn default() -> Self {
+                Self {
+                    $($field: local_ui_state!(@init $($initial)?),)*
+                }
+            }
+        }
+    };
+    (@init $initial:expr) => { $initial };
+    (@init) => { Default::default() };
+}
+
+local_ui_state! {
     pub bound_window_id: Option<WindowId>,
     pub _window_close_sub: Option<Subscription>,
     pub _app_quit_sub: Option<Subscription>,
     pub _session_policy_sub: Option<Subscription>,
-    pub active_page: LocalPage,
-    pub last_synced_sub_tab: LocalSubTab,
+    pub active_page: LocalPage = LocalPage::AiProfile,
+    pub last_synced_sub_tab: LocalSubTab = LocalSubTab::AiProfile,
     pub last_synced_deep_link: Option<String>,
     pub last_policy_epoch: u64,
     pub last_locked: bool,
@@ -292,43 +311,43 @@ pub(crate) struct LocalUiState {
     pub show_agent_details: bool,
 
     // Monotonic generation tokens (Invariant #2)
-    pub download_gen: u64,
-    pub model_disk_scan_gen: u64,
-    pub import_gen: u64,
-    pub benchmark_gen: u64,
-    pub bench_submit_gen: u64,
-    pub legacy_import_gen: u64,
-    pub pqc_audit_gen: u64,
-    pub notebook_load_gen: u64,
-    pub notebook_mutate_gen: u64,
-    pub notebook_launch_gen: u64,
-    pub website_load_gen: u64,
-    pub website_import_gen: u64,
-    pub website_save_gen: u64,
-    pub website_open_gen: u64,
-    pub website_delete_gen: u64,
-    pub website_search_gen: u64,
-    pub recipe_gen: u64,
-    pub kv_cache_gen: u64,
-    pub inference_policy_gen: u64,
-    pub studio_inspect_gen: u64,
-    pub studio_search_gen: u64,
-    pub studio_import_gen: u64,
-    pub secrets_broker_gen: u64,
-    pub recipes_load_gen: u64,
-    pub recipes_mutate_gen: u64,
-    pub recipes_run_gen: u64,
-    pub recipes_verify_gen: u64,
-    pub recipes_export_gen: u64,
-    pub recipes_readiness_gen: u64,
+    pub download_gen: u64 = 1,
+    pub model_disk_scan_gen: u64 = 1,
+    pub import_gen: u64 = 1,
+    pub benchmark_gen: u64 = 1,
+    pub bench_submit_gen: u64 = 1,
+    pub legacy_import_gen: u64 = 1,
+    pub pqc_audit_gen: u64 = 1,
+    pub notebook_load_gen: u64 = 1,
+    pub notebook_mutate_gen: u64 = 1,
+    pub notebook_launch_gen: u64 = 1,
+    pub website_load_gen: u64 = 1,
+    pub website_import_gen: u64 = 1,
+    pub website_save_gen: u64 = 1,
+    pub website_open_gen: u64 = 1,
+    pub website_delete_gen: u64 = 1,
+    pub website_search_gen: u64 = 1,
+    pub recipe_gen: u64 = 1,
+    pub kv_cache_gen: u64 = 1,
+    pub inference_policy_gen: u64 = 1,
+    pub studio_inspect_gen: u64 = 1,
+    pub studio_search_gen: u64 = 1,
+    pub studio_import_gen: u64 = 1,
+    pub secrets_broker_gen: u64 = 1,
+    pub recipes_load_gen: u64 = 1,
+    pub recipes_mutate_gen: u64 = 1,
+    pub recipes_run_gen: u64 = 1,
+    pub recipes_verify_gen: u64 = 1,
+    pub recipes_export_gen: u64 = 1,
+    pub recipes_readiness_gen: u64 = 1,
 
     // Transient notices & cross-sphere return link
     pub status_notice: Option<String>,
     pub return_deep_link: Option<(&'static str, &'static str)>,
 
     // Models & Benchmarks
-    pub model_category: ModelCategoryTab,
-    pub studio_tab: StudioToolTab,
+    pub model_category: ModelCategoryTab = ModelCategoryTab::EverydayAgentic,
+    pub studio_tab: StudioToolTab = StudioToolTab::StudioInspector,
     pub selected_model_id: Option<String>,
     pub blocked_download_label: Option<String>,
     pub active_download: Option<ActiveModelDownload>,
@@ -355,12 +374,12 @@ pub(crate) struct LocalUiState {
     pub studio_imported_models: Vec<PersistedImportedModel>,
     pub studio_pinned_store: PinnedArtifactStoreData,
     pub staged_decision_enabled: bool,
-    pub thinking_budget_tokens: u32,
-    pub repetition_guard_enabled: bool,
-    pub speculative_mode: &'static str,
+    pub thinking_budget_tokens: u32 = 2048,
+    pub repetition_guard_enabled: bool = true,
+    pub speculative_mode: &'static str = "DFlash 2 / MTP",
     pub lora_unfiltered_enabled: bool,
     pub engines: LocalEnginesState,
-    pub bench_suite: &'static str,
+    pub bench_suite: &'static str = "speed-mem-v1",
     pub bench_running: bool,
     pub bench_receipts_loaded: bool,
     pub bench_store_stamp: Option<BenchStoreStamp>,
@@ -369,51 +388,51 @@ pub(crate) struct LocalUiState {
     pub bench_progress: Option<BenchProgress>,
     pub active_bench_submit: Option<ActiveBenchmarkSubmitHandle>,
     pub bench_pending_submit_preview: Option<BenchmarkSubmitPreview>,
-    pub bench_scroll: VirtualListScrollHandle,
-    pub models_scroll: VirtualListScrollHandle,
+    pub bench_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
+    pub models_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
 
     // Swarm
-    pub swarm_transport: SwarmTransportMode,
+    pub swarm_transport: SwarmTransportMode = SwarmTransportMode::ParallelHttps8x,
     pub swarm_seeding_enabled: bool,
-    pub swarm_upload_kib_s: u32,
-    pub swarm_cow_cross_seed: bool,
+    pub swarm_upload_kib_s: u32 = 512,
+    pub swarm_cow_cross_seed: bool = true,
     pub swarm_pending_p2p_repo: Option<String>,
-    pub swarm_scroll: VirtualListScrollHandle,
+    pub swarm_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
 
     // Files / Websites / Notebooks / Recipes
-    pub rag_scroll: VirtualListScrollHandle,
+    pub rag_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
     pub rag_renewal_notice: Option<String>,
     pub website_library_loading: bool,
     pub website_library_loaded: bool,
-    pub website_scope: WebsiteImportScope,
+    pub website_scope: WebsiteImportScope = WebsiteImportScope::Page,
     pub website_records: Vec<SavedWebsiteRecord>,
-    pub website_import_phase: WebsiteImportPhase,
+    pub website_import_phase: WebsiteImportPhase = WebsiteImportPhase::Idle,
     pub website_opened: Option<OpenedWebsiteView>,
     pub website_store_notice: Option<String>,
     pub website_search_query: String,
     pub website_searching: bool,
     pub website_search_hits: Vec<WebsiteSearchHit>,
-    pub websites_scroll: VirtualListScrollHandle,
-    pub notebook_selected_id: String,
+    pub websites_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
+    pub notebook_selected_id: String = "bioemu2-mlx".into(),
     pub notebook_selected_doc_id: Option<String>,
     pub notebook_pending_target_doc_id: Option<String>,
     pub notebook_selected_revision: u64,
     pub notebook_library_loading: bool,
     pub notebook_library_loaded: bool,
     pub notebook_library_snapshot: Option<NotebookLibrarySnapshot>,
-    pub notebook_diff_mode: DiffMode,
+    pub notebook_diff_mode: DiffMode = DiffMode::Unified,
     pub notebook_diff_label: String,
     pub notebook_diff_state: Option<Entity<DiffState>>,
     pub notebook_launch_notice: Option<String>,
     pub notebook_error_notice: Option<String>,
-    pub recipe_format: &'static str,
+    pub recipe_format: &'static str = "ChatML JSONL",
     pub recipe_running: bool,
     pub recipe_preview: Option<RecipePreviewResult>,
-    pub recipes_tab: RecipesSubTab,
+    pub recipes_tab: RecipesSubTab = RecipesSubTab::RunRecipe,
     pub recipes_loaded: bool,
-    pub recipes_shelf: Vec<DocumentRecipe>,
+    pub recipes_shelf: Vec<DocumentRecipe> = vec![DocumentRecipe::built_in_renewal_review()],
     pub recipes_shelf_error: Option<String>,
-    pub recipes_selected_id: String,
+    pub recipes_selected_id: String = BUILTIN_RENEWAL_RECIPE_ID.into(),
     pub recipes_selected_collection_id: Option<String>,
     pub recipes_selected_collection_fp: Option<(String, PathBuf, u64)>,
     pub recipes_editing_id: Option<String>,
@@ -432,8 +451,8 @@ pub(crate) struct LocalUiState {
     pub recipes_last_policy_epoch: u64,
 
     // Voice & Media
-    pub voice_translate_pair: &'static str,
-    pub media_scroll: VirtualListScrollHandle,
+    pub voice_translate_pair: &'static str = "English -> Spanish (offline)",
+    pub media_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
 
     // Inbox, AI Profile (Onefold v0.2.3), Memory & Projects
     pub inbox_items: Vec<LocalInboxEntry>,
@@ -442,11 +461,11 @@ pub(crate) struct LocalUiState {
     pub inbox_corrupt_notice: Option<String>,
     pub inbox_selected_id: Option<String>,
     pub inbox_refused_notice: Option<String>,
-    pub inbox_scroll: VirtualListScrollHandle,
+    pub inbox_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
     pub snapshots: Vec<SnapshotRow>,
     pub snapshots_disk_loaded: bool,
-    pub snapshots_scroll: VirtualListScrollHandle,
-    pub prefs_scroll: VirtualListScrollHandle,
+    pub snapshots_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
+    pub prefs_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
     pub active_pending_guide_id: Option<String>,
     pub onefold_preview: Option<OnefoldImportPreviewWithConflicts>,
     pub onefold_accept_busy: bool,
@@ -485,227 +504,25 @@ pub(crate) struct LocalUiState {
     pub git_signing_only: bool,
     pub pqc_audit_running: bool,
     pub pqc_audit_report: Option<LocalPqcAuditReport>,
-    pub pqc_scroll: VirtualListScrollHandle,
+    pub pqc_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
 
     // Offline Packs, Archive v2, Legacy Chat Continuity, Local Access
-    pub offline_pack_levels: BTreeMap<String, u8>,
-    pub packs_scroll: VirtualListScrollHandle,
+    pub offline_pack_levels: BTreeMap<String, u8> = BTreeMap::from([("devdocs".into(), 1), ("kiwix".into(), 1)]),
+    pub packs_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
     pub legacy_import_running: bool,
     pub legacy_import_kind: Option<LegacyStoreKind>,
     pub legacy_import_report: Option<LegacyChatImportReport>,
     pub legacy_import_error: Option<String>,
 }
 
-impl Default for LocalUiState {
-    fn default() -> Self {
-        let mut offline_pack_levels = BTreeMap::new();
-        offline_pack_levels.insert("devdocs".into(), 1);
-        offline_pack_levels.insert("kiwix".into(), 1);
-        Self {
-            bound_window_id: None,
-            _window_close_sub: None,
-            _app_quit_sub: None,
-            _session_policy_sub: None,
-            active_page: LocalPage::AiProfile,
-            last_synced_sub_tab: LocalSubTab::AiProfile,
-            last_synced_deep_link: None,
-            last_policy_epoch: 0,
-            last_locked: false,
-            last_online_allowed: false,
-            narrow_320_preview: false,
-            show_agent_details: false,
-            download_gen: 1,
-            model_disk_scan_gen: 1,
-            import_gen: 1,
-            benchmark_gen: 1,
-            bench_submit_gen: 1,
-            legacy_import_gen: 1,
-            pqc_audit_gen: 1,
-            notebook_load_gen: 1,
-            notebook_mutate_gen: 1,
-            notebook_launch_gen: 1,
-            website_load_gen: 1,
-            website_import_gen: 1,
-            website_save_gen: 1,
-            website_open_gen: 1,
-            website_delete_gen: 1,
-            website_search_gen: 1,
-            recipe_gen: 1,
-            kv_cache_gen: 1,
-            inference_policy_gen: 1,
-            studio_inspect_gen: 1,
-            studio_search_gen: 1,
-            studio_import_gen: 1,
-            secrets_broker_gen: 1,
-            recipes_load_gen: 1,
-            recipes_mutate_gen: 1,
-            recipes_run_gen: 1,
-            recipes_verify_gen: 1,
-            recipes_export_gen: 1,
-            recipes_readiness_gen: 1,
-            status_notice: None,
-            return_deep_link: None,
-            model_category: ModelCategoryTab::EverydayAgentic,
-            studio_tab: StudioToolTab::StudioInspector,
-            selected_model_id: None,
-            blocked_download_label: None,
-            active_download: None,
-            local_models_dir_scanned: false,
-            observed_model_statuses: BTreeMap::new(),
-            kv_cache_sealed: false,
-            kv_cache_entries: 0,
-            kv_cache_bytes: 0,
-            kv_cache_snapshot: None,
-            kv_cache_busy: false,
-            inference_policy_loaded: false,
-            studio_format_mlx: false,
-            studio_inspecting: false,
-            studio_searching: false,
-            studio_importing: false,
-            studio_inspect_abort: None,
-            studio_search_abort: None,
-            studio_local_artifact: None,
-            studio_hf_gguf: None,
-            studio_hf_mlx: None,
-            studio_hf_selected_candidate: None,
-            studio_hf_search: None,
-            studio_error: None,
-            studio_imported_models: Vec::new(),
-            studio_pinned_store: PinnedArtifactStoreData::default(),
-            staged_decision_enabled: false,
-            thinking_budget_tokens: 2048,
-            repetition_guard_enabled: true,
-            speculative_mode: "DFlash 2 / MTP",
-            lora_unfiltered_enabled: false,
-            engines: LocalEnginesState::default(),
-            bench_suite: "speed-mem-v1",
-            bench_running: false,
-            bench_receipts_loaded: false,
-            bench_store_stamp: None,
-            bench_receipts: Vec::new(),
-            active_benchmark: None,
-            bench_progress: None,
-            active_bench_submit: None,
-            bench_pending_submit_preview: None,
-            bench_scroll: VirtualListScrollHandle::new(),
-            models_scroll: VirtualListScrollHandle::new(),
-            swarm_transport: SwarmTransportMode::ParallelHttps8x,
-            swarm_seeding_enabled: false,
-            swarm_upload_kib_s: 512,
-            swarm_cow_cross_seed: true,
-            swarm_pending_p2p_repo: None,
-            swarm_scroll: VirtualListScrollHandle::new(),
-            rag_scroll: VirtualListScrollHandle::new(),
-            rag_renewal_notice: None,
-            website_library_loading: false,
-            website_library_loaded: false,
-            website_scope: WebsiteImportScope::Page,
-            website_records: Vec::new(),
-            website_import_phase: WebsiteImportPhase::Idle,
-            website_opened: None,
-            website_store_notice: None,
-            website_search_query: String::new(),
-            website_searching: false,
-            website_search_hits: Vec::new(),
-            websites_scroll: VirtualListScrollHandle::new(),
-            notebook_selected_id: "bioemu2-mlx".into(),
-            notebook_selected_doc_id: None,
-            notebook_pending_target_doc_id: None,
-            notebook_selected_revision: 0,
-            notebook_library_loading: false,
-            notebook_library_loaded: false,
-            notebook_library_snapshot: None,
-            notebook_diff_mode: DiffMode::Unified,
-            notebook_diff_label: String::new(),
-            notebook_diff_state: None,
-            notebook_launch_notice: None,
-            notebook_error_notice: None,
-            recipe_format: "ChatML JSONL",
-            recipe_running: false,
-            recipe_preview: None,
-            recipes_tab: RecipesSubTab::RunRecipe,
-            recipes_loaded: false,
-            recipes_shelf: vec![DocumentRecipe::built_in_renewal_review()],
-            recipes_shelf_error: None,
-            recipes_selected_id: BUILTIN_RENEWAL_RECIPE_ID.into(),
-            recipes_selected_collection_id: None,
-            recipes_selected_collection_fp: None,
-            recipes_editing_id: None,
-            recipes_running_match: false,
-            recipes_exporting: false,
-            recipes_readiness_running: false,
-            recipes_run_result: None,
-            recipes_comparison: None,
-            recipes_verified_citation: None,
-            recipes_citation_error: None,
-            recipes_export_notice: None,
-            recipes_cloud_preview: None,
-            recipes_cloud_error: None,
-            recipes_readiness_checks: Vec::new(),
-            recipes_only_matched_docs: false,
-            recipes_last_policy_epoch: 0,
-            voice_translate_pair: "English -> Spanish (offline)",
-            media_scroll: VirtualListScrollHandle::new(),
-            inbox_items: Vec::new(),
-            inbox_disk_loaded: false,
-            inbox_file_stamp: None,
-            inbox_corrupt_notice: None,
-            inbox_selected_id: None,
-            inbox_refused_notice: None,
-            inbox_scroll: VirtualListScrollHandle::new(),
-            snapshots: Vec::new(),
-            snapshots_disk_loaded: false,
-            snapshots_scroll: VirtualListScrollHandle::new(),
-            prefs_scroll: VirtualListScrollHandle::new(),
-            active_pending_guide_id: None,
-            onefold_preview: None,
-            onefold_accept_busy: false,
-            onefold_selected_core: BTreeSet::new(),
-            onefold_selected_guides: BTreeSet::new(),
-            onefold_import_error: None,
-            deliberate_capture_warning: None,
-            deliberate_capture_tier: None,
-            capture_input: None,
-            pending_guide_edit_input: None,
-            onefold_path_input: None,
-            swarm_filter_input: None,
-            rag_filter_input: None,
-            website_url_input: None,
-            website_search_input: None,
-            website_question_input: None,
-            bench_endpoint_input: None,
-            bench_model_input: None,
-            inbox_note_input: None,
-            legacy_import_path_input: None,
-            notebook_import_path_input: None,
-            studio_local_path_input: None,
-            studio_hf_repo_input: None,
-            studio_hf_search_input: None,
-            recipes_brief_input: None,
-            recipes_title_input: None,
-            recipes_phrases_input: None,
-            secrets_broker_running: false,
-            secrets_broker_busy: false,
-            secrets_broker_loaded: false,
-            secrets_broker_snapshot: None,
-            git_signing_only: false,
-            pqc_audit_running: false,
-            pqc_audit_report: None,
-            pqc_scroll: VirtualListScrollHandle::new(),
-            offline_pack_levels,
-            packs_scroll: VirtualListScrollHandle::new(),
-            legacy_import_running: false,
-            legacy_import_kind: None,
-            legacy_import_report: None,
-            legacy_import_error: None,
-        }
-    }
-}
-
 impl LocalUiState {
-    fn cancel_online_jobs(&mut self) {
-        if let Some(mut dl) = self.active_download.take() {
-            dl.cancel_and_abort();
+    fn cancel_online_jobs(&mut self, all_jobs: bool) -> Option<(CatalogModelSpec, PathBuf)> {
+        let mut aborted_model = None;
+        if let Some(mut download) = self.active_download.take() {
+            download.cancel_and_abort();
+            if !all_jobs {
+                aborted_model = Some((download.spec.clone(), download.models_dir.clone()));
+            }
         }
         self.download_gen = self.download_gen.saturating_add(1);
         if let Some(mut sub) = self.active_bench_submit.take() {
@@ -728,15 +545,21 @@ impl LocalUiState {
         if let Some(ab) = self.studio_search_abort.take() {
             ab.abort_now();
         }
-        self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
-        self.studio_search_gen = self.studio_search_gen.saturating_add(1);
-        self.studio_inspecting = false;
-        self.studio_searching = false;
+        // A policy downgrade invalidates only active studio work. Lock and close invalidate all.
+        if all_jobs || self.studio_searching || self.studio_inspecting {
+            self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
+            self.studio_search_gen = self.studio_search_gen.saturating_add(1);
+            self.studio_inspecting = false;
+            self.studio_searching = false;
+        }
         self.recipes_cloud_preview = None;
         self.recipes_cloud_error = None;
-        self.onefold_accept_busy = false;
-        self.import_gen = self.import_gen.saturating_add(1);
+        if all_jobs {
+            self.onefold_accept_busy = false;
+            self.import_gen = self.import_gen.saturating_add(1);
+        }
         self.engines.cancel_online_lora();
+        aborted_model
     }
 
     /// Immediately invalidates all collection- and recipe-scoped match, comparison, citation,
@@ -760,8 +583,8 @@ impl LocalUiState {
         self.recipes_readiness_checks.clear();
     }
 
-    pub fn on_session_locked(&mut self) {
-        self.cancel_online_jobs();
+    fn cancel_workspace_jobs(&mut self) {
+        let _ = self.cancel_online_jobs(true);
         if let Some(mut bench) = self.active_benchmark.take() {
             bench.request_cancel();
         }
@@ -783,23 +606,27 @@ impl LocalUiState {
         self.website_search_gen = self.website_search_gen.saturating_add(1);
         self.notebook_launch_gen = self.notebook_launch_gen.saturating_add(1);
         self.recipe_gen = self.recipe_gen.saturating_add(1);
-        self.recipes_load_gen = self.recipes_load_gen.saturating_add(1);
-        self.recipes_mutate_gen = self.recipes_mutate_gen.saturating_add(1);
         self.studio_import_gen = self.studio_import_gen.saturating_add(1);
         self.studio_importing = false;
         self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
         self.secrets_broker_busy = false;
-        self.secrets_broker_running = false;
         self.recipe_running = false;
         self.recipe_preview = None;
         self.invalidate_recipes_scoped_state();
         self.website_library_loading = false;
         self.website_library_loaded = false;
-        self.website_records.clear();
         self.website_opened = None;
         self.website_searching = false;
-        self.website_search_query.clear();
         self.website_search_hits.clear();
+    }
+
+    pub fn on_session_locked(&mut self) {
+        self.cancel_workspace_jobs();
+        self.recipes_load_gen = self.recipes_load_gen.saturating_add(1);
+        self.recipes_mutate_gen = self.recipes_mutate_gen.saturating_add(1);
+        self.secrets_broker_running = false;
+        self.website_records.clear();
+        self.website_search_query.clear();
         self.website_store_notice = None;
         if matches!(
             self.website_import_phase,
@@ -812,45 +639,12 @@ impl LocalUiState {
     }
 
     fn cancel_all_jobs(&mut self) {
-        self.cancel_online_jobs();
-        if let Some(mut bench) = self.active_benchmark.take() {
-            bench.request_cancel();
-        }
-        self.benchmark_gen = self.benchmark_gen.saturating_add(1);
-        self.bench_running = false;
-        self.bench_progress = None;
-        self.legacy_import_gen = self.legacy_import_gen.saturating_add(1);
-        self.legacy_import_running = false;
+        self.cancel_workspace_jobs();
         self.notebook_load_gen = self.notebook_load_gen.saturating_add(1);
         self.notebook_mutate_gen = self.notebook_mutate_gen.saturating_add(1);
-        self.notebook_launch_gen = self.notebook_launch_gen.saturating_add(1);
         self.notebook_library_loading = false;
         self.notebook_library_loaded = false;
-        self.website_load_gen = self.website_load_gen.saturating_add(1);
-        self.website_save_gen = self.website_save_gen.saturating_add(1);
-        self.website_open_gen = self.website_open_gen.saturating_add(1);
-        self.website_delete_gen = self.website_delete_gen.saturating_add(1);
-        self.website_search_gen = self.website_search_gen.saturating_add(1);
-        self.website_library_loading = false;
-        self.website_library_loaded = false;
         self.website_import_phase = WebsiteImportPhase::Idle;
-        self.website_opened = None;
-        self.website_searching = false;
-        self.website_search_hits.clear();
-        self.recipe_gen = self.recipe_gen.saturating_add(1);
-        self.recipe_running = false;
-        self.recipe_preview = None;
-        self.invalidate_recipes_scoped_state();
-        self.kv_cache_gen = self.kv_cache_gen.saturating_add(1);
-        self.kv_cache_busy = false;
-        self.pqc_audit_gen = self.pqc_audit_gen.saturating_add(1);
-        self.pqc_audit_running = false;
-        self.model_disk_scan_gen = self.model_disk_scan_gen.saturating_add(1);
-        self.inference_policy_gen = self.inference_policy_gen.saturating_add(1);
-        self.studio_import_gen = self.studio_import_gen.saturating_add(1);
-        self.studio_importing = false;
-        self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
-        self.secrets_broker_busy = false;
         self.engines.cancel_all(false);
     }
 
@@ -877,6 +671,7 @@ impl LocalUiState {
             self.website_import_phase,
             WebsiteImportPhase::InProgress { .. }
         );
+        let has_swarm = self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
         let has_online = self.active_download.is_some()
             || has_bench_submit
             || has_website
@@ -884,72 +679,32 @@ impl LocalUiState {
             || self.studio_inspecting
             || self.studio_inspect_abort.is_some()
             || self.studio_search_abort.is_some()
-            || self.swarm_seeding_enabled
-            || self.swarm_pending_p2p_repo.is_some()
+            || has_swarm
             || self.engines.has_active_online_lora();
-        let downgraded = (self.last_online_allowed && !online_allowed)
-            || (self.last_policy_epoch != policy_epoch && !online_allowed)
-            || (!online_allowed && has_online);
+        let mut aborted_model = None;
         if online_allowed {
             self.blocked_download_label = None;
-        }
-        let mut aborted_model = None;
-        if downgraded {
-            let had_dl = self.active_download.is_some();
-            let had_swarm = self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
-            let had_submit = has_bench_submit;
-            if let Some(mut dl) = self.active_download.take() {
-                dl.cancel_and_abort();
-                aborted_model = Some((dl.spec.clone(), dl.models_dir.clone()));
-            }
-            self.download_gen = self.download_gen.saturating_add(1);
-            if let Some(mut sub) = self.active_bench_submit.take() {
-                sub.cancel_and_abort();
-            }
-            self.bench_submit_gen = self.bench_submit_gen.saturating_add(1);
-            self.bench_pending_submit_preview = None;
-            self.swarm_seeding_enabled = false;
-            self.swarm_pending_p2p_repo = None;
-            if has_website {
-                self.website_import_phase = WebsiteImportPhase::Idle;
-            }
-            self.website_import_gen = self.website_import_gen.saturating_add(1);
-            if let Some(ab) = self.studio_inspect_abort.take() {
-                ab.abort_now();
-            }
-            if let Some(ab) = self.studio_search_abort.take() {
-                ab.abort_now();
-            }
-            if self.studio_searching || self.studio_inspecting {
-                self.studio_inspect_gen = self.studio_inspect_gen.saturating_add(1);
-                self.studio_search_gen = self.studio_search_gen.saturating_add(1);
-                self.studio_searching = false;
-                self.studio_inspecting = false;
-            }
-            self.recipes_cloud_preview = None;
-            self.recipes_cloud_error = None;
-            self.engines.cancel_online_lora();
-            self.status_notice = match (had_dl, had_swarm, had_submit, has_website) {
-                (true, true, _, _) => Some(
-                    "Privacy mode tightened: cancelled model download and stopped P2P seeding."
-                        .into(),
+        } else if self.last_online_allowed || self.last_policy_epoch != policy_epoch || has_online {
+            aborted_model = self.cancel_online_jobs(false);
+            let notice = match (aborted_model.is_some(), has_swarm) {
+                (true, true) => Some(
+                    "Privacy mode tightened: cancelled model download and stopped P2P seeding.",
                 ),
-                (true, false, _, _) => {
-                    Some("Privacy mode tightened: cancelled active model download.".into())
+                (true, false) => Some("Privacy mode tightened: cancelled active model download."),
+                (false, true) => Some(
+                    "Privacy mode tightened: stopped P2P seeding and cleared pending P2P request.",
+                ),
+                _ if has_bench_submit => Some(
+                    "Privacy mode tightened: cancelled opt-in benchmark submission immediately.",
+                ),
+                _ if has_website => {
+                    Some("Privacy mode tightened: cancelled active website capture.")
                 }
-                (false, true, _, _) => Some(
-                    "Privacy mode tightened: stopped P2P seeding and cleared pending P2P request."
-                        .into(),
-                ),
-                (false, false, true, _) => Some(
-                    "Privacy mode tightened: cancelled opt-in benchmark submission immediately."
-                        .into(),
-                ),
-                (false, false, false, true) => {
-                    Some("Privacy mode tightened: cancelled active website capture.".into())
-                }
-                (false, false, false, false) => self.status_notice.take(),
+                _ => None,
             };
+            if let Some(notice) = notice {
+                self.status_notice = Some(notice.into());
+            }
         }
         self.last_policy_epoch = policy_epoch;
         self.last_online_allowed = online_allowed;
@@ -1037,25 +792,17 @@ fn format_cell_edit_unified_diff(doc: &NotebookDocument, prop: &ProposedCellEdit
         usize::from(!new_lines.is_empty()),
         new_lines.len(),
     );
-    for line in &old_lines[..prefix] {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &old_lines[prefix..old_mid_end] {
-        out.push('-');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &new_lines[prefix..new_mid_end] {
-        out.push('+');
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &old_lines[old_mid_end..] {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
+    for (marker, lines) in [
+        (' ', &old_lines[..prefix]),
+        ('-', &old_lines[prefix..old_mid_end]),
+        ('+', &new_lines[prefix..new_mid_end]),
+        (' ', &old_lines[old_mid_end..]),
+    ] {
+        for line in lines {
+            out.push(marker);
+            out.push_str(line);
+            out.push('\n');
+        }
     }
     out
 }
@@ -1142,114 +889,73 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         return;
     }
 
-    let mk = |ph: &'static str, max_len: usize, w: &mut Window, cx: &mut App| {
-        cx.new(|cx| cloak_ui_kit::capped_input(w, cx, ph, max_len))
+    let mut input = |placeholder: &'static str, max_len| {
+        cx.new(|cx| cloak_ui_kit::capped_input(window, cx, placeholder, max_len))
     };
-    let capture_input = mk(
-        "Remember that I want the change first...",
-        4_096,
-        window,
-        cx,
-    );
-    let pending_guide_edit_input = mk(
+    let capture_input = input("Remember that I want the change first...", 4_096);
+    let pending_guide_edit_input = input(
         "Review or edit full-length proposal before saving...",
         16_384,
-        window,
-        cx,
     );
-    let onefold_path_input = mk(
+    let onefold_path_input = input(
         "Choose or paste a Onefold folder path (imported read-only)...",
         4_096,
-        window,
-        cx,
     );
-    let swarm_filter_input = mk(
+    let swarm_filter_input = input(
         "Search OpenFace offline witness catalog (Nemotron, Qwen, DeepSeek)...",
         256,
-        window,
-        cx,
     );
-    let rag_filter_input = mk(
-        "Search approved local folders & citations...",
-        256,
-        window,
-        cx,
-    );
-    let website_url_input = mk(
+    let rag_filter_input = input("Search approved local folders & citations...", 256);
+    let website_url_input = input(
         "https://docs.example.org/guide (import & preview offline Markdown)",
         2_048,
-        window,
-        cx,
     );
-    let website_search_input = mk("Search saved offline website snapshots...", 256, window, cx);
-    let website_question_input = mk(
+    let website_search_input = input("Search saved offline website snapshots...", 256);
+    let website_question_input = input(
         "Ask Local AI about this saved page (e.g. What are the main points?)...",
         4_096,
-        window,
-        cx,
     );
-    let bench_endpoint_input = mk(
+    let bench_endpoint_input = input(
         "Loopback endpoint (default http://127.0.0.1:8742, localhost, or [::1])",
         512,
-        window,
-        cx,
     );
-    let bench_model_input = mk(
+    let bench_model_input = input(
         "Optional model ID (leave blank to auto-discover via /v1/models)",
         256,
-        window,
-        cx,
     );
-    let inbox_note_input = mk(
+    let inbox_note_input = input(
         "Capture a local note into Private Inbox (saved to private-inbox/items.json)...",
         8_192,
-        window,
-        cx,
     );
-    let legacy_import_path_input = mk(
+    let legacy_import_path_input = input(
         "Optional legacy 0.11.5 data folder (blank uses default OS Cloak path)",
         4_096,
-        window,
-        cx,
     );
-    let notebook_import_path_input = mk(
+    let notebook_import_path_input = input(
         "Local .ipynb or .py file path to import as a read-only marimo notebook...",
         4_096,
-        window,
-        cx,
     );
-    let studio_local_path_input = mk(
+    let studio_local_path_input = input(
         "Absolute path to a local .gguf file or MLX snapshot directory...",
         4_096,
-        window,
-        cx,
     );
-    let studio_hf_repo_input = mk(
+    let studio_hf_repo_input = input(
         "Hugging Face repo (e.g. Qwen/Qwen3-8B-GGUF or mlx-community/Qwen3-8B-4bit)",
         256,
-        window,
-        cx,
     );
-    let studio_hf_search_input = mk(
+    let studio_hf_search_input = input(
         "Search Hugging Face GGUF / MLX repos (Private cloud only)...",
         256,
-        window,
-        cx,
     );
-    let recipes_brief_input = mk(
+    let recipes_brief_input = input(
         "Describe clauses to find with fictional terms (e.g. auto-renewal and 30-day notice)...",
         2_048,
-        window,
-        cx,
     );
-    let recipes_title_input = mk("Recipe title (e.g. Lease Notice Check)", 256, window, cx);
-    let recipes_phrases_input = mk(
+    let recipes_title_input = input("Recipe title (e.g. Lease Notice Check)", 256);
+    let recipes_phrases_input = input(
         "1–12 search phrases separated by commas or newlines (e.g. renew, nonrenewal, 30 days)",
         1_024,
-        window,
-        cx,
     );
-
     let engines_inputs = LocalEnginesInputs::init(window, cx);
     let win_key = window_id.to_owned();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {

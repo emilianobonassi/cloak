@@ -373,8 +373,11 @@ impl SingleInstanceLock {
 
         let mut added = 0usize;
         for (name, path) in files.into_iter().take(max_items) {
-            let bytes = match fs::read(&path) {
-                Ok(b) => b,
+            let bytes = match fs::read(&path).and_then(|bytes| {
+                fs::remove_file(&path)?;
+                Ok(bytes)
+            }) {
+                Ok(bytes) => bytes,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(_) => {
                     if let Ok(mut failed) = self.failed_spool_files.lock() {
@@ -383,21 +386,9 @@ impl SingleInstanceLock {
                     continue;
                 }
             };
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    if let Ok(mut failed) = self.failed_spool_files.lock() {
-                        failed.insert(name);
-                    }
-                    continue;
-                }
-            }
-            if let Ok(sig) = serde_json::from_slice::<ActivationSignal>(&bytes)
-                && let Ok(mut q) = self.pending_signals.lock()
-                && q.len() < MAX_PENDING_ACTIVATION_SIGNALS
+            if let Ok(signal) = serde_json::from_slice(&bytes)
+                && enqueue_activation(&self.pending_signals, signal)
             {
-                q.push_back(sig);
                 added += 1;
             }
         }
@@ -433,10 +424,10 @@ impl SingleInstanceLock {
             requested_sphere,
             timestamp_rfc3339: Utc::now().to_rfc3339(),
         };
-        match activation_ipc::try_send(lock_dir, &sig) {
-            Ok(true) => Ok(()),
-            Ok(false) => write_activation_spool_file(lock_dir, &sig),
-            Err(err) => Err(HostReadOnlyError::Io(err)),
+        if activation_ipc::try_send(lock_dir, &sig)? {
+            Ok(())
+        } else {
+            write_activation_spool_file(lock_dir, &sig)
         }
     }
 }
@@ -457,12 +448,11 @@ fn write_activation_spool_file(
     let tmp_name = format!(".activate-tmp-{pid}-{seq}-{ts_nanos}.json");
     let tmp_path = lock_dir.join(tmp_name);
     let final_path = lock_dir.join(final_name);
-    if let Err(err) = fs::write(&tmp_path, &bytes) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(HostReadOnlyError::Io(err));
-    }
-    let _ = set_owner_only_file_permissions(&tmp_path);
-    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+    let result = fs::write(&tmp_path, &bytes).and_then(|()| {
+        let _ = set_owner_only_file_permissions(&tmp_path);
+        fs::rename(&tmp_path, &final_path)
+    });
+    if let Err(err) = result {
         let _ = fs::remove_file(&tmp_path);
         return Err(HostReadOnlyError::Io(err));
     }
@@ -486,6 +476,40 @@ impl Drop for SingleInstanceLock {
     }
 }
 
+fn enqueue_activation(queue: &Mutex<VecDeque<ActivationSignal>>, signal: ActivationSignal) -> bool {
+    if let Ok(mut pending) = queue.lock()
+        && pending.len() < MAX_PENDING_ACTIVATION_SIGNALS
+    {
+        pending.push_back(signal);
+        true
+    } else {
+        false
+    }
+}
+
+// Both transports verify the peer before handing the connected stream to this exchange.
+#[cfg(any(unix, windows))]
+fn send_activation(mut stream: impl Read + Write, sig: &ActivationSignal) -> io::Result<bool> {
+    use std::io::BufRead as _;
+
+    let mut payload =
+        serde_json::to_vec(sig).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    payload.push(b'\n');
+    stream.write_all(&payload)?;
+    stream.flush()?;
+    let mut ack = String::new();
+    let mut reader = io::BufReader::new(stream);
+    reader.read_line(&mut ack)?;
+    if ack.trim() == "OK" {
+        Ok(true)
+    } else {
+        Err(io::Error::other(format!(
+            "activation handoff rejected by running instance: {}",
+            ack.trim()
+        )))
+    }
+}
+
 async fn serve_activation_connection<S>(
     stream: S,
     pending_signals: Arc<Mutex<VecDeque<ActivationSignal>>>,
@@ -497,29 +521,21 @@ async fn serve_activation_connection<S>(
     let mut reader = BufReader::new(read_half.take(MAX_ACTIVATION_IPC_BYTES as u64));
     let mut line = String::new();
     let read_res = tokio::time::timeout(ACTIVATION_IPC_TIMEOUT, reader.read_line(&mut line)).await;
-    let reply: &[u8] = match read_res {
-        Ok(Ok(n)) if n > 0 && line.ends_with('\n') => {
-            match serde_json::from_str::<ActivationSignal>(line.trim()) {
-                Ok(sig) => {
-                    let pushed = pending_signals.lock().is_ok_and(|mut q| {
-                        if q.len() < MAX_PENDING_ACTIVATION_SIGNALS {
-                            q.push_back(sig);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if pushed {
-                        on_signal();
-                        b"OK\n"
-                    } else {
-                        b"BUSY\n"
-                    }
-                }
-                Err(_) => b"ERR\n",
-            }
+    let signal = match read_res {
+        Ok(Ok(count)) if count > 0 && line.ends_with('\n') => {
+            serde_json::from_str(line.trim()).ok()
         }
-        _ => b"ERR\n",
+        _ => None,
+    };
+    let reply: &[u8] = if let Some(signal) = signal {
+        if enqueue_activation(&pending_signals, signal) {
+            on_signal();
+            b"OK\n"
+        } else {
+            b"BUSY\n"
+        }
+    } else {
+        b"ERR\n"
     };
     let _ = tokio::time::timeout(ACTIVATION_IPC_TIMEOUT, write_half.write_all(reply)).await;
     let _ = tokio::time::timeout(ACTIVATION_IPC_TIMEOUT, write_half.flush()).await;
@@ -539,7 +555,7 @@ mod activation_ipc {
     use cloak_core::storage::make_owner_only_dir;
     use std::collections::VecDeque;
     use std::fs;
-    use std::io::{self, BufRead, BufReader, Write};
+    use std::io;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
@@ -652,26 +668,11 @@ mod activation_ipc {
                 "activation socket is not owned by this account",
             ));
         }
-        let mut stream = StdUnixStream::connect(&path)?;
+        let stream = StdUnixStream::connect(&path)?;
         stream.set_read_timeout(Some(ACTIVATION_IPC_TIMEOUT))?;
         stream.set_write_timeout(Some(ACTIVATION_IPC_TIMEOUT))?;
         verify_peer_uid(&stream, expected_uid)?;
-        let mut payload =
-            serde_json::to_vec(sig).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        payload.push(b'\n');
-        stream.write_all(&payload)?;
-        stream.flush()?;
-        let mut ack = String::new();
-        let mut reader = BufReader::new(stream);
-        reader.read_line(&mut ack)?;
-        if ack.trim() == "OK" {
-            Ok(true)
-        } else {
-            Err(io::Error::other(format!(
-                "activation handoff rejected by running instance: {}",
-                ack.trim()
-            )))
-        }
+        super::send_activation(stream, sig)
     }
 
     pub(super) fn start_listener(
@@ -731,7 +732,7 @@ mod activation_ipc {
     use super::{ActivationSignal, dir_fingerprint16, serve_activation_connection};
     use std::collections::VecDeque;
     use std::ffi::c_void;
-    use std::io::{self, BufRead, BufReader, Write};
+    use std::io;
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
@@ -877,7 +878,7 @@ mod activation_ipc {
     pub(super) fn try_send(lock_dir: &Path, sig: &ActivationSignal) -> io::Result<bool> {
         let sid = current_user_sid_string()?;
         let name = pipe_name(lock_dir, &sid);
-        let mut pipe = match std::fs::OpenOptions::new()
+        let pipe = match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .security_qos_flags(SECURITY_IDENTIFICATION)
@@ -897,22 +898,7 @@ mod activation_ipc {
                 "activation pipe answered by another user account",
             ));
         }
-        let mut payload =
-            serde_json::to_vec(sig).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        payload.push(b'\n');
-        pipe.write_all(&payload)?;
-        pipe.flush()?;
-        let mut ack = String::new();
-        let mut reader = BufReader::new(pipe);
-        reader.read_line(&mut ack)?;
-        if ack.trim() == "OK" {
-            Ok(true)
-        } else {
-            Err(io::Error::other(format!(
-                "activation handoff rejected by running instance: {}",
-                ack.trim()
-            )))
-        }
+        super::send_activation(pipe, sig)
     }
 
     pub(super) fn start_listener(
@@ -1005,127 +991,52 @@ pub fn parse_deep_link_with_oauth_params(
         )
     })?;
     let without_fragment = rest.split('#').next().unwrap_or("");
-    let (route_only, query_opt) = match without_fragment.split_once('?') {
-        Some((route, q)) => (route, Some(q)),
-        None => (without_fragment, None),
-    };
-    let cleaned = route_only.trim_matches('/');
-    let mut parts = cleaned.split('/');
-    let host = parts.next().unwrap_or("").to_ascii_lowercase();
-    let tail: Vec<String> = parts
-        .filter(|p| !p.is_empty())
-        .map(|p| p.to_ascii_lowercase())
-        .collect();
-
-    match host.as_str() {
-        "" | "chat" => Ok((
-            DeepLinkAction::OpenSphere {
-                sphere: "chat".into(),
-                sub_route: None,
+    let (route, query) = without_fragment
+        .split_once('?')
+        .unwrap_or((without_fragment, ""));
+    let mut parts = route.split('/').filter(|part| !part.is_empty());
+    let host = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let sub_route = parts.next().map(str::to_ascii_lowercase);
+    if host == "oauth"
+        && let Some(provider @ ("orbio" | "monerium" | "openrouter")) = sub_route.as_deref()
+        && parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("callback"))
+    {
+        return Ok((
+            DeepLinkAction::OAuthCallbackRedacted {
+                provider: provider.into(),
             },
-            None,
-        )),
-        "local" | "local-models" | "library" | "profile" | "offline" => {
-            let sub = if host == "local" {
-                tail.first().cloned()
-            } else {
-                Some(host)
-            };
-            Ok((
-                DeepLinkAction::OpenSphere {
-                    sphere: "local".into(),
-                    sub_route: sub,
-                },
-                None,
-            ))
-        }
-        "cloud" | "credits" | "zkapi" | "malibu" => {
-            let sub = if host == "cloud" {
-                tail.first().cloned()
-            } else {
-                Some(host)
-            };
-            Ok((
-                DeepLinkAction::OpenSphere {
-                    sphere: "cloud".into(),
-                    sub_route: sub,
-                },
-                None,
-            ))
-        }
-        "apps" | "agent-home" | "proposals" | "activity" | "permissions" => {
-            let sub = if host == "apps" {
-                tail.first().cloned()
-            } else {
-                Some(host)
-            };
-            Ok((
-                DeepLinkAction::OpenSphere {
-                    sphere: "apps".into(),
-                    sub_route: sub,
-                },
-                None,
-            ))
-        }
-        "private-funds" | "privatefunds" | "shieldedwallet" | "private" => Ok((
-            DeepLinkAction::OpenSphere {
-                sphere: "privateFunds".into(),
-                sub_route: tail.first().cloned(),
-            },
-            None,
-        )),
-        "work" | "local-work" | "taskmarket" | "arkhai" | "antseed" | "darkbloom" | "yukon"
-        | "pearl" | "poidh" | "imd" | "visa" | "visa-cli" => {
-            let sub = if host == "work" || host == "local-work" {
-                tail.first().cloned()
-            } else {
-                Some(host)
-            };
-            Ok((
-                DeepLinkAction::OpenSphere {
-                    sphere: "work".into(),
-                    sub_route: sub,
-                },
-                None,
-            ))
-        }
-        "regents" => Ok((
-            DeepLinkAction::OpenSphere {
-                sphere: "regents".into(),
-                sub_route: tail.first().cloned(),
-            },
-            None,
-        )),
-        "settings" | "updates" | "status" => {
-            let sub = if host == "settings" {
-                tail.first().cloned()
-            } else {
-                Some(host)
-            };
-            Ok((
-                DeepLinkAction::OpenSphere {
-                    sphere: "settings".into(),
-                    sub_route: sub,
-                },
-                None,
-            ))
-        }
-        "oauth"
-            if tail.len() >= 2
-                && matches!(tail[0].as_str(), "orbio" | "monerium" | "openrouter")
-                && tail[1] == "callback" =>
-        {
-            let provider = tail[0].clone();
-            let params = parse_oauth_query_params(&provider, query_opt.unwrap_or(""));
-            Ok((
-                DeepLinkAction::OAuthCallbackRedacted { provider },
-                Some(params),
-            ))
-        }
-        other => Err(HostReadOnlyError::InvalidDeepLink(format!(
-            "unsupported route '{other}'"
-        ))),
+            Some(parse_oauth_query_params(provider, query)),
+        ));
     }
+
+    let (sphere, sub_route) = match host.as_str() {
+        "" | "chat" => ("chat", None),
+        "local" | "cloud" | "apps" | "work" | "regents" | "settings" => (host.as_str(), sub_route),
+        "local-work" => ("work", sub_route),
+        "private-funds" | "privatefunds" | "shieldedwallet" | "private" => {
+            ("privateFunds", sub_route)
+        }
+        "local-models" | "library" | "profile" | "offline" => ("local", Some(host)),
+        "credits" | "zkapi" | "malibu" => ("cloud", Some(host)),
+        "agent-home" | "proposals" | "activity" | "permissions" => ("apps", Some(host)),
+        "taskmarket" | "arkhai" | "antseed" | "darkbloom" | "yukon" | "pearl" | "poidh" | "imd"
+        | "visa" | "visa-cli" => ("work", Some(host)),
+        "updates" | "status" => ("settings", Some(host)),
+        other => {
+            return Err(HostReadOnlyError::InvalidDeepLink(format!(
+                "unsupported route '{other}'"
+            )));
+        }
+    };
+    Ok((
+        DeepLinkAction::OpenSphere {
+            sphere: sphere.into(),
+            sub_route,
+        },
+        None,
+    ))
 }
 
 fn record_unique_param(slot: &mut Option<String>, seen: &mut bool, val: String) {
@@ -1149,10 +1060,7 @@ fn parse_oauth_query_params(provider: &str, query: &str) -> OAuthCallbackParams 
     let mut error = None;
     let mut error_description = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let (raw_k, raw_v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode_query(raw_k).to_ascii_lowercase();
         let val = percent_decode_query(raw_v);
         match key.as_str() {
@@ -1222,82 +1130,66 @@ pub fn evaluate_update_channel(
     offline_session_enforced: bool,
     auto_check_enabled: bool,
 ) -> UpdateChannelProjection {
-    if offline_session_enforced {
-        return UpdateChannelProjection {
-            auto_check_enabled,
-            check_allowed: false,
-            requires_tor: false,
-            status_summary: "Signed update checks are paused while Offline Session is enabled."
-                .into(),
-        };
-    }
-    match profile {
-        SecurityProfile::LocalOnly => UpdateChannelProjection {
-            auto_check_enabled,
-            check_allowed: false,
-            requires_tor: false,
-            status_summary: "Signed update checks are paused under Local only.".into(),
-        },
-        SecurityProfile::AnonCloud => UpdateChannelProjection {
-            auto_check_enabled,
-            check_allowed: false,
-            requires_tor: false,
-            status_summary:
-                "Signed update checks use direct clearnet connections and are paused under Anonymous cloud."
-                    .into(),
-        },
-        SecurityProfile::PrivateCloud => UpdateChannelProjection {
-            auto_check_enabled,
-            check_allowed: true,
-            requires_tor: false,
-            status_summary: if auto_check_enabled {
-                "Signed update checks enabled (automatic).".into()
-            } else {
-                "Signed update checks allowed on request.".into()
-            },
-        },
+    let (check_allowed, summary) = match (offline_session_enforced, profile) {
+        (true, _) => (
+            false,
+            "Signed update checks are paused while Offline Session is enabled.",
+        ),
+        (false, SecurityProfile::LocalOnly) => {
+            (false, "Signed update checks are paused under Local only.")
+        }
+        (false, SecurityProfile::AnonCloud) => (
+            false,
+            "Signed update checks use direct clearnet connections and are paused under Anonymous cloud.",
+        ),
+        (false, SecurityProfile::PrivateCloud) if auto_check_enabled => {
+            (true, "Signed update checks enabled (automatic).")
+        }
+        (false, SecurityProfile::PrivateCloud) => {
+            (true, "Signed update checks allowed on request.")
+        }
+    };
+    UpdateChannelProjection {
+        auto_check_enabled,
+        check_allowed,
+        requires_tor: false,
+        status_summary: summary.into(),
     }
 }
 
 /// Inspects an existing Cloak host data directory strictly READ-ONLY.
 /// Writes ZERO bytes, creates ZERO files or directories, and opens NO network sockets.
 pub fn inspect_readonly_host_dir(host_dir: Option<&Path>) -> ReadOnlyHostSnapshot {
-    let mut diagnostics = Vec::new();
-    let (config, config_found) = match host_dir {
-        Some(dir) => {
-            let cfg_path = dir.join("config.json");
-            match fs::read(&cfg_path) {
-                Ok(bytes) => match serde_json::from_slice::<CloakConfig>(&bytes) {
-                    Ok(cfg) => {
-                        diagnostics.push(redact_diagnostic_text(&format!(
-                            "Loaded read-only host config from {}",
-                            cfg_path.display()
-                        )));
-                        (cfg, true)
-                    }
-                    Err(err) => {
-                        diagnostics.push(redact_diagnostic_text(&format!(
-                            "Host config unreadable (left untouched): {err}"
-                        )));
-                        (CloakConfig::default(), false)
-                    }
-                },
-                Err(_) => {
-                    diagnostics.push(redact_diagnostic_text(&format!(
-                        "No config.json found in {} (using safe defaults; read-only).",
-                        dir.display()
-                    )));
-                    (CloakConfig::default(), false)
-                }
-            }
-        }
-        None => {
-            diagnostics
-                .push("No external host directory attached; showing bundled catalogs.".into());
-            (CloakConfig::default(), false)
-        }
+    let (config, diagnostic) = if let Some(dir) = host_dir {
+        let path = dir.join("config.json");
+        let (config, message) = match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<CloakConfig>(&bytes) {
+                Ok(config) => (
+                    Some(config),
+                    format!("Loaded read-only host config from {}", path.display()),
+                ),
+                Err(err) => (
+                    None,
+                    format!("Host config unreadable (left untouched): {err}"),
+                ),
+            },
+            Err(_) => (
+                None,
+                format!(
+                    "No config.json found in {} (using safe defaults; read-only).",
+                    dir.display()
+                ),
+            ),
+        };
+        (config, redact_diagnostic_text(&message))
+    } else {
+        (
+            None,
+            "No external host directory attached; showing bundled catalogs.".into(),
+        )
     };
-
+    let config_found = config.is_some();
+    let config = config.unwrap_or_default();
     let security_profile = config.firewall_snapshot.security_profile;
     let effective_profile = if config.offline_session_enforced {
         SecurityProfile::LocalOnly
@@ -1307,31 +1199,26 @@ pub fn inspect_readonly_host_dir(host_dir: Option<&Path>) -> ReadOnlyHostSnapsho
 
     // Bundled Ed25519-reviewed provider catalog (strictly offline, zero network calls).
     let catalog = SignedCatalog::bundled();
-    let mut model_counts_by_provider: BTreeMap<&str, usize> = BTreeMap::new();
-    for m in &catalog.models {
-        *model_counts_by_provider
-            .entry(m.provider_id.as_str())
-            .or_insert(0) += 1;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for model in &catalog.models {
+        *counts.entry(model.provider_id.as_str()).or_default() += 1;
     }
-    let providers: Vec<ProviderSummary> = catalog
+    let providers = catalog
         .providers
         .iter()
-        .map(|p| {
-            let allowed = match effective_profile {
-                SecurityProfile::LocalOnly => p.id.eq_ignore_ascii_case("local"),
-                SecurityProfile::AnonCloud => {
-                    p.id.eq_ignore_ascii_case("local") || p.id.eq_ignore_ascii_case("zkapi")
-                }
-                SecurityProfile::PrivateCloud => true,
-            };
+        .map(|provider| {
+            let id = provider.id.as_str();
             ProviderSummary {
-                id: p.id.clone(),
-                display_name: p.display_name.clone(),
-                model_count: model_counts_by_provider
-                    .get(p.id.as_str())
-                    .copied()
-                    .unwrap_or(0),
-                allowed_in_active_profile: allowed,
+                id: provider.id.clone(),
+                display_name: provider.display_name.clone(),
+                model_count: counts.get(id).copied().unwrap_or_default(),
+                allowed_in_active_profile: match effective_profile {
+                    SecurityProfile::LocalOnly => id.eq_ignore_ascii_case("local"),
+                    SecurityProfile::AnonCloud => {
+                        id.eq_ignore_ascii_case("local") || id.eq_ignore_ascii_case("zkapi")
+                    }
+                    SecurityProfile::PrivateCloud => true,
+                },
             }
         })
         .collect();
@@ -1383,7 +1270,7 @@ pub fn inspect_readonly_host_dir(host_dir: Option<&Path>) -> ReadOnlyHostSnapsho
         local_models,
         offline_packs,
         update_channel,
-        redacted_diagnostics: diagnostics,
+        redacted_diagnostics: vec![diagnostic],
     }
 }
 
