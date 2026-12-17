@@ -22,7 +22,7 @@ use cloak_core::monerium::{
     prepare_monerium_redeem_order, reconcile_monerium_interrupted_on_startup,
     record_monerium_sync_snapshot, update_monerium_daily_limit,
 };
-use cloak_core::security_profile::SecurityProfile;
+use cloak_core::sha256_hex;
 use serde_json::{Value, json};
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
@@ -110,10 +110,16 @@ fn req_str<'a>(p: &'a Value, key: &str) -> Result<&'a str, AppError> {
 }
 
 fn owner_principal_id(rt: &CloakRuntime) -> Uuid {
-    Uuid::new_v5(
-        &Uuid::NAMESPACE_OID,
-        platform_io::canonical_profile_path(&rt.data_dir).as_bytes(),
-    )
+    let h = sha256_hex(platform_io::canonical_profile_path(&rt.data_dir).as_bytes());
+    let formatted = format!(
+        "{}-{}-5{}-8{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    );
+    Uuid::parse_str(&formatted).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -529,6 +535,7 @@ pub async fn monerium_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cloak_core::security_profile::SecurityProfile;
 
     #[test]
     fn monerium_tor_setting_cannot_be_downgraded_and_policy_enforced() {

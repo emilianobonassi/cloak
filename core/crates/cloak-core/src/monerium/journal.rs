@@ -285,6 +285,7 @@ pub fn reconcile_monerium_interrupted_on_startup(
     let now_str = now.to_rfc3339();
     journal
         .read_or_reconcile(|j| {
+            reconciled = 0;
             let mut dirty = false;
             for intent in &mut j.intents {
                 if intent.phase == MoneriumOrderPhase::Submitting {
@@ -1001,8 +1002,10 @@ mod tests {
         assert_eq!(err.code(), "production_opt_in_required");
 
         // Bump PolicyEpoch -> execution MUST fail with policy_epoch_drift!
-        let mut drifted = PolicyDimensions::default();
-        drifted.offline_session_enforced = true;
+        let drifted = PolicyDimensions {
+            offline_session_enforced: true,
+            ..Default::default()
+        };
         PolicyEpochStore::open(tmp.path())
             .observe(drifted, now)
             .unwrap();
