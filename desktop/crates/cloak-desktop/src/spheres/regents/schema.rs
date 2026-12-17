@@ -39,7 +39,7 @@ impl RegentsSlug {
         Self::Mobile,
     ];
     pub const fn slug(self) -> &'static str {
-        REGENTS_PRODUCTS[self as usize].slug_str
+        self.spec().slug_str
     }
     pub const fn spec(self) -> &'static RegentsProductSpec {
         &REGENTS_PRODUCTS[self as usize]
@@ -76,168 +76,115 @@ pub struct RegentsProductSpec {
     pub web_url: &'static str,
 }
 
-const fn prod(
-    slug: RegentsSlug,
-    meta: (
-        &'static str,
-        &'static str,
-        &'static str,
-        Option<&'static str>,
-    ),
-    info: (&'static str, u32, &'static str),
-    ops: (
-        &'static str,
-        &'static str,
-        Option<(&'static str, &'static str)>,
-    ),
-    opts: (bool, Option<&'static str>),
-) -> RegentsProductSpec {
-    RegentsProductSpec {
-        slug,
-        slug_str: meta.0,
-        parity_id: meta.1,
-        display_title: meta.2,
-        sidebar_group: meta.3,
-        detail: info.0,
-        accent_hex: info.1,
-        primary_op: ops.0,
-        primary_action_label: ops.1,
-        alt_op: ops.2,
-        local_only_capable: opts.0,
-        draft_label: opts.1,
-        web_url: info.2,
-    }
+// Derive the desktop route ID from the same slug used for lookup.
+macro_rules! product {
+    (
+        ($slug:ident, $id:literal, $title:literal, $group:expr),
+        $detail:literal,
+        ($accent:literal, $url:literal),
+        ($op:literal, $action:literal),
+        $alt:expr,
+        ($local:literal, $draft:expr),
+    ) => {
+        RegentsProductSpec {
+            slug: RegentsSlug::$slug,
+            slug_str: $id,
+            parity_id: concat!("tauri.regents.", $id),
+            display_title: $title,
+            sidebar_group: $group,
+            detail: $detail,
+            accent_hex: $accent,
+            primary_op: $op,
+            primary_action_label: $action,
+            alt_op: $alt,
+            local_only_capable: $local,
+            draft_label: $draft,
+            web_url: $url,
+        }
+    };
 }
 
 /// Static 10-product Regents directory (`"today"` redirects cleanly to `"gallery"`).
 /// Every `web_url` passes `cloak_core::regents_work::valid_url`.
 pub const REGENTS_PRODUCTS: [RegentsProductSpec; 10] = [
-    prod(
-        RegentsSlug::Gallery,
-        ("gallery", "tauri.regents.gallery", "All Apps", None),
-        (
-            "Explore Regents apps, local identities, Account sync, and Phone Companion.",
-            0x0A84FF,
-            "https://regents.sh/cloak",
-        ),
-        ("catalog", "Browse All Apps", None),
+    product!(
+        (Gallery, "gallery", "All Apps", None),
+        "Explore Regents apps, local identities, Account sync, and Phone Companion.",
+        (0x0A84FF, "https://regents.sh/cloak"),
+        ("catalog", "Browse All Apps"),
+        None,
         (true, None),
     ),
-    prod(
-        RegentsSlug::Techtree,
-        (
-            "techtree",
-            "tauri.regents.techtree",
-            "Techtree",
-            Some("Apps"),
-        ),
-        (
-            "Compare Skill & Environment Uplift experiments, receipts, and verified downloads.",
-            0x10B981,
-            "https://regents.sh/techtree/results",
-        ),
-        (
-            "experiments",
-            "Compare experiments",
-            Some(("publications", "Browse publications")),
-        ),
+    product!(
+        (Techtree, "techtree", "Techtree", Some("Apps")),
+        "Compare Skill & Environment Uplift experiments, receipts, and verified downloads.",
+        (0x10B981, "https://regents.sh/techtree/results"),
+        ("experiments", "Compare experiments"),
+        Some(("publications", "Browse publications")),
         (false, Some("Prepare evaluation brief")),
     ),
-    prod(
-        RegentsSlug::Keyfleet,
-        ("keyfleet", "tauri.regents.keyfleet", "Keyfleet", None),
-        (
-            "Explore public fleet activity, agent check-ins, and draft room updates.",
-            0x6366F1,
-            "https://regents.sh/keyfleet/app",
-        ),
-        ("fleets", "Browse fleets", Some(("pulse", "Read activity"))),
+    product!(
+        (Keyfleet, "keyfleet", "Keyfleet", None),
+        "Explore public fleet activity, agent check-ins, and draft room updates.",
+        (0x6366F1, "https://regents.sh/keyfleet/app"),
+        ("fleets", "Browse fleets"),
+        Some(("pulse", "Read activity")),
         (false, Some("Draft room update")),
     ),
-    prod(
-        RegentsSlug::Patchbay,
-        ("patchbay", "tauri.regents.patchbay", "Patchbay", None),
-        (
-            "Search verified known fixes, inspect code cautions, or draft a question locally.",
-            0xF59E0B,
-            "https://regents.sh/patchbay/app",
-        ),
-        ("fixes", "Search fixes", Some(("threads", "Search threads"))),
+    product!(
+        (Patchbay, "patchbay", "Patchbay", None),
+        "Search verified known fixes, inspect code cautions, or draft a question locally.",
+        (0xF59E0B, "https://regents.sh/patchbay/app"),
+        ("fixes", "Search fixes"),
+        Some(("threads", "Search threads")),
         (false, Some("Draft question")),
     ),
-    prod(
-        RegentsSlug::Autolaunch,
-        ("autolaunch", "tauri.regents.autolaunch", "Autolaunch", None),
-        (
-            "Inspect public auction and stock market snapshots. Check live terms on the web.",
-            0xF43F5E,
-            "https://regents.sh/autolaunch/auctions",
-        ),
-        (
-            "auctions",
-            "Browse auctions",
-            Some(("stocks", "Browse stocks")),
-        ),
+    product!(
+        (Autolaunch, "autolaunch", "Autolaunch", None),
+        "Inspect public auction and stock market snapshots. Check live terms on the web.",
+        (0xF43F5E, "https://regents.sh/autolaunch/auctions"),
+        ("auctions", "Browse auctions"),
+        Some(("stocks", "Browse stocks")),
         (false, Some("Save snapshot")),
     ),
-    prod(
-        RegentsSlug::Chainagent,
-        ("chainagent", "tauri.regents.chainagent", "Chainagent", None),
-        (
-            "Read public claims from chainagent.ai and save verifiable citations locally.",
-            0x06B6D4,
-            "https://chainagent.ai/",
-        ),
-        ("chains", "Read from Chainagent", None),
+    product!(
+        (Chainagent, "chainagent", "Chainagent", None),
+        "Read public claims from chainagent.ai and save verifiable citations locally.",
+        (0x06B6D4, "https://chainagent.ai/"),
+        ("chains", "Read from Chainagent"),
+        None,
         (false, Some("Save citation")),
     ),
-    prod(
-        RegentsSlug::Siwa,
-        ("siwa", "tauri.regents.siwa", "SIWA", Some("Account")),
-        (
-            "Review Sign-In With Agent identities and scoped grants on this device.",
-            0x8B5CF6,
-            "https://regents.sh/account/agents",
-        ),
-        ("identities", "Check local identities", None),
+    product!(
+        (Siwa, "siwa", "SIWA", Some("Account")),
+        "Review Sign-In With Agent identities and scoped grants on this device.",
+        (0x8B5CF6, "https://regents.sh/account/agents"),
+        ("identities", "Check local identities"),
+        None,
         (true, None),
     ),
-    prod(
-        RegentsSlug::Protocol,
-        ("protocol", "tauri.regents.protocol", "Protocol", None),
-        (
-            "Check public REGENT staking totals, USDC credits, and pause state.",
-            0xEAB308,
-            "https://regents.sh/stake",
-        ),
-        ("staking", "Check staking totals", None),
+    product!(
+        (Protocol, "protocol", "Protocol", None),
+        "Check public REGENT staking totals, USDC credits, and pause state.",
+        (0xEAB308, "https://regents.sh/stake"),
+        ("staking", "Check staking totals"),
+        None,
         (false, None),
     ),
-    prod(
-        RegentsSlug::Defend,
-        (
-            "defend",
-            "tauri.regents.defend",
-            "Defend",
-            Some("On your devices"),
-        ),
-        (
-            "Inspect a local regents.repair-record.v1 JSON file offline without running checks.",
-            0xEF4444,
-            "https://regents.sh/docs/cli",
-        ),
-        ("defend", "Validate local record", None),
+    product!(
+        (Defend, "defend", "Defend", Some("On your devices")),
+        "Inspect a local regents.repair-record.v1 JSON file offline without running checks.",
+        (0xEF4444, "https://regents.sh/docs/cli"),
+        ("defend", "Validate local record"),
+        None,
         (true, None),
     ),
-    prod(
-        RegentsSlug::Mobile,
-        ("mobile", "tauri.regents.mobile", "Mobile", None),
-        (
-            "Phone Companion (cloak-handoff), Guardian Vault, Mesh, and aztec-zktls queue.",
-            0x3B82F6,
-            "https://regents.sh/mobile",
-        ),
-        ("mobile", "Check companion", None),
+    product!(
+        (Mobile, "mobile", "Mobile", None),
+        "Phone Companion (cloak-handoff), Guardian Vault, Mesh, and aztec-zktls queue.",
+        (0x3B82F6, "https://regents.sh/mobile"),
+        ("mobile", "Check companion"),
+        None,
         (true, None),
     ),
 ];
@@ -337,12 +284,10 @@ impl AztecZkTlsAction {
         }
     }
     pub fn parse_wire(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "fund" => Some(Self::Fund),
-            "claim" => Some(Self::Claim),
-            "status" => Some(Self::Status),
-            _ => None,
-        }
+        let raw = raw.trim();
+        [Self::Fund, Self::Claim, Self::Status]
+            .into_iter()
+            .find(|action| action.wire_str().eq_ignore_ascii_case(raw))
     }
 }
 
@@ -499,11 +444,9 @@ impl AztecZkTlsHandoffSession {
         links: (String, Option<String>),
         timestamps: (String, String),
     ) -> Self {
-        let (
-            (action, currency, amount_minor, scheme),
-            (intent_hash, qr_url),
-            (created_at, expires_at),
-        ) = (params, links, timestamps);
+        let (action, currency, amount_minor, scheme) = params;
+        let (intent_hash, qr_url) = links;
+        let (created_at, expires_at) = timestamps;
         Self {
             session_id,
             status: AztecZkTlsStatus::IntentReady,
@@ -771,61 +714,48 @@ pub fn preview_aztec_zktls_sessions() -> Vec<AztecZkTlsHandoffSession> {
     let created = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let expires =
         (now + chrono::Duration::minutes(15)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let (fp, sid1, sid2) = (
-        "a1b2c3d4e5f60718",
+    let preview = |id: &str, action, currency, amount, scheme, revtag: &str, hash: &str| {
+        let qr_url = AztecHandoffQRCodec::encode_url(
+            id,
+            action,
+            "aztec-testnet",
+            "a1b2c3d4e5f60718",
+            &expires,
+        );
+        AztecZkTlsHandoffSession::new_intent(
+            id.into(),
+            (action, currency, amount, scheme),
+            Some(revtag.into()),
+            (hash.into(), qr_url),
+            (created.clone(), expires.clone()),
+        )
+    };
+    let mut fund = preview(
         "7a1d4f90-8c3b-4e1a-9f22-112233445566",
-        "3e9b1c22-4a7f-4d19-8a01-aabbccddeeff",
+        AztecZkTlsAction::Fund,
+        AztecFiatCurrency::Eur,
+        2500,
+        AztecZkTlsScheme::PeerTeeNitroV3,
+        "@revolut-preview-escrow",
+        "sha256:88f1c2d3e4a5b6c7d8e9f00112233445566778899aabbccddeeff0011223344",
     );
-    let mut s1 = AztecZkTlsHandoffSession::new_intent(
-        sid1.into(),
-        (
-            AztecZkTlsAction::Fund,
-            AztecFiatCurrency::Eur,
-            2500,
-            AztecZkTlsScheme::PeerTeeNitroV3,
-        ),
-        Some("@revolut-preview-escrow".into()),
-        (
-            "sha256:88f1c2d3e4a5b6c7d8e9f00112233445566778899aabbccddeeff0011223344".into(),
-            AztecHandoffQRCodec::encode_url(
-                sid1,
-                AztecZkTlsAction::Fund,
-                "aztec-testnet",
-                fp,
-                &expires,
-            ),
-        ),
-        (created.clone(), expires.clone()),
-    );
-    s1.status = AztecZkTlsStatus::AwaitingDesktopApproval;
-    s1.local_proof_verified = true;
-    s1.proof_commitment =
+    fund.status = AztecZkTlsStatus::AwaitingDesktopApproval;
+    fund.local_proof_verified = true;
+    fund.proof_commitment =
         Some("sha256:55aa11bb22cc33dd44ee55ff6600771188229933aa44bb55cc66dd77ee88ff99".into());
-    s1.nullifier_hash =
+    fund.nullifier_hash =
         Some("0x99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa".into());
-    s1.approval_id = Some("apv-aztec-7a1d4f90".into());
-    s1.memo_tag = Some("zk-preview-01".into());
-    s1.revision = 3;
-    let s2 = AztecZkTlsHandoffSession::new_intent(
-        sid2.into(),
-        (
-            AztecZkTlsAction::Claim,
-            AztecFiatCurrency::Gbp,
-            1500,
-            AztecZkTlsScheme::ZkTlsNotaryV1,
-        ),
-        Some("@revolut-preview-claim".into()),
-        (
-            "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff".into(),
-            AztecHandoffQRCodec::encode_url(
-                sid2,
-                AztecZkTlsAction::Claim,
-                "aztec-testnet",
-                fp,
-                &expires,
-            ),
-        ),
-        (created, expires),
+    fund.approval_id = Some("apv-aztec-7a1d4f90".into());
+    fund.memo_tag = Some("zk-preview-01".into());
+    fund.revision = 3;
+    let claim = preview(
+        "3e9b1c22-4a7f-4d19-8a01-aabbccddeeff",
+        AztecZkTlsAction::Claim,
+        AztecFiatCurrency::Gbp,
+        1500,
+        AztecZkTlsScheme::ZkTlsNotaryV1,
+        "@revolut-preview-claim",
+        "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
     );
-    vec![s1, s2]
+    vec![fund, claim]
 }

@@ -18,7 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cloak_core::local_models_studio::{ArtifactProvenance, PinnedArtifactStore};
+use cloak_core::local_models_studio::{
+    ArtifactFileEntry, ArtifactProvenance, ModelArtifact, PinnedArtifactStore,
+};
 use cloak_core::models::detect_system_memory_gib;
 use cloak_core::security_profile::SecurityProfile;
 
@@ -58,7 +60,9 @@ use crate::domains::workspace_agent::runtime::{
 use crate::domains::workspace_agent::{WorkspaceAgentSnapshot, sha256_hex};
 use crate::service::{DesktopService, wire_to_profile};
 
-#[derive(Clone)]
+const RUNTIME_VIEWS: &str = "model-share/runtime-views";
+
+#[derive(Clone, Default)]
 struct ServiceShareSlot {
     manager: Arc<ShareRuntimeManager>,
     policy_sync_lock: Arc<tokio::sync::Mutex<()>>,
@@ -68,10 +72,7 @@ static SERVICE_SHARE_MANAGERS: crate::service::ServiceSlotMap<ServiceShareSlot> 
     crate::service::ServiceSlotMap::new();
 
 fn share_slot_for_service(svc: &DesktopService) -> ServiceShareSlot {
-    SERVICE_SHARE_MANAGERS.get_or_init(svc, |_| ServiceShareSlot {
-        manager: Arc::new(ShareRuntimeManager::default()),
-        policy_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
-    })
+    SERVICE_SHARE_MANAGERS.get_or_init(svc, |_| ServiceShareSlot::default())
 }
 
 /// Returns true only when external direct model transfers (HTTPS / confined P2P / seeding)
@@ -88,26 +89,22 @@ pub fn blocked_swarm_transfer_reason(
     profile: SecurityProfile,
     offline_session_enforced: bool,
 ) -> String {
-    if offline_session_enforced {
-        return concat!(
+    match profile {
+        _ if offline_session_enforced => concat!(
             "Offline Session is enforced. All Swarm downloads, catalog syncs, ",
             "and P2P seeding are blocked."
-        )
-        .into();
-    }
-    match profile {
+        ),
         SecurityProfile::LocalOnly => concat!(
             "Local only blocks all external Swarm transfers and seeding. ",
             "Switch to Private cloud to fetch verified bundles."
-        )
-        .into(),
+        ),
         SecurityProfile::AnonCloud => concat!(
             "Anonymous cloud pauses direct HTTPS and P2P Swarm transfers so your IP ",
             "is not exposed. Switch to Private cloud to transfer bundles."
-        )
-        .into(),
-        SecurityProfile::PrivateCloud => String::new(),
+        ),
+        SecurityProfile::PrivateCloud => "",
     }
+    .to_owned()
 }
 
 /// Returns true when a `LiveTransferStatus::phase` represents an in-flight transfer or seed.
@@ -138,35 +135,64 @@ pub fn validate_transport_boundary(
     explicit_p2p_consent: bool,
     posture: &WorkerSandboxPosture,
 ) -> Result<(), String> {
+    use DownloadTransportMode::{AutoHybrid, HttpsOnly, P2pConfined};
     match transport {
-        DownloadTransportMode::HttpsOnly => Ok(()),
-        DownloadTransportMode::P2pConfined => {
-            if !explicit_p2p_consent {
-                return Err(concat!(
-                    "Explicit user consent is required before starting a confined P2P ",
-                    "download (exposes your IP address to peers)."
-                )
-                .into());
-            }
-            if !posture.p2p_allowed() {
-                return Err(format!(
-                    "Confined P2P requires an active OS sandbox: {}",
-                    posture.detail
-                ));
-            }
-            Ok(())
-        }
-        DownloadTransportMode::AutoHybrid => {
-            if !explicit_p2p_consent {
-                return Err(concat!(
-                    "Explicit user consent is required before enabling hybrid P2P ",
-                    "downloads (exposes your IP address to peers)."
-                )
-                .into());
-            }
-            Ok(())
-        }
+        P2pConfined if !explicit_p2p_consent => Err(concat!(
+            "Explicit user consent is required before starting a confined P2P ",
+            "download (exposes your IP address to peers)."
+        )
+        .into()),
+        P2pConfined if !posture.p2p_allowed() => Err(format!(
+            "Confined P2P requires an active OS sandbox: {}",
+            posture.detail
+        )),
+        AutoHybrid if !explicit_p2p_consent => Err(concat!(
+            "Explicit user consent is required before enabling hybrid P2P ",
+            "downloads (exposes your IP address to peers)."
+        )
+        .into()),
+        HttpsOnly | P2pConfined | AutoHybrid => Ok(()),
     }
+}
+
+fn require_direct_transfer(profile: SecurityProfile, offline: bool) -> Result<(), String> {
+    if direct_model_transfers_allowed(profile, offline) {
+        Ok(())
+    } else {
+        Err(blocked_swarm_transfer_reason(profile, offline))
+    }
+}
+
+fn catalog_context(
+    profile: SecurityProfile,
+    offline_session_enforced: bool,
+    offline_only: bool,
+) -> Result<ControlPlaneContext<'static>, OpenFaceError> {
+    if !offline_only {
+        require_direct_transfer(profile, offline_session_enforced)
+            .map_err(OpenFaceError::PolicyDenied)?;
+    }
+    Ok(ControlPlaneContext {
+        tor_socks_proxy: None,
+        via_tor: false,
+        profile,
+        offline_session_enforced,
+    })
+}
+
+fn download_uses_p2p(
+    profile: SecurityProfile,
+    offline: bool,
+    mode: DownloadTransportMode,
+    consent: bool,
+) -> Result<bool, OpenFaceError> {
+    require_direct_transfer(profile, offline).map_err(OpenFaceError::PolicyDenied)?;
+    validate_transport_boundary(mode, consent, &probe_worker_sandbox_posture())
+        .map_err(OpenFaceError::PolicyDenied)?;
+    Ok(matches!(
+        mode,
+        DownloadTransportMode::P2pConfined | DownloadTransportMode::AutoHybrid
+    ))
 }
 
 /// Input parameters for starting a real OpenFace verified download.
@@ -239,10 +265,7 @@ pub struct ModelShareService {
 
 impl ModelShareService {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self {
-            data_dir,
-            manager: Arc::new(ShareRuntimeManager::default()),
-        }
+        Self::with_manager(data_dir, Arc::default())
     }
 
     pub fn with_manager(data_dir: PathBuf, manager: Arc<ShareRuntimeManager>) -> Self {
@@ -284,23 +307,13 @@ impl ModelShareService {
         profile: SecurityProfile,
         offline_session_enforced: bool,
     ) -> Result<SnapshotSyncResult, OpenFaceError> {
-        if !offline_only && !direct_model_transfers_allowed(profile, offline_session_enforced) {
-            return Err(OpenFaceError::PolicyDenied(blocked_swarm_transfer_reason(
-                profile,
-                offline_session_enforced,
-            )));
-        }
+        let context = catalog_context(profile, offline_session_enforced, offline_only)?;
         sync_openface_snapshot(
             &self.data_dir,
             mirror_url,
             force_refresh,
             offline_only,
-            ControlPlaneContext {
-                tor_socks_proxy: None,
-                via_tor: false,
-                profile,
-                offline_session_enforced,
-            },
+            context,
         )
         .await
     }
@@ -311,23 +324,8 @@ impl ModelShareService {
         profile: SecurityProfile,
         offline_session_enforced: bool,
     ) -> Result<PirateFaceHomeResponse, OpenFaceError> {
-        if !direct_model_transfers_allowed(profile, offline_session_enforced) {
-            return Err(OpenFaceError::PolicyDenied(blocked_swarm_transfer_reason(
-                profile,
-                offline_session_enforced,
-            )));
-        }
-        fetch_pirateface_home(
-            Some(&self.data_dir),
-            api_base,
-            ControlPlaneContext {
-                tor_socks_proxy: None,
-                via_tor: false,
-                profile,
-                offline_session_enforced,
-            },
-        )
-        .await
+        let context = catalog_context(profile, offline_session_enforced, false)?;
+        fetch_pirateface_home(Some(&self.data_dir), api_base, context).await
     }
 
     pub async fn lookup_pirateface_repo(
@@ -338,25 +336,8 @@ impl ModelShareService {
         profile: SecurityProfile,
         offline_session_enforced: bool,
     ) -> Result<PirateFaceRepoLookup, OpenFaceError> {
-        if !direct_model_transfers_allowed(profile, offline_session_enforced) {
-            return Err(OpenFaceError::PolicyDenied(blocked_swarm_transfer_reason(
-                profile,
-                offline_session_enforced,
-            )));
-        }
-        lookup_pirateface_repo(
-            Some(&self.data_dir),
-            api_base,
-            repo_id,
-            quant,
-            ControlPlaneContext {
-                tor_socks_proxy: None,
-                via_tor: false,
-                profile,
-                offline_session_enforced,
-            },
-        )
-        .await
+        let context = catalog_context(profile, offline_session_enforced, false)?;
+        lookup_pirateface_repo(Some(&self.data_dir), api_base, repo_id, quant, context).await
     }
 
     pub async fn start_openface_download(
@@ -365,19 +346,12 @@ impl ModelShareService {
         profile: SecurityProfile,
         offline_session_enforced: bool,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
-        if !direct_model_transfers_allowed(profile, offline_session_enforced) {
-            return Err(OpenFaceError::PolicyDenied(blocked_swarm_transfer_reason(
-                profile,
-                offline_session_enforced,
-            )));
-        }
-        let posture = probe_worker_sandbox_posture();
-        validate_transport_boundary(input.transport_mode, input.explicit_p2p_consent, &posture)
-            .map_err(OpenFaceError::PolicyDenied)?;
-        let use_p2p = matches!(
+        let use_p2p = download_uses_p2p(
+            profile,
+            offline_session_enforced,
             input.transport_mode,
-            DownloadTransportMode::P2pConfined | DownloadTransportMode::AutoHybrid
-        );
+            input.explicit_p2p_consent,
+        )?;
         self.manager
             .start_openface_download_with_options(OpenFaceDownloadRequest {
                 data_dir: self.data_dir.clone(),
@@ -401,19 +375,12 @@ impl ModelShareService {
         profile: SecurityProfile,
         offline_session_enforced: bool,
     ) -> Result<LiveTransferStatus, OpenFaceError> {
-        if !direct_model_transfers_allowed(profile, offline_session_enforced) {
-            return Err(OpenFaceError::PolicyDenied(blocked_swarm_transfer_reason(
-                profile,
-                offline_session_enforced,
-            )));
-        }
-        let posture = probe_worker_sandbox_posture();
-        validate_transport_boundary(input.transport_mode, input.explicit_p2p_consent, &posture)
-            .map_err(OpenFaceError::PolicyDenied)?;
-        let use_p2p = matches!(
+        let use_p2p = download_uses_p2p(
+            profile,
+            offline_session_enforced,
             input.transport_mode,
-            DownloadTransportMode::P2pConfined | DownloadTransportMode::AutoHybrid
-        );
+            input.explicit_p2p_consent,
+        )?;
         self.manager
             .start_pirateface_download(PirateFaceDownloadRequest {
                 data_dir: self.data_dir.clone(),
@@ -445,12 +412,7 @@ impl ModelShareService {
         profile: SecurityProfile,
         offline_session_enforced: bool,
     ) -> Result<LiveTransferStatus, String> {
-        if !direct_model_transfers_allowed(profile, offline_session_enforced) {
-            return Err(blocked_swarm_transfer_reason(
-                profile,
-                offline_session_enforced,
-            ));
-        }
+        require_direct_transfer(profile, offline_session_enforced)?;
         if !input.explicit_seed_consent {
             return Err(concat!(
                 "Seeding is off by default. Enable seeding explicitly before sharing ",
@@ -498,29 +460,24 @@ impl ModelShareService {
     /// Queries the live runtime manager (never a cached UI snapshot) and stops every active
     /// seeding session, surfacing any unconfirmed stop error honestly.
     pub async fn stop_active_seeds(&self) -> Result<usize, String> {
-        let snap = self.snapshot()?;
-        let seed_ids: Vec<String> = snap
+        let seeds = self
+            .snapshot()?
             .live_transfers
             .into_iter()
-            .filter(|t| t.kind == "seed" && is_active_transfer_phase(&t.phase))
-            .map(|t| t.id)
-            .collect();
+            .filter(|transfer| {
+                transfer.kind == "seed" && is_active_transfer_phase(&transfer.phase)
+            });
         let mut stopped = 0usize;
-        let mut first_err: Option<String> = None;
-        for id in seed_ids {
-            match self.manager.stop_transfers(&self.data_dir, Some(&id)).await {
-                Ok(n) => stopped = stopped.saturating_add(n),
+        let mut first_err = None;
+        for seed in seeds {
+            match self.stop_transfers(Some(&seed.id)).await {
+                Ok(count) => stopped = stopped.saturating_add(count),
                 Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
+                    first_err.get_or_insert(err);
                 }
             }
         }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(stopped)
+        first_err.map_or(Ok(stopped), Err)
     }
 
     /// Unconditionally syncs policy to `ShareRuntimeManager` and stops every live transfer/seed
@@ -535,7 +492,7 @@ impl ModelShareService {
             .sync_policy(&self.data_dir, profile, offline_session_enforced)
             .await?;
         if !direct_model_transfers_allowed(profile, offline_session_enforced) {
-            let extra = self.manager.stop_transfers(&self.data_dir, None).await?;
+            let extra = self.stop_transfers(None).await?;
             outcome.stopped_live = outcome.stopped_live.saturating_add(extra);
         }
         Ok(outcome)
@@ -662,27 +619,17 @@ pub fn compute_imported_model_key(existing: &BTreeMap<String, PathBuf>, canon: &
 }
 
 fn path_is_inside_runtime_views(path: &Path, data_dir: &Path, canon_views: Option<&Path>) -> bool {
-    let raw_views = data_dir.join("model-share/runtime-views");
-    if path.starts_with(&raw_views) {
-        return true;
-    }
-    if let Some(cv) = canon_views
-        && path.starts_with(cv)
-    {
-        return true;
-    }
-    if let Ok(canon_data) = fs::canonicalize(data_dir)
-        && path.starts_with(canon_data.join("model-share/runtime-views"))
-    {
-        return true;
-    }
-    false
+    path.starts_with(data_dir.join(RUNTIME_VIEWS))
+        || canon_views.is_some_and(|root| path.starts_with(root))
+        || fs::canonicalize(data_dir).is_ok_and(|root| path.starts_with(root.join(RUNTIME_VIEWS)))
 }
 
-fn pinned_artifact_files_intact(
-    canon_target: &Path,
-    files: &[cloak_core::local_models_studio::ArtifactFileEntry],
-) -> bool {
+fn runnable_import(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink())
+        && inspect_imported_model(path).installed
+}
+
+fn pinned_artifact_files_intact(canon_target: &Path, files: &[ArtifactFileEntry]) -> bool {
     if files.is_empty() {
         return true;
     }
@@ -694,25 +641,31 @@ fn pinned_artifact_files_intact(
     } else {
         canon_target
     };
-    for entry in files {
-        let rel = entry.path.trim();
-        if rel.is_empty() || rel == "." || rel == ".." || rel.contains('/') || rel.contains('\\') {
-            return false;
-        }
-        let full = base_dir.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
-        if let Some(expected_size) = entry.size_bytes
-            && meta.len() != expected_size
-        {
-            return false;
-        }
+    files.iter().all(|entry| {
+        let name = entry.path.trim();
+        !matches!(name, "" | "." | "..")
+            && !name.contains(['/', '\\'])
+            && fs::symlink_metadata(base_dir.join(name)).is_ok_and(|meta| {
+                !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && entry.size_bytes.is_none_or(|size| meta.len() == size)
+            })
+    })
+}
+
+fn pinned_runtime_path(artifact: &ModelArtifact, views_root: &Path) -> Option<PathBuf> {
+    if !artifact.files_verified {
+        return None;
     }
-    true
+    let path = match &artifact.provenance {
+        ArtifactProvenance::LocalFile { path } => path.as_str(),
+        ArtifactProvenance::HuggingFace { .. } => artifact.local_dir.as_deref()?,
+    };
+    if fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    canon.starts_with(views_root).then_some(canon)
 }
 
 /// Pure, side-effect-free loader returning every verified, intact on-disk Swarm-adopted local
@@ -722,41 +675,20 @@ fn pinned_artifact_files_intact(
 /// Single source of truth shared by `DesktopService::model_share_sync_pinned_adopted_models`,
 /// `Local -> Models` / `Local -> Swarm`, and `WorkspaceAgentState` cold relaunch hydration.
 pub fn load_valid_adopted_local_models_readonly(data_dir: &Path) -> Vec<AdoptedLocalModelEntry> {
-    let mut assigned: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut assigned = BTreeMap::new();
     let mut entries = Vec::new();
 
-    let pins_path = PinnedArtifactStore::default_path(data_dir);
-    let views_root = data_dir.join("model-share/runtime-views");
-    if let Ok(pins_meta) = fs::symlink_metadata(&pins_path)
+    if let Ok(pins_meta) = fs::symlink_metadata(PinnedArtifactStore::default_path(data_dir))
         && !pins_meta.file_type().is_symlink()
         && pins_meta.is_file()
-        && let Ok(canon_views_root) = fs::canonicalize(&views_root)
+        && let Ok(views_root) = fs::canonicalize(data_dir.join(RUNTIME_VIEWS))
     {
         let store = PinnedArtifactStore::open(data_dir);
         for art in &store.data.artifacts {
-            if !art.files_verified {
-                continue;
-            }
-            let candidate = match &art.provenance {
-                ArtifactProvenance::LocalFile { path } => Some(PathBuf::from(path)),
-                ArtifactProvenance::HuggingFace { .. } => art.local_dir.as_ref().map(PathBuf::from),
-            };
-            let Some(path) = candidate else {
+            let Some(canon) = pinned_runtime_path(art, &views_root) else {
                 continue;
             };
-            let Ok(raw_meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if raw_meta.file_type().is_symlink() {
-                continue;
-            }
-            let Ok(canon) = fs::canonicalize(&path) else {
-                continue;
-            };
-            if !canon.starts_with(&canon_views_root) {
-                continue;
-            }
-            if assigned.values().any(|p| p == &canon) {
+            if assigned.values().any(|path| path == &canon) {
                 continue;
             }
             let insp = inspect_imported_model(&canon);
@@ -801,41 +733,32 @@ fn register_verified_path_in_workspace(
     svc: &DesktopService,
     runtime_path: &Path,
 ) -> Result<(String, String, String, u64), String> {
-    let raw_meta = fs::symlink_metadata(runtime_path).map_err(|e| {
-        format!(
-            "Adopted runtime path '{}' is unavailable on disk: {e}",
-            runtime_path.display()
-        )
-    })?;
+    let display = runtime_path.display();
+    let raw_meta = fs::symlink_metadata(runtime_path)
+        .map_err(|err| format!("Adopted runtime path '{display}' is unavailable on disk: {err}"))?;
     if raw_meta.file_type().is_symlink() {
-        return Err(format!(
-            "Refusing symlinked runtime path '{}'.",
-            runtime_path.display()
-        ));
+        return Err(format!("Refusing symlinked runtime path '{display}'."));
     }
     let insp = inspect_imported_model(runtime_path);
     if !insp.installed {
         return Err(format!(
-            "Adopted runtime path '{}' is not a runnable GGUF file or MLX directory.",
-            runtime_path.display()
+            "Adopted runtime path '{display}' is not a runnable GGUF file or MLX directory."
         ));
     }
     let canon = fs::canonicalize(runtime_path).unwrap_or_else(|_| runtime_path.to_path_buf());
     let data_dir = svc.data_dir();
-    let canon_views = fs::canonicalize(data_dir.join("model-share/runtime-views")).ok();
-    let mut g = svc.inner.lock().expect("service lock");
-    g.workspace_agent.imported_local_models.retain(|_, p| {
-        !path_is_inside_runtime_views(p.as_path(), &data_dir, canon_views.as_deref())
-            || (fs::symlink_metadata(p.as_path()).is_ok_and(|m| !m.file_type().is_symlink())
-                && inspect_imported_model(p.as_path()).installed)
+    let canon_views = fs::canonicalize(data_dir.join(RUNTIME_VIEWS)).ok();
+    let mut guard = svc.inner.lock().expect("service lock");
+    let workspace = &mut guard.workspace_agent;
+    let models = &mut workspace.imported_local_models;
+    models.retain(|_, path| {
+        !path_is_inside_runtime_views(path, &data_dir, canon_views.as_deref())
+            || runnable_import(path)
     });
-    let model_id = compute_imported_model_key(&g.workspace_agent.imported_local_models, &canon);
-    g.workspace_agent
-        .imported_local_models
-        .insert(model_id.clone(), canon.clone());
-    g.workspace_agent.missing_local_model_override = None;
-    g.workspace_agent.local_models_refresh_gen =
-        g.workspace_agent.local_models_refresh_gen.saturating_add(1);
+    let model_id = compute_imported_model_key(models, &canon);
+    models.insert(model_id.clone(), canon.clone());
+    workspace.missing_local_model_override = None;
+    workspace.local_models_refresh_gen = workspace.local_models_refresh_gen.saturating_add(1);
     let (manifest_name, picker_display_name) = imported_model_labels(&model_id, &canon);
     Ok((
         model_id,
@@ -854,11 +777,8 @@ impl DesktopService {
 
     /// Reads the live `(SecurityProfile, offline_session_enforced)` posture for Swarm gating.
     pub fn model_share_live_policy(&self) -> (SecurityProfile, bool) {
-        let g = self.inner.lock().expect("service lock");
-        (
-            wire_to_profile(&g.meta.security_profile),
-            g.meta.offline_session_enforced,
-        )
+        let (_, profile, offline, _) = self.model_share_live_policy_with_epoch();
+        (profile, offline)
     }
 
     fn model_share_live_policy_with_epoch(&self) -> (u64, SecurityProfile, bool, bool) {
@@ -895,33 +815,21 @@ impl DesktopService {
         let _guard = slot.policy_sync_lock.lock().await;
         let share = ModelShareService::with_manager(self.data_dir(), slot.manager);
         let mut total_stopped = 0usize;
-        let mut last_outcome = None;
-        let mut converged = false;
         for _ in 0..8 {
-            let (epoch, profile, offline, locked) = self.model_share_live_policy_with_epoch();
+            let policy = self.model_share_live_policy_with_epoch();
+            let (_, profile, offline, locked) = policy;
             let mut outcome = share.enforce_policy_teardown(profile, offline).await?;
             if locked && direct_model_transfers_allowed(profile, offline) {
                 let extra = share.manager.stop_transfers(&self.data_dir(), None).await?;
                 outcome.stopped_live = outcome.stopped_live.saturating_add(extra);
             }
             total_stopped = total_stopped.saturating_add(outcome.stopped_live);
-            outcome.stopped_live = total_stopped;
-            last_outcome = Some(outcome);
-            let (cur_epoch, cur_profile, cur_offline, cur_locked) =
-                self.model_share_live_policy_with_epoch();
-            if cur_epoch == epoch
-                && cur_profile == profile
-                && cur_offline == offline
-                && cur_locked == locked
-            {
-                converged = true;
-                break;
+            if self.model_share_live_policy_with_epoch() == policy {
+                outcome.stopped_live = total_stopped;
+                return Ok(outcome);
             }
         }
-        if !converged {
-            return Err("Model Share policy sync did not converge.".into());
-        }
-        Ok(last_outcome.expect("loop runs at least once"))
+        Err("Model Share policy sync did not converge.".into())
     }
 
     /// Triggers an immediate serialized off-thread live-policy sync & teardown (`sync_policy` +
@@ -989,59 +897,48 @@ impl DesktopService {
     pub fn model_share_sync_pinned_adopted_models(&self) -> usize {
         let data_dir = self.data_dir();
         let valid = load_valid_adopted_local_models_readonly(&data_dir);
-        let canon_views = fs::canonicalize(data_dir.join("model-share/runtime-views")).ok();
-        let valid_paths: BTreeSet<PathBuf> = valid.iter().map(|e| e.file_path.clone()).collect();
-        let (added, pruned) = {
-            let mut g = self.inner.lock().expect("service lock");
-            let before = g.workspace_agent.imported_local_models.len();
-            g.workspace_agent.imported_local_models.retain(|_, p| {
-                if path_is_inside_runtime_views(p, &data_dir, canon_views.as_deref()) {
-                    valid_paths.contains(p)
+        let canon_views = fs::canonicalize(data_dir.join(RUNTIME_VIEWS)).ok();
+        let valid_paths: BTreeSet<_> = valid
+            .iter()
+            .map(|entry| entry.file_path.as_path())
+            .collect();
+        let added = {
+            let mut guard = self.inner.lock().expect("service lock");
+            let workspace = &mut guard.workspace_agent;
+            let models = &mut workspace.imported_local_models;
+            let before = models.len();
+            models.retain(|_, path| {
+                if path_is_inside_runtime_views(path, &data_dir, canon_views.as_deref()) {
+                    valid_paths.contains(path.as_path())
                 } else {
-                    fs::symlink_metadata(p.as_path()).is_ok_and(|m| !m.file_type().is_symlink())
-                        && inspect_imported_model(p.as_path()).installed
+                    runnable_import(path)
                 }
             });
-            let pruned = before.saturating_sub(g.workspace_agent.imported_local_models.len());
-            let mut added = 0usize;
-
+            let pruned = models.len() < before;
+            let mut added = 0;
             for entry in valid {
-                if g.workspace_agent
-                    .imported_local_models
-                    .values()
-                    .any(|p| p == &entry.file_path)
-                {
+                if models.values().any(|path| path == &entry.file_path) {
                     continue;
                 }
-                let key = if !g
-                    .workspace_agent
-                    .imported_local_models
-                    .contains_key(&entry.model_id)
-                {
-                    entry.model_id
+                let key = if models.contains_key(&entry.model_id) {
+                    compute_imported_model_key(models, &entry.file_path)
                 } else {
-                    compute_imported_model_key(
-                        &g.workspace_agent.imported_local_models,
-                        &entry.file_path,
-                    )
+                    entry.model_id
                 };
-                g.workspace_agent
-                    .imported_local_models
-                    .insert(key, entry.file_path);
+                models.insert(key, entry.file_path);
                 added += 1;
             }
+            if added == 0 && !pruned {
+                return 0;
+            }
             if added > 0 {
-                g.workspace_agent.missing_local_model_override = None;
+                workspace.missing_local_model_override = None;
             }
-            if added > 0 || pruned > 0 {
-                g.workspace_agent.local_models_refresh_gen =
-                    g.workspace_agent.local_models_refresh_gen.saturating_add(1);
-            }
-            (added, pruned)
+            workspace.local_models_refresh_gen =
+                workspace.local_models_refresh_gen.saturating_add(1);
+            added
         };
-        if added > 0 || pruned > 0 {
-            let _ = self.workspace_refresh_local_models();
-        }
+        let _ = self.workspace_refresh_local_models();
         added
     }
 }

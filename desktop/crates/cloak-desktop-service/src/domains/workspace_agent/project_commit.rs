@@ -28,44 +28,32 @@ pub fn alias(name: &str) -> String {
 
 /// Returns `true` when a single path segment is visible, safe, and not a secret/build artifact.
 pub fn allowed_part(name: &str) -> bool {
+    const PROTECTED_NAMES: &[&str] = &[
+        "target",
+        "node_modules",
+        "vendor",
+        "dist",
+        "build",
+        "secrets",
+        "credentials",
+        "id_ed25519",
+        "id_rsa",
+        "credentials.json",
+        "secrets.json",
+        "__pycache__",
+    ];
+    const PROTECTED_EXTENSIONS: &[&str] = &[
+        "pem", "crt", "der", "key", "pfx", "p12", "keystore", "kdbx", "sqlite", "db", "env",
+    ];
+    let lower = name.to_lowercase();
+    let extension = lower.rsplit('.').next().unwrap_or_default();
     !name.is_empty()
         && !name.starts_with('.')
         && !name.contains(['\\', '/', ':', '\0'])
         && !name.ends_with([' ', '.'])
         && !name.chars().any(char::is_control)
-        && !matches!(
-            name.to_lowercase().as_str(),
-            "target"
-                | "node_modules"
-                | "vendor"
-                | "dist"
-                | "build"
-                | "secrets"
-                | "credentials"
-                | "id_ed25519"
-                | "id_rsa"
-                | "credentials.json"
-                | "secrets.json"
-                | "__pycache__"
-        )
-        && !matches!(
-            name.rsplit('.')
-                .next()
-                .unwrap_or_default()
-                .to_lowercase()
-                .as_str(),
-            "pem"
-                | "crt"
-                | "der"
-                | "key"
-                | "pfx"
-                | "p12"
-                | "keystore"
-                | "kdbx"
-                | "sqlite"
-                | "db"
-                | "env"
-        )
+        && !PROTECTED_NAMES.contains(&lower.as_str())
+        && !PROTECTED_EXTENSIONS.contains(&extension)
 }
 
 pub fn dir_identity(meta: &Metadata) -> String {
@@ -177,65 +165,53 @@ impl FileChange {
         }
     }
 
+    fn texts(&self) -> (Option<&str>, Option<&str>) {
+        (
+            self.before.as_ref().map(|file| file.text.as_str()),
+            self.after.as_ref().map(|file| file.text.as_str()),
+        )
+    }
+
     /// Generates a crisp `similar::TextDiff` unified diff with 3 lines of context.
     pub fn diff(&self) -> String {
         if let Some(to) = &self.destination {
             return format!("rename from {}\nrename to {to}", self.path);
         }
-        let old = self.before.as_ref().map_or("", |v| v.text.as_str());
-        let new = self.after.as_ref().map_or("", |v| v.text.as_str());
-        let from = if self.before.is_none() {
-            "/dev/null".to_owned()
-        } else {
-            format!("a/{}", self.path)
-        };
-        let to = if self.after.is_none() {
-            "/dev/null".to_owned()
-        } else {
-            format!("b/{}", self.destination.as_deref().unwrap_or(&self.path))
-        };
-        similar::TextDiff::from_lines(old, new)
-            .unified_diff()
-            .context_radius(3)
-            .header(&from, &to)
-            .to_string()
+        let (before, after) = self.texts();
+        diff_body(&self.path, before, after)
     }
 
     /// Returns a concise up-to-3-line removed + up-to-3-line added excerpt for quick scanning.
     pub fn excerpt(&self) -> Vec<(bool, String)> {
+        fn shared_bytes<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> usize {
+            pairs
+                .take_while(|(left, right)| left == right)
+                .map(|(line, _)| line.len())
+                .sum()
+        }
         if self.destination.is_some() {
             return Vec::new();
         }
-        let before = self.before.as_ref().map_or("", |v| v.text.as_str());
-        let after = self.after.as_ref().map_or("", |v| v.text.as_str());
-        let first: usize = before
-            .split_inclusive('\n')
-            .zip(after.split_inclusive('\n'))
-            .take_while(|(a, b)| a == b)
-            .map(|(line, _)| line.len())
-            .sum();
-        let (a, b) = (&before[first..], &after[first..]);
-        let tail: usize = a
-            .split_inclusive('\n')
-            .rev()
-            .zip(b.split_inclusive('\n').rev())
-            .take_while(|(x, y)| x == y)
-            .map(|(line, _)| line.len())
-            .sum();
+        let (before, after) = self.texts();
+        let before = before.unwrap_or_default();
+        let after = after.unwrap_or_default();
+        let old_lines = before.split_inclusive('\n');
+        let new_lines = after.split_inclusive('\n');
+        let first = shared_bytes(old_lines.zip(new_lines));
+        let removed = &before[first..];
+        let inserted = &after[first..];
+        let old_tail = removed.split_inclusive('\n').rev();
+        let new_tail = inserted.split_inclusive('\n').rev();
+        let tail = shared_bytes(old_tail.zip(new_tail));
         let mut lines = Vec::new();
-        for (added, body) in [(false, a), (true, b)] {
+        for (added, body) in [(false, removed), (true, inserted)] {
             let trimmed_len = body.len().saturating_sub(tail);
             let mut excerpt = body[..trimmed_len].lines();
             for line in excerpt.by_ref().take(3) {
-                let text = if line.is_empty() {
-                    "Blank line".to_owned()
-                } else {
-                    let mut chars = line.chars();
-                    let mut out: String = chars.by_ref().take(170).collect();
-                    if chars.next().is_some() {
-                        out.push('…');
-                    }
-                    out
+                let text = match line.char_indices().nth(170) {
+                    Some((cut, _)) => format!("{}…", &line[..cut]),
+                    None if line.is_empty() => "Blank line".to_owned(),
+                    None => line.to_owned(),
                 };
                 lines.push((added, text));
             }
@@ -267,13 +243,21 @@ impl FileChange {
     }
 }
 
-/// Builds a standard git-header unified diff using `similar::TextDiff` (accepted by GPUI Kit `Diff`).
-pub fn unified_diff(rel_path: &str, original: &str, proposed: &str) -> String {
-    let body = similar::TextDiff::from_lines(original, proposed)
+fn diff_body(path: &str, before: Option<&str>, after: Option<&str>) -> String {
+    let header = |side: &str, text: Option<&str>| match text {
+        Some(_) => format!("{side}/{path}"),
+        None => "/dev/null".to_owned(),
+    };
+    similar::TextDiff::from_lines(before.unwrap_or_default(), after.unwrap_or_default())
         .unified_diff()
         .context_radius(3)
-        .header(&format!("a/{rel_path}"), &format!("b/{rel_path}"))
-        .to_string();
+        .header(&header("a", before), &header("b", after))
+        .to_string()
+}
+
+/// Builds a standard git-header unified diff using `similar::TextDiff` (accepted by GPUI Kit `Diff`).
+pub fn unified_diff(rel_path: &str, original: &str, proposed: &str) -> String {
+    let body = diff_body(rel_path, Some(original), Some(proposed));
     if body.is_empty() {
         return String::new();
     }
@@ -360,16 +344,18 @@ impl ProjectRoot {
                 "Use a relative visible path inside the project ('{path}')."
             ));
         }
-        let is_excluded = |candidate: &str| {
-            let norm_c = candidate.trim_start_matches("./").trim_end_matches('/');
-            self.excluded.iter().any(|f| {
-                let norm_f = f.trim_start_matches("./").trim_end_matches('/');
-                alias(norm_f) == alias(norm_c)
-            })
+        let normalized = |name: &str| alias(name.trim_start_matches("./").trim_end_matches('/'));
+        let check_exclusion = |candidate: &str| {
+            if self
+                .excluded
+                .iter()
+                .any(|entry| normalized(entry) == normalized(candidate))
+            {
+                return Err(format!("'{path}' is excluded from project access."));
+            }
+            Ok(())
         };
-        if is_excluded(trimmed) {
-            return Err(format!("'{path}' is excluded from project access."));
-        }
+        check_exclusion(trimmed)?;
         let mut parts = trimmed.split('/').peekable();
         let mut prefix = String::new();
         let mut dir = self
@@ -386,9 +372,7 @@ impl ProjectRoot {
                 prefix.push('/');
             }
             prefix.push_str(part);
-            if is_excluded(&prefix) {
-                return Err(format!("'{path}' is excluded from project access."));
-            }
+            check_exclusion(&prefix)?;
             if parts.peek().is_none() {
                 return Ok((dir, part.to_owned()));
             }
@@ -488,35 +472,32 @@ impl ProjectRoot {
         if self.read_only {
             return Err("This folder is read-only.".into());
         }
+        let path = &change.path;
         if change.destination.is_none() && change.before.is_none() && change.after.is_none() {
-            return Err(format!(
-                "Empty file change for '{}' is invalid.",
-                change.path
-            ));
+            return Err(format!("Empty file change for '{path}' is invalid."));
         }
         if change.destination.is_some()
             && (change.before.is_none() || change.after != change.before)
         {
             return Err(format!(
-                "Rename for '{}' requires matching before and after bytes.",
-                change.path
+                "Rename for '{path}' requires matching before and after bytes."
             ));
         }
-        if self.read(&change.path)? != change.before {
-            return Err(format!("{} changed outside Cloak.", change.path));
+        if self.read(path)? != change.before {
+            return Err(format!("{path} changed outside Cloak."));
         }
-        if change.before.as_ref().is_some_and(|b| b.mode & 0o222 == 0) {
-            return Err(format!("{} is read-only.", change.path));
+        if let Some(before) = &change.before
+            && before.mode & 0o222 == 0
+        {
+            return Err(format!("{path} is read-only."));
         }
-        if change
-            .after
-            .as_ref()
-            .is_some_and(|v| v.text.len() as u64 > PROJECT_TEXT_LIMIT || v.text.contains('\0'))
+        if let Some(after) = &change.after
+            && (after.text.len() as u64 > PROJECT_TEXT_LIMIT || after.text.contains('\0'))
         {
             return Err("This change is too large or contains binary data.".into());
         }
         if let Some(to) = &change.destination
-            && (alias(to) == alias(&change.path) || self.read(to)?.is_some())
+            && (alias(to) == alias(path) || self.read(to)?.is_some())
         {
             return Err(format!("Destination '{}' is already in use.", to));
         }
@@ -533,18 +514,18 @@ impl ProjectRoot {
     /// Atomically commits one file change (Create / Edit / Rename / Delete) inside `self`.
     pub fn apply_one(&self, change: &FileChange) -> Result<(), String> {
         self.preflight(change)?;
-        let (dir, name) = self.resolve(&change.path)?;
+        let path = &change.path;
+        let (dir, name) = self.resolve(path)?;
         let temp = format!(".cloak-{}", Uuid::new_v4().simple());
         if let Some(to) = &change.destination {
             let (out, to_name) = self.resolve(to)?;
             move_new(&dir, &name, &out, &to_name)
-                .map_err(|e| format!("Atomic rename failed for '{}': {e}", change.path))?;
+                .map_err(|e| format!("Atomic rename failed for '{path}': {e}"))?;
             if verified_file(&out, &to_name)? != change.after {
                 let _ = move_new(&out, &to_name, &dir, &name);
-                return Err(format!("'{}' changed during rename.", change.path));
+                return Err(format!("'{path}' changed during rename."));
             }
             sync_dir_best_effort(&out);
-            sync_dir_best_effort(&dir);
         } else if let Some(next) = &change.after {
             let mut options = OpenOptions::new();
             options.create_new(true).write(true);
@@ -555,11 +536,11 @@ impl ProjectRoot {
             }
             let mut stage = dir
                 .open_with(&temp, &options)
-                .map_err(|e| format!("Could not create temp file for '{}': {e}", change.path))?;
+                .map_err(|e| format!("Could not create temp file for '{path}': {e}"))?;
             let prep = (|| -> Result<(), String> {
                 stage
                     .write_all(next.text.as_bytes())
-                    .map_err(|e| format!("Write failed for '{}': {e}", change.path))?;
+                    .map_err(|e| format!("Write failed for '{path}': {e}"))?;
                 #[cfg(unix)]
                 {
                     use cap_std::fs::{Permissions, PermissionsExt as _};
@@ -570,44 +551,33 @@ impl ProjectRoot {
                 }
                 stage
                     .sync_all()
-                    .map_err(|e| format!("Sync failed for '{}': {e}", change.path))?;
-                self.preflight(change)?;
-                Ok(())
+                    .map_err(|e| format!("Sync failed for '{path}': {e}"))?;
+                self.preflight(change)
             })();
             drop(stage);
             if let Err(err) = prep {
                 let _ = dir.remove_file(&temp);
                 return Err(err);
             }
-            if change.before.is_none() {
-                if let Err(err) = move_new(&dir, &temp, &dir, &name) {
-                    let _ = dir.remove_file(&temp);
-                    return Err(format!("Atomic create failed for '{}': {err}", change.path));
-                }
-                sync_dir_best_effort(&dir);
-            } else if let Some(expected_before) = &change.before {
+            if let Some(expected_before) = &change.before {
                 swap_staged_edit(&dir, &temp, &name, expected_before, next)?;
-                sync_dir_best_effort(&dir);
+            } else if let Err(err) = move_new(&dir, &temp, &dir, &name) {
+                let _ = dir.remove_file(&temp);
+                return Err(format!("Atomic create failed for '{path}': {err}"));
             }
         } else {
             move_new(&dir, &name, &dir, &temp)
-                .map_err(|e| format!("Atomic delete stage failed for '{}': {e}", change.path))?;
+                .map_err(|e| format!("Atomic delete stage failed for '{path}': {e}"))?;
             if !matches!(verified_file(&dir, &temp), Ok(old) if old == change.before) {
                 let _ = move_new(&dir, &temp, &dir, &name);
-                return Err(format!(
-                    "'{}' changed externally before removal.",
-                    change.path
-                ));
+                return Err(format!("'{path}' changed externally before removal."));
             }
             dir.remove_file(&temp)
-                .map_err(|e| format!("Could not remove '{}': {e}", change.path))?;
-            sync_dir_best_effort(&dir);
+                .map_err(|e| format!("Could not remove '{path}': {e}"))?;
         }
+        sync_dir_best_effort(&dir);
         if !self.applied(change)? {
-            return Err(format!(
-                "Could not verify saved bytes for '{}'.",
-                change.path
-            ));
+            return Err(format!("Could not verify saved bytes for '{path}'."));
         }
         Ok(())
     }
@@ -630,36 +600,27 @@ pub fn swap_staged_edit(
             let _ = dir.remove_file(temp_name);
             return Err(format!("Atomic swap failed on '{target_name}': {err}"));
         }
-        if !matches!(verified_file(dir, temp_name), Ok(Some(old)) if &old == expected_before) {
-            if matches!(
-                verified_file(dir, target_name),
-                Ok(Some(cur)) if cur.text == expected_after.text
-            ) {
-                match swap() {
-                    Ok(()) => {
-                        let _ = dir.remove_file(temp_name);
-                        return Err(format!(
-                            "'{target_name}' changed externally while saving; original external edit preserved."
-                        ));
-                    }
-                    Err(swap_err) => {
-                        return Err(format!(
-                            concat!(
-                                "'{}' changed externally while saving and rollback swap failed ({}); ",
-                                "displaced bytes kept in '{}'."
-                            ),
-                            target_name, swap_err, temp_name
-                        ));
-                    }
-                }
-            }
+        if matches!(verified_file(dir, temp_name), Ok(Some(old)) if &old == expected_before) {
+            return dir
+                .remove_file(temp_name)
+                .map_err(|e| format!("Could not clean temp file for '{target_name}': {e}"));
+        }
+        if !matches!(verified_file(dir, target_name), Ok(Some(current)) if current.text == expected_after.text)
+        {
             return Err(format!(
                 "'{target_name}' changed externally while saving; displaced bytes kept in '{temp_name}' for inspection."
             ));
         }
-        dir.remove_file(temp_name)
-            .map_err(|e| format!("Could not clean temp file for '{target_name}': {e}"))?;
-        Ok(())
+        swap().map_err(|err| {
+            format!(
+                "'{target_name}' changed externally while saving and rollback swap failed ({err}); \
+                 displaced bytes kept in '{temp_name}'."
+            )
+        })?;
+        let _ = dir.remove_file(temp_name);
+        Err(format!(
+            "'{target_name}' changed externally while saving; original external edit preserved."
+        ))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -681,20 +642,15 @@ fn sync_dir_best_effort(dir: &Dir) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn move_new(a: &Dir, from: &str, b: &Dir, to: &str) -> std::io::Result<()> {
-    Ok(rustix::fs::renameat_with(
-        a,
-        from,
-        b,
-        to,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?)
+fn move_new(source: &Dir, from: &str, dest: &Dir, to: &str) -> std::io::Result<()> {
+    use rustix::fs::{RenameFlags, renameat_with};
+    renameat_with(source, from, dest, to, RenameFlags::NOREPLACE).map_err(Into::into)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn move_new(a: &Dir, from: &str, b: &Dir, to: &str) -> std::io::Result<()> {
-    a.hard_link(from, b, to)?;
-    a.remove_file(from)
+fn move_new(source: &Dir, from: &str, dest: &Dir, to: &str) -> std::io::Result<()> {
+    source.hard_link(from, dest, to)?;
+    source.remove_file(from)
 }
 
 /// Validates a relative path strictly stays inside `root` using capability-based traversal.
@@ -730,23 +686,20 @@ pub fn validate_scoped_rel_path(root: &Path, rel: &str) -> Result<PathBuf, Strin
     let project = ProjectRoot::open(root.to_path_buf())?;
     let (dir, leaf) = project.resolve(&normalized)?;
     match dir.symlink_metadata(&leaf) {
-        Ok(meta) => {
-            if meta.is_symlink() {
-                return Err(format!("Symlink '{rel}' is refused inside scoped folder."));
-            }
-            if !ordinary(&meta) {
-                return Err(format!(
-                    "Hardlinked or non-regular file '{rel}' is refused inside scoped folder."
-                ));
-            }
+        Ok(meta) if meta.is_symlink() => {
+            return Err(format!("Symlink '{rel}' is refused inside scoped folder."));
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("Metadata error for '{rel}': {e}")),
+        Ok(meta) if !ordinary(&meta) => {
+            return Err(format!(
+                "Hardlinked or non-regular file '{rel}' is refused inside scoped folder."
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("Metadata error for '{rel}': {err}")),
     }
     let mut out = project.path;
-    for seg in normalized_parts {
-        out.push(seg);
-    }
+    out.extend(normalized_parts);
     Ok(out)
 }
 
@@ -814,56 +767,66 @@ pub struct ProjectCommit {
 }
 
 impl ProjectCommit {
-    /// Inspects live disk state without mutating any project file.
-    pub fn outcome(&self) -> ReviewState {
-        if self
-            .changes
-            .iter()
-            .all(|c| self.project.applied(c).unwrap_or(false))
-        {
-            return if self.undo {
-                ReviewState::Undone
-            } else {
-                ReviewState::Saved
-            };
+    fn review_states(&self) -> (ReviewState, ReviewState) {
+        if self.undo {
+            (ReviewState::Saved, ReviewState::Undone)
+        } else {
+            (ReviewState::Proposed, ReviewState::Saved)
         }
-        if self
+    }
+
+    fn recovery_report(
+        &self,
+        describe: impl Fn(&FileChange) -> (FileDiskState, String),
+    ) -> ReviewState {
+        let rows = self
             .changes
             .iter()
-            .all(|c| self.project.preflight(c).is_ok())
-        {
-            return if self.undo {
-                ReviewState::Saved
-            } else {
-                ReviewState::Proposed
-            };
-        }
-        let statuses = self
-            .changes
-            .iter()
-            .map(|c| {
-                if self.project.applied(c).unwrap_or(false) {
-                    FileRecoveryStatus {
-                        path: c.path.clone(),
-                        state: FileDiskState::MatchesRequested,
-                        detail: "Disk contents match the requested update.".into(),
-                    }
-                } else if self.project.preflight(c).is_ok() {
-                    FileRecoveryStatus {
-                        path: c.path.clone(),
-                        state: FileDiskState::Unchanged,
-                        detail: "Original bytes are still intact on disk.".into(),
-                    }
-                } else {
-                    FileRecoveryStatus {
-                        path: c.path.clone(),
-                        state: FileDiskState::NeedsReview,
-                        detail: "Disk bytes match neither expected before nor after.".into(),
-                    }
+            .map(|change| {
+                let (state, detail) = describe(change);
+                FileRecoveryStatus {
+                    path: change.path.clone(),
+                    state,
+                    detail,
                 }
             })
             .collect();
-        ReviewState::Uncertain(statuses)
+        ReviewState::Uncertain(rows)
+    }
+
+    /// Inspects live disk state without mutating any project file.
+    pub fn outcome(&self) -> ReviewState {
+        self.outcome_at(&self.project)
+    }
+
+    fn outcome_at(&self, project: &ProjectRoot) -> ReviewState {
+        let (original, target) = self.review_states();
+        let applied = |change: &FileChange| project.applied(change).unwrap_or(false);
+        let unchanged = |change: &FileChange| project.preflight(change).is_ok();
+        if self.changes.iter().all(applied) {
+            return target;
+        }
+        if self.changes.iter().all(unchanged) {
+            return original;
+        }
+        self.recovery_report(|change| {
+            if applied(change) {
+                (
+                    FileDiskState::MatchesRequested,
+                    "Disk contents match the requested update.".into(),
+                )
+            } else if unchanged(change) {
+                (
+                    FileDiskState::Unchanged,
+                    "Original bytes are still intact on disk.".into(),
+                )
+            } else {
+                (
+                    FileDiskState::NeedsReview,
+                    "Disk bytes match neither expected before nor after.".into(),
+                )
+            }
+        })
     }
 
     /// Re-opens the project capability read-only and returns its live `ReviewState` without writing.
@@ -874,68 +837,33 @@ impl ProjectCommit {
             self.project.read_only,
             self.project.excluded.clone(),
         )?;
-        let probe = Self {
-            operation: self.operation.clone(),
-            thread_id: self.thread_id.clone(),
-            patch_id: self.patch_id.clone(),
-            project: live_root,
-            changes: self.changes.clone(),
-            undo: self.undo,
-        };
-        Ok(probe.outcome())
+        Ok(self.outcome_at(&live_root))
     }
 
     /// Re-opens the project capability read-only to reconcile an interrupted intent on startup.
     pub fn reconcile_interrupted(&self) -> ReviewState {
-        match self.inspect_live_outcome() {
-            Ok(ReviewState::Uncertain(rows)) => ReviewState::Uncertain(rows),
-            Ok(other) => {
-                let matches_target = (!self.undo && other == ReviewState::Saved)
-                    || (self.undo && other == ReviewState::Undone);
-                let still_original = (!self.undo && other == ReviewState::Proposed)
-                    || (self.undo && other == ReviewState::Saved);
-                let (state, note) = if matches_target {
-                    (
-                        FileDiskState::MatchesRequested,
-                        "Cloak closed before verification finished; files match target state.",
-                    )
-                } else if still_original {
-                    (
-                        FileDiskState::Unchanged,
-                        "Cloak closed before verification finished; original bytes are intact.",
-                    )
-                } else {
-                    (
-                        FileDiskState::NeedsReview,
-                        "Cloak closed before verification finished; compare files before writing.",
-                    )
-                };
-                let rows = self
-                    .changes
-                    .iter()
-                    .map(|c| FileRecoveryStatus {
-                        path: c.path.clone(),
-                        state,
-                        detail: note.into(),
-                    })
-                    .collect();
-                ReviewState::Uncertain(rows)
-            }
-            Err(err) => {
-                let rows = self
-                    .changes
-                    .iter()
-                    .map(|c| FileRecoveryStatus {
-                        path: c.path.clone(),
-                        state: FileDiskState::NeedsReview,
-                        detail: format!(
-                            "Cloak closed before verification finished ({err}). Nothing was written."
-                        ),
-                    })
-                    .collect();
-                ReviewState::Uncertain(rows)
-            }
-        }
+        let (original, target) = self.review_states();
+        let (state, detail) = match self.inspect_live_outcome() {
+            Ok(report @ ReviewState::Uncertain(_)) => return report,
+            Ok(result) if result == target => (
+                FileDiskState::MatchesRequested,
+                "Cloak closed before verification finished; files match target state.".to_owned(),
+            ),
+            Ok(result) if result == original => (
+                FileDiskState::Unchanged,
+                "Cloak closed before verification finished; original bytes are intact.".to_owned(),
+            ),
+            Ok(_) => (
+                FileDiskState::NeedsReview,
+                "Cloak closed before verification finished; compare files before writing."
+                    .to_owned(),
+            ),
+            Err(err) => (
+                FileDiskState::NeedsReview,
+                format!("Cloak closed before verification finished ({err}). Nothing was written."),
+            ),
+        };
+        self.recovery_report(|_| (state, detail.clone()))
     }
 
     /// Executes a durable multi-file commit:
@@ -966,51 +894,44 @@ impl ProjectCommit {
                 "Could not persist pre-write recovery log ({err}). No files were written."
             ));
         }
+        let interrupted = || {
+            let _ = store.mark_uncertain(&self.operation);
+            self.outcome()
+        };
         if let Err(reason) = still_valid() {
             if store.clear_intent(&self.operation).is_ok() {
                 return ReviewState::Conflict(format!("{reason} No files were written."));
             }
-            let _ = store.mark_uncertain(&self.operation);
-            return self.outcome();
+            return interrupted();
         }
-        for (ix, change) in self.changes.iter().enumerate() {
-            if ix > 0 && still_valid().is_err() {
-                let _ = store.mark_uncertain(&self.operation);
-                return self.outcome();
+        let (original, target) = self.review_states();
+        for (index, change) in self.changes.iter().enumerate() {
+            if index > 0 && still_valid().is_err() {
+                return interrupted();
             }
             if let Err(err) = self.project.apply_one(change) {
-                if ix > 0 && still_valid().is_err() {
-                    let _ = store.mark_uncertain(&self.operation);
-                    return self.outcome();
+                if index > 0 && still_valid().is_err() {
+                    return interrupted();
                 }
-                for saved in self.changes[..ix].iter().rev() {
+                for saved in self.changes[..index].iter().rev() {
                     let _ = self.project.apply_one(&saved.reversed());
                 }
                 let outcome = self.outcome();
-                if matches!(
-                    (&outcome, self.undo),
-                    (ReviewState::Proposed, false) | (ReviewState::Saved, true)
-                ) {
-                    let _ = store.clear_intent(&self.operation);
-                    return ReviewState::Conflict(format!(
-                        "{err} The original contents are in place."
-                    ));
-                }
-                if let ReviewState::Uncertain(_) = &outcome {
+                if matches!(outcome, ReviewState::Uncertain(_)) {
                     let _ = store.mark_uncertain(&self.operation);
                 } else {
                     let _ = store.clear_intent(&self.operation);
+                }
+                if outcome == original {
+                    return ReviewState::Conflict(format!(
+                        "{err} The original contents are in place."
+                    ));
                 }
                 return outcome;
             }
         }
         let outcome = self.outcome();
-        let expected_done = if self.undo {
-            matches!(outcome, ReviewState::Undone)
-        } else {
-            matches!(outcome, ReviewState::Saved)
-        };
-        if expected_done {
+        if outcome == target {
             let _ = store.clear_intent(&self.operation);
         } else {
             let _ = store.mark_uncertain(&self.operation);
@@ -1278,26 +1199,7 @@ pub fn unread_named_files(
     let read_aliases: BTreeSet<String> = read_paths.iter().map(|p| alias(p)).collect();
     let mut named = BTreeSet::new();
     for word in question.split_whitespace() {
-        let token = word.trim_matches(|c: char| {
-            matches!(
-                c,
-                ',' | '!'
-                    | '.'
-                    | ';'
-                    | ':'
-                    | '?'
-                    | '“'
-                    | '”'
-                    | '\''
-                    | '"'
-                    | '`'
-                    | '('
-                    | ')'
-                    | '['
-                    | ']'
-                    | '@'
-            )
-        });
+        let token = word.trim_matches(|ch: char| ",!.;:?“”'\"`()[]@".contains(ch));
         let Some((base, ext)) = token.rsplit_once('.') else {
             continue;
         };
