@@ -76,8 +76,7 @@ impl Workspace{
             self.reading.clear();
             self.scroll.set_offset(point(px(0.),px(0.)));
         }else{
-            self.voice.list.field.update(cx,|f,cx|f.set_value("",w,cx));
-            self.voice.list.reset();
+            self.voice.list.clear(w,cx);
             self.voice.group=Group::All;
             self.go(Area::Local.at("voice").detail(id),w,cx);
         }
@@ -91,7 +90,7 @@ impl Workspace{
         let note=Rc::new(n.clone());
         let title=cx.new(|cx|InputState::new(w,cx).placeholder("Title").default_value(note.title.clone()));
         let body=cx.new(|cx|TextareaState::new(w,cx).placeholder("Transcript").default_value(note.transcript.clone()));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,695.,move|dialog,w,cx|{
             if first.replace(false){body.update(cx,|f,cx|f.focus(w,cx));}
             let stale=!mode.current(&note,desk.read(cx));
             let name=title.read(cx).value();
@@ -120,8 +119,8 @@ impl Workspace{
                 else{"Give this transcript a title or use its first line."};
             let space=(editor_room(w)-w.rem_size()*if compact{4.4}else{7.}).clamp(w.rem_size()*3.6,px(282.));
             let mut form=v_flex().w_full().min_w_0().gap_1()
-                .child(Input::new(&title).id("voice-title").text_align(TextAlign::Left).aria_label("Voice note title").w_full())
-                .child(Textarea::new(&body).h(space).accessibility_id("voice-body").text_align(TextAlign::Left).aria_label("Transcript"))
+                .child(text_field(&title).id("voice-title").aria_label("Voice note title").w_full())
+                .child(form_editor(Textarea::new(&body).h(space).accessibility_id("voice-body").text_align(TextAlign::Left).aria_label("Transcript")))
                 .child(caption(hint,cx));
             if !compact&&!stale&&loses_summary{
                 form=form.child(caption("Saving a changed transcript removes its summary and suggestions. Inbox copies stay saved.",cx));
@@ -132,10 +131,10 @@ impl Workspace{
             }
             let (weak,title,body,old)=(weak.clone(),title.clone(),body.clone(),note.clone());
             let label=if mode==Entry::Saved{"Edit voice note"}else{"Review transcript"};
-            dialog.title(dialog_heading(compact_label(w,label,"Transcript"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(695.)))
+            dialog.title(compact_label(w,label,"Transcript"))
                 .child(sheet("voice-edit",w).when(compact,|v|v.max_h((w.viewport_size().height-px(176.)).max(px(90.)))).child(form))
                 .child(h_flex().flex_row_dir(cx).gap_2().flex_wrap().justify_end()
-                    .child(button("back-transcript","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("back-transcript","Cancel"))
                     .child(button("save-voice",if recover{"Save copy"}else{"Save"}).primary().disabled(stale&&!recover||invalid).on_click(move|_,w,cx|{
                         let mut updated=(*old).clone();
                         updated.revise(&title.read(cx).value(),&body.read(cx).value(),mode==Entry::Saved);

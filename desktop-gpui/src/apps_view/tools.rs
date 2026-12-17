@@ -64,7 +64,7 @@ impl Workspace{
                     list.search.reset();list.filter=f;list.expanded=None;cx.notify();
                 })));
         }
-        let (search,page)=view.search.page(&rows,self.narrow,cx);
+        let (search,page)=view.search.page(&rows,self,cx);
         let mut body=stack().gap_3()
             .child(caption("Compare the published remote list (Reference), what the Service supports and the Lease options available here. Leased includes paused connections. Listing a tool grants no access.",cx))
             .child(h_flex().flex_row_dir(cx).flex_wrap().gap_2()

@@ -234,7 +234,7 @@ impl Workspace{
                 .child(caption("Paste JSON or one machine rate per line. For example, East · 2 × H100 at $4/hour for 6 hours plus $3 fees.",cx))
                 .child(Textarea::new(&state.quotes).accessibility_id("arkhai-quotes").aria_label("Rental quotes"))
                 .child(caption("To exclude private terms, list them below with commas.",cx))
-                .child(Input::new(&state.private).text_align(TextAlign::Left).id("arkhai-terms").aria_label("Private terms").small().w_full())
+                .child(text_field(&state.private).id("arkhai-terms").aria_label("Private terms").small().w_full())
                 .child(line().child(button("arkhai-scan","Read quotes").primary()
                     .disabled(size==0||size>api::MAX_RAW_QUOTE_INPUT_BYTES||gpus.is_none()||hours.is_none())
                     .on_click(cx.listener(|s,_,_,cx|{
@@ -372,7 +372,7 @@ impl Workspace{
         let query=state.browse.query(cx);
         let mut rows=book.listings.iter().filter(|r|format!("{} {} {}",r.reference,r.gpu.as_str(),r.listing_id).to_lowercase().contains(&query)).collect::<Vec<_>>();
         rows.sort_by_key(|item|(item.max_hours<hours,item.hourly_vm_cents.saturating_mul(u64::from(hours)).saturating_add(item.fees_cents)));
-        let (tools,page)=state.browse.page(&rows,self.narrow,cx);
+        let (tools,page)=state.browse.page(&rows,self,cx);
         body=body.child(tools);
         for (i,r) in page.iter().enumerate(){
             if hours>r.max_hours{
@@ -433,4 +433,3 @@ impl Workspace{
         body.child(summary).child(probe.child(caption("This compares pasted data only. Cloak has not checked a remote machine. Saved copies omit the raw report.",cx)))
     }
 }
-

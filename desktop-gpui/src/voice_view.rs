@@ -111,7 +111,7 @@ impl Workspace {
 
         if !notes.is_empty()&&self.narrow{
             body=body.child(h_flex().flex_row_dir(cx).child(button("voice-find","Find notes").ghost().icon(Glyph::Search)
-                .on_click(cx.listener(|s,_,w,cx|{s.find_media(w,cx);}))));
+                .on_click(cx.listener(|s,_,w,cx|s.find(w,cx)))));
         }
         if let Audio::Ready(note)=&d.audio{
             let (keep,edit,discard)=(note.id.clone(),note.id.clone(),note.id.clone());
@@ -222,13 +222,13 @@ impl Workspace {
 
     fn discard_preview(&self,id:&str,w:&mut Window,cx:&mut Context<Self>){
         let id=id.to_string();let desk=self.desk.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,465.,move|dialog,w,cx|{
             let (desk,id)=(desk.clone(),id.clone());
             let stale=!matches!(&desk.read(cx).audio,Audio::Ready(n) if n.id==id);
-            dialog.title(dialog_heading(compact_label(w,"Discard transcript?","Discard?"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(465.)))
+            dialog.title(compact_label(w,"Discard transcript?","Discard?"))
                 .child(sheet("voice-discard",w).child(caption(if stale{"Already saved or discarded."}else{"This copy exists only in memory. The original file stays unchanged."},cx)))
                 .child(h_flex().flex_row_dir(cx).flex_wrap().gap_2()
-                    .child(button("cancel-discard","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel-discard","Cancel"))
                     .child(button("confirm-discard","Discard").danger().disabled(stale).on_click(move|_,w,cx|{
                         desk.update(cx,|d,cx|if matches!(&d.audio,Audio::Ready(n) if n.id==id){d.audio=Audio::Idle;cx.notify();});
                         w.close_dialog(cx);
@@ -322,13 +322,13 @@ impl Workspace {
     fn delete_voice(&self,id:&str,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();let weak=cx.weak_entity();
         let Some(note)=desk.read(cx).files.data.voice_note(id).cloned()else{return;};
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,460.,move|dialog,w,cx|{
             let weak=weak.clone();let old=note.clone();
             let changed=desk.read(cx).files.data.voice_note(&note.id)!=Some(&note);
-            dialog.title(dialog_heading(compact_label(w,"Delete transcript?","Delete?"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(460.)))
+            dialog.title(compact_label(w,"Delete transcript?","Delete?"))
                 .child(sheet("voice-delete",w).child(v_flex().gap_2().child(section(note.title.clone()))
                     .child(caption(if changed{"This transcript changed. Reopen it to continue."}else{"Earlier answers, copies in Private Inbox and the original recording will remain."},cx))))
-                .child(h_flex().gap_2().flex_wrap().child(button("keep-record","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(h_flex().gap_2().flex_wrap().child(dismiss("keep-record","Cancel"))
                     .child(button("remove-voice","Delete").danger().disabled(changed).on_click(move|_,w,cx|{
                         let _=weak.update(cx,|s,cx|{
                             s.desk.update(cx,|d,cx|d.change_files(cx,|data|data.voice.retain(|n|n!=&old)));

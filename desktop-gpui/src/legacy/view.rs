@@ -127,7 +127,7 @@ impl Workspace{
         let query=state.browse.query(cx);
         let mut rows=local.versions.values().copied().filter(|c|matches(c,&query)).collect::<Vec<_>>();
         rows.sort_unstable_by(|a,b|source(b).imported.cmp(&source(a).imported).then_with(||b.updated.cmp(&a.updated)).then_with(||a.id.cmp(&b.id)));
-        let (tools,page)=state.browse.page(&rows,self.narrow,cx);
+        let (tools,page)=state.browse.page(&rows,self,cx);
         body=body.child(section(format!("Imported here · {}",number(local.versions.len())))).child(tools);
         let mut list=panel(cx);
         for (i,c)in page.iter().enumerate(){
@@ -254,7 +254,7 @@ impl Workspace{
         let mut list=panel(cx);
         if state.filter==Filter::Issues||batch.rows.is_empty(){
             let issues=batch.issues.iter().filter(|item|item.source.to_lowercase().contains(&query)||item.detail.to_lowercase().contains(&query)).collect::<Vec<_>>();
-            let (tools,page)=state.browse.page(&issues,self.narrow,cx);
+            let (tools,page)=state.browse.page(&issues,self,cx);
             body=body.child(tools);
             for (n,item)in page.iter().enumerate(){
                 if n>0{list=list.child(divider(cx));}
@@ -262,7 +262,7 @@ impl Workspace{
             }
             return body.when(!page.is_empty(),|v|v.child(list));
         }
-        let (tools,page)=state.browse.page(&visible,self.narrow,cx);
+        let (tools,page)=state.browse.page(&visible,self,cx);
         body=body.child(tools);
         for (n,&(i,status,c))in page.iter().enumerate(){
             if n>0{list=list.child(divider(cx));}
@@ -354,7 +354,7 @@ impl Workspace{
             .child(button("legacy-top","Top").on_click(cx.listener(|s,_,_,cx|{s.legacy_top();cx.notify();})))
     }
     fn legacy_detail(&self,body:Div,detail:&Detail,local:&LocalCopies,cx:&Context<Self>)->Div{
-        let back=button("legacy-back","Back").icon(Glyph::ArrowLeft).on_click(cx.listener(|s,_,_,cx|s.leave_legacy_preview(cx)));
+        let back=button("legacy-back","Back").icon(chevron(false,cx)).on_click(cx.listener(|s,_,_,cx|s.leave_legacy_preview(cx)));
         let batch=self.legacy.batch.as_ref();
         let mut actions=line().child(back);
         let Some(c)=detail.conversation(self,cx) else{return body.child(actions).child(caption("This chat is no longer available.",cx))};
@@ -474,7 +474,7 @@ impl Workspace{
         let mut turn=card(cx).child(controls);
         if turns.len()>8{
             let valid=self.jump_target(cx).is_some_and(|i|i<turns.len());
-            let mut seek=line().child(Input::new(&self.legacy.jump).id("legacy-jump").text_align(TextAlign::Left)
+            let mut seek=line().child(text_field(&self.legacy.jump).id("legacy-jump")
                 .aria_label("Turn number").small().w(rems(5.)))
                 .child(button("legacy-jump-go","Go").disabled(!valid).on_click(cx.listener(|s,_,w,cx|s.jump_legacy(w,cx))));
             if !valid&&!self.legacy.jump.read(cx).value().is_empty(){

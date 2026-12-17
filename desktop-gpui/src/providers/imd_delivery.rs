@@ -83,7 +83,7 @@ impl Workspace{
                 .child(self.text_sections("imd-job-id",&job.to_string(),cx));
         }
         card=card.child(caption("Expected SHA-256 · optional",cx))
-            .child(Input::new(&d.expected).text_align(TextAlign::Left).id("imd-expected").aria_label("Expected SHA-256").small().w_full());
+            .child(text_field(&d.expected).id("imd-expected").aria_label("Expected SHA-256").small().w_full());
         if let Some(reference)=&d.reference&&expected.eq_ignore_ascii_case(&reference.digest){
             card=card.child(caption(format!("Saved checksum · {} · {} bytes",stamp(reference.checked),number(reference.size)),cx));
         }else if !raw.is_empty()&&!valid{

@@ -33,12 +33,12 @@ impl Workspace{
                 let summary=format!("{} masked. Review all text before replacing your clipboard.",count(n,"match","matches"));
                 let preview=Rc::new(preview);
                 s.reading.remove("wheel-redacted");
-                w.open_dialog(cx,move|dialog,w,cx|{
+                crate::ui::modal(w,cx,604.,move|dialog,w,cx|{
                     let Some(view)=weak.upgrade()else{return dialog;};
                     let body=view.update(cx,|s,cx|s.text_sections("wheel-redacted",&preview,cx));
                     let weak=weak.clone();
                     let text=preview.clone();
-                    dialog.title(dialog_heading(compact_label(w,"Review masked text","Review"))).w((w.viewport_size().width-px(24.)).min(px(604.))).p(px(14.))
+                    dialog.title(compact_label(w,"Review masked text","Review"))
                         .child(sheet("clipboard-preview",w).child(v_flex().gap_3().child(caption(summary.clone(),cx)).child(body)))
                         .child(h_flex().flex_row_dir(cx).justify_end().flex_wrap().gap(px(6.))
                             .child(button("keep-clipboard","Cancel").px(px(6.)).on_click(|_,w,cx|w.close_dialog(cx)))

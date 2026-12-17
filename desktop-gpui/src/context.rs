@@ -103,7 +103,7 @@ impl Workspace{
         if !self.desk.read(cx).chats.items.contains_key(&id){return}
         let desk=self.desk.clone();
         let view=cx.weak_entity();
-        let filter=cx.new(|cx|InputState::new(w,cx).placeholder("Find a message"));
+        let filter=filter_field("Find a message",w,cx);
         let first=Cell::new(find);
         let page=Rc::new(Cell::new(0usize));
         let selected=Rc::new(Cell::new(false));
@@ -119,11 +119,11 @@ impl Workspace{
                 cx.notify();
             }
         });
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,620.,move|dialog,w,cx|{
             let _=&subscription;
             if first.replace(false){filter.update(cx,|i,cx|i.focus(w,cx));}
             let d=desk.read(cx);
-            let Some(chat)=d.chats.items.get(&id)else{return dialog.title(dialog_heading("Conversation closed"))};
+            let Some(chat)=d.chats.items.get(&id)else{return dialog.title("Conversation closed")};
             let compact=w.viewport_size().width<w.rem_size()*36.;
             let choices=chat.picks(Some(&d.profile));
             let count_used=choices.iter().filter(|p|p.uses()).count();
@@ -177,10 +177,7 @@ impl Workspace{
                     let (page,scroll)=(page.clone(),scroll.clone());
                     move|_:&ClickEvent,w:&mut Window,_:&mut App|{page.set(n);scroll.set_offset(point(px(0.),px(0.)));w.refresh();}
                 };
-                body=body.child(h_flex().gap_2().flex_wrap()
-                    .child(tool("history-prev",Glyph::ChevronLeft,"Previous page").disabled(index==0).on_click(goto(index.saturating_sub(1))))
-                    .child(caption(format!("{} / {}",index+1,pages),cx))
-                    .child(tool("history-next",Glyph::ChevronRight,"Next page").disabled(index+1>=pages).on_click(goto(index+1))));
+                body=body.child(pager(["history-prev","history-next"],"page",index,pages,goto,cx));
             }
             if shown.is_empty(){body=body.child(section(if selected.get()&&terms.is_empty(){"No replies selected"}else{"No matches"}));}
             let mut list=panel(cx);
@@ -215,10 +212,10 @@ impl Workspace{
             let more=view.clone();
             let chat_id=id.clone();
             let preview=chat.route.is_none()&&count_used>0;
-            dialog.w((w.viewport_size().width-px(24.)).min(px(620.))).p_4()
-                .title(dialog_heading(if compact{"Context"}else{"Conversation context"}))
-                .child(div().id("history-list").max_h((w.viewport_size().height*0.65).min((w.viewport_size().height-w.rem_size()*6.-px(65.)).max(px(84.))))
-                    .overflow_y_scroll().track_scroll(&scroll).child(body))
+            dialog.p_4()
+                .title(if compact{"Context"}else{"Conversation context"})
+                .child(tracked("history-list",&scroll).max_h((w.viewport_size().height*0.65).min((w.viewport_size().height-w.rem_size()*6.-px(65.)).max(px(84.))))
+                    .child(body))
                 .child(h_flex().justify_end().gap_2().flex_wrap()
                     .when(preview,|row|{
                         let preview=if compact{tool("preview-history",Glyph::Eye,"Preview earlier messages")}else{button("preview-history","Preview earlier messages").ghost()};
@@ -226,7 +223,7 @@ impl Workspace{
                             w.close_dialog(cx);
                             let _=more.update(cx,|s,cx|s.preview_history(&chat_id,w,cx));
                         }))})
-                    .child(button("history-done","Done").primary().on_click(|_,w,cx|w.close_dialog(cx))))
+                    .child(dismiss("history-done","Done").primary()))
         });
     }
 

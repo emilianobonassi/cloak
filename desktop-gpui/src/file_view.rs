@@ -29,8 +29,8 @@ pub struct FileView {
 
 impl FileView {
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self {
-        let field=cx.new(|cx|InputState::new(w,cx).placeholder("Search files"));
-        let project_filter=cx.new(|cx|InputState::new(w,cx).placeholder("Find project"));
+        let field=filter_field("Search files",w,cx);
+        let project_filter=filter_field("Find project",w,cx);
         cx.subscribe(&project_filter,|s,_,e,cx|if matches!(e,InputEvent::Change){s.file_view.project_page=0;cx.notify();}).detach();
         cx.subscribe_in(&field,w,|s,_,e,_,cx|{
             if matches!(e,InputEvent::Change) {s.query_files(0,cx);}
@@ -204,7 +204,7 @@ impl Workspace {
                     .on_click(cx.listener(move|s,_,_,cx|{s.file_view.scope=Some(key.clone());s.query_files(0,cx);})));
             }
             body=body.child(v_flex().w_full().gap_2()
-                .child(search("find-passage",&v.field,"Search approved folders"))
+                .child(self.page_search("find-passage",&v.field,"Search approved folders"))
                 .child(toolbar));
         }
         if v.target.is_some() || !v.selected.is_empty(){
@@ -344,7 +344,7 @@ impl Workspace {
                     .child(button(("file-jump",ix),"Search").on_click(cx.listener(move|s,_,w,cx|{
                         s.file_view.scope=Some(search.clone());
                         s.file_view.project=None;s.file_view.target=None;s.file_view.selected.clear();
-                        s.query_files(0,cx);s.go(Area::Local.at("files"),w,cx);s.find(w,cx);
+                        s.open_file_search(w,cx);
                     })))
                     .child(button(("file-refresh",ix),"Refresh").ghost().disabled(busy)
                         .on_click(cx.listener(move|s,_,_,cx|s.desk.update(cx,|d,cx|d.refresh_folder(&refresh,cx)))))
@@ -399,20 +399,23 @@ impl Workspace {
         self.file_view.selected.clear();
         self.file_view.project=scope;
         self.file_view.scope=None;
+        self.open_file_search(w,cx);
+    }
+    pub(crate) fn open_file_search(&mut self,w:&mut Window,cx:&mut Context<Self>){
         self.query_files(0,cx);
         self.go(Area::Local.at("files"),w,cx);
-        self.find(w,cx);
+        self.find_after_layout(w,cx);
     }
 }
 impl Workspace {
     pub fn preview_citation(&self,turn:String,i:usize,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();
         let chat=self.chat.id.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,680.,move|dialog,w,cx|{
             let d=desk.read(cx);
             let source=d.chats.items.get(&chat).and_then(|c|c.turns.iter().find(|t|t.id==turn)).filter(|t|!t.preferences.withdrawn)
                 .and_then(|t|t.sources.get(i)).filter(|f|f.origin.as_ref().is_some_and(|o|d.files.data.valid(&o.id)));
-            let mut dialog=dialog.title(dialog_heading(format!("Source [{}]",i+1))).w((w.viewport_size().width-px(22.)).min(px(680.))).p(px(15.));
+            let mut dialog=dialog.title(format!("Source [{}]",i+1)).p(px(15.));
             if let Some(f)=source{
                 let folder=f.origin.as_ref().and_then(|o|d.files.data.folder(&o.id));
                 dialog=dialog.child(sheet("quote-reader",w).child(v_flex().gap_2()
@@ -421,7 +424,7 @@ impl Workspace {
                     .child(div().w_full().text_sm().line_height(rems(1.35)).child(SelectableText::new("text",f.text.clone())))
                     .child(caption("Snapshot from this conversation.",cx))));
             }else{dialog=dialog.child(caption("This source is no longer available.",cx));}
-            dialog.child(button("quote-close","Done").on_click(|_,w,cx|w.close_dialog(cx)))
+            dialog.child(dismiss("quote-close","Done"))
         });
     }
 }

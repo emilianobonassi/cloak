@@ -52,7 +52,11 @@ impl Imd{
             InputEvent::Change=>{s.work.providers.imd.error=None;cx.notify();}
             _=>{}
         }).detach();
-        Self{tab:Tab::Workers,lookup,filters:std::array::from_fn(|_|field("","Filter this list",w,cx)),cache:VecDeque::new(),detail:vec![],origin:None,error:None,
+        Self{tab:Tab::Workers,lookup,filters:std::array::from_fn(|_|{
+            let filter=filter_field("Filter this list",w,cx);
+            cx.subscribe(&filter,|_,_,e,cx|if matches!(e,InputEvent::Change){cx.notify()}).detach();
+            filter
+        }),cache:VecDeque::new(),detail:vec![],origin:None,error:None,
             working_only:[false;2],draft:imd_draft::Draft::new(w,cx),delivery:imd_delivery::Delivery::new(w,cx)}
     }
     pub(super) fn stop(&mut self){self.draft.job=None;self.delivery.clear();}
@@ -162,7 +166,7 @@ impl Workspace{
         let can_lookup=online||parse_imd_lookup(&input).is_some_and(|r|m.get(&r).is_some());
         let lookup=if self.narrow{v_flex()}else{h_flex()};
         let form=lookup.gap_2().items_start().w_full()
-            .child(div().min_w_0().when_else(self.narrow,|v|v.w_full(),|v|v.flex_1()).child(search("imd-id",&m.lookup,"Seat, address or explorer link")))
+            .child(div().min_w_0().when_else(self.narrow,|v|v.w_full(),|v|v.flex_1()).child(self.page_search("imd-id",&m.lookup,"Seat, address or explorer link")))
             .child(button("imd-lookup","Inspect").disabled(input.trim().is_empty()||!can_lookup)
                 .on_click(cx.listener(|s,_,w,cx|s.imd_lookup(w,cx))));
         body=body.child(self.public_work("api.imd.fun",cx)).child(form);
@@ -192,7 +196,7 @@ impl Workspace{
         let title=label(&page.route);
         let mut actions=line();
         if !m.detail.is_empty(){
-            actions=actions.child(button("imd-back","Back").icon(Glyph::ArrowLeft).on_click(cx.listener(|s,_,_,cx|{
+            actions=actions.child(button("imd-back","Back").icon(chevron(false,cx)).on_click(cx.listener(|s,_,_,cx|{
                 s.work.stop();
                 let m=&mut s.work.providers.imd;
                 m.detail.pop();m.error=None;s.scroll.set_offset(point(px(0.),px(0.)));cx.notify();
@@ -227,7 +231,7 @@ impl Workspace{
             let switch=button("imd-working","Working only").when(m.working_only[m.filter_index()],|b|b.icon(Glyph::Check))
                 .on_click(cx.listener(|s,_,_,cx|{let m=&mut s.work.providers.imd;let i=m.filter_index();m.working_only[i]=!m.working_only[i];cx.notify();}));
             body=body.child(line.w_full().gap_2()
-                .child(div().min_w_0().when_else(self.narrow,|v|v.w_full(),|v|v.flex_1()).child(search("imd-query",&m.filters[m.filter_index()],"Filter list"))).child(switch));
+                .child(div().min_w_0().when_else(self.narrow,|v|v.w_full(),|v|v.flex_1()).child(self.page_search("imd-query",&m.filters[m.filter_index()],"Filter list"))).child(switch));
         }
         for (i,section_) in entry.page.sections.iter().enumerate(){
             let mut card=panel(cx).gap_2().p_3();

@@ -138,7 +138,7 @@ impl Preview {
 impl Workspace {
     pub fn choose_import(&self,w:&mut Window,cx:&mut Context<Self>){
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,480.,move|dialog,w,cx|{
             let pick=|folder|{
                 let weak=weak.clone();
                 button(if folder{"import-folder"}else{"import-json"},if folder{"Onefold folder…"}else{"Profile file…"})
@@ -147,7 +147,7 @@ impl Workspace {
                         let _=weak.update(cx,|s,cx|s.pick_profile(folder,w,cx));
                     })
             };
-            dialog.title(dialog_heading(compact_label(w,"Import preferences","Import"))).w((w.viewport_size().width-px(22.)).min(px(480.))).p(px(14.))
+            dialog.title(compact_label(w,"Import preferences","Import"))
                 .child(sheet("import-options",w).child(v_flex().gap_3()
                     .child(caption("Review a Cloak profile in JSON or choose the folder containing core.md and your guides. Nothing is saved until you choose items.",cx))
                     .child(h_flex().flex_wrap().gap_2().child(pick(false)).child(pick(true)))))
@@ -180,7 +180,7 @@ impl Workspace {
         let expanded=Rc::new(RefCell::new(BTreeSet::<usize>::new()));
         let page=Rc::new(Cell::new(0usize));
         let preview=Rc::new(preview);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,640.,move|dialog,w,cx|{
             let profile=&desk.read(cx).profile;
             let stale=profile.revision!=revision || !profile.state.available();
             let choices=preview.candidates.len();
@@ -220,10 +220,10 @@ impl Workspace {
                 body=body.child(h_flex().flex_wrap().gap_2().child(button("prev-import","Previous").disabled(page.get()==0).on_click(move|_,w,_|{prev.set(prev.get().saturating_sub(1));w.refresh();}))
                         .child(button("next-import","Next").disabled((page.get()+1)*20>=choices).on_click(move|_,w,_|{next.set(next.get()+1);w.refresh();})));
             }
-            dialog.title(dialog_heading(compact_label(w,"Review import","Review"))).w((w.viewport_size().width-px(22.)).min(px(640.))).p(px(14.))
+            dialog.title(compact_label(w,"Review import","Review"))
                 .child(sheet("import-preview",w).child(body))
                 .child(h_flex().gap_2().flex_wrap().justify_end()
-                    .child(button("cancel-profile-import","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel-profile-import","Cancel"))
                     .child(button("add-selected",if w.viewport_size().width<w.rem_size()*20.{"Add".to_string()}else{format!("Import {n}")}).primary().disabled(stale||n==0).on_click(move|_,w,cx|{
                         let items=rows.borrow().iter().map(|i|data.candidates[*i].clone()).collect::<Vec<_>>();
                         w.close_dialog(cx);
@@ -255,7 +255,7 @@ pub fn export_preferences(&self,w:&mut Window,cx:&mut Context<Self>){
         let weak=cx.weak_entity();
         let chosen=Rc::new(RefCell::new(BTreeSet::<Category>::new()));
         let include=Rc::new(Cell::new(false));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,500.,move|dialog,w,cx|{
             let p=&desk.read(cx).profile;
             let eligible=p.items.iter().filter(|i|p.active(i)&&i.scope.is_none()&&i.guide.is_none()).collect::<Vec<_>>();
             let mut body=v_flex().gap_3().w_full()
@@ -285,7 +285,7 @@ pub fn export_preferences(&self,w:&mut Window,cx:&mut Context<Self>){
                 .on_click(move|&on,w,_|{source.set(on);w.refresh();}))
                 .child(caption(format!("{} selected",count(many,"preference","preferences")),cx))
                 .child(h_flex().gap_2().flex_wrap().child(export(false)).child(export(true)));
-            dialog.title(dialog_heading(compact_label(w,"Export profile","Export"))).w((w.viewport_size().width-px(22.)).min(px(500.))).p(px(14.))
+            dialog.title(compact_label(w,"Export profile","Export"))
                 .child(sheet("profile-export-options",w).child(body))
         });
     }

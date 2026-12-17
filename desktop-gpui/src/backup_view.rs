@@ -65,7 +65,7 @@ impl Workspace{
             let mut copies=panel(cx).p_3().gap_1().child(section("Restored workspaces"));
             let query=self.copies.query(cx);
             let rows=d.copies.list.iter().filter(|v|query.is_empty()||v.title().to_lowercase().contains(&query)).collect::<Vec<_>>();
-            let (filter,rows)=self.copies.page(&rows,self.narrow,cx);
+            let (filter,rows)=self.copies.page(&rows,self,cx);
             if d.copies.list.len()>8||!query.is_empty(){copies=copies.child(filter);}
             for (i,&info) in rows.iter().enumerate(){
                 let copy=info.clone();
@@ -124,7 +124,7 @@ fn open_backup(&self,w:&mut Window,cx:&mut Context<Self>){
         let confirm=cx.new(|cx|InputState::new(w,cx).masked(true).placeholder("Repeat password"));
         let first=Cell::new(true);
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,440.,move|dialog,w,cx|{
             if first.replace(false){field.update(cx,|i,cx|i.focus(w,cx));}
             let value=Zeroizing::new(field.read(cx).text().to_string());
             let second=Zeroizing::new(confirm.read(cx).text().to_string());
@@ -133,13 +133,13 @@ fn open_backup(&self,w:&mut Window,cx:&mut Context<Self>){
             let message=if let Some(p)=&path{format!("Enter the password for {}.",middle(&p.file_name().unwrap_or_default().to_string_lossy(),45))}
                 else{"Use at least 12 characters. Keep the password somewhere safe. Cloak can’t recover it.".into()};
             let mut body=v_flex().gap_3().child(div().text_sm().child(message))
-                .child(Input::new(&field).id("archive-password").aria_label("Backup password").mask_toggle());
+                .child(text_field(&field).id("archive-password").aria_label("Backup password").mask_toggle());
             if !open{
-                body=body.child(Input::new(&confirm).id("archive-repeat").aria_label("Repeat backup password").mask_toggle());
+                body=body.child(text_field(&confirm).id("archive-repeat").aria_label("Repeat backup password").mask_toggle());
                 if mismatch&&!second.is_empty(){body=body.child(caption("The passwords don’t match.",cx).text_color(cx.theme().danger));}
             }
             let (input,weak,path)=(field.clone(),weak.clone(),path.clone());
-            body=body.child(h_flex().gap_2().flex_wrap().child(button("archive-dismiss","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+            body=body.child(h_flex().gap_2().flex_wrap().child(dismiss("archive-dismiss","Cancel"))
                 .child(button("archive-unlock",if open{"Review"}else{"Save…"}).primary().disabled(value.is_empty()||short||mismatch)
                     .on_click(move|_,w,cx|{
                         let secret=Zeroizing::new(input.read(cx).text().to_string());
@@ -149,8 +149,8 @@ fn open_backup(&self,w:&mut Window,cx:&mut Context<Self>){
                             None=>s.write_archive(secret,cx),
                         });
                     })));
-            dialog.title(dialog_heading(if open{compact_label(w,"Open backup","Open")}else{compact_label(w,"Protect backup","Protect")}))
-                .w((w.viewport_size().width-px(22.)).min(px(440.))).p(px(14.)).child(sheet("backup-password",w).child(body))
+            dialog.title(if open{compact_label(w,"Open backup","Open")}else{compact_label(w,"Protect backup","Protect")})
+                .child(sheet("backup-password",w).child(body))
         });
     }
     fn backup_status(&self,cx:&mut Context<Self>){

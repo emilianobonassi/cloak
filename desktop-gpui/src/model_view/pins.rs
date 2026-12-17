@@ -55,7 +55,7 @@ impl Workspace{
         let mut matches=store.data.artifacts.iter().rev().filter(|a|
             query.split_whitespace().all(|s|a.display_name.to_lowercase().contains(s)||a.artifact_id.to_lowercase().contains(s)||source(a).to_lowercase().contains(s)||a.files.iter().any(|f|f.path.to_lowercase().contains(s)))).collect::<Vec<_>>();
         matches.sort_by_key(|a|pins.active()!=Some(&a.artifact_id));
-        let (tools,rows)=search.page(&matches,self.narrow,cx);
+        let (tools,rows)=search.page(&matches,self,cx);
         body=body.child(tools);
         for (index,a) in rows.iter().enumerate(){
             let id=&a.artifact_id;
@@ -164,18 +164,18 @@ impl Workspace{
         let first=Cell::new(true);
         let weak=cx.weak_entity();
         let issue=std::rc::Rc::new(Cell::new(None::<&'static str>));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,600.,move|dialog,w,cx|{
             let weak=weak.clone();
             if first.replace(false){text.update(cx,|f,cx|f.focus(w,cx));}
             let field=text.clone();
             let error=issue.clone();
-            dialog.title(dialog_heading(compact_label(w,"Import model recipe","Recipe"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(600.)))
+            dialog.title(compact_label(w,"Import model recipe","Recipe"))
                 .child(v_flex().gap_2().flex_shrink_0()
-                    .child(Textarea::new(&text).h((w.viewport_size().height*0.31).min(px(225.))).text_align(TextAlign::Left)
-                        .accessibility_id("recipe-json").aria_label("Model recipe JSON"))
+                    .child(form_editor(Textarea::new(&text).h((w.viewport_size().height*0.31).min(px(225.))).text_align(TextAlign::Left)
+                        .accessibility_id("recipe-json").aria_label("Model recipe JSON")))
                     .child(caption(issue.get().unwrap_or("Review model and file details before saving."),cx)))
                 .footer(actions(cx).justify_end()
-                    .child(button("pin-cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("pin-cancel","Cancel"))
                     .child(button("pin-review","Review").primary().on_click(move|_,w,cx|{
                         match pins::decode(field.read(cx).value().trim()){
                             Err(e)=>{error.set(Some(e));w.refresh();}
@@ -197,7 +197,7 @@ impl Workspace{
         let snapshot=self.desk.read(cx).catalog.pins.store.clone();
         let Some(snapshot)=snapshot else{self.notice("Open Pinned models to check the library.",cx);return;};
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,570.,move|dialog,w,cx|{
             let weak=weak.clone();
             let Some(owner)=weak.upgrade()else{return dialog;};
             let d=owner.read(cx).desk.read(cx);
@@ -238,8 +238,8 @@ impl Workspace{
                 info=info.child(caption("Connected apps will return to the local default.",cx));
             }
             let edit=change.clone();
-            dialog.title(dialog_heading(if remove{compact_label(w,"Remove pin?","Remove?")}else{compact_label(w,"Review model pin","Review")})).p(px(14.))
-                .w((w.viewport_size().width-px(22.)).min(px(570.))).child(info.flex_shrink_0())
+            dialog.title(if remove{compact_label(w,"Remove pin?","Remove?")}else{compact_label(w,"Review model pin","Review")})
+                .child(info.flex_shrink_0())
                 .footer(actions(cx).justify_end()
                     .child(button("keep-pins",compact_label(w,"Cancel","Back")).on_click(|_,w,cx|w.close_dialog(cx)))
                     .child(button("apply-pin",verb).when(remove,|b|b.danger()).when(!remove,|b|b.primary())
@@ -247,8 +247,7 @@ impl Workspace{
                         w.close_dialog(cx);
                         let _=weak.update(cx,|s,cx|{
                             s.desk.update(cx,|d,cx|d.change_pin(edit.clone(),cx));
-                            s.model_view.pins.field.update(cx,|q,cx|q.set_value("",w,cx));
-                            s.model_view.pins.reset();
+                            s.model_view.pins.clear(w,cx);
                             s.go(Area::Local.at("models").detail("pins"),w,cx);
                             s.scroll.set_offset(point(px(0.),px(0.)));
                         });
@@ -270,7 +269,7 @@ impl Workspace{
         let first=Cell::new(true);
         let previous=Cell::new(None);
         let scroll=ScrollHandle::new();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,510.,move|dialog,w,cx|{
             if first.replace(false){fields[0].update(cx,|f,cx|f.focus(w,cx));}
             let d=desk.read(cx);
             let pins=&d.catalog.pins;
@@ -291,13 +290,13 @@ impl Workspace{
             let focused=fields.iter().position(|field|field.read(cx).focus_handle(cx).is_focused(w));
             if previous.replace(focused)!=focused&&let Some(i)=focused{scroll.scroll_to_item(i+1);}
             let short=w.viewport_size().width<w.rem_size()*20.;
-            let mut form=sheet("edit-pin",w).track_scroll(&scroll).flex_shrink_0()
+            let mut form=tracked("edit-pin",&scroll).w_full().min_w_0().max_h(sheet_height(w)).flex_shrink_0()
                 .max_h((w.viewport_size().height-px(140.)-w.rem_size()*3.8).min(w.rem_size()*29.).max(px(98.)))
                 .child(v_flex().gap_1().child(section(middle(&art.display_name,if short{14}else{72})))
                     .child(caption(format!("2,048 to {} tokens. Blank fields use defaults.",number(limit as usize)),cx)));
             for ((id,label),field) in [("pin-context","Context tokens"),("pin-temperature","Temperature"),("pin-top-p","Top P"),("pin-seed","Seed")].into_iter().zip(&fields){
                 form=form.child(v_flex().min_w_0().gap_1().py_1().child(caption(label,cx))
-                    .child(Input::new(field).id(id).aria_label(label).text_align(TextAlign::Left)));
+                    .child(text_field(field).id(id).aria_label(label)));
             }
             let active=pins.active()==Some(&art.artifact_id);
             form=form.child(caption(if active{"Connected apps will return to the local default. Choose Use for apps again to apply the new settings."}
@@ -308,9 +307,9 @@ impl Workspace{
                         .on_click(move|_,w,cx|for (i,field) in reset.iter().enumerate(){
                             field.update(cx,|f,cx|f.set_value(if i==0{limit.to_string()}else{String::new()},w,cx));
                         })));
-            dialog.title(dialog_heading(compact_label(w,"Edit model settings","Settings"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(510.)))
+            dialog.title(compact_label(w,"Edit model settings","Settings"))
                 .child(form).footer(actions(cx).justify_end()
-                    .child(button("cancel-tuning","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel-tuning","Cancel"))
                     .child(button("save-tuning","Save").primary().disabled(pins.busy||parsed.as_ref().is_err()||parsed.as_ref().ok()==Some(&p))
                         .on_click(move|_,w,cx|{
                             if let Ok(edit)=&parsed{
@@ -333,10 +332,10 @@ impl Workspace{
         let weak=cx.weak_entity();
         let id=format!("pin-files-{key}");
         self.reading.remove(&id);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,670.,move|dialog,w,cx|{
             let Ok(list)=weak.update(cx,|s,cx|s.text_sections(&id,&contents,cx))else{return dialog;};
-            dialog.title(dialog_heading(compact_label(w,"Pinned files","Files"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(670.)))
-                .child(list.flex_shrink_0()).footer(actions(cx).justify_end().child(button("pin-files-done","Done").on_click(|_,w,cx|w.close_dialog(cx))))
+            dialog.title(compact_label(w,"Pinned files","Files"))
+                .child(list.flex_shrink_0()).footer(actions(cx).justify_end().child(dismiss("pin-files-done","Done")))
         });
     }
 }

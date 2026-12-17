@@ -45,7 +45,7 @@ impl Workspace{
         let mut body=self.collection_header("Recipes",cx);
         let route=Area::Local.at("recipes");
         if let Some(id)=self.route.detail.as_deref(){
-            body=body.child(h_flex().child(self.link("all-recipes","Recipes",route,cx).ghost().icon(Glyph::ChevronLeft)));
+            body=body.child(h_flex().child(self.link("all-recipes","Recipes",route,cx).ghost().icon(chevron(false,cx))));
             body=match id {
                 "translate"=>body.child(self.translate(cx)),
                 "offline"=>body.child(self.readiness(cx)),
@@ -65,7 +65,7 @@ impl Workspace{
         let v=&self.recipes;
         let query=v.list.query(cx);
         let all=Recipe::builtins().into_iter().chain(d.files.data.recipes.iter().cloned()).filter(|r|query.is_empty()||r.title.to_lowercase().contains(&query)||r.phrases.join(" ").to_lowercase().contains(&query)).collect::<Vec<_>>();
-        let (tools,rows)=v.list.page(&all,self.narrow,cx);
+        let (tools,rows)=v.list.page(&all,self,cx);
         body=body.child(caption("Review every indexed document in a folder. Compare matching passages with a local model or save a report.",cx));
         if d.files.data.recipes.len()>2||!query.is_empty(){body=body.child(tools);}
         if !rows.is_empty(){
@@ -126,8 +126,7 @@ impl Workspace{
         let Some((review,scan))=Review::prepare(&self.desk.read(cx).files,recipe,folder)else{return;};
         self.clear_report(cx);
         let id=review.id.clone();
-        self.recipes.findings.field.update(cx,|f,cx|f.set_value("",w,cx));
-        self.recipes.findings.reset();
+        self.recipes.findings.clear(w,cx);
         self.recipes.report=Some(review);
         cx.spawn(async move|weak,cx|{
             let result=smol::unblock(scan).await;
@@ -183,7 +182,7 @@ fn report_view(&self,r:&Review,report:&Report,cx:&Context<Self>)->Div{
             if e.matches.is_empty() && path{all.push((e,None));}
             for i in e.matches.clone(){if path||report.hits[i].text.to_lowercase().contains(&filter){all.push((e,Some(i)));}}
         }
-        let (tools,shown)=self.recipes.findings.page(&all,self.narrow,cx);
+        let (tools,shown)=self.recipes.findings.page(&all,self,cx);
         body=body.child(tools);
         let mut list=panel(cx);
         for (pos,(entry,idx)) in shown.iter().enumerate(){
@@ -287,7 +286,7 @@ fn recipe_editor(&self,seed:Option<Recipe>,edit:bool,w:&mut Window,cx:&mut Conte
         let desk=self.desk.clone();let weak=cx.weak_entity();let first=Cell::new(true);
         let title=cx.new(|cx|InputState::new(w,cx).placeholder("Title").default_value(seed.as_ref().map(|r|r.title.clone()).unwrap_or_default()));
         let query=cx.new(|cx|TextareaState::new(w,cx).placeholder("One phrase per line").auto_grow(2,8).default_value(seed.as_ref().map(|r|r.phrases.join("\n")).unwrap_or_default()));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,530.,move|dialog,w,cx|{
             if first.replace(false){title.update(cx,|s,cx|s.focus(w,cx));}
             let files=&desk.read(cx).files;
             let original=seed.as_ref().filter(|_|edit);
@@ -298,13 +297,13 @@ fn recipe_editor(&self,seed:Option<Recipe>,edit:bool,w:&mut Window,cx:&mut Conte
                 else if let Err(e)=&proposal{Some(e.to_string())}
                 else if proposal.as_ref().is_ok_and(|r|!r.unique(files,prior)){Some("That name is already in use.".into())}
                 else{None};
-            let form=v_flex().w_full().gap_2().child(Input::new(&title).aria_label("Recipe title")).child(Textarea::new(&query).aria_label("Search phrases"))
+            let form=v_flex().w_full().gap_2().child(text_field(&title).aria_label("Recipe title")).child(Textarea::new(&query).aria_label("Search phrases"))
                 .child(caption(problem.clone().unwrap_or_else(||"Use commas or new lines between phrases.".into()),cx));
             let (weak,existing,title,query)=(weak.clone(),original.cloned(),title.clone(),query.clone());
-            dialog.title(dialog_heading(compact_label(w,if edit{"Edit recipe"}else{"New recipe"},"Recipe"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(530.)))
+            dialog.title(compact_label(w,if edit{"Edit recipe"}else{"New recipe"},"Recipe"))
                 .child(sheet("recipe-form",w).child(form))
                 .child(h_flex().gap_2().flex_wrap().justify_end()
-                    .child(button("discard-recipe","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("discard-recipe","Cancel"))
                     .child(button("commit-recipe","Save").primary().disabled(problem.is_some()).on_click(move|_,w,cx|{
                         let Ok(mut next)=Recipe::draft(&title.read(cx).value(),&query.read(cx).value())else{return;};
                         let _=weak.update(cx,|s,cx|{
@@ -318,7 +317,7 @@ fn recipe_editor(&self,seed:Option<Recipe>,edit:bool,w:&mut Window,cx:&mut Conte
                             s.desk.update(cx,|d,cx|d.change_files(cx,|data|{
                                 data.recipes.retain(|r|r.id!=id);data.recipes.insert(0,next);
                             }));
-                            s.recipes.list.field.update(cx,|f,cx|f.set_value("",w,cx));s.recipes.list.reset();
+                            s.recipes.list.clear(w,cx);
                             w.close_dialog(cx);s.go(Area::Local.at("recipes").detail(id),w,cx);
                         });
                     })))
@@ -326,14 +325,14 @@ fn recipe_editor(&self,seed:Option<Recipe>,edit:bool,w:&mut Window,cx:&mut Conte
     }
     fn delete_recipe(&self,recipe:&Recipe,w:&mut Window,cx:&mut Context<Self>){
         let weak=cx.weak_entity();let desk=self.desk.clone();let recipe=recipe.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,440.,move|dialog,w,cx|{
             let stale=!desk.read(cx).files.data.recipes.contains(&recipe);
             let weak=weak.clone();let old=recipe.clone();
-            dialog.title(dialog_heading(compact_label(w,"Delete recipe?","Delete?"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(440.)))
+            dialog.title(compact_label(w,"Delete recipe?","Delete?"))
                 .child(sheet("recipe-delete",w).child(v_flex().gap_2().child(section(recipe.title.clone()))
                     .child(caption(if stale{"This recipe changed. Reopen it to continue."}else{"Source files, exported reports and previous answers will stay."},cx))))
                 .child(h_flex().flex_wrap().gap_2()
-                    .child(button("keep-recipe","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("keep-recipe","Cancel"))
                     .child(button("remove-recipe","Delete").danger().disabled(stale).on_click(move|_,w,cx|{
                         let _=weak.update(cx,|s,cx|{
                             s.desk.update(cx,|d,cx|d.change_files(cx,|data|data.recipes.retain(|r|r!=&old)));

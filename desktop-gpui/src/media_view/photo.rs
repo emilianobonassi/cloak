@@ -1,4 +1,5 @@
 use super::*;
+use gpui_kit::component::scroll::{Scrollbar,ScrollbarAxis};
 use std::{cell::Cell,rc::Rc};
 
 impl Workspace{
@@ -14,16 +15,17 @@ impl Workspace{
             let viewport=w.viewport_size();
             let compact=viewport.width<w.rem_size()*22.;
             let wide=(viewport.width.as_f32()-26.).min(1450.);
-            let dialog=dialog.title(dialog_heading("Image")).p(px(12.)).w(px(wide));
-            let finish=button("close-image","Done").on_click(|_,w,cx|w.close_dialog(cx));
+            let dialog=dialog.text_start(cx).on_ok(|_,_,cx|{cx.propagate();false}).title("Image").p(px(12.)).w(px(wide));
+            let finish=dismiss("close-image","Done");
             let owner=weak.upgrade();
             let available=owner.as_ref().map(|owner|owner.read(cx)).and_then(|s|{
                 let item=s.media.scan.as_ref()?.item(&id)?;
-                (s.route.detail.as_ref()==Some(&id)).then_some((&item.readout.regions,&s.media.reader.chosen))
+                (s.route.detail.as_ref()==Some(&id)).then_some((&item.readout,&s.media.reader.chosen))
             });
-            let Some((regions,chosen))=available else{
+            let Some((readout,chosen))=available else{
                 return dialog.child(caption("This preview is no longer available.",cx)).child(finish);
             };
+            let regions=&readout.regions;
             let view_width=(wide-28.).max(120.);
             let view_height=(viewport.height.as_f32()-104.-rem*if compact{7.3}else{4.5}).max(96.);
             let fit=(view_width/width as f32).min(view_height/height as f32);
@@ -32,12 +34,14 @@ impl Workspace{
             let mut image=div().relative().w(px(shown_w)).h(px(shown_h)).flex_shrink_0()
                 .child(img(picture.clone()).w_full().h_full().object_fit(ObjectFit::Contain));
             if boxes.get(){
+                let mut lines=readout.text.lines();
                 for (i,&[x,y,width,height]) in regions.iter().enumerate(){
                     let on=chosen.contains(&i);
                     let color=cx.theme().link;
                     let weak=weak.clone();
-                    image=image.child(div().id(("image-line",i)).role(Role::Button).absolute().cursor_pointer()
-                        .accessibility_id(format!("image-line-{i}")).aria_label(format!("{} line {}",if on{"Deselect"}else{"Select"},i+1))
+                    image=image.child(base::Button::new(("image-line",i)).aria_toggled(on.into()).absolute().cursor_pointer()
+                        .accessibility_id(format!("image-line-{i}")).accessibility_label(format!("Line {} · {}",i+1,brief(lines.next().unwrap_or_default(),84)))
+                        .focus_visible(move|v|v.border_2().border_color(color).bg(color.opacity(0.27)))
                         .left(relative(x)).top(relative(y)).w(relative(width)).h(relative(height))
                         .border_1().border_color(color.opacity(if on{1.}else{0.58}))
                         .bg(color.opacity(if on{0.34}else{0.05})).hover(move|v|v.bg(color.opacity(0.21)))
@@ -72,10 +76,11 @@ impl Workspace{
                 .when(shown_w<=view_width,|v|v.justify_center())
                 .when(shown_h<=view_height,|v|v.items_center())
                 .bg(cx.theme().sidebar).child(image);
+            let area=Scrollbar::bind_scroll_parent(area,Rc::new(scroll.clone()),ScrollbarAxis::Both);
             dialog.child(controls).child(area).child(h_flex().flex_row_dir(cx).w_full().gap_2().justify_between()
                 .child(caption(if regions.is_empty(){format!("{width} × {height} px")}
                     else if compact{format!("{} selected",number(chosen.len()))}
-                    else{format!("{} selected · Click text boxes to add or remove lines.",number(chosen.len()))},cx).flex_1().min_w_0())
+                    else{format!("{} selected · Click a line or use Tab and Space to select it.",number(chosen.len()))},cx).flex_1().min_w_0())
                 .child(finish))
         });
     }

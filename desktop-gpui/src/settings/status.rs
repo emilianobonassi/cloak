@@ -188,7 +188,7 @@ pub(super) fn diagnostic_report(d:&Desk)->String{
         build_name(),d.prefs.network(),if d.cloud.tor.ready(){"Ready"}else{"Not ready"},api(d),downloads(d),
         d.models.backend.label(),engine(d),count(d.models.ready().count(),"model available","models available"),
         count(d.packs.installed.len(),"file installed","files installed"),count(d.guide.pages.len(),"page","pages"),
-        if d.warning.is_some(){"Session only"}else{"No warning"},history(d))
+        if d.settings_file.issue.is_some(){"Session only"}else{"No warning"},history(d))
 }
 
 impl Workspace{
@@ -410,7 +410,7 @@ impl Workspace{
             let text=format!("{} {} {} {} {} {} {} {}",v.title,v.name,v.engine,v.id,v.scope,v.summary,v.platforms.join(" "),v.invariants.join(" ")).to_lowercase();
             query.split_whitespace().all(|word|text.contains(word))
         }).collect::<Vec<_>>();
-        let (controls,page)=browse.page(&rows,self.narrow,cx);
+        let (controls,page)=browse.page(&rows,self,cx);
         table.child(controls.px_4().pb_3()).children(page.iter().map(|v|{
             let id=v.id.as_str();
             let expanded=view.expanded==Some(id);

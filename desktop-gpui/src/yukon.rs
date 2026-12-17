@@ -159,7 +159,7 @@ impl Workspace{
             let mut rows=state.studies.iter().filter(|(_,a)|a.data.track.title.to_lowercase().contains(&q)).collect::<Vec<_>>();
             rows.sort_by_key(|(_,a)|std::cmp::Reverse(a.opened));
             if state.studies.is_empty(){return body.child(caption("Open a challenge to start a workspace. Save a copy to keep it after closing this window.",cx));}
-            let (bar,visible)=state.open.page(&rows,self.narrow,cx);
+            let (bar,visible)=state.open.page(&rows,self,cx);
             let mut list=panel(cx);
             for (i,(id,item))in visible.iter().enumerate(){
                 if i>0{list=list.child(divider(cx));}
@@ -227,7 +227,7 @@ impl Workspace{
         let q=state.browse.query(cx);
         let mut tracks=state.active();
         tracks.retain(|t|q.is_empty()||format!("{} {} {} {} {} {}",t.name,t.title,t.id,t.status,t.requirements,t.category.as_deref().unwrap_or("")).to_lowercase().contains(&q));
-        let (bar,items)=state.browse.page(&tracks,self.narrow,cx);
+        let (bar,items)=state.browse.page(&tracks,self,cx);
         body=body.child(filters).child(bar);
         if tracks.is_empty()&&state.filter!=1&&!q.is_empty(){
             body=body.child(button("track-all","Search all challenges").on_click(cx.listener(|s,_,_,cx|{

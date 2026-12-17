@@ -90,8 +90,7 @@ impl Workspace {
         };
         let base=["/v1","/v1/models","/v1/chat/completions"].into_iter().find_map(|end|url.strip_suffix(end)).unwrap_or(&url).to_owned();
         state.result=None;
-        state.browse.reset();
-        state.browse.field.update(cx,|field,cx|field.set_value("",w,cx));
+        state.browse.clear(w,cx);
         self.local_operation(Request::List(base),w,cx);
     }
 
@@ -165,7 +164,7 @@ impl Workspace {
             .child(caption("List models from one app on this computer. Ask opens a temporary conversation and keeps your usual chat model selected.",cx))
             .child(panel(cx).p_4().gap_2().child(section("Server address"))
                 .child(caption("For example, http://127.0.0.1:11434",cx))
-                .child(Input::new(&server.address).text_align(TextAlign::Left).aria_label("Local server address").id("server-address"))
+                .child(text_field(&server.address).aria_label("Local server address").id("server-address"))
                 .when(offline,|v|v.child(caption("Strict offline is on. Other apps can forward requests, so server access is paused.",cx)))
                 .child(h_flex().flex_row_dir(cx).justify_flex_start().flex_wrap().gap_2()
                     .child(button("list-models",if checking{"Checking…"}else{"List models"}).primary()
@@ -178,7 +177,7 @@ impl Workspace {
                 Ok(list)=>{
                     let query=server.browse.query(cx);
                     let matches=list.ids.iter().enumerate().filter(|(_,id)|id.to_lowercase().contains(&query)).collect::<Vec<_>>();
-                    let (tools,rows)=server.browse.page(&matches,self.narrow,cx);
+                    let (tools,rows)=server.browse.page(&matches,self,cx);
                     let mut panel=panel(cx);
                     for (i,(ix,id)) in rows.iter().enumerate() {
                         let text=(*id).clone();

@@ -27,10 +27,10 @@ impl Workspace{
             let rows=tasks.into_iter().filter(|(n,a)|a.review==decision&&(query.is_empty()||selected(a)||n.title.to_lowercase().contains(&query))).collect::<Vec<_>>();
             if rows.is_empty()&&query.is_empty(){
                 return view.child(caption(if decision==Decision::Pending{"No suggestions left to review."}else{"Save a suggested task to keep an Inbox copy."},cx))
-                    .child(div().id("voice-search").anchor_scroll(self.reader_anchor()).child(search("record-filter",&v.list.field,"Filter results")));
+                    .child(self.page_search("record-filter",&v.list.field,"Filter results"));
             }
-            let (tools,shown)=v.list.page(&rows,self.narrow,cx);
-            view=view.child(tools.id("voice-search").anchor_scroll(self.reader_anchor()));
+            let (tools,shown)=v.list.page(&rows,self,cx);
+            view=view.child(tools);
             for (i,(n,a)) in shown.iter().enumerate(){
                 if i>0{list=list.child(divider(cx));}
                 list=list.child(v_flex().min_w_0().p_3().gap_2()
@@ -39,7 +39,7 @@ impl Workspace{
             return view.when(!shown.is_empty(),|v|v.child(list));
         }
         let all=notes.iter().filter(|n|n.matches(&query)).collect::<Vec<_>>();
-        let (tools,shown)=v.list.page(&all,self.narrow,cx);
+        let (tools,shown)=v.list.page(&all,self,cx);
         for (i,n) in shown.iter().enumerate(){
             if i>0{list=list.child(divider(cx));}
             let excerpt=if !query.is_empty()&&n.transcript.to_lowercase().contains(&query){
@@ -49,7 +49,7 @@ impl Workspace{
                 self.link(("open-voice-note",i),"Open",Area::Local.at("voice").detail(n.id.clone()),cx)
                     .accessibility_label(format!("Open {}",n.title)),self.narrow,cx));
         }
-        view.child(tools.id("voice-search").anchor_scroll(self.reader_anchor())).when(!shown.is_empty(),|v|v.child(list))
+        view.child(tools).when(!shown.is_empty(),|v|v.child(list))
     }
 
     pub(super) fn voice_action(&self,n:&Note,a:&Suggestion,i:usize,cx:&Context<Self>)->Div{
@@ -89,7 +89,7 @@ impl Workspace{
         let desk=self.desk.clone();
         let input=cx.new(|cx|TextareaState::new(w,cx).default_value(action.text.clone()));
         let first=Cell::new(true);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,600.,move|dialog,w,cx|{
             if first.replace(false){input.update(cx,|f,cx|f.focus(w,cx));}
             let stale=desk.read(cx).files.data.voice_note(&id).and_then(|n|n.summary.as_ref())
                 .is_none_or(|summary|!summary.actions.contains(&action));
@@ -102,14 +102,14 @@ impl Workspace{
             let (id,desk,action)=(id.clone(),desk.clone(),action.clone());
             let room=editor::editor_room(w);
             let title=(w.rem_size()*4.6).min(room*0.45);
-            dialog.title(dialog_heading(compact_label(w,"Review suggested task","Task"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(600.)))
+            dialog.title(compact_label(w,"Review suggested task","Task"))
                 .child(v_flex().w_full().min_w_0().gap_1()
-                    .child(Textarea::new(&input).h(title).accessibility_id("voice-task-title").text_align(TextAlign::Left).aria_label("Task title"))
+                    .child(form_editor(Textarea::new(&input).h(title).accessibility_id("voice-task-title").text_align(TextAlign::Left).aria_label("Task title")))
                     .child(sheet("voice-task",w).max_h(room-title-w.rem_size()*0.5).child(v_flex().w_full().min_w_0().gap_2()
                         .child(caption(hint,cx)).child(divider(cx))
                         .child(div().text_sm().child(gpui_kit::base::SelectableText::new("task-source",action.quote.clone()))))))
                 .child(h_flex().flex_row_dir(cx).flex_wrap().gap_2()
-                    .child(button("back-action","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("back-action","Cancel"))
                     .child(button("save-action",compact_label(w,"Save to Inbox","Save")).primary().disabled(stale||long||text.is_empty())
                         .on_click(move|_,w,cx|{
                             desk.update(cx,|d,cx|d.change_files(cx,|data|data.review_voice(&id,&action,Decision::Kept,Some(text.clone()))));

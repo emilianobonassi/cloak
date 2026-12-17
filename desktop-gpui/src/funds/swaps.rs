@@ -261,22 +261,8 @@ impl Workspace {
         let saved = !preview || data.get(&entry.id).is_some();
         let mut bar = controls(cx).when(saved, |v| v.child(self.link("swaps-match", "Open other", target, cx)));
         if matches.len() > 1 {
-            bar = bar
-                .child(tool("swaps-back", Glyph::ChevronLeft, "Previous match").disabled(i == 0).on_click(cx.listener(
-                    move |s, _, _, cx| {
-                        s.funds.swaps.other = i.saturating_sub(1);
-                        cx.notify();
-                    },
-                )))
-                .child(caption(format!("{} of {}", number(i + 1), number(matches.len())), cx))
-                .child(
-                    tool("swaps-more", Glyph::ChevronRight, "Next match").disabled(i + 1 == matches.len()).on_click(
-                        cx.listener(move |s, _, _, cx| {
-                            s.funds.swaps.other = i + 1;
-                            cx.notify();
-                        }),
-                    ),
-                );
+            bar=bar.child(pager(["swaps-back","swaps-more"],"match",i,matches.len(),|next|
+                cx.listener(move|s,_,_,cx|{s.funds.swaps.other=next;cx.notify();}),cx));
         }
         let delta = quote.output.abs_diff(q.output);
         let comparison = if delta == 0 {

@@ -30,7 +30,7 @@ fn option(id:impl Into<ElementId>,glyph:Glyph,label:&str,detail:&str,cx:&App)->B
             .child(v_flex().flex_1().min_w_0().gap_0p5()
                 .child(div().w_full().text_sm().whitespace_normal().child(label.to_string()))
                 .child(caption(detail.to_string(),cx).w_full().whitespace_normal()))
-            .child(icon(Glyph::ChevronRight).text_color(cx.theme().muted_foreground)))
+            .child(icon(chevron(true,cx)).text_color(cx.theme().muted_foreground)))
 }
 impl Workspace{
     pub fn pick_model(&self,w:&mut Window,cx:&mut Context<Self>){
@@ -42,17 +42,17 @@ impl Workspace{
         let Some(chat)=desk.read(cx).chats.items.get(&key)else{return};
         let tab=Rc::new(Cell::new(if providers{Section::Providers}else{chat.route.map_or(Section::Device,Section::Models)}));
         let weak=cx.weak_entity();
-        let query=cx.new(|cx|InputState::new(w,cx).placeholder("Search"));
+        let query=filter_field("Search",w,cx);
         let scroll=ScrollHandle::new();
         let page=Rc::new(Cell::new(0usize));
         let (top,reset)=(scroll.clone(),page.clone());
         let watch=cx.subscribe_in(&query,w,move|_,_,e,w,_|{
             if matches!(e,InputEvent::Change){reset.set(0);top.set_offset(point(px(0.),px(0.)));w.refresh();}
         });
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,540.,move|dialog,w,cx|{
             let _=&watch;
             let d=desk.read(cx);
-            let Some(chat)=d.chats.items.get(&key)else{return dialog.title(dialog_heading("Conversation closed"))};
+            let Some(chat)=d.chats.items.get(&key)else{return dialog.title("Conversation closed")};
             let small=w.viewport_size().width<w.rem_size()*27.;
             let jump=|dest:crate::Route|{
                 let weak=weak.clone();
@@ -129,7 +129,7 @@ impl Workspace{
                                 .child(brand(cloud::mark(r),22.,cx))
                                 .child(v_flex().flex_1().min_w_0().gap_0p5().child(div().w_full().text_sm().whitespace_normal().child(label))
                                     .child(caption(subtitle,cx).w_full().whitespace_normal()))
-                                .child(icon(Glyph::ChevronRight))).on_click(show(Section::Models(r))));
+                                .child(icon(chevron(true,cx)))).on_click(show(Section::Models(r))));
                         n+=1;
                     }
                     footer=button("cloud-picker",if small{"Compare"}else{"Compare providers"}).on_click(jump(Area::Cloud.home()));
@@ -137,7 +137,7 @@ impl Workspace{
                 Section::Models(r)=>{
                     show_query=true;
                     body=body.child(h_flex().flex_wrap().gap_1()
-                        .child(tool("pick-back",Glyph::ArrowLeft,"All providers").on_click(show(Section::Providers)))
+                        .child(tool("pick-back",chevron(false,cx),"All providers").on_click(show(Section::Providers)))
                         .child(section(cloud::title(r))))
                         .child(caption(format!("{} · {}",d.prefs.destination(r),cloud::who(r)),cx));
                     if let Some(issue)=d.connection_issue(r){
@@ -168,19 +168,16 @@ impl Workspace{
                         page.set(i);scroll.set_offset(point(px(0.),px(0.)));w.refresh();
                     }
                 };
-                body=body.child(h_flex().gap_2().flex_wrap()
-                    .child(tool("models-prev",Glyph::ChevronLeft,"Previous models").disabled(index==0).on_click(go(index.saturating_sub(1))))
-                    .child(caption(format!("{} / {pages}",index+1),cx))
-                    .child(tool("models-next",Glyph::ChevronRight,"More models").disabled(index+1>=pages).on_click(go(index+1)))
+                body=body.child(pager(["models-prev","models-next"],"models",index,pages,go,cx)
                     .child(caption(count(n,"model","models"),cx)));
             }
             if index>0&&index*PAGE>=n{page.set(0);w.refresh();}
             if n==0&&!terms.is_empty(){body=body.child(caption("No matches. Try fewer words.",cx));}
-            dialog.title(dialog_heading(if small{"Models"}else{"Choose a model"}))
-                .w((w.viewport_size().width-px(24.)).min(px(540.))).p_4()
-                .child(sheet("model-options",w).max_h((w.viewport_size().height*0.64).min((w.viewport_size().height-w.rem_size()*6.-px(64.)).max(px(80.)))).track_scroll(&scroll).child(body.child(items)))
+            dialog.title(if small{"Models"}else{"Choose a model"})
+                .p_4()
+                .child(tracked("model-options",&scroll).w_full().min_w_0().max_h((w.viewport_size().height*0.64).min((w.viewport_size().height-w.rem_size()*6.-px(64.)).max(px(80.)))).child(body.child(items)))
                 .child(h_flex().flex_wrap().justify_end().gap_1().child(footer)
-                    .when(!small,|r|r.child(button("pick-close","Done").ghost().on_click(|_,w,cx|w.close_dialog(cx)))))
+                    .when(!small,|r|r.child(dismiss("pick-close","Done").ghost())))
         });
     }
 }
@@ -212,10 +209,10 @@ impl Workspace{
         let version=Rc::new(Cell::new(None));
         let weak=cx.weak_entity();
         let watch=cx.subscribe_in(&draft,w,|_,_,e,w,_|if matches!(e,InputEvent::Change){w.refresh();});
-        w.open_dialog(cx,move |dialog,w,cx|{
+        crate::ui::modal(w,cx,562.,move|dialog,w,cx|{
             let _=&watch;
             let d=desk.read(cx);
-            let Some(chat)=d.chats.items.get(&key).filter(|c|!c.deleting)else{return dialog.title(dialog_heading("Conversation closed"))};
+            let Some(chat)=d.chats.items.get(&key).filter(|c|!c.deleting)else{return dialog.title("Conversation closed")};
             let compact=w.viewport_size().width<w.rem_size()*26.;
             let saved=chat.saved&&d.prefs.save_chats;
             let available=choice.available(d);
@@ -258,11 +255,11 @@ impl Workspace{
             if changed{body=body.child(caption("The source conversation changed. Clear the excerpt and review the latest version.",cx));}
             let (weak,choice,draft,id)=(weak.clone(),choice.clone(),draft.clone(),key.clone());
             let revision=chat.version;
-            dialog.w((w.viewport_size().width-px(24.)).min(px(562.))).p_4()
-                .title(dialog_heading(if compact{"New chat"}else{"Review your new chat"}))
+            dialog.p_4()
+                .title(if compact{"New chat"}else{"Review your new chat"})
                 .child(sheet("switch-model",w).max_h((w.viewport_size().height*0.64).min((w.viewport_size().height-w.rem_size()*6.-px(64.)).max(px(80.)))).child(body))
                 .child(h_flex().gap_2().flex_wrap().justify_end()
-                    .when(!compact,|r|r.child(button("excerpt-cancel","Cancel").ghost().on_click(|_,w,cx|w.close_dialog(cx))))
+                    .when(!compact,|r|r.child(dismiss("excerpt-cancel","Cancel").ghost()))
                     .child(button("excerpt-new",if compact{"Start"}else if with_text{"Open draft"}else{"Start empty"}).primary().disabled(changed||!available)
                         .on_click(move|_,w,cx|{
                             let text=draft.read(cx).value().to_string();

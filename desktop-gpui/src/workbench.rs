@@ -145,7 +145,7 @@ impl Workspace{
                 _=>"Use Save copy on a brief, a deliverable or a task request to keep it here.",
             },cx));
         }
-        let (bar,list)=browse.page(&rows,self.narrow,cx);
+        let (bar,list)=browse.page(&rows,self,cx);
         let mut cards=panel(cx);
         for (i,(record,title,kind)) in list.iter().enumerate(){
             let entry=Arc::clone(record);
@@ -199,7 +199,7 @@ impl Workspace{
                 (item.opened,key,task_name(&item.task.summary),format!("{kind} · {}",crate::task_view::reference(&item.task.summary)))
             })).filter(|(_,_,name,kind)|format!("{kind} {name}").to_lowercase().contains(&q)).collect::<Vec<_>>();
         rows.sort_by_key(|(date,id,_,_)|(std::cmp::Reverse(*date),*id));
-        let (bar,list)=browse.page(&rows,self.narrow,cx);
+        let (bar,list)=browse.page(&rows,self,cx);
         body=body.child(bar);
         let mut cards=panel(cx);
         for (i,(time,id,name,kind))in list.iter().enumerate(){

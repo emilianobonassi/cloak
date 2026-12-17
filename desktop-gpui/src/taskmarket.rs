@@ -35,7 +35,7 @@ pub struct Tasks{
 }
 impl Tasks{
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let search=cx.new(|cx|InputState::new(w,cx).placeholder("Find a task or paste a Taskmarket link"));
+        let search=filter_field("Find a task or paste a Taskmarket link",w,cx);
         cx.subscribe_in(&search,w,|s,_,e,w,cx|match e{
             InputEvent::PressEnter{..}=>s.search_tasks(w,cx),
             InputEvent::Change=>cx.notify(),

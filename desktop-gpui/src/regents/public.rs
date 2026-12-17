@@ -142,7 +142,7 @@ impl Workspace{
             };
             return page.child(caption(label,cx));
         }
-        let (tools,shown)=data.filter.page(&filtered,self.narrow,cx);
+        let (tools,shown)=data.filter.page(&filtered,self,cx);
         if data.reply.items.len()>6 || !needle.is_empty(){page=page.child(tools);}
         if shown.is_empty(){return page;}
         let mut list=panel(cx);
@@ -185,7 +185,7 @@ impl Workspace{
         let filtered=results.map(|data|data.filtered(&data.filter.query(cx))).unwrap_or_default();
         let position=current.and_then(|r|filtered.iter().position(|&(index,_)|index==r.index));
         let mut nav=h_flex().flex_wrap().w_full().gap_2().justify_between()
-            .child(button("regents-results","Results").icon(Glyph::ChevronLeft).ghost()
+            .child(button("regents-results","Results").icon(chevron(false,cx)).ghost()
                 .on_click(cx.listener(move|s,_,w,cx|{
                     let view=&s.regents.lookups;
                     let results=view.history.iter().find(|r|r.id==id)
@@ -206,10 +206,10 @@ impl Workspace{
                 tool(id,glyph,label).disabled(next.is_none())
                     .on_click(cx.listener(move|s,_,w,cx|if let Some(i)=next{s.open_reference(key,i,w,cx);}))
             };
-            nav=nav.child(h_flex().gap_1()
-                .child(jump("regents-prev",Glyph::ChevronLeft,"Previous result",index.checked_sub(1)))
+            nav=nav.child(h_flex().flex_row_dir(cx).gap_1()
+                .child(jump("regents-prev",chevron(false,cx),"Previous result",index.checked_sub(1)))
                 .child(caption(format!("{} / {}",number(index+1),number(filtered.len())),cx))
-                .child(jump("regents-next",Glyph::ChevronRight,"Next result",Some(index+1))));
+                .child(jump("regents-next",chevron(true,cx),"Next result",Some(index+1))));
         }
         let mut page=stack().child(nav).child(caption(format!("{} · {}",item.kind,reference.timestamp()),cx))
             .child(self.regent_title(&item.title,cx));
@@ -313,16 +313,16 @@ impl Workspace{
     fn confirm_regents_site(&self,url:String,w:&mut Window,cx:&mut Context<Self>){
         if !regents_work::valid_url(&url){return;}
         let desk=self.desk.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,478.,move|dialog,w,cx|{
             let online=desk.read(cx).prefs.effective()==SecurityProfile::PrivateCloud;
             let (address,copy_link,desk)=(url.clone(),url.clone(),desk.clone());
-            dialog.title(dialog_heading(compact_label(w,"Open website?","Website"))).w((w.viewport_size().width-px(24.)).min(px(478.))).p(px(14.))
+            dialog.title(compact_label(w,"Open website?","Website"))
                 .child(sheet("regents-web-address",w).child(v_flex().w_full().min_w_0().gap_3()
                     .child(caption(if online{"Your browser uses its own connection and sign-in. Cloak’s Tor setting won’t apply."}else{"Allow cloud is off. You can still copy the address."},cx))
                     .child(div().w_full().text_sm().child(gpui_kit::base::SelectableText::new("regents-url",url.clone())))
                     .child(h_flex().child(button("regents-web-copy","Copy link").icon(Glyph::Copy).on_click(move |_,w,cx|{copy(copy_link.clone(),cx);w.close_dialog(cx);})))))
                 .child(h_flex().flex_wrap().gap_2()
-                    .child(button("regents-web-cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("regents-web-cancel","Cancel"))
                     .child(button("regents-web-open","Open").primary().disabled(!online).on_click(move|_,w,cx|{
                         if desk.read(cx).prefs.effective()==SecurityProfile::PrivateCloud{cx.open_url(&address);}
                         w.close_dialog(cx);
@@ -330,4 +330,3 @@ impl Workspace{
         });
     }
 }
-

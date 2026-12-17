@@ -172,7 +172,7 @@ impl Desk{
                             a.port=server.port();
                             if a.save(a.door.app_records()){
                                 a.server=Server::On(server);
-                                if resume&&d.prefs.pause_apps{d.prefs.pause_apps=false;d.prefs.changed_connections();d.prefs.persist(&d.host.root,&mut d.warning);}
+                                if resume&&d.prefs.pause_apps{d.prefs.pause_apps=false;d.prefs.changed_connections();d.settings_file.save(&d.host.root,&d.prefs);}
                                 a.apply_settings(&d.prefs);
                             }
                         }else{

@@ -173,7 +173,7 @@ impl Workspace{
     pub(super) fn regents_editor(&self,id:Uuid,cx:&Context<Self>)->Div{
         let app=self.route.key.as_str();
         let product_name=product(app).map_or("Today",|p|&p.title);
-        let mut page=stack().child(h_flex().child(self.link("regents-draft-parent",product_name.to_string(),Area::Regents.at(app),cx).icon(Glyph::ChevronLeft).ghost()));
+        let mut page=stack().child(h_flex().child(self.link("regents-draft-parent",product_name.to_string(),Area::Regents.at(app),cx).icon(chevron(false,cx)).ghost()));
         let shelf=&self.desk.read(cx).regents;
         let stored=shelf.drafts.get(&id);
         let Some(e)=self.regents.editors.get(&id) else{
@@ -291,7 +291,7 @@ impl Workspace{
             return body.child(caption("Save a question, update or citation here as you work.",cx));
         }
         let rows=if filter.is_none(){
-            let (tools,shown)=self.regents.notes.page(&rows,self.narrow,cx);
+            let (tools,shown)=self.regents.notes.page(&rows,self,cx);
             body=body.child(tools);
             shown
         }else{&rows[..rows.len().min(4)]};
@@ -320,4 +320,3 @@ struct EditorSeed{
     body:String,
     base:Option<Arc<Draft>>,
 }
-

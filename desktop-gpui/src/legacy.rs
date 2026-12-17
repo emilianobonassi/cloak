@@ -199,8 +199,7 @@ impl Legacy{
             note:None,waiting:true,pending:HashMap::new()}
     }
     fn reset(&mut self,w:&mut Window,cx:&mut Context<Workspace>){
-        self.filter=Filter::All;self.browse.reset();
-        self.browse.field.update(cx,|v,cx|v.set_value("",w,cx));
+        self.filter=Filter::All;self.browse.clear(w,cx);
         self.jump.update(cx,|v,cx|v.set_value("",w,cx));
         self.detail=None;self.note=None;
     }
@@ -267,4 +266,3 @@ impl Workspace{
         self.legacy.detail=Some(Detail{pick,turn,details,return_at});self.legacy_top();cx.notify();
     }
 }
-

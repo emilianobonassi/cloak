@@ -20,7 +20,7 @@ pub struct PackView {
 }
 impl PackView{
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let input=cx.new(|cx|InputState::new(w,cx).placeholder("Find in this archive"));
+        let input=filter_field("Find in this archive",w,cx);
         cx.subscribe(&input,|s,_,ev,cx|{
             if matches!(ev,InputEvent::PressEnter{..})&&let Some(reader)=&s.pack.reader{s.read_pack(reader.asset,cx);}
         }).detach();
@@ -44,7 +44,7 @@ impl Workspace{
         }
         if let Some(id)=&self.route.detail{
             if let Some(p)=PACKS.iter().find(|p|&p.id==id){
-                body=body.child(h_flex().child(self.link("pack-home","Offline Packs",Area::Local.at("offline"),cx).ghost().icon(Glyph::ChevronLeft)))
+                body=body.child(h_flex().child(self.link("pack-home","Offline Packs",Area::Local.at("offline"),cx).ghost().icon(chevron(false,cx))))
                     .child(title(p.name.clone()));
                 return page.child(self.pack_details(body,p,cx)).into_any_element();
             }
@@ -218,7 +218,7 @@ fn import_pack(&self,p:&'static Pack,a:&'static Asset,cx:&mut Context<Self>){
     fn pack_reader(&self,mut body:Div,r:&Reading,cx:&Context<Self>)->Div{
         let a=r.asset;
         let pack=PACKS.iter().find(|p|p.files.iter().any(|f|f.id==a.id)).unwrap();
-        body=body.child(h_flex().child(self.link("leave-reader",pack.name.clone(),Area::Local.at("offline").detail(pack.id.clone()),cx).ghost().icon(Glyph::ChevronLeft)));
+        body=body.child(h_flex().child(self.link("leave-reader",pack.name.clone(),Area::Local.at("offline").detail(pack.id.clone()),cx).ghost().icon(chevron(false,cx))));
         if let Ok(list)=&r.hits&&let Some(article)=r.selection.and_then(|ix|list.get(ix)){
             let title_=article.title.clone();
             let text=article.text.clone();
@@ -235,7 +235,7 @@ fn import_pack(&self,p:&'static Pack,a:&'static Asset,cx:&mut Context<Self>){
         }
         body=body.child(title(a.name()))
             .child(caption(if a.zim(){"Search titles on this device. Showing the first 20 matches."}else{"Search rows in this table. Showing the first 20 matches."},cx))
-            .child(search("pack-query",&self.pack.input,"Search archive"))
+            .child(self.page_search("pack-query",&self.pack.input,"Search archive"))
             .child(h_flex().child(button("find-article","Find").primary().on_click(cx.listener(move|s,_,_,cx|s.read_pack(a,cx)))));
         if r.stop.is_some(){
             return body.child(h_flex().gap_2().child(caption("Searching offline…",cx))
@@ -264,16 +264,16 @@ impl Workspace{
         let current=&desk.read(cx).packs;
         let version=current.installed.get(&a.id).map(|r|r.saved);
         let progress=current.unfinished.get(&a.id).copied();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,435.,move|dialog,_,cx|{
             let desk=desk.clone();
             let state=&desk.read(cx).packs;
             let changed=version!=state.installed.get(&a.id).map(|r|r.saved)||progress!=state.unfinished.get(&a.id).copied();
             let note=if changed{"This copy has changed. Review it again."}else if partial{"This moves the partial download to the Trash."}else{"The local copy and its search files move to the Trash. Cloak will remove access to this pack."};
-            dialog.w((w.viewport_size().width-px(22.)).min(px(435.))).p(px(14.)).close_button(false).title("Move to Trash?")
+            dialog.close_button(false).title("Move to Trash?")
                 .child(v_flex().gap_3().flex_shrink_0()
                     .child(section(a.filename.clone())).child(caption(note,cx)))
                 .footer(h_flex().flex_row_dir(cx).flex_wrap().justify_end().gap_2()
-                        .child(button("keep-pack","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                        .child(dismiss("keep-pack","Cancel"))
                         .child(button("trash-pack","Move to Trash").danger().disabled(changed||state.active.is_some()).on_click(move|_,w,cx|{
                             desk.update(cx,|d,cx|d.run_pack(&p.id,Job::Remove(a,partial),cx));
                             w.close_dialog(cx);

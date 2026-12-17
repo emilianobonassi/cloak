@@ -231,7 +231,7 @@ impl Workspace{
         }else if !apps.is_empty(){
             let q=item.trial.apps.query(cx);
             let visible=apps.iter().filter(|app|app.name.to_lowercase().contains(&q)).collect::<Vec<_>>();
-            let (bar,slice)=item.trial.apps.page(&visible,self.narrow,cx);
+            let (bar,slice)=item.trial.apps.page(&visible,self,cx);
             if apps.len()>12||!q.is_empty(){body=body.child(bar);}
             let mut list=panel(cx);
             for(i,a)in slice.iter().enumerate(){

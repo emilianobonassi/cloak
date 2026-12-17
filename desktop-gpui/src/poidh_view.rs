@@ -78,11 +78,11 @@ impl Workspace{
         let feed=&p.list;
         let have=feed.read.is_some();
         let items=p.matches(cx);
-        let (controls,visible)=p.browse.page(&items,self.narrow,cx);
+        let (controls,visible)=p.browse.page(&items,self,cx);
         let query=p.browse.query(cx);
         let mut top=panel(cx).p_4().gap_3().child(section("Find a photo bounty"))
             .child(caption("Search loaded results locally, or open a full POIDH link. Bounties are listed as reported by the public feed.",cx))
-            .when_else(have&&!feed.items.is_empty(),|v|v.child(controls),|v|v.child(search("bounty-link",&p.browse.field,"Paste a POIDH link")));
+            .when_else(have&&!feed.items.is_empty(),|v|v.child(controls),|v|v.child(self.page_search("bounty-link",&p.browse.field,"Paste a POIDH link")));
         let mut actions=h_flex().gap_2().flex_wrap();
         let looking_up=query.contains("://")||query.contains("poidh.xyz/");
         if looking_up{
@@ -196,7 +196,7 @@ fn bounty_view(&self,key:&str,b:&Bounty,can_read:bool,cx:&Context<Self>)->Div{
         if let Some(claims)=&b.claims{
             let q=b.claim_list.query(cx);
             let hits=claims.iter().filter(|v|format!("{} {} {} {}",v.id,v.who,v.title,v.text).to_lowercase().contains(&q)).collect::<Vec<_>>();
-            let (bar,rows)=b.claim_list.page(&hits,self.narrow,cx);
+            let (bar,rows)=b.claim_list.page(&hits,self,cx);
             body=body.child(section(count(claims.len(),"public claim","public claims")));
             if !claims.is_empty(){body=body.child(bar).child(caption("Loading an image contacts its public media host. No images load automatically.",cx));}
             for(i,c)in rows.iter().enumerate(){

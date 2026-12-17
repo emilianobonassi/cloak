@@ -1,6 +1,6 @@
 use crate::{Area,Workspace,ui::*,websites::{From,Import,Page}};
 use cloak_core::security_profile::SecurityProfile;
-use gpui_kit::component::input::{Textarea,TextareaState};
+use gpui_kit::component::input::TextareaState;
 use std::cell::Cell;
 
 pub struct WebView {
@@ -32,7 +32,7 @@ fn web_reader(&self,page:&Page,cx:&Context<Self>)->Div{
         if !d.files.state.available(){return page.child(body).into_any_element();}
         let pages=&d.files.data.pages;
         if let Some(id)=&self.route.detail{
-            body=body.child(h_flex().child(self.link("all-pages","Saved pages",Area::Local.at("websites"),cx).ghost().icon(Glyph::ChevronLeft)));
+            body=body.child(h_flex().child(self.link("all-pages","Saved pages",Area::Local.at("websites"),cx).ghost().icon(chevron(false,cx))));
             let Some(item)=pages.iter().find(|p|p.id==*id) else{return page.child(body.child(caption("This page was removed.",cx))).into_any_element();};
             let (attach,remove,save)=(id.clone(),id.clone(),id.clone());
             body=body.child(h_flex().gap_2().flex_wrap()
@@ -47,7 +47,7 @@ fn web_reader(&self,page:&Page,cx:&Context<Self>)->Div{
             if !related.is_empty(){
                 let open=self.web.expanded.as_ref()==Some(id);
                 let id=id.clone();
-                body=body.child(h_flex().child(button("web-links",format!("Related · {}",related.len())).ghost().icon(if open{Glyph::ChevronDown}else{Glyph::ChevronRight})
+                body=body.child(h_flex().child(button("web-links",format!("Related · {}",related.len())).ghost().icon(if open{Glyph::ChevronDown}else{chevron(true,cx)})
                     .on_click(cx.listener(move|s,_,_,cx|{s.web.expanded=if open{None}else{Some(id.clone())};cx.notify();}))));
                 if open{body=body.child(panel(cx).children(related.into_iter().enumerate().map(|(i,p)|
                     action_row(("saved-link",i),Glyph::Globe,p.title.clone(),p.url.clone(),cx).on_click(cx.listener({
@@ -93,7 +93,7 @@ fn web_reader(&self,page:&Page,cx:&Context<Self>)->Div{
                     let related=self.web.related;
                     form=form.child(h_flex().gap_1().flex_wrap().children([(false,"One page"),(true,"Linked pages")].into_iter().enumerate().map(|(i,(choice,label))|
                         button(("web-mode",i),label).ghost().selected(choice==related).on_click(cx.listener(move|s,_,_,cx|{s.web.related=choice;cx.notify();}))
-                    ))).child(Input::new(&self.web.input).aria_label("Public website address"))
+                    ))).child(text_field(&self.web.input).aria_label("Public website address"))
                     .child(caption(if related{"Connect directly to this site and read up to seven linked pages on the same host. No cookies or sign-in."}else{"Preview connects directly to this site. No cookies, sign-in or scripts."},cx))
                     .child(h_flex().child(button("preview-url","Preview").primary().on_click(cx.listener(|s,_,_,cx|s.preview_url(cx)))))
                     .child(divider(cx));
@@ -115,7 +115,7 @@ fn web_reader(&self,page:&Page,cx:&Context<Self>)->Div{
         }else{
             let query=self.web.saved.query(cx);
             let filtered=pages.iter().filter(|p|query.is_empty()||p.title.to_lowercase().contains(&query)||p.url.to_lowercase().contains(&query)||p.text.to_lowercase().contains(&query)).collect::<Vec<_>>();
-            let (tools,shown)=self.web.saved.page(&filtered,self.narrow,cx);
+            let (tools,shown)=self.web.saved.page(&filtered,self,cx);
             let mut list=panel(cx);
             for (i,p) in shown.iter().enumerate(){
                 if i>0{list=list.child(divider(cx));}
@@ -148,7 +148,7 @@ fn save_pages(&mut self,w:&mut Window,cx:&mut Context<Self>){
             Some(id)
         });
         if let Some(id)=first{
-            self.web.saved.field.update(cx,|f,cx|f.set_value("",w,cx));self.web.saved.reset();
+            self.web.saved.clear(w,cx);
             self.web.input.update(cx,|f,cx|f.set_value("",w,cx));
             self.open_page(&id,w,cx);
         }
@@ -163,22 +163,21 @@ fn save_pages(&mut self,w:&mut Window,cx:&mut Context<Self>){
     }
     fn paste_web(&self,w:&mut Window,cx:&mut Context<Self>){
         let label=cx.new(|cx|InputState::new(w,cx).placeholder("Page title"));
-        let field=cx.new(|cx|TextareaState::new(w,cx).auto_grow(4,9).placeholder("Paste page text here"));
+        let field=cx.new(|cx|TextareaState::new(w,cx).placeholder("Paste page text here"));
         let desk=self.desk.clone();
         let first=Cell::new(true);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,620.,move|dialog,w,cx|{
             if first.replace(false){field.update(cx,|f,cx|f.focus(w,cx));}
             let text=field.read(cx).value();
             let busy=matches!(desk.read(cx).web,Import::Reading{..}|Import::Review{..});
-            let form=v_flex().gap_2().child(Input::new(&label).aria_label("Page title"))
-                .child(Textarea::new(&field).aria_label("Page text"))
+            let form=v_flex().gap_2().child(text_field(&label).aria_label("Page title"))
+                .child(form_text(&field,"Page text",w))
                 .child(caption(if busy{"Another preview is active."}else{"Up to 2 MB. No website will be contacted."},cx));
             let (desk,label,field)=(desk.clone(),label.clone(),field.clone());
-            dialog.title(dialog_heading(compact_label(w,"Paste page text","Page"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(620.)))
-                .child(sheet("paste-form",w).child(form))
-                .child(h_flex().flex_wrap().justify_end().gap_2()
-                    .child(button("dismiss-web","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
-                    .child(button("check-text","Preview").primary().disabled(busy||text.trim().is_empty()||text.len()>2<<20).on_click(move|_,w,cx|{
+            dialog.title(compact_label(w,"Paste page text","Page"))
+                .child(form_sheet("paste-form",w).child(form))
+                .footer(form_footer("dismiss-web",(text.len()>2<<20).then(||"Text limit is 2 MB.".into()),cx,
+                    button("check-text","Preview").primary().disabled(busy||text.trim().is_empty()).on_click(move|_,w,cx|{
                         let input=From::Text(label.read(cx).value().to_string(),field.read(cx).value().to_string());
                         desk.update(cx,|d,cx|d.preview_web(input,cx));w.close_dialog(cx);
                     })))
@@ -188,13 +187,13 @@ fn save_pages(&mut self,w:&mut Window,cx:&mut Context<Self>){
         let Some(page)=self.saved_page(id,cx)else{return;};
         let id=id.to_owned();let title=page.title.clone();
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,440.,move|dialog,w,cx|{
             let (weak,id)=(weak.clone(),id.clone());
-            dialog.title(dialog_heading(compact_label(w,"Delete saved page?","Delete?"))).p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(440.)))
+            dialog.title(compact_label(w,"Delete saved page?","Delete?"))
                 .child(sheet("page-summary",w).child(v_flex().gap_2().child(section(title.clone()))
                     .child(caption("Future replies lose this page. Earlier answers stay in Chat.",cx))))
                 .child(h_flex().flex_wrap().gap_2()
-                    .child(button("keep-page","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("keep-page","Cancel"))
                     .child(button("erase-page","Delete").danger().on_click(move|_,w,cx|{
                         let _=weak.update(cx,|s,cx|{
                             s.desk.update(cx,|d,cx|d.change_files(cx,|data|data.pages.retain(|p|p.id!=id)));

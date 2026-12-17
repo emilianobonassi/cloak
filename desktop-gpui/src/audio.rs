@@ -252,4 +252,3 @@ pub fn timestamp(line:&str)->Option<(u32,&str)>{
     let time=hours.checked_mul(3600)?.checked_add(minutes*60+seconds)?;
     Some((time,body.trim_start()))
 }
-

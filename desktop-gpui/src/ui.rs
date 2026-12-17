@@ -1,13 +1,50 @@
 pub use gpui_kit::{
     assets::IconName as Glyph, component::{
         ActiveTheme, Disableable, Icon, Selectable, Sizable, Theme, ThemeMode, WindowExt,
-        button::{Button, ButtonVariants}, h_flex, input::{Input, InputEvent, InputState},
+        button::{Button, ButtonVariants}, scroll::{Scrollable,ScrollableElement}, h_flex, input::{Input, InputEvent, InputState},
         live_region::LiveRegion, text::TextView, v_flex,
     },
     prelude::FluentBuilder, *,
 };
 pub use gpui_kit::base::{StyledExt as _, LogicalStyledExt as _};
 use unicode_segmentation::UnicodeSegmentation;
+use gpui_kit::component::{dialog::Dialog,input::{Textarea,TextareaState}};
+
+/// Enter belongs to the active control. Only explicit form actions dismiss the dialog.
+pub fn modal(w:&mut Window,cx:&mut App,width:f32,build:impl Fn(Dialog,&mut Window,&mut App)->Dialog+'static){
+    w.open_dialog(cx,move|dialog,w,cx|{
+        let width=(w.viewport_size().width-px(22.)).min(px(width));
+        let short=w.viewport_size().height<w.rem_size()*14.;
+        // Plain Kit titles supply the dialog name. Keep them opposite the localized close button.
+        build(dialog.w(width).text_start(cx).p(px(14.)).when(short,|d|d.py(px(8.)).gap(px(5.))).on_ok(|_,_,cx|{cx.propagate();false}),w,cx)
+    });
+}
+
+pub fn dismiss(id:&'static str,label:&'static str)->Button{
+    button(id,label).on_click(|_,w,cx|w.close_dialog(cx))
+}
+
+pub fn limit_issue(label:&str,len:usize,max:usize)->Option<String>{
+    (len>max).then(||format!("{label} · {} over limit",number(len-max)))
+}
+
+pub fn form_footer(cancel:&'static str,issue:Option<String>,cx:&App,submit:Button)->Div{
+    let submit=submit.when(issue.is_some(),|b|b.disabled(true));
+    v_flex().w_full().min_w_0().gap_2()
+        .when_some(issue,|v,text|v.child(LiveRegion::new("form-issue",text).w_full().text_xs().text_color(cx.theme().danger)))
+        .child(h_flex().flex_row_dir(cx).gap_2().flex_wrap().justify_end().child(dismiss(cancel,"Cancel")).child(submit))
+}
+
+pub fn name_action(dialog:Dialog,field:&Entity<InputState>,button:Button,enabled:bool,save:impl Fn(&mut Window,&mut App)+'static)->(Dialog,Button){
+    let apply=std::rc::Rc::new(move|w:&mut Window,cx:&mut App|{w.close_dialog(cx);save(w,cx);});
+    let submit=apply.clone();
+    let field=field.clone();
+    (dialog.on_ok(move|_,w,cx|{
+        if !field.focus_handle(cx).is_focused(w){cx.propagate();}else if enabled{submit(w,cx);}
+        false
+    }),
+        button.primary().disabled(!enabled).on_click(move|_,w,cx|apply(w,cx)))
+}
 
 pub fn chevron(next:bool,cx:&App)->Glyph{
     if next!=base::LayoutDirection::global(cx).is_rtl(){Glyph::ChevronRight}else{Glyph::ChevronLeft}
@@ -75,6 +112,19 @@ pub fn action_row(id: impl Into<ElementId>, glyph: Glyph, label: impl Into<Share
             .child(icon(chevron(true,cx)).text_color(cx.theme().muted_foreground)))
 }
 
+/// Page numbers are zero-based until displayed. The parent owns the selection.
+pub fn pager<I:Into<ElementId>,F:Fn(&ClickEvent,&mut Window,&mut App)+'static>(
+    [prev,next]:[I;2],unit:&str,index:usize,pages:usize,select:impl Fn(usize)->F,cx:&App,
+)->Div{
+    h_flex().flex_row_dir(cx).min_w_0().gap_1().flex_wrap()
+        .child(tool(prev,chevron(false,cx),format!("Previous {unit}")).disabled(index==0)
+            .on_click(select(index.saturating_sub(1))))
+        .child(caption(format!("{} / {}",number(index+1),number(pages)),cx)
+            .min_w(rems(1.12*number(pages).len() as f32+0.95)).text_center())
+        .child(tool(next,chevron(true,cx),format!("Next {unit}")).disabled(index+1>=pages)
+            .on_click(select(index+1)))
+}
+
 pub fn sidebar_color(cx: &App) -> Hsla {
     cx.theme().sidebar
 }
@@ -119,8 +169,15 @@ pub fn count(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", number(n), if n == 1 { one } else { many })
 }
 
+/// Keep the visit's scroll position and let Kit reveal controls reached by keyboard.
+pub fn tracked(id:impl Into<ElementId>,handle:&ScrollHandle)->Stateful<Div>{
+    use gpui_kit::component::scroll::{Scrollbar,ScrollbarAxis};
+    Scrollbar::bind_scroll_parent(div().id(id).overflow_y_scroll().track_scroll(handle),
+        std::rc::Rc::new(handle.clone()),ScrollbarAxis::Vertical)
+}
+
 pub fn page_scroll(id: impl Into<ElementId>, scroll: &ScrollHandle, narrow: bool, cx: &App) -> Stateful<Div> {
-    div().id(id).size_full().min_w_0().min_h_0().overflow_y_scroll().track_scroll(scroll)
+    tracked(id,scroll).size_full().min_w_0().min_h_0()
         .bg(sidebar_color(cx)).p(if narrow { px(14.) } else { px(24.) })
 }
 
@@ -128,16 +185,41 @@ pub fn stack() -> Div {
     v_flex().w_full().min_w_0().max_w(px(840.)).mx_auto().gap_4().pb_6()
 }
 
+// Keep the caret in view when a long single-line value scrolls in an RTL window.
+pub fn text_field(field:&Entity<InputState>)->Input{Input::new(field).text_align(TextAlign::Left)}
+fn form_height(w:&Window)->Pixels{
+    (sheet_height(w)-w.rem_size()*2.5).max(px(88.))
+}
+pub fn form_sheet(id:&'static str,w:&Window)->Scrollable<Div>{sheet(id,w).max_h(form_height(w))}
+// Bounded text areas normally indent on Tab. In forms, keep the dialog's tab order.
+pub fn form_editor(area:Textarea)->Div{
+    use gpui_kit::component::input::{IndentInline,OutdentInline};
+    div().w_full().min_w_0().flex_shrink_0()
+        .capture_action(|_:&IndentInline,w,cx|{w.focus_next(cx);cx.stop_propagation()})
+        .capture_action(|_:&OutdentInline,w,cx|{w.focus_prev(cx);cx.stop_propagation()})
+        .child(area)
+}
+pub fn form_text(field:&Entity<TextareaState>,label:&'static str,w:&Window)->Div{
+    let rem=w.rem_size();
+    let height=(form_height(w)-rem*2.65).clamp(rem*2.4,rem*10.);
+    form_editor(Textarea::new(field).h(height).text_align(TextAlign::Left).aria_label(label))
+}
+pub fn filter_field(hint:&'static str,w:&mut Window,cx:&mut App)->Entity<InputState>{
+    cx.new(|cx|InputState::new(w,cx).clean_on_escape().placeholder(hint))
+}
 pub fn search(id: &'static str, field: &Entity<InputState>, label: &'static str) -> Input {
-    Input::new(field).id(id).aria_label(label).w_full().small().text_align(TextAlign::Left).prefix(icon(Glyph::Search)).cleanable(true)
+    text_field(field).id(id).aria_label(label).w_full().small().prefix(icon(Glyph::Search)).cleanable(true)
 }
 
 pub fn copy(text: impl Into<String>, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
 }
 /// Keep controls reachable when the window is short or the font size changes.
-pub fn sheet(id: &'static str,w:&Window)->Stateful<Div> {
-    div().id(id).min_w_0().w_full().max_h((w.viewport_size().height*0.66).min(w.viewport_size().height-px(136.)-w.rem_size()*2.5).max(px(80.))).overflow_y_scroll()
+pub fn sheet_height(w:&Window)->Pixels{
+    (w.viewport_size().height*0.66).min(w.viewport_size().height-px(136.)-w.rem_size()*2.5).max(px(80.))
+}
+pub fn sheet(id:&'static str,w:&Window)->Scrollable<Div>{
+    div().min_w_0().w_full().max_h(sheet_height(w)).overflow_y_scrollbar().id(id)
 }
 pub fn compact_label(w:&Window,full:&'static str,short:&'static str)->&'static str {
     if w.viewport_size().width<w.rem_size()*20. {short} else {full}
@@ -149,33 +231,35 @@ pub struct Browse {
 
 impl Browse {
     const PAGE_SIZE:usize=12;
-    pub fn reveal(&self,index:usize){self.page.set(index/Self::PAGE_SIZE+1);}
+    pub fn reveal(&self,index:usize){self.page.set(index/Self::PAGE_SIZE);}
     pub fn new(w:&mut Window,cx:&mut Context<crate::Workspace>)->Self {
-        let field=cx.new(|cx|InputState::new(w,cx).placeholder("Search"));
-        let page=std::rc::Rc::new(std::cell::Cell::new(1));
+        let field=filter_field("Search",w,cx);
+        let page=std::rc::Rc::new(std::cell::Cell::new(0));
         let current=page.clone();
-        cx.subscribe(&field,move|_,_,e,cx|if matches!(e,InputEvent::Change){current.set(1);cx.notify();}).detach();
+        cx.subscribe(&field,move|_,_,e,cx|if matches!(e,InputEvent::Change){current.set(0);cx.notify();}).detach();
         Self{field,page}
     }
 
-    pub fn reset(&self){self.page.set(1);}
+    pub fn clear(&self,w:&mut Window,cx:&mut App){
+        self.reset();
+        self.field.update(cx,|f,cx|f.set_value("",w,cx));
+    }
+    pub fn reset(&self){self.page.set(0);}
     pub fn query(&self,cx:&App)->String {self.field.read(cx).value().trim().to_lowercase()}
 
-    pub fn page<'a,T>(&self,rows:&'a [T],narrow:bool,cx:&Context<crate::Workspace>)->(Div,&'a [T]){
-        use gpui_kit::component::pagination::Pagination;
+    pub fn page<'a,T>(&self,rows:&'a [T],view:&crate::Workspace,cx:&Context<crate::Workspace>)->(Div,&'a [T]){
         let size=Self::PAGE_SIZE;
         let pages=rows.len().div_ceil(size);
-        let page=self.page.get().min(pages.max(1));
-        let start=(page-1)*size;
-        let current=self.page.clone();
-        let mut tools=v_flex().gap_2().min_w_0().w_full().child(search("record-filter",&self.field,"Filter results"));
+        let page=self.page.get().min(pages.saturating_sub(1));
+        let start=page*size;
+        self.page.set(page);
+        let mut tools=v_flex().gap_2().min_w_0().w_full().child(view.page_search("record-filter",&self.field,"Filter results"));
         if pages>1{
-            let note=if narrow{format!("{} · {} / {}",count(rows.len(),"result","results"),number(page),number(pages))}
-                else{count(rows.len(),"result","results")};
+            let current=self.page.clone();
+            let select=cx.listener(move|_,next:&usize,_,cx|{current.set(*next);cx.notify();});
             tools=tools.child(h_flex().flex_row_dir(cx).flex_wrap().gap_2()
-                .child(caption(note,cx))
-                .child(Pagination::new("paging").small().total_pages(pages).current_page(page).when(narrow,|p|p.compact())
-                    .on_click(cx.listener(move|_,next,_,cx|{current.set(*next);cx.notify();}))));
+                .child(caption(count(rows.len(),"result","results"),cx))
+                .child(view.pages("paging",page,pages,select,cx)));
         }
         if rows.is_empty(){tools=tools.child(caption("No matching results.",cx));}
         (tools,&rows[start..(start+size).min(rows.len())])
@@ -183,6 +267,30 @@ impl Browse {
 }
 // Bound the amount of selectable text shaped in a frame. Keep all source bytes available.
 impl crate::Workspace {
+    pub fn pages(&self,id:&'static str,index:usize,total:usize,
+        select:impl Fn(&usize,&mut Window,&mut App)+'static,cx:&App)->AnyElement{
+        use gpui_kit::component::pagination::Pagination;
+        if !self.narrow{
+            return Pagination::new(id).small().total_pages(total).current_page(index+1)
+                .on_click(move|page,w,cx|select(&(page-1),w,cx)).into_any_element();
+        }
+        let select=std::rc::Rc::new(select);
+        let jump=|page:usize|{let select=select.clone();move|_:&ClickEvent,w:&mut Window,cx:&mut App|select(&page,w,cx)};
+        let rtl=base::LayoutDirection::global(cx).is_rtl();
+        h_flex().flex_row_dir(cx).gap_1().flex_wrap().max_w_full()
+            .child(tool(format!("{id}-first"),if rtl{Glyph::ChevronsRight}else{Glyph::ChevronsLeft},"First page")
+                .disabled(index==0).on_click(jump(0)))
+            .child(pager([format!("{id}-previous"),format!("{id}-next")],"page",index,total,jump,cx))
+            .child(tool(format!("{id}-last"),if rtl{Glyph::ChevronsLeft}else{Glyph::ChevronsRight},"Last page")
+                .disabled(index+1==total).on_click(jump(total-1))).into_any_element()
+    }
+
+    pub fn page_search(&self,id:&'static str,field:&Entity<InputState>,label:&'static str)->Stateful<Div>{
+        let anchor=ScrollAnchor::for_handle(self.scroll.clone());
+        self.page_filters.borrow_mut().push((field.clone(),anchor.clone()));
+        div().id(format!("filter.{id}")).min_w_0().w_full().anchor_scroll(Some(anchor)).child(search(id,field,label))
+    }
+
     pub fn text_sections(&self,id:&str,text:&str,cx:&Context<Self>)->Div{
         use gpui_kit::base::SelectableText;
         const STEP:usize=16_384;
@@ -203,17 +311,10 @@ impl crate::Workspace {
                 let key=id.to_string();
                 cx.listener(move|s,_,_,cx|{s.reading.insert(key.clone(),next);cx.notify();})
             };
-            box_=box_.child(h_flex().flex_row_dir(cx).flex_wrap().gap_2()
-                .child(tool(format!("back-part-{id}"),chevron(false,cx),"Previous section").disabled(part==0).on_click(navigate(part.saturating_sub(1))))
-                .child(caption(format!("{} / {}",part+1,slices.len()),cx))
-                .child(tool(format!("next-part-{id}"),chevron(true,cx),"Next section").disabled(part+1==slices.len()).on_click(navigate(part+1))));
+            box_=box_.child(pager([format!("back-part-{id}"),format!("next-part-{id}")],"section",part,slices.len(),navigate,cx));
         }
         box_.child(div().w_full().text_sm().line_height(rems(1.48)).child(SelectableText::new(SharedString::from(format!("{id}-{part}")),slices[part].to_string())))
     }
-}
-/// Keep the system close control clear on either side, including at large type sizes.
-pub fn dialog_heading(label:impl Into<SharedString>)->Div{
-    div().w_full().px(px(26.)).text_center().font_semibold().child(label.into())
 }
 /// The same licensed identity artwork ships on each platform.
 pub fn brand(key:&str,size:f32,cx:&App)->AnyElement{

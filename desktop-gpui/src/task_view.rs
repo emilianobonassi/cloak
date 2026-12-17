@@ -43,7 +43,7 @@ impl Workspace{
         let t=context.clone();
         let mut text=h_flex().flex_wrap().gap_2().items_center().justify_between().w_full()
             .child(section("Isolated local chat"))
-            .child(button("back-to-task","Task brief").icon(Glyph::ArrowLeft)
+            .child(button("back-to-task","Task brief").icon(chevron(false,cx))
                 .on_click(cx.listener(move|s,_,w,cx|s.show_brief(t.clone(),w,cx))));
         if !self.short&&!self.narrow{text=text.child(caption(format!("{} · Profile, projects, memory and search are off.",brief(&task_name(&context.task.summary),38)),cx));}
         text
@@ -72,7 +72,7 @@ impl Workspace{
         if working{return body.child(self.open_market(cx));}
         if let Some(key)=&self.route.detail{
             if request{return body.child(self.request_view(key,cx));}
-            body=body.child(h_flex().child(self.link("market-back","All tasks",Area::Work.at("taskmarket"),cx).ghost().icon(Glyph::ArrowLeft)));
+            body=body.child(h_flex().child(self.link("market-back","All tasks",Area::Work.at("taskmarket"),cx).ghost().icon(chevron(false,cx))));
             if let Some(item)=state.details.get(key){body=body.child(self.brief_detail(item,cx));}
             else{body=body.child(caption("This brief is no longer open. Choose the task again.",cx));}
             return body;
@@ -104,7 +104,7 @@ impl Workspace{
                 .on_click(cx.listener(|s,_,w,cx|if let Some(f)=s.work.tasks.last.clone(){s.load_tasks(f,w,cx);}))));
         let line=if self.narrow{v_flex()}else{h_flex()};
         body=body.child(panel(cx).p_4().gap_3().child(networks)
-            .child(line.gap_2().min_w_0().child(div().min_w_0().when(!self.narrow,|v|v.flex_1()).child(search("task-query",&state.search,"Task or link"))).child(actions)).child(controls));
+            .child(line.gap_2().min_w_0().child(div().min_w_0().when(!self.narrow,|v|v.flex_1()).child(self.page_search("task-query",&state.search,"Task or link"))).child(actions)).child(controls));
         if !online{
             body=body.child(panel(cx).child(row("Live search off","Allow cloud to contact the public market. Open briefs remain available locally.",
                 self.link("market-profile","General",Area::Settings.home(),cx),self.narrow,cx)));

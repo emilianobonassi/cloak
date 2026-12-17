@@ -107,7 +107,7 @@ impl Workspace{
         let note=if h{format!("{} · Review the exact text before saving to the pack.",pack.name)}
             else{"A pack is a separate local copy. Apps approved to read projects can see its notes and handoffs. Keep sensitive details out.".into()};
         let mut form=panel(cx).p_4().gap_3().child(section(title)).child(caption(note,cx))
-            .child(Input::new(&editor.name).aria_label(if h{"Handoff title"}else{"Project name"}).id("pack-name"))
+            .child(text_field(&editor.name).aria_label(if h{"Handoff title"}else{"Project name"}).id("pack-name"))
             .child(Textarea::new(&editor.body).aria_label(if h{"Handoff text"}else{"Project notes"}))
             .child(caption(format!("{} / {max} title characters · {} / 65,536 bytes",label.chars().count(),number(content.len())),cx)
                 .when(long,|v|v.text_color(cx.theme().danger)));
@@ -133,7 +133,7 @@ pub fn agent_home(&self,cx:&Context<Self>)->Div{
         let refresh=button("home-refresh","Refresh").ghost().icon(Glyph::RefreshCw).disabled(home.saving||home.loading)
             .on_click(cx.listener(|s,_,_,cx|s.desk.update(cx,|d,cx|{d.home.error=None;d.reload_home(cx);})));
         let mut header=h_flex().gap_2().flex_wrap().justify_between();
-        if id.is_some(){header=header.child(self.link("all-packs","Project packs",Area::Apps.at("home"),cx).icon(Glyph::ArrowLeft).ghost());}
+        if id.is_some(){header=header.child(self.link("all-packs","Project packs",Area::Apps.at("home"),cx).icon(chevron(false,cx)).ghost());}
         else{
             let pending=home.proposals.iter().filter(|p|p.status==Status::Pending).count();
             let mut tabs=h_flex().min_w_0().gap_1().flex_wrap();
@@ -173,7 +173,7 @@ pub fn agent_home(&self,cx:&Context<Self>)->Div{
         }
         let q=view.packs.query(cx);
         let items=home.packs.iter().filter(|p|p.name.to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,slice)=view.packs.page(&items,self.narrow,cx);
+        let (tools,slice)=view.packs.page(&items,self,cx);
         if home.packs.len()>12||!q.is_empty(){body=body.child(div().id("home-packs-filter").child(tools));}
         let mut list=panel(cx);
         for (i,p)in slice.iter().enumerate(){
@@ -191,7 +191,7 @@ pub fn agent_home(&self,cx:&Context<Self>)->Div{
         let mut body=stack().child(caption("Choose the starting text for a separate pack. Changes won’t sync. Folder access and private words stay with the original.",cx));
         let q=view.query(cx);
         let items=projects.iter().filter(|p|p.name.to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,slice)=view.page(&items,self.narrow,cx);
+        let (tools,slice)=view.page(&items,self,cx);
         if projects.len()>12||!q.is_empty(){body=body.child(div().id("home-project-filter").child(tools));}
         let mut list=panel(cx);
         for (i,p)in slice.iter().enumerate(){
@@ -223,7 +223,7 @@ fn proposals(&self,project:Option<Uuid>,cx:&Context<Self>)->Div{
         let mut body=v_flex().w_full().min_w_0().gap_3();
         if project.is_some(){body=body.child(section("Needs review"));}
         let rows=group.iter().filter(|p|p.plain_english_summary.to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,slice)=search.page(&rows,self.narrow,cx);
+        let (tools,slice)=search.page(&rows,self,cx);
         if group.len()>12||!q.is_empty(){body=body.child(div().id("proposals-filter").child(tools));}
         let mut list=panel(cx);
         for (i,p) in slice.iter().enumerate(){
@@ -270,7 +270,7 @@ fn proposals(&self,project:Option<Uuid>,cx:&Context<Self>)->Div{
         let chunks=&pack.handoff_artifacts;
         let q=view.query(cx);
         let items=chunks.iter().filter(|p|p.title.to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,slice)=view.page(&items,self.narrow,cx);
+        let (tools,slice)=view.page(&items,self,cx);
         if chunks.len()>12||!q.is_empty(){body=body.child(div().id("handoff-filter").child(tools));}
         let mut list=panel(cx);
         for (i,a)in slice.iter().enumerate(){

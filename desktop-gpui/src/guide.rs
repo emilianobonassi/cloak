@@ -1,5 +1,5 @@
 use crate::{Area, Route, Workspace, ui::*};
-use gpui_kit::component::text::{RangeHighlight, TextViewState};
+use gpui_kit::component::text::{RangeHighlight, TextViewState, TextViewStyle};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -124,9 +124,32 @@ pub struct Reader {
     pub total: usize,
 }
 
+// The bundled manual uses pipe tables. Stack their cells so Find reveals the
+// actual match at any width. Keep the original Markdown for Copy Page.
+fn guide_text(source:&str)->String{
+    fn cells(row:&str)->Vec<&str>{row.trim().trim_matches('|').split('|').map(str::trim).collect()}
+    source.split("\n\n").map(|block|{
+        let mut lines=block.lines();
+        let Some(first)=lines.next().filter(|line|line.starts_with('|')) else{return block.to_owned();};
+        let headers=cells(first);
+        let Some(rule)=lines.next()else{return block.to_owned();};
+        if !rule.contains("---")||!rule.chars().all(|c|"|:- ".contains(c)){return block.to_owned();}
+        let mut text=String::new();
+        for row in lines{
+            let values=cells(row);
+            if values.len()!=headers.len(){return block.to_owned();}
+            for (label,value) in headers.iter().zip(values){
+                text.push_str(&format!("**{label}**  \n{value}\n\n"));
+            }
+            text.push_str("---\n\n");
+        }
+        text
+    }).collect::<Vec<_>>().join("\n\n")
+}
+
 impl Reader {
     pub fn new(text: &str, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let document = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true).scrollable(true));
+        let document = cx.new(|cx| TextViewState::markdown(&guide_text(text), cx).selectable(true).scrollable(true));
         if document.read(cx).is_parsing() {
             let mut ready = false;
             cx.observe(&document, move |this, doc, cx| {
@@ -138,7 +161,7 @@ impl Reader {
                 }
             }).detach();
         }
-        let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
+        let find = filter_field("Find",window,cx);
         cx.subscribe_in(&find, window, |this, _, event, _, cx| {
             match event {
                 InputEvent::Change => this.find_match(0, cx),
@@ -187,18 +210,34 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_find(&mut self,w:&mut Window,cx:&mut Context<Self>){
+        if let Some(reader)=&mut self.reader{
+            reader.searching=false;
+            reader.find.update(cx,|field,cx|field.set_value("",w,cx));
+            self.route.detail=None;
+            self.find_match(0,cx);
+            w.focus(&self.focus,cx);
+        }
+    }
+
+    pub(crate) fn find_on_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.on_welcome(){self.palette(window,cx);return;}
-        if self.find_media(window,cx)||self.find_work(window,cx){return;}
+        if self.find_media(window,cx){return;}
         if self.route.area==Area::Settings {self.find_settings(window,cx);return;}
         if self.route.area==Area::Chat&&self.desk.read(cx).chats.items.get(&self.chat.id).is_some_and(|c|!c.turns.is_empty()){
             self.history_sheet(true,window,cx);
         }else if self.route==crate::opening::route()&&self.incoming.pending()>1{
             self.incoming_query.update(cx,|f,cx|{f.focus(window,cx);f.select_all(window,cx);});
             self.scroll.set_offset(point(px(0.),px(0.)));
+        }else if let Some((field,anchor))=self.page_filters.borrow().iter()
+            .filter(|(f,_)|f.read(cx).focus_handle(cx).is_rendered(window))
+            .min_by_key(|(f,_)|!f.read(cx).focus_handle(cx).is_focused(window)){
+            field.update(cx,|f,cx|{f.focus(window,cx);f.select_all(window,cx);});
+            anchor.scroll_to(window,cx);
+            cx.notify();
         }else if self.route==Area::Local.at("files"){
-            self.file_view.field.update(cx,|f,cx|{f.focus(window,cx);f.select_all(window,cx);});
             self.scroll.set_offset(point(px(0.),px(0.)));
+            cx.notify();
         }else if let Some(reader) = self.reader.as_mut() {
             reader.searching = true;
             reader.find.update(cx, |s, cx| { s.focus(window, cx); s.select_all(window, cx); });
@@ -223,12 +262,12 @@ impl Workspace {
         }
         let desk = self.desk.clone();
         let address = url.to_string();
-        window.open_dialog(cx, move |dialog, w, cx| {
+        crate::ui::modal(window,cx,480.,move|dialog, _, cx| {
             let offline = desk.read(cx).prefs.offline;
             let address = address.clone();
             let to_copy = address.clone();
             let shared = desk.clone();
-            dialog.title(dialog_heading("External link")).w((w.viewport_size().width - px(28.)).min(px(480.)))
+            dialog.title("External link")
                 .child(div().text_sm().child(address.clone()))
                 .when(offline, |d| d.child(caption("Strict offline is on. You can copy this address.", cx)))
                 .child(h_flex().gap_2().flex_wrap().justify_end()
@@ -242,7 +281,9 @@ impl Workspace {
 
     pub fn rich(&self, view: TextView, cx: &Context<Self>) -> TextView {
         let weak = cx.weak_entity();
-        view.selectable(true).image_source(|_| ImageSource::from("icons/file.svg"))
+        let mut table=StyleRefinement::default();
+        table.overflow.x=Some(Overflow::Scroll);
+        view.style(TextViewStyle::default().table(table)).selectable(true).image_source(|_| ImageSource::from("icons/file.svg"))
             .code_block_actions(|block, _, _| {
                 let text = block.code();
                 tool("copy.code", Glyph::Copy, "Copy code").on_click(move |_, _, cx| copy(text.to_string(), cx))
@@ -261,16 +302,10 @@ impl Workspace {
             .child(h_flex().w_full().flex_row_dir(cx).flex_shrink_0().gap(px(5.)).px(px(10.)).py(px(5.)).border_b_1().border_color(cx.theme().border)
                 .when_else(search_open, |r| r
                     .child(div().flex_1().min_w_0().child(search("guide.find", &reader.find, "Find on page")))
-                    .when(!self.narrow, |h| h.child(caption(matches, cx)))
-                    .child(tool("prev-match", Glyph::ChevronUp, "Previous match").on_click(cx.listener(|s, _, _, cx| s.find_match(-1, cx))))
-                    .child(tool("next-match", Glyph::ChevronDown, "Next match").on_click(cx.listener(|s, _, _, cx| s.find_match(1, cx))))
-                    .child(tool("close-find", Glyph::X, "Close find").on_click(cx.listener(|s, _, w, cx| {
-                        if let Some(reader) = s.reader.as_mut() {
-                            reader.searching = false;
-                            reader.find.update(cx, |i, cx| i.set_value("", w, cx));
-                        }
-                        w.focus(&s.focus, cx); cx.notify();
-                    }))), |r| r
+                    .when(!self.narrow, |h| h.child(caption(matches.clone(), cx)))
+                    .child(tool("prev-match", Glyph::ChevronUp, "Previous match").disabled(reader.total<2).on_click(cx.listener(|s, _, _, cx| s.find_match(-1, cx))))
+                    .child(tool("next-match", Glyph::ChevronDown, "Next match").disabled(reader.total<2).on_click(cx.listener(|s, _, _, cx| s.find_match(1, cx))))
+                    .child(tool("close-find", Glyph::X, "Close find").on_click(cx.listener(|s, _, w, cx| s.close_find(w,cx)))), |r| r
                     .child(caption(match (self.route.key == "cloak/desktop-workflow", self.narrow) {
                         (true, true) => "Offline guide", (false, true) => "Reference",
                         (true, false) => "Desktop guide  ·  Available offline",
@@ -283,6 +318,7 @@ impl Workspace {
                             s.notice("Page copied", cx);
                         }
                     })))))
+            .when(self.narrow&&search_open&&!reader.find.read(cx).value().trim().is_empty(),|v|v.child(caption(matches,cx)))
             .child(div().flex_1().min_h_0().w_full().max_w(px(860.)).px(if self.narrow {px(12.)} else {px(30.)}).py_3().child(body))
             .into_any_element()
     }

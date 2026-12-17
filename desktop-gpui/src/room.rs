@@ -234,8 +234,7 @@ impl Workspace{
                             entries.insert(0,Arc::new(result.version));
                         }
                     }
-                    a.desk.selected=None;a.desk.removed=None;a.desk.browse.reset();
-                    a.desk.browse.field.update(cx,|i,cx|i.set_value("",w,cx));
+                    a.desk.selected=None;a.desk.removed=None;a.desk.browse.clear(w,cx);
                     s.notice("Added to this draft. Save a copy to keep it.",cx);
                 }
             })))
@@ -276,7 +275,7 @@ impl Workspace{
             body=body.child(caption("Some listed versions disagree. Search “conflict” to see the records together.",cx).text_color(cx.theme().danger));
         }
         let rows=all.iter().filter(|v|q.is_empty()||(q=="conflict"&&conflict(v))||v.name.to_lowercase().contains(&q)||v.digest.contains(&q)||v.label().to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (bar,visible)=review.browse.page(&rows,self.narrow,cx);
+        let (bar,visible)=review.browse.page(&rows,self,cx);
         let mut list=panel(cx);
         for(i,row_)in visible.iter().enumerate(){
             if i>0{list=list.child(divider(cx));}

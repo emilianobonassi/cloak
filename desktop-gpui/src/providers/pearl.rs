@@ -88,7 +88,7 @@ pub(super) struct Pearl{
 }
 impl Pearl{
     pub(super) fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let query=field("","Find model",w,cx);
+        let query=filter_field("Find model",w,cx);
         let input=field("2000","Input",w,cx);
         let output=field("500","Output",w,cx);
         let cached=field("0","Cached",w,cx);
@@ -320,7 +320,7 @@ impl Workspace{
                 |v|v.child(caption("Use whole token counts above zero for input or output. Cached tokens cannot exceed input.",cx).text_color(cx.theme().danger)),
                 |v|v.child(caption("Include cached tokens in your input count.",cx)));
         let n=data.visible.len();
-        let body=body.child(planner).child(search("pearl-query",&p.query,"Find a model or publisher"))
+        let body=body.child(planner).child(self.page_search("pearl-query",&p.query,"Find a model or publisher"))
             .child(line().justify_between().child(filter).child(sort));
         if n==0{return body.child(section("No matching models")).child(line()
             .child(button("pearl-clear","Clear filters").on_click(cx.listener(|s,_,w,cx|{
@@ -368,7 +368,7 @@ impl Workspace{
 
     fn pearl_model(&self,body:Div,m:&Model,cx:&Context<Self>)->Div{
         let p=&self.work.providers.pearl;
-        let back=button("pearl-back","Model list").icon(Glyph::ArrowLeft).on_click(cx.listener(|s,_,_,cx|{
+        let back=button("pearl-back","Model list").icon(chevron(false,cx)).on_click(cx.listener(|s,_,_,cx|{
             if let Some(data)=s.work.providers.pearl.current(){data.selected=None;s.scroll.set_offset(data.return_at);}
             cx.notify();
         }));
@@ -554,4 +554,3 @@ impl Workspace{
         body
     }
 }
-

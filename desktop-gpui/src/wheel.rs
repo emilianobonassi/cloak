@@ -253,7 +253,7 @@ impl Wheel{
             .child(button("area-home",name).ghost().icon(area.icon()).tooltip(format!("Open {} · {}",area.label(),key.to_uppercase()))
                 .on_click(move|_,w,cx|choose.finish(Hit::Sector(state.sector),w,cx)))
             .child(tool("next-sector",chevron(true,cx),"Next section").on_click(move|_,w,_|next.advance(false,w))))
-            .child(div().id("wheel-entries").w_full().min_w_0().max_h(px(height)).overflow_y_scroll().track_scroll(&self.scroll)
+            .child(tracked("wheel-entries",&self.scroll).w_full().min_w_0().max_h(px(height))
                 .children(items.iter().enumerate().map(|(i,item)|{
                     let wheel=self.clone();
                     let hit=Hit::Slot(i);

@@ -102,7 +102,11 @@ impl Workspace {
         let page=state.inspection_page.min(pages.saturating_sub(1));
         if pages>1{
             review=review.child(caption(count(inspection.matches.len(),"match","matches"),cx))
-                .child(self.model_paging(page,pages,true,cx));
+                .child(self.pages("review",page,pages,cx.listener(|s,next:&usize,_,cx|{
+                    s.model_view.expanded_source=None;
+                    s.model_view.inspection_page=*next;
+                    cx.notify();
+                }),cx));
         }
         for (i,candidate) in inspection.matches.iter().enumerate().skip(page*6).take(6){
             let package=&candidate.package;

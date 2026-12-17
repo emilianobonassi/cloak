@@ -267,7 +267,7 @@ impl Workspace{
             let mut tabs=h_flex().flex_wrap().gap_2();
             for (i,(label,mode)) in [("Tailscale",Mode::Tailscale),(if self.narrow{"Saved only"}else{"Saved devices"},Mode::Saved)].into_iter().enumerate(){
                 tabs=tabs.child(button(("phone-option",i),label).ghost().selected(view.mode==mode)
-                    .icon(if view.mode==mode{Glyph::Check}else{Glyph::ChevronRight})
+                    .icon(if view.mode==mode{Glyph::Check}else{chevron(true,cx)})
                     .on_click(cx.listener(move|s,_,_,cx|{
                         s.regents.mobile.mode=mode;
                         s.regents.mobile.message=None;
@@ -393,7 +393,7 @@ impl Workspace{
         let filter=&self.regents.mobile.list;
         let query=filter.query(cx);
         let entries=inbox.iter().filter(|t|query.is_empty()||t.title().to_lowercase().contains(&query)).collect::<Vec<_>>();
-        let (tools,shown)=filter.page(&entries,self.narrow,cx);
+        let (tools,shown)=filter.page(&entries,self,cx);
         if !query.is_empty()||inbox.len()>5{page=page.child(tools);}
         if shown.is_empty(){return page;}
         let mut list=panel(cx);
@@ -417,7 +417,7 @@ impl Workspace{
         let truncated=excerpt.len()<text.len();
         let save_title=title.clone();
         let save_text=excerpt.clone();
-        page=page.child(h_flex().child(button("phone-inbox","Inbox").icon(Glyph::ChevronLeft)
+        page=page.child(h_flex().child(button("phone-inbox","Inbox").icon(chevron(false,cx))
             .on_click(cx.listener(|s,_,_,cx|{s.regents.mobile.selected=None;cx.notify();}))))
             .child(section(t.title().to_owned()))
             .child(caption(t.label(),cx))
@@ -434,4 +434,3 @@ impl Workspace{
         page.child(panel(cx).p_4().child(self.text_sections(&format!("phone-transfer-{}",t.id),&text,cx)))
     }
 }
-

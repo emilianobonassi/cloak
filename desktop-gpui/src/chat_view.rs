@@ -102,7 +102,7 @@ impl Workspace {
                     .child(self.reopen_chats("retry-conversation",cx).primary()))
                 .when(!loading&&issue.is_none(),|v|v.child(caption("Check that you opened the link in the same Cloak workspace. The chat may also have been deleted.",cx))
                     .child(button("chat-recover","New chat").primary().on_click(cx.listener(|s,_,w,cx|s.start_chat(w,cx)))));
-            return v_flex().id("history-unavailable").size_full().overflow_y_scroll().items_center()
+            return v_flex().size_full().overflow_y_scrollbar().id("history-unavailable").items_center()
                 .child(div().flex_1()).child(message).child(div().flex_1()).into_any_element();
         };
         let empty=chat.turns.is_empty();
@@ -154,7 +154,7 @@ impl Workspace {
                 else if chat.written<chat.version {"Saving on this device…"}
                 else {"Chat history stays on this device."},cx).text_center()));
         page=if self.short&&self.chat.mention.is_none(){
-            page.child(v_flex().id("compose-scroll").w_full().flex_shrink_0().items_center().max_h(relative(if empty{1.}else{0.83})).overflow_y_scroll().child(tray))
+            page.child(v_flex().overflow_y_scrollbar().id("compose-scroll").w_full().flex_shrink_0().items_center().max_h(relative(if empty{1.}else{0.83})).child(tray))
         }else{page.child(tray)};
         page.when(empty,|p|p.child(div().flex_1()).when(intro,|p|p.child(div().h(px(54.)))))
             .into_any_element()
@@ -223,7 +223,7 @@ impl Workspace {
             Some(Origin::Page{source,..})=>{
                 let name=source.tab().map_or_else(||source.area.label(),|t|t.title);
                 body=body.child(h_flex().justify_between().flex_wrap().gap_1().child(section("Isolated local chat"))
-                    .child(self.link("back-to-source",name,source.clone(),cx).icon(Glyph::ArrowLeft)));
+                    .child(self.link("back-to-source",name,source.clone(),cx).icon(chevron(false,cx))));
             }
             None=>{}
         }
@@ -393,19 +393,25 @@ impl Workspace {
     pub fn chat_options(&self,w:&mut Window,cx:&mut Context<Self>) {
         let Some(chat)=self.desk.read(cx).chats.items.get(&self.chat.id) else {return;};
         let title=chat.title();
-        let field=cx.new(|cx|InputState::new(w,cx).default_value(title));
+        let original=chat.title.clone();
+        let field=cx.new(|cx|InputState::new(w,cx).placeholder("Automatic name").default_value(title));
         let desk=self.desk.clone();
         let id=self.chat.id.clone();
         let first=Cell::new(true);
         let weak=cx.weak_entity();
         let main=self.surface==crate::WindowRole::Main;
-        w.open_dialog(cx,move |dialog,w,cx| {
+        crate::ui::modal(w,cx,470.,move|dialog,w,cx| {
             if first.replace(false) {field.update(cx,|i,cx|{i.focus(w,cx);i.select_all(w,cx);});}
-            let Some(chat)=desk.read(cx).chats.items.get(&id) else {return dialog.title(dialog_heading("Conversation closed"));};
+            let Some(chat)=desk.read(cx).chats.items.get(&id) else {return dialog.title("Conversation closed");};
             let view=weak.clone();
-            let name=field.clone();
+            let text=field.read(cx).value().trim().to_owned();
+            let stale=chat.title!=original;
             let confirm=desk.clone();
             let target=id.clone();
+            let label=if text.is_empty()&&!original.is_empty(){"Reset name"}else{"Rename"};
+            let (dialog,rename)=name_action(dialog,&field,button("rename",label),!stale&&text!=original,move|_,cx|{
+                confirm.update(cx,|d,cx|d.edit_chat(&target,false,cx,|c|c.title=text.clone()));
+            });
             let make=|key:&'static str,label:&'static str,act:fn(&mut Conversation)|{
                 let desk=desk.clone(); let target=id.clone();
                 button(key,label).on_click(move |_,w,cx| {
@@ -422,16 +428,12 @@ impl Workspace {
             let copied=weak.clone();
             let pop=weak.clone();
             let pop_label=if main{compact_label(w,"Pop out conversation","Pop out")}else{compact_label(w,"Return to Chat","Return")};
-            dialog.w((w.viewport_size().width-px(24.)).min(px(470.))).p(px(14.)).close_button(false).title("Conversation")
-                .footer(h_flex().flex_row_dir(cx).justify_end().child(button("close","Close").on_click(|_,w,cx|w.close_dialog(cx))))
+            dialog.close_button(false).title("Conversation")
+                .footer(h_flex().flex_row_dir(cx).justify_end().child(dismiss("close","Close")))
                 .child(v_flex().w_full().gap_3().flex_shrink_0()
-                    .child(Input::new(&field).aria_label("Conversation name").text_align(TextAlign::Left))
-                    .child(h_flex().flex_wrap().gap_2()
-                        .child(button("rename","Rename").primary().on_click(move |_,w,cx| {
-                            let text=name.read(cx).value().trim().to_owned();
-                            confirm.update(cx,|d,cx|d.edit_chat(&target,false,cx,|c|c.title=text));
-                            w.close_dialog(cx);
-                        }))
+                    .child(text_field(&field).aria_label("Conversation name"))
+                    .when(stale,|v|v.child(caption("The name changed in another window. Reopen to edit it.",cx)))
+                    .child(h_flex().flex_wrap().gap_2().child(rename)
                         .child(button("pop-option",pop_label).on_click(move|_,w,cx|{
                             w.close_dialog(cx);let _=pop.update(cx,|s,cx|s.pop_out(w,cx));
                         }))
@@ -469,14 +471,14 @@ impl Workspace {
         let title=chat.title();
         let desk=self.desk.clone();
         let id=id.to_owned();
-        w.open_dialog(cx,move |dialog,w,cx| {
+        crate::ui::modal(w,cx,430.,move|dialog,_,cx| {
             let target=id.clone();
             let desk=desk.clone();
-            dialog.title(dialog_heading("Delete conversation?")).w((w.viewport_size().width-px(24.)).min(px(430.)))
+            dialog.title("Delete conversation?")
                 .child(section(brief(&title,86)))
                 .child(caption("This stops the current reply and removes the chat and draft from this device. Project files and exported copies stay where they are.",cx))
                 .child(h_flex().justify_end().gap_2().flex_wrap()
-                    .child(button("cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel","Cancel"))
                     .child(button("delete","Delete").danger().on_click(move |_,w,cx| {
                         desk.update(cx,|d,cx|d.delete_chat(&target,cx));
                         w.close_dialog(cx);
@@ -580,11 +582,11 @@ impl Workspace {
         let desk=self.desk.clone();
         let view=cx.weak_entity();
         let target=self.chat.id.clone();
-        w.open_dialog(cx,move |dialog,w,cx|{
-            let Some(chat)=desk.read(cx).chats.items.get(&target) else {return dialog.title(dialog_heading("Conversation closed"));};
+        crate::ui::modal(w,cx,540.,move|dialog,w,cx|{
+            let Some(chat)=desk.read(cx).chats.items.get(&target) else {return dialog.title("Conversation closed");};
             let files=(0..chat.sources.len()).map(|i|Self::attachment_row(chat,i,true,view.clone(),cx)).collect::<Vec<_>>();
             let weak=view.clone();
-            dialog.title(dialog_heading("Attachments")).w((w.viewport_size().width-px(22.)).min(px(540.))).p(px(14.))
+            dialog.title("Attachments")
                 .child(sheet("file-list",w).child(v_flex().gap_3().children(files)
                     .when(chat.sources.is_empty(),|v|v.child(caption("No attachments in this draft.",cx)))))
                 .child(button("add-file","Add a file").icon(Glyph::Plus).on_click(move|_,w,cx|{

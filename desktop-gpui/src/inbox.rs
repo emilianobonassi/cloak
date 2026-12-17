@@ -1,7 +1,7 @@
 use crate::{Area,Workspace,chat::{fresh,Source},files::{Collection,Origin,Prior},notebook::Book,ui::*};
 use chrono::Utc;
 use cloak_core::{PrivateInboxItem as Note,PrivateInboxSource as Kind,PrivateInboxStatus as Tray};
-use gpui_kit::component::input::{Textarea,TextareaState};
+use gpui_kit::component::input::TextareaState;
 use std::cell::Cell;
 use uuid::Uuid;
 
@@ -55,7 +55,7 @@ impl Workspace {
         if !d.files.state.available(){return page.child(body).into_any_element();}
         if let Some(id)=&self.route.detail{
             let note=Uuid::parse_str(id).ok().and_then(|id|data.note(id));
-            body=body.child(h_flex().child(self.link("all-notes","All notes",Area::Local.at("inbox"),cx).ghost().icon(Glyph::ChevronLeft)));
+            body=body.child(h_flex().child(self.link("all-notes","All notes",Area::Local.at("inbox"),cx).ghost().icon(chevron(false,cx))));
             return page.child(if let Some(note)=note {body.child(self.note_body(note,cx))}else{body.child(caption("This note was removed.",cx))}).into_any_element();
         }
         body=body.child(h_flex().gap_2().flex_wrap()
@@ -80,7 +80,7 @@ impl Workspace {
             })));
             let query=self.inbox.query(cx);
             let matches=data.inbox.iter().filter(|n|n.status==self.tray && (query.is_empty()||n.title.to_lowercase().contains(&query)||n.content.to_lowercase().contains(&query))).collect::<Vec<_>>();
-            let (tools,items)=self.inbox.page(&matches,self.narrow,cx);
+            let (tools,items)=self.inbox.page(&matches,self,cx);
             body=body.child(tools);
             if !items.is_empty(){
                 let mut list=panel(cx);
@@ -180,30 +180,26 @@ fn note_body(&self,n:&Note,cx:&Context<Self>)->Div{
 pub fn note_editor(&self,item:Note,editing:bool,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();
         let title=cx.new(|cx|InputState::new(w,cx).placeholder("Title, or use first line").default_value(item.title.clone()));
-        let content=cx.new(|cx|TextareaState::new(w,cx).auto_grow(6,14).placeholder("Write or paste a note").default_value(item.content.clone()));
-        let first=Cell::new(true);let max_lines=Cell::new(14);
+        let content=cx.new(|cx|TextareaState::new(w,cx).placeholder("Write or paste a note").default_value(item.content.clone()));
+        let first=Cell::new(true);
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move |dialog,w,cx|{
+        crate::ui::modal(w,cx,660.,move|dialog,w,cx|{
             if first.replace(false){content.update(cx,|f,cx|f.focus(w,cx));}
-            let rows=((w.viewport_size().height.as_f32()*0.56)/(w.rem_size().as_f32()*1.45)-3.).floor().clamp(2.,14.) as usize;
-            if max_lines.replace(rows)!=rows{content.update(cx,|f,cx|f.set_auto_grow(rows.min(6),rows,cx));}
             let stale=editing&&desk.read(cx).files.data.note(item.id).is_none_or(|n|n.updated_at!=item.updated_at);
             let text=content.read(cx).value();
             let len=text.chars().count();
-            let long=len>MAX_BODY||title.read(cx).value().trim().chars().count()>200;
-            let mut form=v_flex().w_full().min_w_0().gap_2().child(Input::new(&title).aria_label("Note title"))
-                .child(Textarea::new(&content).aria_label("Note content"))
+            let issue=if !desk.read(cx).files.state.available(){Some("Inbox unavailable. Keep this draft.".into())}
+                else if stale{Some("Note changed elsewhere. Copy edits before reopening.".into())}
+                else{limit_issue("Title",title.read(cx).value().trim().chars().count(),200).or_else(||limit_issue("Note",len,MAX_BODY))};
+            let mut form=v_flex().w_full().min_w_0().gap_2().child(text_field(&title).aria_label("Note title"))
+                .child(form_text(&content,"Note content",w))
                 .child(caption(format!("{} · {}",kind(item.source),count(len,"character","characters")),cx));
-            let unavailable=!desk.read(cx).files.state.available();
-            if unavailable{form=form.child(caption("Private Inbox is unavailable. Keep your draft until it opens.",cx));}
-            if long{form=form.child(caption("Use up to 200 characters for the title and 64,000 for the note.",cx).text_color(cx.theme().danger));}
-            if stale{form=form.child(caption("This note changed elsewhere. Copy your edits before reopening it.",cx));}
             if editing {form=form.child(caption("Saving changes removes the older version from future replies. Separate copies stay unchanged.",cx));}
             let (source,title,content,weak)=(item.clone(),title.clone(),content.clone(),weak.clone());
-            dialog.title(dialog_heading(compact_label(w,if editing{"Edit note"}else{"New note"},"Note"))).w((w.viewport_size().width-px(22.)).min(px(660.))).p(px(14.))
-                .child(sheet("note-draft",w).child(form))
-                .child(h_flex().gap_2().flex_wrap().justify_end().child(button("dismiss-note","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
-                    .child(button("save-note","Save").primary().disabled(unavailable||stale||long||text.trim().is_empty()).on_click(move|_,w,cx|{
+            dialog.title(compact_label(w,if editing{"Edit note"}else{"New note"},"Note"))
+                .child(form_sheet("note-draft",w).child(form))
+                .footer(form_footer("dismiss-note",issue,cx,
+                    button("save-note","Save").primary().disabled(text.trim().is_empty()).on_click(move|_,w,cx|{
                         let mut n=source.clone();
                         let body=content.read(cx).value().trim().to_string();
                         let mut name=title.read(cx).value().trim().to_string();
@@ -220,7 +216,7 @@ pub fn note_editor(&self,item:Note,editing:bool,w:&mut Window,cx:&mut Context<Se
                                 data.inbox.insert(0,n);
                             }));
                             w.close_dialog(cx);
-                            s.inbox.field.update(cx,|f,cx|f.set_value("",w,cx));s.inbox.reset();
+                            s.inbox.clear(w,cx);
                             s.go(Area::Local.at("inbox").detail(id.to_string()),w,cx);
                         });
                     })))
@@ -231,13 +227,13 @@ pub fn note_editor(&self,item:Note,editing:bool,w:&mut Window,cx:&mut Context<Se
         let desk=self.desk.clone();
         let weak=cx.weak_entity();
         let Some(old)=desk.read(cx).files.data.note(id).cloned() else{return;};
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,460.,move|dialog,w,cx|{
             let stale=desk.read(cx).files.data.note(id).is_none_or(|n|n.updated_at!=old.updated_at);
             let (weak,version)=(weak.clone(),old.updated_at);
-            dialog.title(dialog_heading(compact_label(w,"Delete note?","Delete?"))).w((w.viewport_size().width-px(22.)).min(px(460.))).p(px(14.))
+            dialog.title(compact_label(w,"Delete note?","Delete?"))
                 .child(sheet("delete-note-summary",w).child(v_flex().gap_2().child(section(old.title.clone()))
                     .child(caption(if stale{"This note changed. Reopen it to continue."}else{"Earlier answers and copies saved to memory or notebooks will remain."},cx))))
-                .child(h_flex().gap_2().flex_wrap().child(button("keep-note","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(h_flex().gap_2().flex_wrap().child(dismiss("keep-note","Cancel"))
                     .child(button("remove-note","Delete").danger().disabled(stale).on_click(move |_,w,cx|{
                         let _=weak.update(cx,|s,cx|{
                             s.desk.update(cx,|d,cx|d.change_files(cx,|data|data.inbox.retain(|i|i.id!=id||i.updated_at!=version)));

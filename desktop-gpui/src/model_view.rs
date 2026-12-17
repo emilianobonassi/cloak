@@ -50,7 +50,7 @@ impl ModelView {
     }
 
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self {
-        let search=cx.new(|cx|InputState::new(w,cx).placeholder("Find a model"));
+        let search=filter_field("Find a model",w,cx);
         cx.subscribe_in(&search,w,|s,_,e,_,cx|if matches!(e,InputEvent::Change){s.model_view.page=0;cx.notify();}).detach();
         Self{hub:hub::Hub::new(w,cx),server:crate::server_view::LocalServer::new(w,cx),observed:Browse::new(w,cx),pins:Browse::new(w,cx),search,filter:Filter::All,picker:None,inspection:None,inspection_page:0,selection_issue:None,expanded_source:None,share:None,checking:None,expanded:BTreeMap::new(),compare:vec![],trial:Trial::new(w,cx),page:0}
     }
@@ -200,7 +200,7 @@ impl Workspace {
         page_scroll("local-summary",&self.scroll,self.narrow,cx).child(body).into_any_element()
     }
 
-    pub fn models_page(&self,cx:&mut Context<Self>)->AnyElement{
+    pub fn models_page(&mut self,cx:&mut Context<Self>)->AnyElement{
         if let Some(key)=self.route.detail.as_deref().and_then(|v|v.strip_prefix("readiness.")){return self.offline_readiness(key,cx);}
         if self.route.detail.as_deref()==Some("servers"){return self.server_page(cx);}
         if self.route.detail.as_deref()==Some("apple"){return self.apple_page(cx);}
@@ -233,7 +233,7 @@ impl Workspace {
                 .child(self.link("model-swarm","OpenFace",Area::Local.at("swarm"),cx)))
             .when_some(self.inspection_panel(cx),|v,p|v.child(p));
         if !state.compare.is_empty(){body=body.child(self.comparison_strip(cx));}
-        body=body.child(search("find-model",&state.search,"Search models, engines or licenses"))
+        body=body.child(self.page_search("find-model",&state.search,"Search models, engines or licenses"))
             .child(h_flex().flex_row_dir(cx).justify_flex_start().gap_1().flex_wrap().children([(Filter::All,"All"),(Filter::Installed,"On disk"),(Filter::Ready,"Ready"),(Filter::Suggested,"Suggested"),(Filter::Vision,"Vision"),(Filter::Adapters,"Adapters")].into_iter()
                 .enumerate().map(|(ix,(filter,label))|button(("model-filter",ix),label).ghost().selected(state.filter==filter)
                     .on_click(cx.listener(move|s,_,_,cx|{s.model_view.filter=filter;s.model_view.page=0;cx.notify();}))))
@@ -250,11 +250,10 @@ impl Workspace {
             let title=if default{format!("{} · Default",display(m))}else{display(m)};
             let status=format!("{} · {} · {} GiB memory{}",ready_label(d,m),size(spec.total_bytes),spec.memory_gib,if spec.has_mmproj{" · Vision"}else{""});
             let control=h_flex().flex_row_dir(cx).justify_flex_start().gap_2().flex_wrap()
-                .child(button(format!("model.{id}"),"Details").on_click(cx.listener({
-                    let id=id.clone();
-                    move|s,_,w,cx|s.go(Area::Local.at("models").detail(id.clone()),w,cx)
-                })))
+                .child(self.link(format!("model.{id}"),"Details",Area::Local.at("models").detail(id.clone()),cx)
+                    .accessibility_label(format!("Details for {title}")))
                 .child(button(format!("compare.{id}"),if selected{"Remove"}else{"Compare"}).ghost().selected(selected)
+                    .accessibility_label(if selected{format!("Remove {title} from comparison")}else{format!("Compare {title}")})
                     .disabled(!selected&&state.compare.len()==2).on_click(cx.listener(move|s,_,w,cx|{
                         let mut choices=s.model_view.compare.clone();
                         if selected{choices.retain(|other|other.id!=id);}else{choices.push(Variant::new(&id,false));}
@@ -268,24 +267,12 @@ impl Workspace {
             button("clear-model-search","Show all").on_click(cx.listener(|s,_,w,cx|{
                 s.model_view.filter=Filter::All;s.model_view.page=0;s.model_view.search.update(cx,|input,cx|input.set_value("",w,cx));cx.notify();
             })),self.narrow,cx));}
-        body=body.child(list);
-        if pages>1{body=body.child(self.model_paging(page,pages,false,cx));}
-        page_scroll("model-library",&self.scroll,self.narrow,cx).child(body).into_any_element()
-    }
-
-    fn model_paging(&self,page:usize,pages:usize,review:bool,cx:&Context<Self>)->Div{
-        let change=|next|cx.listener(move|s:&mut Workspace,_,_,cx|{
-            if review{s.model_view.expanded_source=None;s.model_view.inspection_page=next;}else{s.model_view.page=next;}
-            s.scroll.set_offset(point(px(0.),px(0.)));
+        self.model_view.page=page;
+        if pages>1{body=body.child(self.pages("models",page,pages,cx.listener(|s,next:&usize,_,cx|{
+            s.model_view.page=*next;
             cx.notify();
-        });
-        let prefix=if review{"review"}else{"models"};
-        actions(cx)
-            .child(tool(format!("{prefix}-previous"),chevron(false,cx),"Previous page").disabled(page==0)
-                .on_click(change(page.saturating_sub(1))))
-            .child(caption(format!("{} of {pages}",page+1),cx))
-            .child(tool(format!("{prefix}-next"),chevron(true,cx),"Next page").disabled(page+1>=pages)
-                .on_click(change(page+1)))
+        }),cx));}
+        page_scroll("model-library",&self.scroll,self.narrow,cx).child(body.child(list)).into_any_element()
     }
 
     pub fn performance_page(&self,cx:&mut Context<Self>)->AnyElement{
@@ -319,7 +306,7 @@ impl Workspace {
             if let Some(profile)=profile{name.push_str(&format!(" · {profile}"));}
             query.split_whitespace().all(|word|[&name,reported,requested].iter().any(|v|v.to_lowercase().contains(word))).then_some((name,reported,replies))
         }).collect::<Vec<_>>();
-        let (tools,visible)=browse.page(&rows,self.narrow,cx);
+        let (tools,visible)=browse.page(&rows,self,cx);
         if !recorded.is_empty() && (recorded.len()>1||!query.is_empty()){body=body.child(tools);}
         for (index,(name,reported,replies)) in visible.iter().enumerate(){
             let n=replies.count;

@@ -1,5 +1,5 @@
 use crate::{Area,Workspace,chat::{Conversation,Turn},profile::*,ui::*};
-use gpui_kit::component::{input::{Textarea,TextareaState},switch::Switch};
+use gpui_kit::component::{input::TextareaState,switch::Switch};
 use std::{cell::{Cell,RefCell},rc::Rc};
 
 pub struct ProfileView {
@@ -10,7 +10,7 @@ pub struct ProfileView {
 
 impl ProfileView {
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self {
-        let filter=cx.new(|cx|InputState::new(w,cx).placeholder("Search profile"));
+        let filter=filter_field("Search profile",w,cx);
         cx.subscribe_in(&filter,w,|s,_,ev,_,cx|if matches!(ev,InputEvent::Change){
             s.profile_view.page=0;
             cx.notify();
@@ -57,7 +57,7 @@ impl Workspace {
                 .child(button("profile-import","Import…").on_click(cx.listener(|s,_,w,cx|s.choose_import(w,cx))))
                 .child(button("profile-export","Export…").disabled(profile.items.is_empty()).on_click(cx.listener(|s,_,w,cx|s.export_preferences(w,cx))))
             )
-            .child(search("profile-search",&self.profile_view.filter,"Search all categories"))
+            .child(self.page_search("profile-search",&self.profile_view.filter,"Search all categories"))
             .when(query.is_empty(),|v|v.child(category_picker(category,move|c,_,cx|{let _=weak.update(cx,|s,cx|{
                 s.profile_view.category=c;s.profile_view.page=0;cx.notify();
             });})));
@@ -122,15 +122,15 @@ impl Workspace {
         let label=brief(item.label(),100);
         let revision=item.revision.clone();
         let desk=self.desk.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,440.,move|dialog,_,cx|{
             let desk=desk.clone();
             let rev=revision.clone();
             let stale=!desk.read(cx).profile.items.iter().any(|i|i.revision==rev);
-            dialog.w((w.viewport_size().width-px(22.)).min(px(440.))).p(px(14.)).close_button(false).title("Remove item?")
+            dialog.close_button(false).title("Remove item?")
                 .child(v_flex().gap_3().flex_shrink_0()
                     .child(div().text_sm().child(label.clone()))
                     .child(caption(if stale{"This item has already changed."}else{"Cloak will stop using it immediately. Your original files stay unchanged."},cx)))
-                .footer(h_flex().flex_row_dir(cx).flex_wrap().justify_end().gap_2().child(button("cancel-remove","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .footer(h_flex().flex_row_dir(cx).flex_wrap().justify_end().gap_2().child(dismiss("cancel-remove","Cancel"))
                         .child(button("confirm-remove","Remove").danger().disabled(stale).on_click(move|_,w,cx|{
                             desk.update(cx,|d,cx|d.change_profile(cx,|p|p.items.retain(|i|i.revision!=rev)));
                             w.close_dialog(cx);
@@ -147,23 +147,27 @@ impl Workspace {
         let guide=old.as_ref().and_then(|i|i.guide.as_ref());
         let name=cx.new(|cx|InputState::new(w,cx).placeholder("Guide name").default_value(guide.map_or("",|g|g.title.as_str()).to_string()));
         let when=cx.new(|cx|InputState::new(w,cx).placeholder("When to use").default_value(guide.map_or("",|g|g.when.as_str()).to_string()));
-        let text=cx.new(|cx|TextareaState::new(w,cx).auto_grow(3,8).placeholder(if is_guide{"Guide text"}else{"Preference"})
+        let text=cx.new(|cx|TextareaState::new(w,cx).placeholder(if is_guide{"Guide text"}else{"Preference"})
             .default_value(old.as_ref().map_or("",Item::body).to_string()));
         let first=Cell::new(true);
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,620.,move|dialog,w,cx|{
             if first.replace(false){if is_guide{name.update(cx,|i,cx|i.focus(w,cx));}else{text.update(cx,|i,cx|i.focus(w,cx));}}
             let d=desk.read(cx);
             let stale=old.as_ref().is_some_and(|o|d.profile.item(&o.id).is_none_or(|i|i.revision!=o.revision));
             let data=text.read(cx).value();
             let size=data.chars().count();
             let too_long=if is_guide {data.len()>1<<20} else {!short_text(&data)};
-            let invalid=stale||too_long||data.trim().is_empty()||(is_guide&&name.read(cx).value().trim().is_empty());
+            let issue=if stale{Some("Item changed elsewhere. Reopen it to edit.".into())}
+                else if too_long&&is_guide{Some("Guide limit is 1 MB.".into())}
+                else if too_long{limit_issue("Text",size,SHORT)}
+                else if is_guide&&!data.trim().is_empty()&&name.read(cx).value().trim().is_empty(){Some("Enter a guide name.".into())}
+                else{None};
             let mut content=v_flex().gap_2().w_full().min_w_0();
             if is_guide {
-                content=content.child(Input::new(&name).aria_label("Guide name")).child(Input::new(&when).aria_label("When to use this guide"));
+                content=content.child(text_field(&name).aria_label("Guide name")).child(text_field(&when).aria_label("When to use this guide"));
             }
-            content=content.child(Textarea::new(&text).aria_label(if is_guide{"Guide text"}else{"Preference"}))
+            content=content.child(form_text(&text,if is_guide{"Guide text"}else{"Preference"},w))
                 .child(caption(if is_guide{format!("{} bytes of 1 MB · Choose this guide in a chat to use it.",data.len())}
                     else if size>SHORT && !too_long {format!("{} characters · Mac profile",unicode_segmentation::UnicodeSegmentation::graphemes(data.as_ref(),true).count())}
                     else{format!("{size} of {SHORT} characters")},cx).when(too_long,|v|v.text_color(cx.theme().danger)));
@@ -192,13 +196,12 @@ impl Workspace {
             }
             content=content.child(section("Use in")).child(choices);
             if projects.is_empty(){content=content.child(caption("Open a project in Agent to make this specific to a folder.",cx));}
-            if stale {content=content.child(caption("This item changed in another window. Reopen it to see the latest version.",cx));}
             let title=match (old.is_some(),is_guide) {(true,true)=>"Edit guide",(true,false)=>"Edit preference",(false,true)=>"New guide",_=>"New preference"};
             let (desk,category,scope,old,text,name,when,weak)=(desk.clone(),category.clone(),scope.clone(),old.clone(),text.clone(),name.clone(),when.clone(),weak.clone());
-            dialog.title(dialog_heading(compact_label(w,title,if is_guide{"Guide"}else{"Preference"}))).w((w.viewport_size().width-px(22.)).min(px(620.))).p(px(14.))
-                .child(sheet("preference-editor",w).child(content))
-                .child(h_flex().gap_2().flex_wrap().justify_end().child(button("cancel-edit","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
-                    .child(button("save-preference","Save").primary().disabled(invalid).on_click(move|_,w,cx|{
+            dialog.title(compact_label(w,title,if is_guide{"Guide"}else{"Preference"}))
+                .child(form_sheet("preference-editor",w).child(content))
+                .footer(form_footer("cancel-edit",issue,cx,
+                    button("save-preference","Save").primary().disabled(data.trim().is_empty()).on_click(move|_,w,cx|{
                         let mut item=old.clone().unwrap_or_else(||Item::new(String::new(),category.get(),"Written here"));
                         let content=text.read(cx).value().to_string();
                         item.category=category.get();
@@ -235,13 +238,13 @@ pub fn capture_preference(&self,w:&mut Window,cx:&mut Context<Self>)->bool {
     fn suggest_preference(&self,draft:Option<String>,text:&str,w:&mut Window,cx:&mut Context<Self>) {
         let desk=self.desk.clone();
         let target=self.chat.id.clone();
-        let field=cx.new(|cx|TextareaState::new(w,cx).auto_grow(2,6).placeholder("Preference").default_value(text.to_owned()));
+        let field=cx.new(|cx|TextareaState::new(w,cx).placeholder("Preference").default_value(text.to_owned()));
         let weak=cx.weak_entity();
         let first=Cell::new(true);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,510.,move|dialog,w,cx|{
             if first.replace(false){field.update(cx,|i,cx|i.focus(w,cx));}
             let d=desk.read(cx);
-            let Some(chat)=d.chats.items.get(&target) else{return dialog.title(dialog_heading("Conversation closed"));};
+            let Some(chat)=d.chats.items.get(&target) else{return dialog.title("Conversation closed");};
             let value=field.read(cx).value();
             let stale=draft.as_ref().is_some_and(|raw|chat.draft!=*raw)||chat.preferences.separate;
             let bad=stale||value.trim().is_empty()||!short_text(&value);
@@ -263,9 +266,9 @@ pub fn capture_preference(&self,w:&mut Window,cx:&mut Context<Self>)->bool {
                     })
             };
             let (weak,target)=(weak.clone(),target.clone());
-            dialog.title(dialog_heading(compact_label(w,"Remember this?","Remember?"))).w((w.viewport_size().width-px(22.)).min(px(510.))).p(px(14.))
+            dialog.title(compact_label(w,"Remember this?","Remember?"))
                 .child(sheet("remember-body",w).child(v_flex().w_full().min_w_0().gap_3()
-                    .child(Textarea::new(&field).aria_label("Suggested preference"))
+                    .child(form_text(&field,"Suggested preference",w))
                     .child(caption(if stale{"The draft or chat preferences changed. Reopen to continue."}
                         else if !short_text(&value){"Shorten the preference to 1,200 characters."}
                         else{"Save to How I work for new local chats, or use it only in this conversation."},cx))
@@ -282,9 +285,9 @@ pub fn capture_preference(&self,w:&mut Window,cx:&mut Context<Self>)->bool {
         let desk=self.desk.clone();
         let id=self.chat.id.clone();
         let shown=Rc::new(Cell::new(24));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,530.,move|dialog,w,cx|{
             let d=desk.read(cx);
-            let Some(chat)=d.chats.items.get(&id) else{return dialog.title(dialog_heading("Conversation closed"));};
+            let Some(chat)=d.chats.items.get(&id) else{return dialog.title("Conversation closed");};
             let session=&chat.preferences;
             let narrow=w.viewport_size().width<w.rem_size()*32.;
             let (target,handle)=(id.clone(),desk.clone());
@@ -341,11 +344,11 @@ pub fn capture_preference(&self,w:&mut Window,cx:&mut Context<Self>)->bool {
                 }
             }
             let view=weak.clone();
-            dialog.title(dialog_heading(compact_label(w,"Chat preferences","Preferences"))).w((w.viewport_size().width-px(24.)).min(px(530.))).p(px(14.))
+            dialog.title(compact_label(w,"Chat preferences","Preferences"))
                 .child(sheet("chat-prefs",w).child(body))
                 .child(h_flex().flex_wrap().gap_2().child(button("open-profile","AI Profile").on_click(move|_,w,cx|{
                     w.close_dialog(cx);let _=view.update(cx,|s,cx|s.go(Area::Local.at("profile"),w,cx));
-                })).child(button("finish-prefs","Done").primary().on_click(|_,w,cx|w.close_dialog(cx))))
+                })).child(dismiss("finish-prefs","Done").primary()))
         });
     }
 

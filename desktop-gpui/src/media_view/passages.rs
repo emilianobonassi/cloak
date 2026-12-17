@@ -61,11 +61,10 @@ impl Workspace{
         let reader=&mut self.media.reader;
         reader.clear();
         if !reader.list.field.read(cx).value().is_empty(){reader.list.field.update(cx,|f,cx|f.set_value("",w,cx));}
-        reader.anchor=(self.route.area==Area::Local&&matches!(self.route.key.as_str(),"voice"|"media"))
+        reader.anchor=(self.route.detail.is_some()&&self.route.area==Area::Local&&matches!(self.route.key.as_str(),"voice"|"media"))
             .then(||ScrollAnchor::for_handle(self.scroll.clone()));
     }
 
-    pub(crate) fn reader_anchor(&self)->Option<ScrollAnchor>{self.media.reader.anchor.clone()}
     pub(crate) fn reset_passages(&mut self){self.media.reader.clear();}
 
     pub(crate) fn quote_in_voice(&mut self,id:&str,quote:&str,w:&mut Window,cx:&mut Context<Self>){
@@ -90,24 +89,18 @@ impl Workspace{
     }
 
     pub fn find_media(&mut self,w:&mut Window,cx:&mut Context<Self>)->bool{
-        if self.route.area!=Area::Local||!matches!(self.route.key.as_str(),"voice"|"media"){return false;}
-        let voice=self.route.key=="voice";
-        let files=&self.desk.read(cx).files.data;
-        let field=if let Some(id)=&self.route.detail{
-            let has_text=if voice{files.voice_note(id).is_some()}
-                else{self.media.scan.as_ref().and_then(|scan|scan.item(id)).is_some_and(|item|!item.readout.text.is_empty())};
-            if !has_text{return false;}
-            if !self.media.reader.choosing{
-                self.media.reader.list.field.update(cx,|f,cx|f.set_value("",w,cx));
-                self.media.reader.choosing=true;
-            }
-            &self.media.reader.list.field
-        }else if voice&&!files.voice.is_empty(){&self.voice.list.field}
-        else if !voice&&self.media.scan.as_ref().is_some_and(|s|!s.records.is_empty()||!s.skipped.is_empty()){&self.media.results.field}
-        else if !voice&&self.media.scan.is_none()&&files.folders.len()>4{&self.media.folders.field}
-        else{return false;};
+        let Some(id)=&self.route.detail else{return false;};
+        let has_text=match (self.route.area,self.route.key.as_str()){
+            (Area::Local,"voice")=>self.desk.read(cx).files.data.voice_note(id).is_some(),
+            (Area::Local,"media")=>self.media.scan.as_ref().and_then(|s|s.item(id)).is_some_and(|i|!i.readout.text.is_empty()),
+            _=>false,
+        };
+        if !has_text{return false;}
+        let reader=&mut self.media.reader;
+        let field=&reader.list.field;
+        if !reader.choosing{field.update(cx,|f,cx|f.set_value("",w,cx));reader.choosing=true;}
         field.update(cx,|f,cx|{f.focus(w,cx);f.select_all(w,cx);});
-        if let Some(anchor)=&self.media.reader.anchor{anchor.scroll_to(w,cx);}
+        if let Some(anchor)=&reader.anchor{anchor.scroll_to(w,cx);}
         cx.notify();
         true
     }
@@ -125,7 +118,7 @@ impl Workspace{
         let selected=v.chosen.len();
         let query=if v.choosing{v.list.query(cx)}else{String::new()};
         let lines=if v.choosing{text.lines().enumerate().filter(|(_,line)|Reader::matches(&query,line)).collect::<Vec<_>>()}else{vec![]};
-        let (tools,shown)=v.list.page(&lines,self.narrow,cx);
+        let (tools,shown)=v.list.page(&lines,self,cx);
         if v.choosing{view=view.child(tools);}
         let label=if selected>0{
             let mut label=format!("{} selected",count(selected,"line","lines"));

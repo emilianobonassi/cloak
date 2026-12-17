@@ -72,13 +72,12 @@ fn find_model<'a>(desk: &'a Desk, route: Route, id: &str) -> Option<&'a Model> {
 
 impl Funding {
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let search = input("Provider or model", w, cx);
-        cx.subscribe(&search, |s, _, e, _| {
-            if matches!(e, InputEvent::Change) {
-                s.funds.funding.page = 0;
-            }
-        })
-        .detach();
+        let search = filter_field("Provider or model", w, cx);
+        cx.subscribe(&search, |s, _, e, cx| if matches!(e, InputEvent::Change) {
+            s.funds.funding.page = 0;
+            s.funds.message = None;
+            cx.notify();
+        }).detach();
         Self {
             model: None,
             custom: false,
@@ -305,31 +304,20 @@ impl Workspace {
         let page = form.page.min(n.saturating_sub(1) / 4);
         let start = page * 4;
         let mut bar = controls(cx).child(div().when(self.narrow, |v| v.w_full()).child(
-            button("cost-cancel", "Back").icon(Glyph::ArrowLeft).on_click(cx.listener(|s, _, _, cx| {
+            button("cost-cancel", "Back").icon(chevron(false,cx)).on_click(cx.listener(|s, _, _, cx| {
                 s.funds.funding.choosing = false;
                 s.funds_top(cx);
             })),
         ));
         if n > 4 {
-            bar = bar
-                .child(tool("cost-prev", Glyph::ChevronLeft, "Previous models").disabled(page == 0).on_click(
-                    cx.listener(move |s, _, _, cx| {
-                        s.funds.funding.page = page.saturating_sub(1);
-                        s.funds_top(cx);
-                    }),
-                ))
-                .child(caption(format!("{}–{} of {}", number(start + 1), number((start + 4).min(n)), number(n)), cx))
-                .child(tool("cost-next", Glyph::ChevronRight, "Next models").disabled(start + 4 >= n).on_click(
-                    cx.listener(move |s, _, _, cx| {
-                        s.funds.funding.page = page + 1;
-                        s.funds_top(cx);
-                    }),
-                ));
+            let select=|next|cx.listener(move|s,_,_,cx|{s.funds.funding.page=next;s.funds_top(cx);});
+            bar=bar.child(pager(["cost-prev","cost-next"],"models",page,n.div_ceil(4),select,cx))
+                .child(caption(format!("{}–{} of {}",number(start+1),number((start+4).min(n)),number(n)),cx));
         }
         let body = stack()
             .child(section("Models with token prices"))
             .child(caption("Only this estimate changes. Your Cloud settings stay the same.", cx))
-            .child(search("cost-model-search", &form.search, "Find a model or provider"))
+            .child(self.page_search("cost-model-search", &form.search, "Find a model or provider"))
             .child(bar);
         if n == 0 {
             return body.child(caption(

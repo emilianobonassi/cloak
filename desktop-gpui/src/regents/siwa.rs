@@ -267,7 +267,7 @@ impl Workspace{
         let mut controls=h_flex().flex_wrap().gap_2();
         let requests=self.route.detail.as_deref()==Some("requests");
         if self.route.detail.is_some(){
-            controls=controls.child(self.link("siwa-list","Identities",Area::Regents.at("siwa"),cx).icon(Glyph::ChevronLeft));
+            controls=controls.child(self.link("siwa-list","Identities",Area::Regents.at("siwa"),cx).icon(chevron(false,cx)));
         }
         controls=controls.child(button("siwa-load",if state.data.is_some(){"Refresh"}else{"Read identities"})
             .when(state.data.is_none(),|b|b.primary()).disabled(busy)
@@ -326,7 +326,7 @@ impl Workspace{
             let query=source.query(cx);
             let agents=data.agents.iter().filter(|a|(!requests||pending.contains_key(&a.agent_id))
                 &&(query.is_empty()||a.name.to_lowercase().contains(&query)||a.address.to_lowercase().contains(&query))).collect::<Vec<_>>();
-            let (filter,list)=source.page(&agents,self.narrow,cx);
+            let (filter,list)=source.page(&agents,self,cx);
             if data.agents.len()>5||!query.is_empty()||agents.is_empty(){page=page.child(filter);}
             let mut group=panel(cx);
             for (i,agent) in list.iter().enumerate(){
@@ -376,7 +376,7 @@ impl Workspace{
             let value=value.trim();
             let invalid=value.len()>128||value.starts_with("kfp_");
             blocked|=invalid||value.is_empty();
-            form=form.child(Input::new(code).id("siwa-code").text_align(TextAlign::Left).aria_label("One-time pairing code"))
+            form=form.child(text_field(code).id("siwa-code").aria_label("One-time pairing code"))
                 .child(caption(if invalid{"Use a one-time agent pairing code."}else{"Use the one-time code from Pair New Agent on Regents."},cx));
         }
         if blocked&&r.code.is_none(){form=form.child(caption("Waiting for device approval…",cx));}
@@ -464,4 +464,3 @@ impl Workspace{
         controls
     }
 }
-

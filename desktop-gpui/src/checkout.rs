@@ -151,7 +151,7 @@ impl Workspace{
         }
         let q=files.browse.query(cx);
         let rows=entries.values().filter(|(entry,status)|(!files.changes||*status!="Unchanged")&&(q.is_empty()||entry.id.to_lowercase().contains(&q)||entry.digest.contains(&q))).collect::<Vec<_>>();
-        let (bar,visible)=files.browse.page(&rows,self.narrow,cx);
+        let (bar,visible)=files.browse.page(&rows,self,cx);
         body=body.child(bar);
         let mut list=panel(cx);
         for(i,(file,status))in visible.iter().enumerate(){

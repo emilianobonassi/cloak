@@ -209,18 +209,7 @@ impl Workspace {
                 s.funds_top(cx);
             })
         };
-        let mut pages = controls(cx)
-            .child(
-                tool("recovery-prev", Glyph::ChevronLeft, "Previous topic")
-                    .disabled(active == 0)
-                    .on_click(choose(active.saturating_sub(1))),
-            )
-            .child(caption(format!("{} of {}", active + 1, TOPICS.len()), cx))
-            .child(
-                tool("recovery-next", Glyph::ChevronRight, "Next topic")
-                    .disabled(active + 1 == TOPICS.len())
-                    .on_click(choose((active + 1).min(TOPICS.len() - 1))),
-            );
+        let mut pages=pager(["recovery-prev","recovery-next"],"topic",active,TOPICS.len(),choose,cx);
         if let Some(i) = form.next_open(data).filter(|i| *i != active) {
             pages = pages.child(button("recovery-open", "Next open").ghost().on_click(choose(i)));
         }

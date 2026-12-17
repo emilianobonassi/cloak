@@ -35,7 +35,7 @@ impl Workspace {
             let mut list=panel(cx);
             let query=self.books.query(cx);
             let found=d.studio.books.iter().filter(|b|b.title.to_lowercase().contains(&query)).collect::<Vec<_>>();
-            let (nav,shown)=self.books.page(&found,self.narrow,cx);
+            let (nav,shown)=self.books.page(&found,self,cx);
             if d.studio.books.len()>5 || !query.is_empty(){body=body.child(nav);}
             for (ix,b) in shown.iter().enumerate(){
                 let label=if d.check.as_ref().is_some_and(|a|a.turn==b.id){"Running".into()}
@@ -62,7 +62,7 @@ impl Workspace {
         let rev=b.revision;
         let mut body=stack().gap_3()
             .child(h_flex().flex_wrap().gap_2().justify_between()
-                .child(self.link("notebook-home","Notebooks",Area::Local.at("notebooks"),cx).icon(Glyph::ChevronLeft).ghost())
+                .child(self.link("notebook-home","Notebooks",Area::Local.at("notebooks"),cx).icon(chevron(false,cx)).ghost())
                 .child(caption(match d.studio.state{SaveState::Saving=>"Saving…",SaveState::Failed(_)=>"Save failed",_=>"Saved on device"},cx)))
             .child(h_flex().gap_2().w_full().min_w_0()
                 .child(div().flex_1().min_w_0().child(if self.narrow{section(middle(&b.title,22))}else{title(b.title.clone())}))
@@ -152,26 +152,26 @@ for (ix,(name,text)) in b.inputs.iter().enumerate(){
         let field=cx.new(|cx|InputState::new(w,cx).placeholder("Notebook name").default_value(old.as_ref().map(|v|v.0.clone()).unwrap_or_default()));
         let weak=cx.weak_entity();
         let first=Flag::new(true);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,490.,move|dialog,w,cx|{
             if first.replace(false){field.update(cx,|f,cx|{f.focus(w,cx);f.select_all(w,cx);});}
             let weak=weak.clone();
             let name=field.read(cx).value().trim().to_string();
             let id=id.clone().zip(old.as_ref().map(|v|v.1));
             let stale=id.as_ref().is_some_and(|(key,rev)|weak.read_with(cx,|s,cx|s.desk.read(cx).studio.book(key).is_none_or(|b|b.revision!=*rev)).unwrap_or(true));
-            dialog.title(dialog_heading(compact_label(w,if id.is_some(){"Rename"}else{"New notebook"},"Name"))).w((w.viewport_size().width-px(22.)).min(px(490.))).p(px(14.))
-                .child(Input::new(&field).aria_label("Notebook name"))
+            let (heading,label)=if id.is_some(){("Rename","Save")}else{("New notebook","Create")};
+            let (dialog,save)=name_action(dialog,&field,button("name-save",label),!stale&&!name.is_empty(),move|w,cx|{
+                let _=weak.update(cx,|s,cx|if let Some((id,rev))=&id {
+                    s.desk.update(cx,|d,cx|d.edit_book(id,*rev,cx,|b|b.title=name.clone()));
+                }else{s.add_notebook(Book::new(name.clone(),vec![]),w,cx);});
+            });
+            dialog.title(compact_label(w,heading,"Name"))
+                .child(text_field(&field).aria_label("Notebook name"))
                 .when(stale,|d|d.child(caption("This notebook changed. Reopen it before renaming.",cx)))
-                .child(h_flex().justify_end().gap_2().flex_wrap()
-                    .child(button("name-cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
-                    .child(button("name-save",if id.is_some(){"Save"}else{"Create"}).primary().disabled(stale||name.is_empty()).on_click(move|_,w,cx|{
-                        w.close_dialog(cx);
-                        let _=weak.update(cx,|s,cx|if let Some((id,rev))=&id {
-                            s.desk.update(cx,|d,cx|d.edit_book(id,*rev,cx,|b|b.title=name.clone()));
-                        }else{s.add_notebook(Book::new(name.clone(),vec![]),w,cx);});
-                    })))
+                .footer(h_flex().justify_end().gap_2().flex_wrap()
+                    .child(dismiss("name-cancel","Cancel")).child(save))
         });
     }
-fn edit_cell(&self,id:&str,index:Option<usize>,kind:Kind,w:&mut Window,cx:&mut Context<Self>){
+    fn edit_cell(&self,id:&str,index:Option<usize>,kind:Kind,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();
         let Some(b)=desk.read(cx).studio.book(id) else{return;};
         let id=id.to_owned();
@@ -180,7 +180,7 @@ fn edit_cell(&self,id:&str,index:Option<usize>,kind:Kind,w:&mut Window,cx:&mut C
         let initial=index.map(|i|b.cells[i].code.clone()).unwrap_or_default();
         let field=cx.new(|cx|EditorState::new(w,cx).language(language(kind).to_lowercase()).default_value(initial));
         let first=Flag::new(true);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,740.,move|dialog,w,cx|{
             if first.replace(false){field.update(cx,|f,cx|f.focus(w,cx));}
             let d=desk.read(cx);
             let stale=d.studio.book(&id).is_none_or(|b|b.revision!=rev) || d.check.as_ref().is_some_and(|a|a.turn==id);
@@ -188,7 +188,7 @@ fn edit_cell(&self,id:&str,index:Option<usize>,kind:Kind,w:&mut Window,cx:&mut C
             let (remove,key)=(desk.clone(),id.clone());
             let field=field.clone();
             let h=(w.viewport_size().height-px(168.)-w.rem_size()*3.).min(px(550.)).max(px(88.));
-            dialog.title(dialog_heading(language(kind))).w((w.viewport_size().width-px(22.)).min(px(740.))).p(px(14.))
+            dialog.title(language(kind))
                 .child(Editor::new(&field).h(h).aria_label("Cell contents"))
                 .when(stale,|d|d.child(caption("This notebook changed. Copy your text and reopen.",cx)))
                 .child(h_flex().flex_wrap().justify_end().gap_2()
@@ -197,7 +197,7 @@ fn edit_cell(&self,id:&str,index:Option<usize>,kind:Kind,w:&mut Window,cx:&mut C
                             remove.update(cx,|d,cx|d.edit_book(&key,rev,cx,|b|{b.cells.remove(ix);}));
                             w.close_dialog(cx);
                         })))
-                    .child(button("cell-cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cell-cancel","Cancel"))
                     .child(button("cell-save","Save").primary().disabled(stale).on_click(move|_,w,cx|{
                         let code=field.read(cx).value().to_string();
                         desk.update(cx,|d,cx|d.edit_book(&id,rev,cx,|b|{
@@ -246,9 +246,9 @@ fn book_actions(&self,id:&str,w:&mut Window,cx:&mut Context<Self>){
         let weak=cx.weak_entity();
         let id=id.to_owned();let desk=self.desk.clone();
         let deleting=std::rc::Rc::new(Flag::new(false));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,450.,move|dialog,w,cx|{
             let d=desk.read(cx);
-            let Some(b)=d.studio.book(&id) else{return dialog.title(dialog_heading("Notebook closed"));};
+            let Some(b)=d.studio.book(&id) else{return dialog.title("Notebook closed");};
             let rev=b.revision;
             let key=id.clone();let view=weak.clone();
             let busy=d.check.as_ref().is_some_and(|a|a.turn==id);
@@ -274,7 +274,7 @@ fn book_actions(&self,id:&str,w:&mut Window,cx:&mut Context<Self>){
             }
             let (deleting,key,view,desk)=(deleting.clone(),id.clone(),weak.clone(),desk.clone());
             let confirmed=deleting.get();
-            dialog.title(dialog_heading(compact_label(w,"Notebook file","File"))).w((w.viewport_size().width-px(22.)).min(px(450.))).p(px(14.))
+            dialog.title(compact_label(w,"Notebook file","File"))
                 .child(sheet("book-options",w).child(actions.child(divider(cx))
                     .child(button("delete-book",if confirmed{"Delete permanently"}else{"Delete…"}).danger().disabled(busy)
                         .on_click(move|_,w,cx|{
@@ -289,8 +289,8 @@ fn book_actions(&self,id:&str,w:&mut Window,cx:&mut Context<Self>){
 
     fn book_history(&self,id:&str,w:&mut Window,cx:&mut Context<Self>){
         let id=id.to_owned();let desk=self.desk.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
-            let Some(b)=desk.read(cx).studio.book(&id) else{return dialog.title(dialog_heading("Notebook closed"));};
+        crate::ui::modal(w,cx,670.,move|dialog,w,cx|{
+            let Some(b)=desk.read(cx).studio.book(&id) else{return dialog.title("Notebook closed");};
             let mut list=v_flex().gap_3().w_full().min_w_0();
             for (i,report) in b.runs.iter().enumerate(){
                 let text=run_output(report);
@@ -300,8 +300,8 @@ fn book_actions(&self,id:&str,w:&mut Window,cx:&mut Context<Self>){
                     .child(div().text_sm().w_full().min_w_0().child(SelectableText::new(("out",i),text)))
                     .child(divider(cx));
             }
-            dialog.title(dialog_heading(compact_label(w,"Run history","History"))).w((w.viewport_size().width-px(22.)).min(px(670.))).p(px(14.))
-                .child(sheet("run-history",w).child(list)).child(button("book-history-close","Done").on_click(|_,w,cx|w.close_dialog(cx)))
+            dialog.title(compact_label(w,"Run history","History"))
+                .child(sheet("run-history",w).child(list)).child(dismiss("book-history-close","Done"))
         });
     }
 }

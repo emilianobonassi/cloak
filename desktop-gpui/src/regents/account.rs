@@ -586,7 +586,7 @@ impl Workspace{
         let mut tabs=h_flex().flex_wrap().gap_2();
         for p in pages{
             tabs=tabs.child(button(format!("account-{}",p.key()),p.label())
-                .ghost().selected(p==selected).icon(if p==selected{Glyph::Check}else{Glyph::ChevronRight})
+                .ghost().selected(p==selected).icon(if p==selected{Glyph::Check}else{chevron(true,cx)})
                 .on_click(cx.listener(move|s,_,w,cx|{
                     // Tabs follow the same summary, which can fill several screens at large sizes.
                     let offset=s.scroll.offset();
@@ -622,7 +622,7 @@ impl Workspace{
         let query=filter.query(cx);
         let filtered=rows.iter().filter(|row|query.is_empty()||[&row.title,&row.note,&row.details].iter()
             .any(|s|s.to_lowercase().contains(&query))).collect::<Vec<_>>();
-        let (tools,list)=filter.page(&filtered,self.narrow,cx);
+        let (tools,list)=filter.page(&filtered,self,cx);
         if rows.len()>5||!query.is_empty(){page=page.child(tools);}
         if list.is_empty(){return page;}
         let mut panel=panel(cx);
@@ -634,7 +634,7 @@ impl Workspace{
                 s.regents.account.expanded=(!open).then_some(id);cx.notify();
             });
             if !open{
-                panel=panel.child(entry_button(("account-row",i),&row.title,&brief(&row.note,96),Glyph::ChevronRight,self.narrow,cx)
+                panel=panel.child(entry_button(("account-row",i),&row.title,&brief(&row.note,96),chevron(true,cx),self.narrow,cx)
                     .on_click(toggle));
             }else{
                 let mut body=v_flex().w_full().min_w_0().p_4().gap_2()
@@ -718,4 +718,3 @@ impl Workspace{
                 }))))
     }
 }
-

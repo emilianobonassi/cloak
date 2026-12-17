@@ -533,6 +533,12 @@ impl Desk {
     }
 }
 
+pub struct DraftPosition {
+    digest:String,
+    ranges:Vec<(std::ops::Range<usize>,bool)>,
+    folded:bool,
+}
+
 pub struct ChatView {
     pub mention:Option<crate::mentions::Menu>,
     pub hint:&'static str,
@@ -552,7 +558,7 @@ pub struct ChatView {
 
 impl ChatView {
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>) -> Self {
-        let query=cx.new(|cx|InputState::new(w,cx).placeholder("Search chats"));
+        let query=filter_field("Search chats",w,cx);
         cx.subscribe_in(&query,w,|s,q,e,w,cx|match e {
             InputEvent::Change=>cx.notify(),
             InputEvent::PressEnter{..}=>{
@@ -588,6 +594,11 @@ impl Workspace {
         }
         let id=self.route.key.clone();
         if self.bar_open(){self.desk.update(cx,|d,_|d.quick.current=Some(id.clone()));}
+        if self.chat.id==id {
+            self.sync_chat(w,cx);
+            if !self.chat.folded{self.chat.input.update(cx,|input,cx|input.focus(w,cx));}
+            return;
+        }
         let record=&self.desk.read(cx).chats.items[&id];
         let (draft,count,position)=(record.draft.clone(),record.turns.len(),record.position);
         let submit=self.desk.read(cx).prefs.enter_to_send;
@@ -630,8 +641,8 @@ impl Workspace {
         self.sync_chat(w,cx);
     }
 
-    pub fn remember_chat(&mut self, cx:&mut Context<Self>) {
-        if self.route.area!=Area::Chat {return;}
+    pub fn remember_chat(&mut self, cx:&mut Context<Self>)->Option<DraftPosition>{
+        if self.route.area!=Area::Chat||self.chat.id.is_empty(){return None;}
         self.chat.watch=None;
         self.chat.mention=None;
         let list=self.chat.list.read(cx);
@@ -641,6 +652,17 @@ impl Workspace {
         } else {None};
         if self.desk.read(cx).chats.items.get(&self.chat.id).is_some_and(|c|c.position!=position) {
             self.edit_current(true,cx,|c|c.position=position);
+        }
+        let input=self.chat.input.read(cx);
+        Some(DraftPosition{digest:crate::project::hash(input.value().as_bytes()),ranges:input.selections(),folded:self.chat.folded})
+    }
+
+    pub fn restore_draft(&mut self,position:DraftPosition,w:&mut Window,cx:&mut Context<Self>){
+        let Some(chat)=self.desk.read(cx).chats.items.get(&self.chat.id) else{return;};
+        if position.digest==crate::project::hash(&chat.draft){
+            self.chat.folded=position.folded&&!chat.running();
+            if self.chat.folded{w.focus(&self.focus,cx);}
+            self.chat.input.update(cx,|input,cx|input.set_selections(position.ranges,cx));
         }
     }
 

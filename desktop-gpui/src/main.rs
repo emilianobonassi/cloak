@@ -104,11 +104,14 @@ use shell::Workspace;
 use ui::*;
 
 gpui_kit::actions!(cloak, [
-    Quit, Close, OpenFiles, NewChat, NewWindow, OpenChat, OpenLocal, OpenCloud, OpenApps, OpenPrivate,
-    OpenWork, OpenRegents, OpenSettings, ShowGuide, ShowWelcome, SearchAll, Back, Forward,
+    Quit, Close, OpenFiles, NewChat, NewWindow, OpenSettings, ShowGuide, ShowWelcome, SearchAll, Back, Forward,
     ToggleSidebar, ToggleComposer, QuickBar, PopOut, Wheel, Find, ZoomIn, ZoomOut, ActualSize,
     OpenNotices, ReviewPermissions,
 ]);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace=cloak,no_json)]
+struct OpenArea(Area);
 
 fn bin(name:&str)->std::io::Result<std::path::PathBuf>{
     Ok(std::env::current_exe()?.with_file_name(name))
@@ -197,14 +200,10 @@ fn install_menus(cx: &mut App) {
         ("secondary-b", Box::new(ToggleSidebar)), ("secondary-shift-b", Box::new(ToggleComposer)), ("secondary-shift-space", Box::new(Wheel)), ("alt-shift-space", Box::new(Wheel)),
         ("secondary-=", Box::new(ZoomIn)), ("secondary--", Box::new(ZoomOut)),
         ("secondary-0", Box::new(ActualSize)), ("f1", Box::new(ShowGuide)),
-        ("secondary-alt-1", Box::new(OpenChat)), ("secondary-alt-2", Box::new(OpenLocal)),
-        ("secondary-alt-3", Box::new(OpenCloud)), ("secondary-alt-4", Box::new(OpenApps)),
-        ("secondary-alt-5", Box::new(OpenPrivate)), ("secondary-alt-6", Box::new(OpenWork)),
-        ("secondary-alt-7", Box::new(OpenRegents)),
     ];
-    let keys = bindings.into_iter().map(|(key, action)| {
-        KeyBinding::load(key, action, None, false, None, cx).expect("valid default shortcut")
-    }).collect::<Vec<_>>();
+    let bind=|key:&str,action| KeyBinding::load(key,action,None,false,None,cx).expect("valid default shortcut");
+    let mut keys:Vec<_>=bindings.into_iter().map(|(key,action)|bind(key,action)).collect();
+    keys.extend(Area::MAIN.into_iter().enumerate().map(|(i,area)|bind(&format!("secondary-alt-{}",i+1),Box::new(OpenArea(area)))));
     cx.bind_keys(keys);
     cx.set_menus([
         Menu::new("Cloak").items([
@@ -227,13 +226,9 @@ fn install_menus(cx: &mut App) {
             Item::action("Apps Wheel", Wheel), Item::separator(),
             Item::action("Zoom In", ZoomIn), Item::action("Zoom Out", ZoomOut), Item::action("Actual Size", ActualSize),
         ]),
-        Menu::new("Go").items([
-            Item::action("Back", Back), Item::action("Forward", Forward), Item::separator(),
-            Item::action("Chat", OpenChat), Item::action("Local", OpenLocal), Item::action("Cloud", OpenCloud),
-            Item::action("Connected Apps", OpenApps), Item::action("Private Funds", OpenPrivate),
-            Item::action("Work", OpenWork), Item::action("Regents", OpenRegents),
-            Item::separator(), Item::action("Notifications", OpenNotices), Item::action("Review App Permissions", ReviewPermissions),
-        ]),
+        Menu::new("Go").items([Item::action("Back",Back),Item::action("Forward",Forward),Item::separator()].into_iter()
+            .chain(Area::MAIN.map(|area|Item::action(area.label(),OpenArea(area))))
+            .chain([Item::separator(), Item::action("Notifications",OpenNotices), Item::action("Review App Permissions",ReviewPermissions)])),
         Menu::new("Help").items([Item::action("Cloak Guide", ShowGuide), Item::action("Take a Guided Tour", ShowWelcome)]),
     ]);
 }
@@ -258,13 +253,8 @@ fn install_shortcuts(desk:&Entity<Desk>,cx:&mut App){
     fallback(cx,desk,ReviewPermissions,||Intent::visit(Some(Area::Apps.at("permissions"))));
     fallback(cx,desk,ShowGuide,||Intent::visit(Some(Area::Help.home())));
     fallback(cx,desk,ShowWelcome,||Intent::visit(Some(Area::Settings.at("welcome"))));
-    fallback(cx,desk,OpenChat,||Intent::Visit(Some(Area::Chat.home())));
-    fallback(cx,desk,OpenLocal,||Intent::Visit(Some(Area::Local.home())));
-    fallback(cx,desk,OpenCloud,||Intent::Visit(Some(Area::Cloud.home())));
-    fallback(cx,desk,OpenApps,||Intent::Visit(Some(Area::Apps.home())));
-    fallback(cx,desk,OpenWork,||Intent::Visit(Some(Area::Work.home())));
-    fallback(cx,desk,OpenRegents,||Intent::Visit(Some(Area::Regents.home())));
-    fallback(cx,desk,OpenPrivate,||Intent::Visit(Some(Area::Private.home())));
+    let source=desk.clone();
+    cx.on_action(move|a:&OpenArea,cx|source.read(cx).launch(Intent::visit(Some(a.0.home()))));
     fallback(cx,desk,NewWindow,||Intent::Visit(None));
     fallback(cx,desk,OpenFiles,||Intent::Visit(Some(crate::opening::route())));
     #[cfg(target_os="macos")]

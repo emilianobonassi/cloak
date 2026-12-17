@@ -56,7 +56,7 @@ impl Workspace {
                 body=body.child(section("Recent local requests")).child(caption("Review the latest 250 requests by host or decision. Values stay out of this list.",cx));
                 if b.history.is_empty(){body=body.child(caption("No requests recorded.",cx));}
                 else{
-                    let (filter,entries)=self.audit.page(&entries,self.narrow,cx);
+                    let (filter,entries)=self.audit.page(&entries,self,cx);
                     body=body.child(filter);
                     for a in entries{
                         body=body.child(panel(cx).gap_1().p_3().child(section(format!("{} · {}",a.kind,a.decision)))
@@ -70,7 +70,7 @@ impl Workspace {
                     .child(h_flex().child(self.add_policy_button("pin-host","Add host…",Kind::Host,cx)));
                 let q=self.pins.query(cx);
                 let hosts=b.hosts.iter().filter(|h|q.is_empty()||h.alias.to_lowercase().contains(&q)||h.fingerprint.to_lowercase().contains(&q)).collect::<Vec<_>>();
-                let (tools,records)=self.pins.page(&hosts,self.narrow,cx);
+                let (tools,records)=self.pins.page(&hosts,self,cx);
                 if b.hosts.len()>12||!q.is_empty(){body=body.child(tools);}
                 for (i,host) in records.iter().enumerate(){
                     let fp=host.fingerprint.clone();
@@ -88,7 +88,7 @@ impl Workspace {
                 let q=self.rules.query(cx);
                 let rules=p.allowed_vaults.iter().map(|n|(Kind::Vault,n)).chain(p.ssh_keys.iter().map(|n|(Kind::Key,n)))
                     .filter(|(_,n)|q.is_empty()||n.to_lowercase().contains(&q)).collect::<Vec<_>>();
-                let (tools,records)=self.rules.page(&rules,self.narrow,cx);
+                let (tools,records)=self.rules.page(&rules,self,cx);
                 if p.allowed_vaults.len()+p.ssh_keys.len()>12||!q.is_empty(){body=body.child(tools);}
                 let mut access=panel(cx).p_4().gap_3().child(section("1Password vaults"))
                     .child(caption("Only listed vaults can receive a request. Each request needs your approval.",cx));
@@ -143,7 +143,7 @@ impl Workspace {
         let name=cx.new(|cx|InputState::new(w,cx).placeholder(label));
         let key=cx.new(|cx|InputState::new(w,cx).placeholder("ssh-ed25519 …"));
         let first=Cell::new(true);
-        w.open_dialog(cx,move |dialog,w,cx|{
+        crate::ui::modal(w,cx,465.,move|dialog,w,cx|{
             if first.replace(false){name.update(cx,|f,cx|f.focus(w,cx));}
             let name_text=name.read(cx).value().trim().to_owned();
             let b=&desk.read(cx).broker;
@@ -151,9 +151,9 @@ impl Workspace {
             let raw=key.read(cx).value();
             let preview=public_host(&raw);
             let mut form=v_flex().gap_2().child(caption(if host{"Enter one alias and the public host key."}else{"Enter the exact name from 1Password. Never paste a secret."},cx))
-                .child(Input::new(&name).id("access-name").aria_label(label));
+                .child(text_field(&name).id("access-name").aria_label(label));
             if host{
-                form=form.child(Input::new(&key).id("host-public").aria_label("Public host key"));
+                form=form.child(text_field(&key).id("host-public").aria_label("Public host key"));
                 if let Some((_,fp))=&preview{form=form.child(section("Compare this fingerprint")).child(caption(fp.clone(),cx));}
             }
             let issue=if b.policy.error.is_some(){Some("Reload the policy first.")}
@@ -166,7 +166,7 @@ impl Workspace {
             let key_text=preview.map(|x|x.0).unwrap_or_default();
             let desk=desk.clone();
             let actions=h_flex().flex_row_dir(cx).justify_end().gap_2().flex_wrap()
-                .child(button("cancel-policy","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(dismiss("cancel-policy","Cancel"))
                 .child(button("save-policy",if host{"Pin"}else{"Add"}).primary().disabled(invalid).on_click(move|_,w,cx|{
                     desk.update(cx,|d,cx|{
                         d.broker.add(kind,name_text.clone(),key_text.clone());
@@ -174,7 +174,7 @@ impl Workspace {
                     });
                     if desk.read(cx).broker.error.is_none(){w.close_dialog(cx);}
                 }));
-            dialog.w((w.viewport_size().width-px(24.)).min(px(465.))).p(px(14.)).close_button(false).title(title).child(form.flex_shrink_0()).footer(actions)
+            dialog.close_button(false).title(title).child(form.flex_shrink_0()).footer(actions)
         });
     }
 }

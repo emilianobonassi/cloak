@@ -86,30 +86,74 @@ impl Default for Settings {
     }
 }
 
-impl Settings {
+#[derive(Clone,Copy,PartialEq)]
+pub enum Issue { Unreadable, Unsaved, Changed, Restored }
+
+impl Issue {
+    pub fn notice(self)->(&'static str,Option<&'static str>){
+        match self {
+            Self::Unreadable=>("Settings unreadable. Using temporary defaults.",Some("Recheck")),
+            Self::Unsaved=>("Settings unsaved. Retry before quitting.",Some("Retry")),
+            Self::Changed=>("Settings differ. Reopen to use the file on disk or restore the original and retry saving.",Some("Retry")),
+            Self::Restored=>("Settings found. Reopen Cloak to use them. Session edits are unsaved.",None),
+        }
+    }
+}
+
+// The workspace owns the last saved revision. Clones used by dialogs and
+// temporary connection pauses never carry the ability to advance it.
+pub struct SettingsFile {
+    revision:Option<String>,
+    pub issue:Option<Issue>,
+}
+
+impl SettingsFile {
     const MAX_BYTES:u64=64*1024;
-    pub fn load(root: &Path) -> anyhow::Result<Self> {
-        let Some(bytes) = storage::read_bounded_regular_file_if_present(&root.join("settings.json"), Self::MAX_BYTES, "settings")? else {
-            return Ok(Self{tour:crate::welcome::Progress::fresh(root),..Default::default()});
+    fn read(root:&Path)->std::io::Result<Option<Vec<u8>>>{
+        storage::read_bounded_regular_file_if_present(&root.join("settings.json"),Self::MAX_BYTES,"settings")
+    }
+    pub fn open(root:&Path)->(Settings,Self){
+        let failed=|| (Settings::default(),Self{revision:None,issue:Some(Issue::Unreadable)});
+        let Ok(bytes)=Self::read(root) else{return failed();};
+        let Some(bytes)=bytes else {
+            return (Settings{tour:crate::welcome::Progress::fresh(root),..Default::default()},Self{revision:None,issue:None});
         };
-        let mut prefs: Self = serde_json::from_slice(&bytes)?;
-        prefs.zoom = prefs.zoom.clamp(80, 200);
+        let Ok(mut prefs)=serde_json::from_slice::<Settings>(&bytes) else{return failed();};
+        prefs.zoom=prefs.zoom.clamp(80,200);
         let work=crate::Area::Work.tabs();
         prefs.quick.work_pins.retain(|pin|work.iter().skip(1).any(|tab|tab.key==pin));
         while prefs.quick.work_pins.len()>4{prefs.quick.work_pins.pop_last();}
-        Ok(prefs)
+        (prefs,Self{revision:Some(crate::project::hash(bytes)),issue:None})
     }
 
-    pub fn persist(&self,root:&Path,warning:&mut Option<String>){
-        if warning.is_some(){return;}
+    pub fn save(&mut self,root:&Path,prefs:&Settings){
+        if self.issue.is_none(){self.retry(root,prefs);}
+    }
+    pub fn retry(&mut self,root:&Path,prefs:&Settings){
+        if matches!(self.issue,Some(Issue::Unreadable|Issue::Restored)){
+            // Rechecking an unreadable original must never write defaults or
+            // activate recovered network and app preferences in a live session.
+            self.issue=Some(match Self::open(root).1.revision{
+                Some(_)=>Issue::Restored,None=>Issue::Unreadable,
+            });
+            return;
+        }
+        self.issue=self.write(root,prefs).err();
+    }
+    fn write(&mut self,root:&Path,prefs:&Settings)->Result<(),Issue>{
+        let bytes=Self::read(root).map_err(|_|Issue::Unsaved)?;
+        if bytes.map(crate::project::hash)!=self.revision{return Err(Issue::Changed);}
         let mut saved;
-        let prefs=if self.paused(){saved=self.clone();saved.saved_connections();&saved}else{self};
-        let result=serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)
-            .and_then(|bytes|if bytes.len() as u64>Self::MAX_BYTES {Err(std::io::Error::other("Preferences are too large."))}
-                else {storage::write_owner_only_atomically(&root.join("settings.json"),&bytes)});
-        if result.is_err(){*warning=Some("Settings couldn’t be saved. Changes apply to this session only.".into());}
+        let value=if prefs.paused(){saved=prefs.clone();saved.saved_connections();&saved}else{prefs};
+        let bytes=serde_json::to_vec_pretty(value).map_err(|_|Issue::Unsaved)?;
+        if bytes.len() as u64>Self::MAX_BYTES{return Err(Issue::Unsaved);}
+        storage::write_owner_only_atomically(&root.join("settings.json"),&bytes).map_err(|_|Issue::Unsaved)?;
+        self.revision=Some(crate::project::hash(bytes));
+        Ok(())
     }
+}
 
+impl Settings {
     pub fn effective(&self) -> SecurityProfile {
         if self.offline { SecurityProfile::LocalOnly } else { self.profile }
     }
@@ -173,7 +217,7 @@ impl crate::Desk {
             updated.changed_connections();
             let display=|s:&Settings|(s.appearance,s.zoom,s.contrast,s.light_tint,s.dark_tint);
             let theme_edit=display(&updated)!=display(&desk.prefs);
-            updated.persist(&desk.host.root,&mut desk.warning);
+            desk.settings_file.save(&desk.host.root,&updated);
             if desk.prefs.model_retention!=updated.model_retention {desk.engine.set_retention(updated.model_retention);}
             if desk.prefs.quick!=updated.quick{desk.retry_quick();}
             if !crate::catalog::downloads(&updated)&&let Some(job)=&desk.catalog.active && job.network {job.stop();}
@@ -212,7 +256,7 @@ impl Workspace {
 
 /// Window-local fields are deliberately separate from preferences shared across windows.
 pub struct Preferences {
-    search:Entity<InputState>,
+    pub(crate) search:Entity<InputState>,
     spotlight:Option<(&'static str,ScrollAnchor,Task<()>)>,
     shortcuts:Vec<Shortcut>,
     hosts:hosts::Hosts,
@@ -229,7 +273,7 @@ struct Shortcut{
 impl Shortcut{
     fn bindings(w:&Window)->Vec<Self>{
         use crate::*;
-        let actions:[(&str,&str,&dyn Action);26]=[
+        let actions:[(&str,&str,&dyn Action);19]=[
             ("navigate","Search Cloak",&SearchAll),
             ("navigate","Find in this view",&Find),
             ("navigate","Open Settings",&OpenSettings),
@@ -241,13 +285,6 @@ impl Shortcut{
             ("navigate","Forward",&Forward),
             ("navigate","Show or hide the sidebar",&ToggleSidebar),
             ("navigate","Show or hide the composer",&ToggleComposer),
-            ("areas","Chat",&OpenChat),
-            ("areas","Local",&OpenLocal),
-            ("areas","Cloud",&OpenCloud),
-            ("areas","Apps",&OpenApps),
-            ("areas","Private",&OpenPrivate),
-            ("areas","Work",&OpenWork),
-            ("areas","Regents",&OpenRegents),
             ("windows","Open files or folders",&OpenFiles),
             ("windows","New chat",&NewChat),
             ("windows","New window",&NewWindow),
@@ -257,7 +294,8 @@ impl Shortcut{
             ("windows","Reset text size",&ActualSize),
             ("windows","Quit Cloak",&Quit),
         ];
-        actions.into_iter().filter_map(|(group,name,action)|{
+        let areas=Area::MAIN.map(OpenArea);
+        actions.into_iter().chain(areas.iter().map(|a|("areas",a.0.short(),a as &dyn Action))).filter_map(|(group,name,action)|{
             let bindings=w.bindings_for_action_in_context(action,KeyContext::default()).iter().map(|binding|{
                 binding.keystrokes().iter().map(|key|Kbd::format(&Keystroke{
                     modifiers:*key.modifiers(),key:key.key().to_owned(),key_char:None,
@@ -269,15 +307,12 @@ impl Shortcut{
 }
 
 impl Preferences{
-    pub fn new(desk:&Entity<Desk>,w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let search=cx.new(|cx|InputState::new(w,cx).placeholder("Search settings"));
+    pub(crate) fn search_input(w:&mut Window,cx:&mut Context<Workspace>)->Entity<InputState>{
+        let search=filter_field("Search settings",w,cx);
         cx.subscribe_in(&search,w,|s,field,event,w,cx|match event{
             InputEvent::Change=>{
                 if s.route.area==Area::Settings && !field.read(cx).value().is_empty(){
-                    s.preferences.spotlight=None;
-                    s.preferences.hosts.stop();
-                    s.preferences.evidence.stop();
-                    s.preferences.feedback.leave();
+                    s.preferences.stop();
                     s.scroll.set_offset(point(px(0.),px(0.)));
                 }
                 cx.notify();
@@ -290,14 +325,20 @@ impl Preferences{
             }
             _=>{}
         }).detach();
-        Self{search,spotlight:None,shortcuts:Shortcut::bindings(w),hosts:hosts::Hosts::new(desk,w,cx),evidence:status::Evidence::new(desk,w,cx),feedback:feedback::Feedback::new(w,cx)}
+        search
+    }
+    pub fn new(desk:&Entity<Desk>,w:&mut Window,cx:&mut Context<Workspace>)->Self{
+        Self{search:Self::search_input(w,cx),spotlight:None,shortcuts:Shortcut::bindings(w),hosts:hosts::Hosts::new(desk,w,cx),evidence:status::Evidence::new(desk,w,cx),feedback:feedback::Feedback::new(w,cx)}
     }
 
-    pub fn leave(&mut self,w:&mut Window,cx:&mut Context<Workspace>){
+    pub(crate) fn stop(&mut self){
         self.spotlight=None;
         self.hosts.stop();
         self.evidence.stop();
         self.feedback.leave();
+    }
+    fn leave(&mut self,w:&mut Window,cx:&mut Context<Workspace>){
+        self.stop();
         if !self.search.read(cx).value().is_empty(){
             self.search.update(cx,|f,cx|f.set_value("",w,cx));
         }
@@ -423,7 +464,7 @@ impl Workspace{
                                     .child(v_flex().flex_1().min_w_0().gap_0p5().whitespace_normal()
                                         .child(section(name).w_full().whitespace_normal())
                                         .child(caption(tab.title,cx).w_full().whitespace_normal()))
-                                    .when(!self.narrow,|v|v.child(icon(Glyph::ChevronRight))))
+                                    .when(!self.narrow,|v|v.child(icon(chevron(true,cx)))))
                                 .on_click(cx.listener(move|s,_,w,cx|s.open_setting(page,key,w,cx))))
                     })));
             }

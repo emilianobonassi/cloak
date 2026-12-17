@@ -180,7 +180,7 @@ fn lease_form(&self,cx:&Context<Self>)->Div{
                 })),self.narrow,cx));
         }
         stack().child(section("New lease"))
-            .child(Input::new(&state.label).id("lease-name").aria_label("Connection name"))
+            .child(text_field(&state.label).id("lease-name").aria_label("Connection name"))
             .when(length>48,|v|v.child(caption(format!("Use up to 48 characters. This name has {length}."),cx).text_color(cx.theme().danger)))
             .child(times).child(chooser)
             .child(caption(if scoped{"Sharing personal data still requires approval in Permissions."}else{"Choose at least one kind of access."},cx))
@@ -200,14 +200,14 @@ fn lease_form(&self,cx:&Context<Self>)->Div{
 
     fn confirm_leases(&self,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,405.,move|dialog,w,cx|{
             let target=desk.clone();
             let body=v_flex().gap_3().child(caption("Revoke every current remote lease and its permissions. Local app keys keep working.",cx))
-                .child(h_flex().flex_wrap().gap_2().justify_end().child(button("cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(h_flex().flex_wrap().gap_2().justify_end().child(dismiss("cancel","Cancel"))
                     .child(button("revoke-every-lease","Revoke all").danger().on_click(move|_,w,cx|{
                         target.update(cx,|d,cx|d.apps.cancel_lease(None,cx));w.close_dialog(cx);
                     })));
-            dialog.title(dialog_heading("Revoke all leases?")).w((w.viewport_size().width-px(24.)).min(px(405.))).child(sheet("cancel-leases",w).child(body))
+            dialog.title("Revoke all leases?").child(sheet("cancel-leases",w).child(body))
         });
     }
 }

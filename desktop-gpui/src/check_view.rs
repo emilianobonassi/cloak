@@ -10,11 +10,13 @@ impl Desk {
         let Some(review)=chat.turns.iter().find(|t|t.id==turn).and_then(|t|t.review.as_ref()) else {return;};
         if review.state!=ReviewState::Proposed || review.digest(project,false)!=plan.binding {return;}
         let operation=review.operation.clone();
+        let lost=plan.report(crate::checks::Outcome::Unavailable("The Linux connection closed before a result arrived.".into()));
         let (active,events)=plan.start(turn.clone());
         self.check=Some(active);
         cx.notify();
         cx.spawn(async move |weak,cx| {
-            while let Ok(event)=events.recv().await {
+            loop {
+                let event=events.recv().await.unwrap_or_else(|_|Event::Finished(lost.clone()));
                 let finished=matches!(event,Event::Finished(_));
                 let _=weak.update(cx,|d,cx|{
                     let Some(active)=d.check.as_mut().filter(|c|c.turn==turn) else {return;};
@@ -35,13 +37,6 @@ impl Desk {
                 });
                 if finished {return;}
             }
-            let _=weak.update(cx,|d,cx|{
-                if d.check.as_ref().is_some_and(|a|a.turn==turn){
-                    d.check=None;
-                    d.warning=Some("The Linux connection closed before a result arrived.".into());
-                    cx.notify();
-                }
-            });
         }).detach();
     }
 
@@ -104,12 +99,12 @@ impl Workspace {
         let recipe=Rc::new(Cell::new(initial));
         let term=last.filter(|r|r.recipe==Recipe::Find).and_then(|r|r.argv.get(3)).cloned().unwrap_or_default();
         let field=cx.new(|cx|InputState::new(w,cx).placeholder("Text to look for").default_value(term));
-        w.open_dialog(cx,move |dialog,w,cx|{
-            let Some(chat)=desk.read(cx).chats.items.get(&id) else {return dialog.title(dialog_heading("Conversation closed"));};
-            let Some(project)=chat.project.as_ref() else {return dialog.title(dialog_heading("Folder disconnected"));};
-            let Some(review)=chat.turns.iter().find(|t|t.id==target).and_then(|t|t.review.as_ref()) else{return dialog.title(dialog_heading("Review closed"));};
+        crate::ui::modal(w,cx,535.,move|dialog,w,cx|{
+            let Some(chat)=desk.read(cx).chats.items.get(&id) else {return dialog.title("Conversation closed");};
+            let Some(project)=chat.project.as_ref() else {return dialog.title("Folder disconnected");};
+            let Some(review)=chat.turns.iter().find(|t|t.id==target).and_then(|t|t.review.as_ref()) else{return dialog.title("Review closed");};
             if review.state!=ReviewState::Proposed || review.digest(project,false)!=binding || chat.mode!=Mode::Agent || !project.attached() {
-                return dialog.title(dialog_heading("Review changed")).child(caption("Reopen Run checks to confirm your new selection.",cx));
+                return dialog.title("Review changed").child(caption("Reopen Run checks to confirm your new selection.",cx));
             }
             let term=field.read(cx).value().to_string();
             let choice=recipe.get();
@@ -120,7 +115,7 @@ impl Workspace {
                     let menu=recipe.clone();
                     button(item.label(),item.label()).when(choice==item,|b|b.primary()).on_click(move|_,w,_|{menu.set(item);w.refresh();})
                 })))
-                .when(choice==Recipe::Find,|v|v.child(Input::new(&field).aria_label("Find text").cleanable(true)))
+                .when(choice==Recipe::Find,|v|v.child(text_field(&field).aria_label("Find text").cleanable(true)))
                 .when(choice==Recipe::Script,|v|v.child(caption("This runs the selected script with Node.js for up to 20 seconds. Review the code first.",cx)))
                 ;
             let enabled=compare.clone();
@@ -141,10 +136,10 @@ impl Workspace {
             let key=id.clone();
             let turn=target.clone();
             let job=std::cell::RefCell::new(Some(plan));
-            dialog.title(dialog_heading(if w.viewport_size().width<w.rem_size()*18. {"Run in Linux?"}else{"Run in isolated Linux?"})).w((w.viewport_size().width-px(22.)).min(px(535.))).p(px(15.))
-                .child(div().id("check-review").max_h((w.viewport_size().height*0.58).min((w.viewport_size().height-w.rem_size()*7.4).max(px(100.)))).overflow_y_scroll().child(content))
+            dialog.title(if w.viewport_size().width<w.rem_size()*18. {"Run in Linux?"}else{"Run in isolated Linux?"}).p(px(15.))
+                .child(div().overflow_y_scrollbar().id("check-review").max_h((w.viewport_size().height*0.58).min((w.viewport_size().height-w.rem_size()*7.4).max(px(100.)))).child(content))
                 .child(h_flex().justify_end().flex_wrap().gap_2()
-                    .child(button("cancel-check","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel-check","Cancel"))
                     .child(button("approve-check","Run").primary().disabled(!can_run).on_click(move|_,w,cx|{
                         let Some(plan)=job.take() else{return;};
                         w.close_dialog(cx);

@@ -260,7 +260,7 @@ impl Workspace{
         rows.sort_by(|(_,a),(_,b)|match p.sort{
             Order::Free=>b.free().cmp(&a.free()),Order::First=>latency(a).total_cmp(&latency(b)),Order::Uptime=>uptime(b).total_cmp(&uptime(a)),
         });
-        let (tools,page)=p.browse.page(&rows,self.narrow,cx);
+        let (tools,page)=p.browse.page(&rows,self,cx);
         body=body.child(summary).child(line().justify_between().child(filter).child(sort));
         if rows.is_empty()&&query.is_empty(){
             let message=match p.group{Group::List=>"No models listed.",Group::Open=>"No open slots in this reading.",Group::Recent=>"No recent measurements."};
@@ -283,7 +283,7 @@ impl Workspace{
 
     fn pool_detail(&self,body:Div,id:&str,model:&Model,cx:&Context<Self>)->Div{
         let p=&self.work.providers.pool;
-        let back=button("pool-back","Pool").icon(Glyph::ArrowLeft).on_click(cx.listener(|s,_,_,cx|{
+        let back=button("pool-back","Pool").icon(chevron(false,cx)).on_click(cx.listener(|s,_,_,cx|{
             if let Some((_,point))=s.work.providers.pool.detail.take(){s.scroll.set_offset(point);}
             cx.notify();
         }));
@@ -316,4 +316,3 @@ impl Workspace{
         body.child(card.child(caption("A dash means no measurement. Recent activity does not guarantee an open slot.",cx)))
     }
 }
-

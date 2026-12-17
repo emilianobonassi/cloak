@@ -253,17 +253,17 @@ impl Workspace {
         }
         let weak=cx.weak_entity();
         let incoming=std::rc::Rc::new(text);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,430.,move|dialog,w,cx|{
             let (text,name,weak)=(incoming.clone(),name.clone(),weak.clone());
             let clear=text.is_empty();
             let label=if clear{"Clear"}else{"Replace"};
-            dialog.title(dialog_heading(compact_label(w,if clear{"Clear translation?"}else{"Replace original?"},label)))
-                .p(px(14.)).w((w.viewport_size().width-px(22.)).min(px(430.)))
+            dialog.title(compact_label(w,if clear{"Clear translation?"}else{"Replace original?"},label))
+
                 .child(sheet("replace-original",w).child(v_flex().gap_2()
                     .when(!clear,|v|v.child(section(name.clone())))
                     .child(caption("The current original and its translation will be removed from this window. Saved copies are unchanged.",cx))))
                 .child(h_flex().flex_wrap().justify_end().gap_2()
-                    .child(button("keep-original","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("keep-original","Cancel"))
                     .child(button("replace-original",label).danger().on_click(move|_,w,cx|{
                         w.close_dialog(cx);
                         let _=weak.update(cx,|s,cx|s.show_translation(name.clone(),&text,w,cx));
@@ -337,7 +337,7 @@ impl Workspace {
         let mut view=v_flex().w_full().min_w_0().gap_3()
             .child(section("Translate offline"))
             .child(panel(cx).gap_2().p_3().child(choices).child(controls)
-                .when(to==OTHER&&!v.native,|v_|v_.child(Input::new(&v.custom).aria_label("Target language").text_align(TextAlign::Left)))
+                .when(to==OTHER&&!v.native,|v_|v_.child(text_field(&v.custom).aria_label("Target language")))
                 .child(h_flex().w_full().min_w_0().flex_wrap().gap_2().when(self.narrow,|r|r.flex_col().items_start())
                     .when_else(v.native,|r|r.child(caption("Uses languages installed on this Mac.",cx).min_w_0().max_w_full())
                         .child(button("translation-pair","Check pair").ghost().disabled(busy||problem.is_some())
@@ -356,10 +356,7 @@ impl Workspace {
             .when(!v.name.is_empty(),|r|r.child(caption(format!("Editable copy · {}",middle(&v.name,120)),cx)));
         if v.pages.len()>1{
             let step=|next|cx.listener(move|s,_,w,cx|s.recipes.translation.reveal(next,w,cx));
-            original=original.child(h_flex().flex_wrap().gap_2().flex_row_dir(cx)
-                .child(tool("translate-prev",chevron(false,cx),"Previous section").disabled(v.page==0).on_click(step(v.page.saturating_sub(1))))
-                .child(caption(format!("Section {} of {}",number(v.page+1),number(v.pages.len())),cx))
-                .child(tool("translate-next",chevron(true,cx),"Next section").disabled(v.page+1==v.pages.len()).on_click(step(v.page+1))));
+            original=original.child(pager(["translate-prev","translate-next"],"section",v.page,v.pages.len(),step,cx));
         }
         let length=v.pages[v.page].chars().count();
         let message=if v.complete()&&v.pages.len()==1{"Editing clears the translation.".into()}

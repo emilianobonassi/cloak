@@ -207,6 +207,11 @@ impl Plan {
         })
     }
 
+    pub fn report(&self,outcome:Outcome)->Report {
+        Report{binding:self.binding.clone(),recipe:self.recipe,argv:self.candidate.clone(),original:None,
+            fingerprints:vec![],outcome,sources_changed:false,when:chrono::Utc::now()}
+    }
+
     pub fn start(self,turn:String)->(Active,Receiver<Event>) {
         let (events,receiver)=unbounded();
         let (stop,signal)=unbounded();
@@ -222,8 +227,7 @@ impl Plan {
                     fingerprints.push((format!("Proposed · {}",change.destination.as_ref().unwrap_or(&change.path)),hash(&new.text)));
                 }
             }
-            let mut report=Report{fingerprints,binding:self.binding.clone(),recipe:self.recipe,original:None,argv:self.candidate.clone(),
-                outcome:Outcome::Stopped,sources_changed:false,when:chrono::Utc::now()};
+            let mut report=Report{fingerprints,..self.report(Outcome::Stopped)};
             report.outcome=self.execute(&events,&signal,&mut report).await.unwrap_or_else(|e|Outcome::Unavailable(e.to_string()));
             if matches!(report.outcome,Outcome::Complete(_)) {
                 report.sources_changed=tokio::task::spawn_blocking(move||

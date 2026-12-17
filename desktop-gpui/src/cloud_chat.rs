@@ -268,7 +268,7 @@ impl Workspace{
         };
         let text=split(&preview.text);
         let data=split(&String::from_utf8_lossy(&preview.body));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,640.,move|dialog,w,cx|{
             let d=desk.read(cx);
             let stale=!preview.current(d);
             let issue=if stale{Some("The chat or provider changed. Close and review again.")}
@@ -331,8 +331,8 @@ impl Workspace{
                     .child(button("review-next","Next").disabled(i+1>=slices.len()).on_click(move|_,w,_|{next.set(i+1);w.refresh();})));
             }
             body=body.child(div().text_sm().w_full().min_w_0().child(slices[i].clone()));
-            dialog.title(dialog_heading(compact_label(w,"Review before sending","Review"))).w((w.viewport_size().width-px(26.)).min(px(640.)))
-                .p(px(14.)).child(sheet("send-draft",w).max_h((w.viewport_size().height-px(176.)-w.rem_size()*3.1).max(px(86.))).child(body)).footer(controls)
+            dialog.title(compact_label(w,"Review before sending","Review"))
+                .child(sheet("send-draft",w).max_h((w.viewport_size().height-px(176.)-w.rem_size()*3.1).max(px(86.))).child(body)).footer(controls)
         });
     }
 }

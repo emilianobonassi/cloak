@@ -63,7 +63,7 @@ impl Workspace{
         let mut rows=h.rows.iter().filter(|r|!item.leaders||leaders.contains(&r.id))
             .filter(|r|q.is_empty()||format!("{} {} {} {} {}",r.solver,r.id,r.decision,result(r),r.promotion_status.as_deref().unwrap_or("")).to_lowercase().contains(&q)).collect::<Vec<_>>();
         if item.leaders{rows.sort_by_key(|r|leaders.iter().position(|id|*id==r.id));}
-        let (bar,visible)=item.browse.page(&rows,self.narrow,cx);
+        let (bar,visible)=item.browse.page(&rows,self,cx);
         let mut list=panel(cx);
         for(i,r)in visible.iter().enumerate(){
             let id=r.id;

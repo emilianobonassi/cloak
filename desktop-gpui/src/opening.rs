@@ -231,7 +231,7 @@ impl FileType{
 
 impl Incoming{
     pub fn filter(w:&mut Window,cx:&mut Context<Workspace>)->Entity<InputState>{
-        let field=cx.new(|cx|InputState::new(w,cx).placeholder("Find a filename"));
+        let field=filter_field("Find a filename",w,cx);
         cx.subscribe(&field,|s,_,event,cx|if matches!(event,InputEvent::Change){
             s.incoming.page=0;
             s.incoming.location=None;

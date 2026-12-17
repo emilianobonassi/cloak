@@ -74,8 +74,7 @@ impl Workspace{
         let language=self.media.transcribe.then_some(self.voice.language);
         let (scan,rx)=Scan::begin(folder,language);
         let ticket=scan.id.clone();
-        self.media.results.field.update(cx,|f,cx|f.set_value("",w,cx));
-        self.media.results.reset();self.media.kind=Kind::All;
+        self.media.results.clear(w,cx);self.media.kind=Kind::All;
         self.media.scan=Some(scan);
         cx.notify();
         cx.spawn(async move|weak,cx|{
@@ -158,9 +157,9 @@ impl Workspace{
         if !folders.is_empty(){
             let query=self.media.folders.query(cx);
             let filtered=folders.iter().filter(|f|query.is_empty()||f.name.to_lowercase().contains(&query)).collect::<Vec<_>>();
-            let (tools,shown)=self.media.folders.page(&filtered,self.narrow,cx);
+            let (tools,shown)=self.media.folders.page(&filtered,self,cx);
             body=body.child(section("Available folders"));
-            if folders.len()>4||!query.is_empty(){body=body.child(tools.id("media-search").anchor_scroll(self.reader_anchor()));}
+            if folders.len()>4||!query.is_empty(){body=body.child(tools);}
             let mut list=panel(cx);
             for (ix,f) in shown.iter().enumerate(){
                 let id=f.generation.clone();
@@ -199,8 +198,8 @@ impl Workspace{
                 .on_click(cx.listener(move|s,_,_,cx|{s.media.kind=kind;s.media.results.reset();cx.notify();})))));
         if v.kind==Kind::Skipped{
             let files=scan.skipped.iter().filter(|name|name.to_lowercase().contains(&query)).collect::<Vec<_>>();
-            let (tools,shown)=v.results.page(&files,self.narrow,cx);
-            return body.child(caption("These files couldn’t be opened. Check the format, size and folder access.",cx)).child(tools.id("media-search").anchor_scroll(self.reader_anchor()))
+            let (tools,shown)=v.results.page(&files,self,cx);
+            return body.child(caption("These files couldn’t be opened. Check the format, size and folder access.",cx)).child(tools)
                 .when(!shown.is_empty(),|v|v.child(panel(cx).p_3().gap_2().children(shown.iter().map(|name|div().text_sm().child((*name).clone())))));
         }
         let filtered=scan.records.iter().filter(|item|{
@@ -209,8 +208,8 @@ impl Workspace{
                 Kind::Text=>!item.readout.text.is_empty(),Kind::Duplicate=>scan.copies(item)>1,_=>true,
             })&&item.matches(&query)
         }).collect::<Vec<_>>();
-        let (tools,shown)=v.results.page(&filtered,self.narrow,cx);
-        body=body.child(tools.id("media-search").anchor_scroll(self.reader_anchor()));
+        let (tools,shown)=v.results.page(&filtered,self,cx);
+        body=body.child(tools);
         let mut list=panel(cx);
         for (ix,item) in shown.iter().enumerate(){
             if ix>0 {list=list.child(divider(cx));}

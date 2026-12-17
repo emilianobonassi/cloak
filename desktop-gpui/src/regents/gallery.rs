@@ -42,7 +42,7 @@ impl Workspace{
             .child(h_flex().flex_wrap().gap_3().child(crown(28.,cx)).child(title("Regents")))
             .child(panel(cx).child(row("Today",format!("{} · {}",desk.prefs.network(),count(desk.regents.drafts.len(),"saved draft","saved drafts")),
                 self.link("regents-today","Open",Area::Regents.at("today"),cx),self.narrow,cx)))
-            .child(search("regents-filter",&self.regents.filter,"Find a Regents app"));
+            .child(self.page_search("regents-filter",&self.regents.filter,"Find a Regents app"));
         if let Some(reason)=desk.regents.error{page=page.child(caption(reason,cx));}
         if items.is_empty(){
             return page.child(caption("No matching apps. Try searching for a task like “experiments” or “fix”.",cx));

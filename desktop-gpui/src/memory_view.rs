@@ -1,7 +1,7 @@
 use crate::{Area,Workspace,files::*,chat::{Source,fresh},ui::*};
 use chrono::Utc;
 use cloak_core::{projects::{ProjectProfile,ProjectRoutePreference,PROJECT_NAME_LIMIT,PROJECT_LOCAL_NOTES_LIMIT},task_grant::{EscalationPolicy,RetentionRequirement}};
-use gpui_kit::component::{input::{Textarea,TextareaState},checkbox::Checkbox};
+use gpui_kit::component::{input::TextareaState,checkbox::Checkbox};
 use std::{cell::{Cell,RefCell},rc::Rc};
 use uuid::Uuid;
 
@@ -54,12 +54,12 @@ impl Workspace {
             let pages=projects.len().div_ceil(PER_PAGE);
             let page=self.file_view.project_page.min(pages.saturating_sub(1));
             if data.projects.len()>5 || !filter.is_empty(){
-                body=body.child(search("project-filter",&self.file_view.project_filter,"Find project"));
+                body=body.child(self.page_search("project-filter",&self.file_view.project_filter,"Find project"));
                 if pages==0{body=body.child(caption("No matching projects.",cx));}
                 if pages>1{
-                    body=body.child(h_flex().gap_2().flex_wrap().child(caption(format!("{} · {} of {pages}",count(projects.len(),"project","projects"),page+1),cx))
-                        .child(tool("earlier-projects",Glyph::ChevronLeft,"Previous page").disabled(page==0).on_click(cx.listener(move|s,_,_,cx|{s.file_view.project_page=page.saturating_sub(1);cx.notify();})))
-                        .child(tool("later-projects",Glyph::ChevronRight,"Next page").disabled(page+1>=pages).on_click(cx.listener(move|s,_,_,cx|{s.file_view.project_page=page+1;cx.notify();}))));
+                    let select=|next|cx.listener(move|s,_,_,cx|{s.file_view.project_page=next;cx.notify();});
+                    body=body.child(pager(["earlier-projects","later-projects"],"page",page,pages,select,cx)
+                        .child(caption(count(projects.len(),"project","projects"),cx)));
                 }
             }
             for (ix,p) in projects.into_iter().skip(page*PER_PAGE).take(PER_PAGE).enumerate(){
@@ -81,7 +81,7 @@ impl Workspace {
                     .child(button(("project-search",ix),"Search").icon(Glyph::Search).on_click(cx.listener(move|s,_,w,cx|{
                         s.file_view.project=Some(id.to_string());s.file_view.scope=None;s.file_view.target=None;s.file_view.selected.clear();
                         s.file_view.field.update(cx,|f,cx|f.set_value("",w,cx));
-                        s.query_files(0,cx);s.go(Area::Local.at("files"),w,cx);s.find(w,cx);
+                        s.open_file_search(w,cx);
                     })))
                     .child(button(("project-chat",ix),"New chat").on_click(cx.listener(move |s,_,w,cx|{
                         let Some(p)=s.desk.read(cx).files.data.projects.iter().find(|p|p.id==id) else{return;};
@@ -102,26 +102,26 @@ fn edit_memory(&self,prior:Option<Memory>,w:&mut Window,cx:&mut Context<Self>){
         let current=desk.read(cx).files.data.memory.clone();
         let key=current.key.clone();
         let memory=prior.as_ref().unwrap_or(&current);
-        let about=cx.new(|cx|TextareaState::new(w,cx).auto_grow(2,6).placeholder("What should Cloak know about you?").default_value(memory.about.clone()));
-        let notes=cx.new(|cx|TextareaState::new(w,cx).auto_grow(4,10).placeholder("Details you want to reuse").default_value(memory.notes.clone()));
+        let about=cx.new(|cx|TextareaState::new(w,cx).placeholder("What should Cloak know about you?").default_value(memory.about.clone()));
+        let notes=cx.new(|cx|TextareaState::new(w,cx).placeholder("Details you want to reuse").default_value(memory.notes.clone()));
         let first=Cell::new(true);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,590.,move|dialog,w,cx|{
             if first.replace(false){about.update(cx,|f,cx|f.focus(w,cx));}
             let stale=desk.read(cx).files.data.memory.key!=key;
             let memory=Memory{key:String::new(),about:about.read(cx).value().trim().to_owned(),notes:notes.read(cx).value().trim().to_owned()};
             let clear=memory.empty();
             let unchanged={let old=&desk.read(cx).files.data.memory;old.about==memory.about&&old.notes==memory.notes};
             let mut content=v_flex().gap_2().w_full().min_w_0()
-                .child(section("About you")).child(Textarea::new(&about).aria_label("About you"))
-                .child(section("Notes")).child(Textarea::new(&notes).aria_label("Notes"))
+                .child(section("About you")).child(form_text(&about,"About you",w))
+                .child(section("Notes")).child(form_text(&notes,"Notes",w))
                 .child(caption("Editing removes earlier versions from future replies. Up to 50 versions stay in local history until cleared.",cx));
             if prior.is_some(){content=content.child(caption("You’re reviewing an earlier version. Save to replace the current text.",cx));}
             if stale {content=content.child(caption("Memory changed in another window. Reopen this editor.",cx));}
             let (desk,key)=(desk.clone(),key.clone());
-            dialog.title(dialog_heading(compact_label(w,"Personal memory","Memory"))).w((w.viewport_size().width-px(22.)).min(px(590.))).p(px(14.))
+            dialog.title(compact_label(w,"Personal memory","Memory"))
                 .child(sheet("memory-scroll",w).child(content))
                 .child(h_flex().gap_2().flex_wrap().justify_end()
-                    .child(button("cancel-memory","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel-memory","Cancel"))
                     .child(button("commit-memory",if clear&&!unchanged{"Clear"}else{"Save"}).primary().disabled(stale||unchanged).on_click(move |_,w,cx|{
                         if desk.read(cx).files.data.memory.key!=key{return;}
                         desk.update(cx,|d,cx|d.change_files(cx,|data|{
@@ -138,12 +138,12 @@ fn edit_memory(&self,prior:Option<Memory>,w:&mut Window,cx:&mut Context<Self>){
         let draft=original.clone().unwrap_or_else(blank_project);
         let old=desk.read(cx).files.data.projects.iter().find(|p|p.id==draft.id).cloned();
         let name=cx.new(|cx|InputState::new(w,cx).placeholder("Project name").default_value(draft.name.clone()));
-        let notes=cx.new(|cx|TextareaState::new(w,cx).auto_grow(2,5).placeholder("Context to include in local drafts").default_value(draft.local_notes.clone()));
+        let notes=cx.new(|cx|TextareaState::new(w,cx).placeholder("Context to include in local drafts").default_value(draft.local_notes.clone()));
         let private=cx.new(|cx|InputState::new(w,cx).placeholder("Names or terms, separated by commas").default_value(draft.private_terms.clone()));
         let groups=Rc::new(RefCell::new(old.as_ref().map(|p|p.approved_folders.clone()).unwrap_or_default()));
         let first=Cell::new(true);
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,580.,move|dialog,w,cx|{
             if first.replace(false){name.update(cx,|f,cx|f.focus(w,cx));}
             let data=&desk.read(cx).files.data;
             let stale=data.projects.iter().find(|p|p.id==draft.id)!=old.as_ref();
@@ -153,12 +153,11 @@ fn edit_memory(&self,prior:Option<Memory>,w:&mut Window,cx:&mut Context<Self>){
             project.private_terms=private.read(cx).value().trim().into();
             project.approved_folders=groups.borrow().iter().filter(|key|data.folder(key).is_some()).cloned().collect();
             let len=project.local_notes.chars().count();
-            let long_name=project.name.chars().count()>PROJECT_NAME_LIMIT;
-            let long=len>PROJECT_LOCAL_NOTES_LIMIT;
-            let bad=stale||long_name||long||project.name.is_empty();
+            let issue=if stale{Some("Project changed elsewhere. Reopen it to edit.".into())}
+                else{limit_issue("Name",project.name.chars().count(),PROJECT_NAME_LIMIT)
+                    .or_else(||limit_issue("Notes",len,PROJECT_LOCAL_NOTES_LIMIT))};
             let mut form=v_flex().w_full().min_w_0().gap_2()
-                .child(Input::new(&name).aria_label("Project name"))
-                .when(long_name,|v|v.child(caption(format!("Use up to {PROJECT_NAME_LIMIT} characters."),cx).text_color(cx.theme().danger)))
+                .child(text_field(&name).aria_label("Project name"))
                 .child(section("Search these folders"))
                 .when(data.folders.is_empty(),|v|v.child(caption("Add a folder under Files & Search, then edit this project.",cx)));
             for (ix,p) in data.folders.iter().enumerate(){
@@ -172,18 +171,17 @@ fn edit_memory(&self,prior:Option<Memory>,w:&mut Window,cx:&mut Context<Self>){
                         }))
                     .child(v_flex().min_w_0().flex_1().child(div().text_sm().child(p.name.clone())).child(caption(p.path.display().to_string(),cx))));
             }
-            form=form.child(section("Local notes")).child(Textarea::new(&notes).aria_label("Local notes"))
-                .child(caption(format!("{len} of {PROJECT_LOCAL_NOTES_LIMIT} characters"),cx).when(long,|v|v.text_color(cx.theme().danger)))
-                .child(section("Private words")).child(Input::new(&private).aria_label("Private words"))
+            form=form.child(section("Local notes")).child(form_text(&notes,"Local notes",w))
+                .child(caption(format!("{len} of {PROJECT_LOCAL_NOTES_LIMIT} characters"),cx))
+                .child(section("Private words")).child(text_field(&private).aria_label("Private words"))
                 .child(caption("Stored locally. Private words stay out of the project prompt.",cx));
             if restore{form=form.child(caption("Only the text will be restored. Review the current folder selection.",cx));}
-            if stale{form=form.child(caption("This project changed in another window. Reopen it to edit.",cx));}
             let (desk,old,weak)=(desk.clone(),old.clone(),weak.clone());
             let title=if old.is_some(){"Edit project"}else{"New project"};
-            dialog.title(dialog_heading(compact_label(w,title,"Project"))).w((w.viewport_size().width-px(22.)).min(px(580.))).p(px(14.))
-                .child(sheet("project-editor",w).child(form))
-                .child(h_flex().gap_2().flex_wrap().justify_end().child(button("cancel-project","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
-                    .child(button("save-project",if old.is_some(){"Save"}else{"Create"}).primary().disabled(bad).on_click(move |_,w,cx|{
+            dialog.title(compact_label(w,title,"Project"))
+                .child(form_sheet("project-editor",w).child(form))
+                .footer(form_footer("cancel-project",issue,cx,
+                    button("save-project",if old.is_some(){"Save"}else{"Create"}).primary().disabled(project.name.is_empty()).on_click(move |_,w,cx|{
                         if desk.read(cx).files.data.projects.iter().find(|p|p.id==project.id)!=old.as_ref(){return;}
                         desk.update(cx,|d,cx|d.change_files(cx,|data|{
                             if let Some(old)=old.clone(){data.remember(Prior::Project(old));}
@@ -204,13 +202,13 @@ fn edit_memory(&self,prior:Option<Memory>,w:&mut Window,cx:&mut Context<Self>){
 fn remove_saved_project(&self,id:Uuid,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();
         let Some(project)=desk.read(cx).files.data.projects.iter().find(|p|p.id==id).cloned() else{return;};
-        w.open_dialog(cx,move |dialog,w,cx|{
+        crate::ui::modal(w,cx,460.,move|dialog,w,cx|{
             let (item,desk)=(project.clone(),desk.clone());
             let stale=desk.read(cx).files.data.projects.iter().find(|p|p.id==id)!=Some(&item);
-            dialog.title(dialog_heading(compact_label(w,"Remove project?","Remove?"))).w((w.viewport_size().width-px(22.)).min(px(460.))).p(px(14.))
+            dialog.title(compact_label(w,"Remove project?","Remove?"))
                 .child(sheet("confirm-project",w).child(v_flex().gap_2().child(section(project.name.clone()))
                     .child(caption(if stale{"This project changed. Reopen it to continue."}else{"Files, folder permissions and past chats stay in place. You can restore the notes from History."},cx))))
-                .child(h_flex().gap_2().flex_wrap().child(button("cancel-removal","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(h_flex().gap_2().flex_wrap().child(dismiss("cancel-removal","Cancel"))
                     .child(button("remove-project","Remove").danger().disabled(stale).on_click(move |_,w,cx|{
                         if !desk.read(cx).files.data.projects.contains(&item){return;}
                         desk.update(cx,|d,cx|d.change_files(cx,|data|{
@@ -226,7 +224,7 @@ fn remove_saved_project(&self,id:Uuid,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();
         let weak=cx.weak_entity();
         let clearing=Rc::new(Cell::new(false));
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,560.,move|dialog,w,cx|{
             let mut entries=v_flex().gap_2().w_full();
             let history=&desk.read(cx).files.data.history;
             let compact=w.viewport_size().width<w.rem_size()*30.;
@@ -246,7 +244,7 @@ fn remove_saved_project(&self,id:Uuid,w:&mut Window,cx:&mut Context<Self>){
             }
             let (desk,clearing)=(desk.clone(),clearing.clone());
             let ready=clearing.get();
-            dialog.title(dialog_heading("History")).w((w.viewport_size().width-px(22.)).min(px(560.))).p(px(14.))
+            dialog.title("History")
                 .child(sheet("timeline",w).child(entries))
                 .child(h_flex().gap_2().flex_wrap()
                     .child(button("clear-history",if ready{"Erase all versions"}else{"Clear…"}).when(ready,|b|b.danger()).on_click(move |_,w,cx|{
@@ -254,7 +252,7 @@ fn remove_saved_project(&self,id:Uuid,w:&mut Window,cx:&mut Context<Self>){
                         desk.update(cx,|d,cx|d.change_files(cx,|data|data.history.clear()));
                         w.close_dialog(cx);
                     }))
-                    .child(button("done-history","Done").on_click(|_,w,cx|w.close_dialog(cx))))
+                    .child(dismiss("done-history","Done")))
         });
     }
 

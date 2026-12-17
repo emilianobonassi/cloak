@@ -200,17 +200,17 @@ impl Workspace {
     fn download_sheet(&self,package:&Package,w:&mut Window,cx:&mut Context<Self>){
         let desk=self.desk.clone();
         let package=package.clone();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,485.,move|dialog,w,cx|{
             let d=desk.read(cx);
             let (desk,id,addon)=(desk.clone(),package.model.spec.id.clone(),package.adapter);
             let can=downloads(&d.prefs)&&d.catalog.active.is_none();
-            dialog.title(dialog_heading(compact_label(w,"Download files?","Download?"))).w((w.viewport_size().width-px(24.)).min(px(485.))).p(px(14.))
+            dialog.title(compact_label(w,"Download files?","Download?"))
                 .child(sheet("get-model-body",w).child(v_flex().gap_2()
                     .child(section(format!("{} · {}",package.repo(),size(package.bytes()))))
                     .child(caption("Cloak contacts Hugging Face directly. The host sees your IP address and requested files. No chat or profile text is sent.",cx))
                     .child(caption("Cloak checks file sizes and checksums after download. Pause and resume from Models.",cx))
                     .when(!can,|p|p.child(caption("Downloads are unavailable. Check your connection setting or the current transfer.",cx)))))
-                .child(h_flex().flex_wrap().gap_2().justify_end().child(button("cancel-get","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(h_flex().flex_wrap().gap_2().justify_end().child(dismiss("cancel-get","Cancel"))
                     .child(button("confirm-get",compact_label(w,"Download","Get")).primary().disabled(!can).on_click(move|_,w,cx|{
                         w.close_dialog(cx);desk.update(cx,|d,cx|d.model_task(&id,addon,Action::Download,cx));
                     })))

@@ -5,10 +5,21 @@ use gpui_kit::component::{
 };
 use std::{cell::Cell, collections::HashMap, mem, rc::Rc};
 
+struct LinkFocus {
+    key:ElementId,
+    route:Route,
+    focus:FocusHandle,
+    bounds:Rc<Cell<Bounds<Pixels>>>,
+}
+
 struct Visit {
+    link:Option<LinkFocus>,
     route: Route,
     scroll: ScrollHandle,
     reader: Option<Reader>,
+    focus: Option<WeakFocusHandle>,
+    query: Option<Entity<InputState>>,
+    draft: Option<chat::DraftPosition>,
 }
 
 pub struct Workspace {
@@ -52,7 +63,9 @@ pub struct Workspace {
     recent: HashMap<Area, Route>,
     pub surface:WindowRole,
     hide_sidebar: bool,
-    drawer: bool,
+    drawer: Option<WeakFocusHandle>,
+    link_focus:Option<LinkFocus>,
+    pub page_filters:std::cell::RefCell<Vec<(Entity<InputState>,ScrollAnchor)>>,
     guide_filter: Entity<InputState>,
     message: Option<String>,
 }
@@ -61,7 +74,7 @@ impl Workspace {
     pub fn new(desk: Entity<Desk>, route: Route, surface: WindowRole, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let guide_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        let guide_filter = filter_field("Search",window,cx);
         cx.subscribe_in(&guide_filter, window, |this, field, event, w, cx| match event {
             InputEvent::Change => cx.notify(),
             InputEvent::PressEnter { .. } => {
@@ -90,7 +103,7 @@ impl Workspace {
             apps:crate::apps_view::AppView::new(window,cx),
             cloud:crate::cloud_view::CloudView::new(window,cx),backup:Default::default(),copies:Browse::new(window,cx),pack:pack_view::PackView::new(window,cx),audit:Browse::new(window,cx),pins:Browse::new(window,cx),rules:Browse::new(window,cx),swarm:swarm_view::SwarmView::new(window,cx),media:media_view::MediaView::new(window,cx),voice:voice_view::VoiceView::new(window,cx),recipes:recipe_view::RecipeView::new(window,cx),reading:HashMap::new(),web:web_view::WebView::new(window,cx),inbox:Browse::new(window,cx),tray:Default::default(),books:Browse::new(window,cx),file_view:file_view::FileView::new(window,cx),model_view:model_view::ModelView::new(window,cx),profile_view:profile_view::ProfileView::new(window,cx),desk, focus, route, chat:chat::ChatView::new(window,cx),short:false, scroll: ScrollHandle::new(), reader: None, narrow: false,
             back: vec![], forward: vec![], recent: HashMap::new(), surface,
-            hide_sidebar: surface!=WindowRole::Main, drawer: false, guide_filter, message: None,
+            hide_sidebar: surface!=WindowRole::Main, drawer: None, link_focus:None, page_filters:Default::default(), guide_filter, message: None,
         };
         if this.bar_open(){this.bind_quick(window,cx);}
         this.sync_system_settings(cx);
@@ -113,11 +126,17 @@ impl Workspace {
     }
 
     fn visit(&mut self, next: Visit, w: &mut Window, cx: &mut Context<Self>) -> Visit {
+        let focus=self.drawer.take().or_else(||w.focused(cx).map(|f|f.downgrade()));
         if self.route==crate::opening::route()&&self.route!=next.route{self.incoming.leave();}
         self.leave_welcome(&next.route,cx);
         self.leave_dictation(cx);
-        self.remember_chat(cx);
-        if self.route.area==Area::Settings && self.route!=next.route {self.preferences.leave(w,cx);}
+        let draft=self.remember_chat(cx);
+        let query=if self.route.area==Area::Settings{
+            self.preferences.stop();
+            let field=&mut self.preferences.search;
+            (!field.read(cx).value().is_empty()).then(||mem::replace(field,settings::Preferences::search_input(w,cx)))
+        }else{None};
+        if let Some(input)=next.query{self.preferences.search=input;}
         if self.route.area==Area::Local&&self.route.key=="models"&&self.route!=next.route{self.model_view.leave();}
         self.reading.clear();
         if self.route.area==Area::Private{self.funds.stop();}
@@ -129,24 +148,25 @@ impl Workspace {
             if self.route.key=="incognito"{self.apps.example.update(cx,|i,cx|i.set_value("",w,cx));}
         }
         if self.route.area==Area::Cloud&&next.route.area==Area::Cloud&&self.route!=next.route{
-            self.cloud.show_proof=false;self.cloud.models.reset();self.cloud.models.field.update(cx,|v,cx|v.set_value("",w,cx));
+            self.cloud.show_proof=false;self.cloud.models.clear(w,cx);
         }
         if self.route==Area::Local.at("files") && self.file_view.target.take().is_some(){self.file_view.selected.clear();}
         let prior = Visit {
             route: mem::replace(&mut self.route, next.route),
+            link:mem::replace(&mut self.link_focus,next.link),
             scroll: mem::replace(&mut self.scroll, next.scroll),
-            reader: mem::replace(&mut self.reader, next.reader),
+            reader: mem::replace(&mut self.reader, next.reader), focus, query, draft,
         };
         if !prior.route.is_welcome(){self.recent.insert(prior.route.area, prior.route.clone());}
         if self.route.area==Area::Work&&self.route.key=="taskmarket"
             &&let Some(key)=&self.route.detail&&self.work.requests.forms.contains_key(key){self.work.requests.recent=Some(key.clone());}
         self.message = None;
-        self.drawer = false;
         self.sync_system_settings(cx);
         self.local_reader(w,cx);
         self.open_reader(w, cx);
-        w.focus(&self.focus, cx);
+        self.restore_focus(next.focus,w,cx);
         self.activate_chat(w,cx);
+        if let Some(position)=next.draft{self.restore_draft(position,w,cx);}
         self.sync_providers(cx);self.sync_regents(cx);self.sync_funds(cx);self.sync_handoff(cx);
         self.sync_work(cx);
         self.sync_swarm(cx);
@@ -162,14 +182,13 @@ impl Workspace {
             self.desk.read(cx).launch(Intent::Continue(w.window_handle(),self.route.clone(),route));
             return;
         }
-        if route == self.route {
-            self.drawer = false;
+        if route == self.route && !(route.area==Area::Settings && !self.preferences.search.read(cx).value().is_empty()) {
             self.focus_setting(w,cx);
-            w.focus(&self.focus, cx);
+            if self.drawer.is_some(){self.toggle_sidebar(true,w,cx);}
             cx.notify();
             return;
         }
-        let previous = self.visit(Visit { route, scroll: ScrollHandle::new(), reader: None }, w, cx);
+        let previous = self.visit(Visit { route, link:None, scroll: ScrollHandle::new(), reader: None, focus:None, query:None, draft:None }, w, cx);
         self.focus_setting(w,cx);
         self.back.push(previous);
         if self.back.len() > 50 { self.back.remove(0); }
@@ -185,7 +204,7 @@ impl Workspace {
 
     pub fn return_from_welcome(&mut self,w:&mut Window,cx:&mut Context<Self>){
         while self.back.last().is_some_and(|v|v.route.is_welcome()){self.back.pop();}
-        let next=self.back.pop().unwrap_or_else(||Visit{route:Area::Chat.home(),scroll:ScrollHandle::new(),reader:None});
+        let next=self.back.pop().unwrap_or_else(||Visit{route:Area::Chat.home(),link:None,scroll:ScrollHandle::new(),reader:None,focus:None,query:None,draft:None});
         self.visit(next,w,cx);
         self.forward.clear();
     }
@@ -213,7 +232,18 @@ impl Workspace {
     }
 
     pub fn link(&self, id: impl Into<ElementId>, label: impl Into<SharedString>, route: Route, cx: &Context<Self>) -> Button {
-        button(id, label).on_click(cx.listener(move |this, _, win, cx| this.go(route.clone(), win, cx)))
+        let id=id.into();
+        button(id.clone(),label)
+            .when_some(self.link_focus.as_ref().filter(|link|link.key==id&&link.route==route),|b,link|{
+                let bounds=link.bounds.clone();
+                b.track_focus(&link.focus).child(canvas(move|rect,_,_|bounds.set(rect),|_,_,_,_|{}).absolute().inset_0())
+            })
+            .on_click(cx.listener(move|s,e,w,cx|{
+                if matches!(e,ClickEvent::Keyboard(_)){
+                    s.link_focus=w.focused(cx).map(|focus|LinkFocus{key:id.clone(),route:route.clone(),focus,bounds:Default::default()});
+                }
+                s.go(route.clone(),w,cx);
+            }))
     }
 
     pub fn back_link(&self,id:&'static str,label:impl Into<SharedString>,route:Route,cx:&Context<Self>)->Button{
@@ -267,7 +297,7 @@ impl Workspace {
             let items = entries.clone();
             let view = weak.clone();
             let width=(w.viewport_size().width-px(24.)).min(px(560.));
-            dialog.w(width).p_2().close_button(false)
+            dialog.w(width).p_2().close_button(false).on_ok(|_,_,cx|{cx.propagate();false})
                 .child(Command::new(&state).placeholder("Search pages, settings, chats and help")
                     .aria_label("Search Cloak").bordered(false).highlight_matches(true)
                     .items(entries.iter().map(|(_,item,wrapped,need)|if width < w.rem_size() * *need{wrapped.clone()}else{item.clone()}))
@@ -285,8 +315,10 @@ impl Workspace {
         });
     }
 
-    fn rail(&self, labels: bool, cx: &mut Context<Self>) -> Div {
+    fn rail(&self, labels: bool, height:Pixels, cx: &mut Context<Self>) -> Div {
         let color = cx.theme().link;
+        let items=(Area::MAIN.len()+2) as f32;
+        let slot=((height.as_f32()-48.)/items-3.5).floor().clamp(24.,if labels{49.}else{38.});
         let rail_button = |area: Area, cx: &mut Context<Self>| {
             let selected = area == self.route.area;
             let name = area.short();
@@ -295,7 +327,7 @@ impl Workspace {
                 .when(labels, |it| it.child(div().text_size(px(11.)).line_height(px(13.)).child(name)));
             Button::new(format!("rail.{area:?}")).ghost().accessibility_label(area.label())
                 .tooltip(area.label()).aria_selected(selected)
-                .p_0().w_full().h(px(if labels {49.} else {38.})).rounded(px(9.))
+                .p_0().w_full().h(px(slot)).rounded(px(9.))
                 .when(selected, |b| b.bg(cx.theme().sidebar_accent).text_color(color))
                 .child(item).on_click(cx.listener(move |s, _, w, cx| s.area(area, w, cx)))
         };
@@ -308,15 +340,44 @@ impl Workspace {
             .child(rail_button(Area::Help, cx)).child(rail_button(Area::Settings, cx))
     }
 
+    pub fn find(&mut self,w:&mut Window,cx:&mut Context<Self>){
+        if self.drawer.is_none(){self.find_on_page(w,cx);return;}
+        let field=match self.route.area{
+            Area::Chat=>&self.chat.query,
+            Area::Help=>&self.guide_filter,
+            _=>{
+                self.drawer=None;
+                w.focus(&self.focus,cx);
+                self.find_after_layout(w,cx);
+                cx.notify();
+                return;
+            }
+        };
+        field.update(cx,|f,cx|{f.focus(w,cx);f.select_all(w,cx);});
+    }
+
+    pub(crate) fn find_after_layout(&self,w:&mut Window,cx:&Context<Self>){
+        let view=cx.weak_entity();
+        let target=self.route.clone();
+        w.on_next_frame(move|w,cx|{let _=view.update(cx,|s,cx|{
+            if s.route==target&&s.focus.is_focused(w){s.find_on_page(w,cx);}
+        });});
+    }
+
     fn sidebar(&self, width: Pixels, small: bool, cx: &mut Context<Self>) -> AnyElement {
         let area = self.route.area;
         let mut header = v_flex().w_full().min_w_0().px(px(4.)).pt(px(6.)).pb(px(6.)).gap_2()
             .child(h_flex().w_full().flex_row_dir(cx).gap(px(3.))
                 .child(div().flex_1().text_size(rems(1.)).font_semibold().min_w_0().child(if area==Area::Help{"Guide"}else{area.short()}))
                 .when(small, |h| h.child(tool("drawer.close", Glyph::X, "Close sidebar")
-                    .on_click(cx.listener(|s, _, w, cx| { s.drawer = false; w.focus(&s.focus, cx); cx.notify(); }))))
+                    .on_click(cx.listener(|s, _, w, cx| s.toggle_sidebar(true,w,cx)))))
                 .child(tool("search.all", Glyph::Search, "Search Cloak").on_click(cx.listener(|s, _, w, cx| s.palette(w, cx)))));
-        let mut menus = Vec::new();
+        let choose=|route:Route|cx.listener(move|s,e:&ClickEvent,w,cx|{
+            let focus=w.focused(cx).filter(|_|!small&&matches!(e,ClickEvent::Keyboard(_)));
+            s.go(route.clone(),w,cx);
+            if let Some(focus)=focus{w.focus(&focus,cx);}
+        });
+        let mut items = Vec::new();
         if area == Area::Help {
             let query = self.guide_filter.read(cx).value();
             let group = &self.desk.read(cx).guide;
@@ -326,25 +387,50 @@ impl Workspace {
             header = header.child(search("guide.query", &self.guide_filter, "Search the guide"))
                 .child(caption(if total == 0 {"No matches. Try fewer words.".into()} else {count(total, "page", "pages")}, cx));
             for (label, route) in links {
-                menus.push(SidebarMenu::new().pb_1().child(SidebarMenuItem::new(label).id(format!("guide.{}", route.key)).active(self.route.key == route.key)
-                    .on_click(cx.listener(move |s, _, w, cx| s.go(route.clone(), w, cx)))));
+                items.push(SidebarMenuItem::new(label).id(format!("guide.{}", route.key)).active(self.route.key == route.key)
+                    .on_click(choose(route)));
             }
         } else if area == Area::Chat {
             return self.chat_sidebar(width,header,cx);
         } else {
             for tab in area.tabs() {
-                menus.push(SidebarMenu::new().pb_1().child(SidebarMenuItem::new(tab.title).id(format!("tab.{}",tab.key))
+                items.push(SidebarMenuItem::new(tab.title).id(format!("tab.{}",tab.key))
                     .icon(tab.icon).active(self.route.key == tab.key)
-                    .on_click(cx.listener(move |s, _, w, cx| s.go(area.at(tab.key), w, cx)))));
+                    .on_click(choose(area.at(tab.key))));
             }
         }
-        Sidebar::new(format!("sidebar.{area:?}")).w(width).collapsible(false).header(header).children(menus).into_any_element()
+        Sidebar::new(format!("sidebar.{area:?}")).w(width).collapsible(false).header(header).child(SidebarMenu::new().gap_1().children(items)).into_any_element()
+    }
+
+    fn restore_focus(&self,prior:Option<WeakFocusHandle>,w:&mut Window,cx:&mut App){
+        w.focus(&self.focus,cx);
+        if let Some(prior)=prior{
+            let root=self.focus.clone();
+            let target=self.link_focus.as_ref().filter(|link|prior==link.focus)
+                .map(|link|(self.scroll.clone(),link.bounds.clone()));
+            w.on_next_frame(move|w,cx|{
+                if root.is_focused(w)&&let Some(f)=prior.upgrade()&&f.is_rendered(w){
+                    if let Some((scroll,bounds))=target{
+                        let view=scroll.bounds();
+                        let item=bounds.get();
+                        if item.top()<view.top()||item.bottom()>view.bottom(){
+                            scroll.set_offset(scroll.offset()+point(px(0.),view.center().y-item.center().y));
+                        }
+                    }
+                    w.focus(&f,cx);
+                }
+            });
+        }
     }
 
     fn toggle_sidebar(&mut self, small: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.bar_open(){self.palette(w,cx);return;}
-        if small { self.drawer = !self.drawer; } else { self.hide_sidebar = !self.hide_sidebar; }
-        w.focus(&self.focus, cx);
+        if !small {self.hide_sidebar = !self.hide_sidebar;}
+        else if let Some(prior)=self.drawer.take(){self.restore_focus(Some(prior),w,cx);}
+        else{
+            self.drawer=Some(w.focused(cx).as_ref().unwrap_or(&self.focus).downgrade());
+            w.focus(&self.focus,cx);
+        }
         cx.notify();
     }
 
@@ -355,15 +441,16 @@ impl Workspace {
         let id = format!("{:?}.{}", self.route.area, if self.route.area==Area::Chat {"conversation"} else {&self.route.key}).to_lowercase();
         let chat=self.desk.read(cx).chats.items.get(&self.route.key).filter(|_|self.route.area==Area::Chat);
         let heading=chat.map(|c|c.title()).unwrap_or_else(||
-            if small || self.hide_sidebar { self.route.area.label().into() } else { APP_NAME.into() });
+            if small || self.hide_sidebar { self.heading(cx) } else { APP_NAME.into() });
         let heading=if self.desk.read(cx).copies.parent.is_some(){format!("Restored · {heading}")}else{heading};
         h_flex().w_full().flex_row_dir(cx).flex_shrink_0().px(px(8.)).h(px(48.)).gap(px(4.)).border_b_1().border_color(cx.theme().border)
+            .when(self.narrow,|h|h.px(px(4.)).gap(px(1.)))
             .child(tool("toggle-nav", Glyph::PanelLeft, "Toggle sidebar")
                 .on_click(cx.listener(move |s, _, w, cx| s.toggle_sidebar(small, w, cx))))
-            .child(tool("navigate.back", Glyph::ChevronLeft, "Back").disabled(self.back.is_empty())
+            .child(tool("navigate.back", chevron(false,cx), "Back").disabled(self.back.is_empty())
                 .on_click(cx.listener(|s, _, w, cx| s.history(false, w, cx))))
-            .when(!self.narrow, |h| h.child(tool("navigate.forward", Glyph::ChevronRight, "Forward").disabled(self.forward.is_empty())
-                .on_click(cx.listener(|s, _, w, cx| s.history(true, w, cx)))))
+            .child(tool("navigate.forward", chevron(true,cx), "Forward").disabled(self.forward.is_empty())
+                .on_click(cx.listener(|s, _, w, cx| s.history(true, w, cx))))
             .child(div().flex_1().min_w_0().ps(px(4.), cx).text_sm().font_semibold().truncate().child(heading))
             .when_some(chat,|h,chat|h
                 .when(!self.narrow,|h|h.child(caption(chat.storage(),cx).mr_1()))
@@ -389,7 +476,7 @@ impl Workspace {
                 .on_click(cx.listener(|s, _, w, cx| s.go(s.route.guide(), w, cx)))))
     }
 
-    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&mut self, cx: &mut Context<Self>) -> AnyElement {
         match self.route.area {
             Area::Chat => self.chat_view(cx),
             Area::Settings => self.settings(cx),
@@ -431,16 +518,17 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.page_filters.get_mut().clear();
         let size = window.viewport_size();
         let width = size.width.as_f32();
         let prefs = &self.desk.read(cx).prefs;
         let zoom = prefs.zoom as f32 / 100.;
         let labels = prefs.show_labels && size.height >= px(540.) && zoom <= 1.3;
-        let warning = self.desk.read(cx).warning.clone();
+        let warning = self.desk.read(cx).settings_file.issue.map(|issue|issue.notice());
         let small = width < 760. * zoom.min(1.5);
-        if !small { self.drawer = false; }
-        let show_rail = if small {self.drawer} else { self.surface==WindowRole::Main || !self.hide_sidebar };
-        let show_side = if small {self.drawer} else { !self.hide_sidebar };
+        if !small&&let Some(prior)=self.drawer.take()&&!window.has_active_dialog(cx){self.restore_focus(Some(prior),window,cx);}
+        let show_side = if small {self.drawer.is_some()} else { !self.hide_sidebar };
+        let show_rail = show_side || !small && self.surface==WindowRole::Main;
         let rail_width = if show_rail { if labels {74.} else {54.} } else {0.};
         let side_width = if small {width - rail_width} else {(212. * zoom).min(300.)};
         let main_width = width - rail_width - if show_side {side_width} else {0.};
@@ -460,15 +548,10 @@ impl Render for Workspace {
             .key_context("Cloak")
             .on_key_down(cx.listener(|s, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
-                    if s.drawer { s.drawer = false; w.focus(&s.focus, cx); cx.notify(); }
+                    if s.drawer.is_some(){s.toggle_sidebar(true,w,cx);}
                     else if s.on_welcome(){s.skip_welcome(w,cx);}
                     else if s.route.area==Area::Private {s.exit_funds_sheet(w,cx);}
-                    else if let Some(reader) = s.reader.as_mut().filter(|r| r.searching) {
-                        reader.searching = false;
-                        reader.find.update(cx, |i, cx| i.set_value("", w, cx));
-                        w.focus(&s.focus, cx);
-                        cx.notify();
-                    }
+                    else if s.reader.as_ref().is_some_and(|r|r.searching){s.close_find(w,cx);}
                 }
             }))
             .on_action(cx.listener(|_, _: &Close, w, _| w.remove_window()))
@@ -485,13 +568,7 @@ impl Render for Workspace {
                 }
                 open(s.desk.clone(),destination,WindowRole::Main,cx).detach_and_log_err(cx);
             }))
-            .on_action(cx.listener(|s, _: &OpenChat, w, cx| s.area(Area::Chat, w, cx)))
-            .on_action(cx.listener(|s, _: &OpenLocal, w, cx| s.area(Area::Local, w, cx)))
-            .on_action(cx.listener(|s, _: &OpenCloud, w, cx| s.area(Area::Cloud, w, cx)))
-            .on_action(cx.listener(|s, _: &OpenApps, w, cx| s.area(Area::Apps, w, cx)))
-            .on_action(cx.listener(|s, _: &OpenPrivate, w, cx| s.area(Area::Private, w, cx)))
-            .on_action(cx.listener(|s, _: &OpenWork, w, cx| s.area(Area::Work, w, cx)))
-            .on_action(cx.listener(|s, _: &OpenRegents, w, cx| s.area(Area::Regents, w, cx)))
+            .on_action(cx.listener(|s, a:&OpenArea, w, cx| s.area(a.0,w,cx)))
             .on_action(cx.listener(|s, _: &OpenNotices,w,cx|s.go(Area::Settings.at("notifications"),w,cx)))
             .on_action(cx.listener(|s, _: &ReviewPermissions,w,cx|s.go(Area::Apps.at("permissions"),w,cx)))
             .on_action(cx.listener(|s, _: &ShowWelcome,w,cx|s.go(Area::Settings.at("welcome"),w,cx)))
@@ -506,12 +583,17 @@ impl Render for Workspace {
             .on_action(cx.listener(|s, _: &ZoomIn, w, cx| s.zoom(10, w, cx)))
             .on_action(cx.listener(|s, _: &ZoomOut, w, cx| s.zoom(-10, w, cx)))
             .on_action(cx.listener(|s, _: &ActualSize, w, cx| s.zoom(0, w, cx)))
-            .when(show_rail, |h| h.child(self.rail(labels, cx)))
+            .when(show_rail, |h| h.child(self.rail(labels, size.height, cx)))
             .when(show_side, |h| h.child(self.sidebar(px(side_width), small, cx)))
-            .when(!(small && self.drawer), |h| h.child(v_flex().h_full().flex_1().min_w_0().overflow_hidden()
+            .when(self.drawer.is_none(), |h| h.child(v_flex().h_full().flex_1().min_w_0().overflow_hidden()
                 .child(if self.bar_open(){self.bar_header(cx)}else{self.bar(small,main_width>=780.*zoom,cx)})
                 .when_some(self.voice_bar(cx),|v,b|v.child(b))
-                .when_some(warning, |v, msg| v.child(div().id("warning-body").w_full().max_h(size.height*0.23).overflow_y_scroll().child(LiveRegion::new("workspace.warning", msg).assertive().w_full().px_3().py_2().text_xs())))
+                .when_some(warning,|v,(msg,action)|v.child(h_flex().flex_row_dir(cx).w_full().gap_2().px_2().py_1().bg(cx.theme().sidebar_accent)
+                    .child(div().id("warning-body").flex_1().min_w_0().max_h(size.height*0.23).overflow_y_scroll()
+                        .child(LiveRegion::new("settings.warning",msg).assertive().w_full().text_xs()))
+                    .when_some(action,|row,label|row.child(button("settings-retry",label).tooltip(msg).on_click(cx.listener(|s,_,_,cx|{
+                        s.desk.update(cx,|d,cx|{d.settings_file.retry(&d.host.root,&d.prefs);cx.notify();});
+                    }))))))
                 .when_some(self.message.clone(), |v, msg| v.child(h_flex().w_full().gap_2().px_3().py_1().bg(cx.theme().sidebar_accent)
                     .child(div().id("notice-body").flex_1().min_w_0().max_h(size.height*0.27).overflow_y_scroll()
                         .child(LiveRegion::new("workspace.notice", msg).w_full().text_sm().line_height(rems(1.21))))

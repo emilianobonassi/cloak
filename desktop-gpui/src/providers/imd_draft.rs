@@ -131,9 +131,9 @@ impl Workspace{
         let mut body=body.child(caption("Prepare a public brief. No posting, payment or remote check.",cx))
             .child(panel(cx).p_3().gap_2().child(types).child(editor)
                 .child(line().justify_between().child(caption(format!("{} / 8,000 characters",number(length)),cx).when(length>8000,|v|v.text_color(cx.theme().danger))))
-                .child(Input::new(&f.url).text_align(TextAlign::Left).id("imd-source").aria_label("Public source").small().w_full())
+                .child(text_field(&f.url).id("imd-source").aria_label("Public source").small().w_full())
                 .child(section("Check for private details"))
-                .child(Input::new(&f.private).text_align(TextAlign::Left).id("imd-terms").aria_label("Private terms").small().w_full())
+                .child(text_field(&f.private).id("imd-terms").aria_label("Private terms").small().w_full())
                 .child(controls).child(line().child(review).child(save)));
         if let Some(result)=&f.review{
             let scan=match result{
@@ -156,4 +156,3 @@ impl Workspace{
         body
     }
 }
-

@@ -71,7 +71,7 @@ fn field(value:&'static str,hint:&'static str,w:&mut Window,cx:&mut Context<Work
 }
 fn number_field(id:&'static str,label:&'static str,f:&Entity<InputState>,cx:&App)->Div{
     v_flex().flex_1().min_w(rems(7.2)).gap_1().child(caption(label,cx))
-        .child(Input::new(f).text_align(TextAlign::Left).id(id).aria_label(label).small().w_full())
+        .child(text_field(f).id(id).aria_label(label).small().w_full())
 }
 fn select<T:Copy+PartialEq+'static>(id:&'static str,items:&[(T,&'static str)],current:T,cx:&Context<Workspace>,
     action:impl Fn(&mut Workspace,T,&mut Window,&mut Context<Workspace>)+Copy+'static)->Div{
@@ -155,15 +155,15 @@ impl Workspace{
 
 fn work_record(title:&'static str,text:String,value:String,w:&mut Window,cx:&mut App){
     use gpui_kit::base::SelectableText;
-    w.open_dialog(cx,move|dialog,w,_|{
+    crate::ui::modal(w,cx,590.,move|dialog,w,_|{
         let content=div().min_w_0().w_full().text_sm().line_height(rems(1.45))
             .child(SelectableText::new("provider-details",text.clone()));
         let copy_value=value.clone();
-        dialog.title(dialog_heading(title)).w((w.viewport_size().width-px(22.)).min(px(590.))).p(px(14.))
+        dialog.title(title)
             .child(sheet("provider-record",w).child(content))
             .child(line().justify_end()
                 .child(button("provider-copy-row","Copy").on_click(move|_,_,cx|copy(copy_value.clone(),cx)))
-                .child(button("provider-close","Close").primary().on_click(|_,w,cx|w.close_dialog(cx))))
+                .child(dismiss("provider-close","Close").primary()))
     });
 }
 

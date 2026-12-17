@@ -120,7 +120,7 @@ impl Workspace {
                     .gap_2()
                     .child(section(what))
                     .child(caption(hint, cx))
-                    .child(Input::new(field).id("lab-value").aria_label(what).small())
+                    .child(text_field(field).id("lab-value").aria_label(what).small())
                     .when_some(self.funds.input_error(), |v, error| {
                         v.child(caption(error, cx).text_color(cx.theme().danger))
                     })

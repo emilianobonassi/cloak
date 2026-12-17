@@ -93,7 +93,7 @@ impl Workspace {
         if *current==next{return;}
         self.desk.update(cx,|d,cx|{
             d.prefs.tour=next;
-            d.prefs.persist(&d.host.root,&mut d.warning);
+            d.settings_file.save(&d.host.root,&d.prefs);
             cx.notify();
         });
     }
@@ -253,4 +253,3 @@ impl Workspace {
                 .child(next))
     }
 }
-

@@ -102,17 +102,6 @@ impl Workspace{
         }
     }
 
-    pub fn find_work(&self,w:&mut Window,cx:&mut Context<Self>)->bool{
-        if self.route.area!=Area::Work||self.route.key!="overview"{return false;}
-        let field=match self.route.detail.as_deref(){
-            Some("saved")=>&self.work.archive.field,
-            Some("open")=>&self.work.active_files.field,
-            _=>&self.work.directory.field,
-        };
-        field.update(cx,|field,cx|{field.focus(w,cx);field.select_all(w,cx);});
-        self.scroll.set_offset(point(px(0.),px(0.)));true
-    }
-
     pub fn work_overview(&self,cx:&Context<Self>)->Div{
         let home=Area::Work.home();
         let mut nav=line(cx);
@@ -185,7 +174,7 @@ fn saved_overview(&self,mut body:Div,cx:&Context<Self>)->Div{
     fn work_items(&self,entries:&[Entry<'_>],browse:&Browse,note:&str,empty:&str,cx:&Context<Self>)->Div{
         let query=browse.query(cx);
         if entries.is_empty()&&query.is_empty(){
-            return v_flex().gap_3().child(search("work-filter",&browse.field,"Filter work"))
+            return v_flex().gap_3().child(self.page_search("work-filter",&browse.field,"Filter work"))
                 .child(panel(cx).child(row("Nothing here yet",empty.to_string(),
                     self.link("work-back","Services",Area::Work.home(),cx),self.narrow,cx)));
         }
@@ -193,7 +182,7 @@ fn saved_overview(&self,mut body:Div,cx:&Context<Self>)->Div{
         let filtered=entries.iter().filter(|e|{
             query.is_empty()||format!("{} {} {} {}",e.key,service_title(tabs,e.key),e.title,e.kind).to_lowercase().contains(&query)
         }).collect::<Vec<_>>();
-        let (bar,page)=browse.page(&filtered,self.narrow,cx);
+        let (bar,page)=browse.page(&filtered,self,cx);
         let mut rows=panel(cx);
         for (i,item) in page.iter().enumerate(){
             let service=item.key;
@@ -231,7 +220,7 @@ fn saved_overview(&self,mut body:Div,cx:&Context<Self>)->Div{
             let (group,text)=description(tab.key);
             query.is_empty()||format!("{} {} {group} {text}",tab.title,tab.key).to_lowercase().contains(&query)
         }).collect::<Vec<_>>();
-        body=body.child(search("service-search",&browse.field,"Find a service"));
+        body=body.child(self.page_search("service-search",&browse.field,"Find a service"));
         if query.is_empty(){
             let entries=self.working_entries(cx);
             if let Some(e)=entries.first()&&let Source::Open(id)=e.source{

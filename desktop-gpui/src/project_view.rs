@@ -83,14 +83,14 @@ impl Workspace {
         let weak=cx.weak_entity();
         let target=self.chat.id.clone();
         let cloud=self.desk.read(cx).chats.items.get(&target).is_some_and(|c|c.route.is_some());
-        w.open_dialog(cx,move |dialog,w,_|{
+        crate::ui::modal(w,cx,470.,move|dialog,w,_|{
             let view=weak.clone();
             let id=target.clone();
-            dialog.title(dialog_heading("Work on a folder")).w((w.viewport_size().width-px(26.)).min(px(470.)))
-                .child(div().id("scope").max_h(w.viewport_size().height*0.49).overflow_y_scroll()
+            dialog.title("Work on a folder")
+                .child(div().overflow_y_scrollbar().id("scope").max_h(w.viewport_size().height*0.49)
                     .child(div().text_sm().child(if cloud{"Agent can read visible text files in this folder and its subfolders. Review file names and content before each message goes to your provider. Saving changes requires a separate review."}else{"Agent can read visible text files in the folder you choose, including its subfolders. You can exclude files before sending. You review every proposed change before it’s saved."})))
                 .child(h_flex().justify_end().flex_wrap().gap_2()
-                    .child(button("cancel-folder","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel-folder","Cancel"))
                     .child(button("choose-folder","Choose folder…").primary().on_click(move |_,w,cx| {
                         w.close_dialog(cx);
                         let _=view.update(cx,|s,cx|s.choose_folder(id.clone(),cx));
@@ -167,10 +167,10 @@ impl Workspace {
         let desk=self.desk.clone();
         let Some(identity)=desk.read(cx).chats.items.get(&id).and_then(|c|c.project.as_ref()).map(|p|p.identity.clone()) else {return;};
         let names=std::rc::Rc::new(names);
-        let query=cx.new(|cx|InputState::new(w,cx).placeholder("Filter files"));
-        w.open_dialog(cx,move |dialog,w,cx|{
-            let Some(chat)=desk.read(cx).chats.items.get(&id) else {return dialog.title(dialog_heading("Conversation closed"))};
-            let Some(project)=chat.project.as_ref().filter(|p|p.identity==identity && p.attached()) else {return dialog.title(dialog_heading("Folder disconnected"))};
+        let query=filter_field("Filter files",w,cx);
+        crate::ui::modal(w,cx,580.,move|dialog,w,cx|{
+            let Some(chat)=desk.read(cx).chats.items.get(&id) else {return dialog.title("Conversation closed")};
+            let Some(project)=chat.project.as_ref().filter(|p|p.identity==identity && p.attached()) else {return dialog.title("Folder disconnected")};
             let locked=chat.running() || chat.committing();
             let compact=w.viewport_size().width<w.rem_size()*37. || w.viewport_size().height<w.rem_size()*31.;
             let input=query.read(cx).value().trim().to_lowercase();
@@ -216,8 +216,8 @@ impl Workspace {
             }
             let key=id.clone();
             let disconnect=desk.clone();
-            dialog.title(dialog_heading("Project files")).w((w.viewport_size().width-px(22.)).min(px(580.))).p(px(14.))
-                .child(div().id("scope-list").max_h(w.viewport_size().height*0.56).overflow_y_scroll().child(items))
+            dialog.title("Project files")
+                .child(div().overflow_y_scrollbar().id("scope-list").max_h(w.viewport_size().height*0.56).child(items))
                 .child(h_flex().gap_2().flex_wrap().justify_end()
                     .child((if compact {tool("disconnect",Glyph::Unplug,"Disconnect folder")}else{button("disconnect","Disconnect")}).disabled(locked).on_click(move|_,w,cx|{
                         w.close_dialog(cx);
@@ -225,7 +225,7 @@ impl Workspace {
                             if !c.running() && !c.committing() {c.project=None;c.mode=Mode::Ask;}
                         }));
                     }))
-                    .child(button("close-scope","Done").primary().on_click(|_,w,cx|w.close_dialog(cx))))
+                    .child(dismiss("close-scope","Done").primary()))
         });
     }
 
@@ -388,10 +388,10 @@ impl Workspace {
         let page=std::rc::Rc::new(Cell::new(0usize));
         let scroll=ScrollHandle::new();
         let text=std::rc::Rc::new(text);
-        w.open_dialog(cx,move |dialog,w,cx| {
+        crate::ui::modal(w,cx,760.,move|dialog,w,cx| {
             if origin.as_ref().is_some_and(|id|!desk.read(cx).files.data.valid(id)){
-                return dialog.title(dialog_heading("Source withdrawn")).child(caption("This attachment is no longer available.",cx))
-                    .child(button("close-body","Done").on_click(|_,w,cx|w.close_dialog(cx)));
+                return dialog.title("Source withdrawn").child(caption("This attachment is no longer available.",cx))
+                    .child(dismiss("close-body","Done"));
             }
             let value=text.clone();
             let i=page.get();
@@ -406,18 +406,16 @@ impl Workspace {
             };
             let short=w.viewport_size().width<w.rem_size()*23.;
             let room=w.viewport_size().height-w.rem_size()*(if pages>1&&short{9.5}else{7.5})-px(32.);
-            dialog.title(dialog_heading(middle(&name,if short{12}else{42}))).w((w.viewport_size().width-px(22.)).min(px(760.))).p(px(15.))
-                .child(div().id("source-content").max_h((w.viewport_size().height*0.57).min(room.max(px(76.)))).overflow_y_scroll().track_scroll(&scroll)
+            dialog.title(middle(&name,if short{12}else{42})).p(px(15.))
+                .child(tracked("source-content",&scroll).max_h((w.viewport_size().height*0.57).min(room.max(px(76.))))
                     .child(div().w_full().text_sm().line_height(rems(1.35)).child(SelectableText::new(("body",i),body))))
                 .child(h_flex().gap_2().flex_wrap().justify_end()
-                    .when(pages>1,|row|row.child(h_flex().gap_1().flex_wrap().flex_shrink_0()
-                        .child(tool("body-start",Glyph::ChevronsLeft,"First page").disabled(i==0).on_click(go(0)))
-                        .child(tool("body-prev",Glyph::ChevronLeft,"Previous page").disabled(i==0).on_click(go(i.saturating_sub(1))))
-                        .child(caption(format!("{} / {pages}",i+1),cx))
-                        .child(tool("body-next",Glyph::ChevronRight,"Next page").disabled(i+1>=pages).on_click(go(i+1)))
-                        .child(tool("body-end",Glyph::ChevronsRight,"Last page").disabled(i+1>=pages).on_click(go(pages-1)))))
+                    .when(pages>1,|row|row.child(h_flex().flex_row_dir(cx).gap_1().flex_wrap().max_w_full()
+                        .child(tool("body-start",if base::LayoutDirection::global(cx).is_rtl(){Glyph::ChevronsRight}else{Glyph::ChevronsLeft},"First page").disabled(i==0).on_click(go(0)))
+                        .child(pager(["body-prev","body-next"],"page",i,pages,go,cx))
+                        .child(tool("body-end",if base::LayoutDirection::global(cx).is_rtl(){Glyph::ChevronsLeft}else{Glyph::ChevronsRight},"Last page").disabled(i+1>=pages).on_click(go(pages-1)))))
                     .child(button("copy-body",if pages>1{"Copy all"}else{"Copy"}).when(!short,|v|v.icon(Glyph::Copy)).on_click(move|_,_,cx|copy(value.as_str(),cx)))
-                    .child(button("close-body","Done").primary().on_click(|_,w,cx|w.close_dialog(cx))))
+                    .child(dismiss("close-body","Done").primary()))
         });
     }
 }
@@ -488,7 +486,7 @@ impl Workspace {
         let reviewed=comparison.is_some();
         let overlap=comparison.as_ref().is_some_and(|c|c.overlap);
         let patch=if reviewed&&!overlap{change.diff()}else{String::new()};
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,780.,move|dialog,w,cx|{
             let valid=desk.read(cx).chats.items.get(&id).is_some_and(|c|c.mode==Mode::Agent && !c.running() && !c.committing() && !c.deleting
                 && c.project.as_ref().is_some_and(|p|p.generation==generation && p.attached() && !p.read_only)
                 && c.turns.iter().find(|t|t.id==turn).is_some_and(|t| match (&t.review,&operation) {
@@ -496,7 +494,7 @@ impl Workspace {
                     (None,None)=>true,
                     _=>false,
                 }));
-            if !valid {return dialog.title(dialog_heading("The review changed")).child(caption("Close this editor and open the latest proposal.",cx));}
+            if !valid {return dialog.title("The review changed").child(caption("Close this editor and open the latest proposal.",cx));}
             if first.replace(false)&&editable&&!reviewed{field.update(cx,|i,cx|i.focus(w,cx));}
             let value=field.read(cx).value();
             let changed=value.as_ref()!=initial;
@@ -525,10 +523,10 @@ impl Workspace {
             body=body.child(caption(if same&&changed {"Matches current file"}else if !within {"1 MB maximum"}else if compact||reviewed {"Preview only"}else{"Only the preview will change."},cx));
             let expected=operation.clone();
             let scope=generation.clone();
-            dialog.title(dialog_heading(if reviewed{"Review again"}else{"Edit preview"})).w((size.width-px(22.)).min(px(780.))).p(px(14.))
-                .child(div().id("preview-scroll").max_h((size.height*0.64).min((size.height-w.rem_size()*7.).max(px(88.)))).overflow_y_scroll().child(body))
+            dialog.title(if reviewed{"Review again"}else{"Edit preview"})
+                .child(div().overflow_y_scrollbar().id("preview-scroll").max_h((size.height*0.64).min((size.height-w.rem_size()*7.).max(px(88.)))).child(body))
                 .child(h_flex().flex_wrap().justify_end().gap_2()
-                    .child(button("preview-cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("preview-cancel","Cancel"))
                     .child(button("preview-update","Update").primary().disabled((!changed && !reviewed)||!within||same)
                         .on_click(move|_,w,cx|{
                             let mut change=original.clone();

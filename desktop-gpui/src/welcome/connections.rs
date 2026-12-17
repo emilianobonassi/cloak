@@ -71,4 +71,3 @@ impl Workspace{
                 self.link("tour-phone","Devices",Area::Regents.at("mobile"),cx),self.narrow,cx))
     }
 }
-

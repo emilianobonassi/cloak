@@ -314,7 +314,7 @@ impl Workspace{
         }
         if role==Colony{
             size=size.child(caption("Public pool name · no invite codes",cx))
-                .child(Input::new(&draft.pool).text_align(TextAlign::Left).id("host-pool").aria_label("Public pool name").w_full().small());
+                .child(text_field(&draft.pool).id("host-pool").aria_label("Public pool name").w_full().small());
         }
         if let Some(target)=&policy.target{
             let (name,full)=label_link("host-target-name",target,self.narrow);
@@ -399,7 +399,7 @@ impl Workspace{
         let mut rows=d.models.ready().filter(|m|m.spec.display_name.to_lowercase().contains(&query)||m.spec.id.to_lowercase().contains(&query)).collect::<Vec<_>>();
         if rows.is_empty()&&query.is_empty(){return body.child(caption("No local model is ready. You can still plan by memory size.",cx));}
         rows.sort_by(|a,b|a.spec.memory_gib.total_cmp(&b.spec.memory_gib));
-        let (tools,page)=draft.models.page(&rows,self.narrow,cx);
+        let (tools,page)=draft.models.page(&rows,self,cx);
         if rows.len()>5||!query.is_empty(){body=body.child(tools);}
         for(i,m)in page.iter().enumerate(){
             let id=m.spec.id.clone();
@@ -562,4 +562,3 @@ impl Workspace{
         body.child(panel_)
     }
 }
-

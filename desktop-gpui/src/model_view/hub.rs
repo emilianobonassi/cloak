@@ -45,7 +45,7 @@ pub(super) struct Hub{
 }
 impl Hub{
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let field=cx.new(|cx|InputState::new(w,cx).placeholder("Model or repo"));
+        let field=filter_field("Model or repo",w,cx);
         cx.subscribe_in(&field,w,|s,_,event,w,cx|{
             let hub=&mut s.model_view.hub;
             match event{
@@ -96,9 +96,9 @@ impl Workspace{
                     Ok(Ok(ResultPage::Search(results)))=>{h.search=Some(results);h.repo=None;}
                     Ok(Ok(ResultPage::Repo(result)))=>{
                         if h.repo.as_ref().is_none_or(|last|last.name!=result.name||last.revision!=result.revision){
-                            h.versions.field.update(cx,|f,cx|f.set_value("",w,cx));h.versions.reset();
+                            h.versions.clear(w,cx);
                         }
-                        h.files.field.update(cx,|f,cx|f.set_value("",w,cx));h.files.reset();
+                        h.files.clear(w,cx);
                         h.repo=Some(result);h.show_files=false;
                     }
                     Ok(Err(StudioError::InvalidRef(msg)))=>h.error=Some(brief(&msg,240)),
@@ -123,7 +123,7 @@ impl Workspace{
             .child(self.link("model-pins","Pinned models",Area::Local.at("models").detail("pins"),cx)))
             .child(title("Hugging Face"))
             .child(caption("Search by name or inspect owner/repository. Add @branch, @tag or @commit for a specific version. Hugging Face receives your query and IP address. Inspection reads file details and model headers only.",cx))
-            .child(search("hub-query",&h.field,"Model, repository or revision"))
+            .child(self.page_search("hub-query",&h.field,"Model, repository or revision"))
             .child(actions(cx).children([(false,"GGUF"),(true,"MLX")].into_iter().map(|(mlx,label)|
                 button(label,label).selected(h.mlx==mlx).on_click(cx.listener(move|s,_,_,cx|{
                     let hub=&mut s.model_view.hub;
@@ -214,7 +214,7 @@ impl Workspace{
             if h.show_files{
                 let q=h.files.query(cx);
                 let listed=art.files.iter().filter(|f|f.path.to_lowercase().contains(&q)).collect::<Vec<_>>();
-                let (tools,files)=h.files.page(&listed,self.narrow,cx);
+                let (tools,files)=h.files.page(&listed,self,cx);
                 body=body.child(tools);
                 for f in files{
                     body=body.child(v_flex().gap_1().child(section(middle(&f.path,144))).child(caption(format!("{} · {}",
@@ -227,7 +227,7 @@ impl Workspace{
             let q=h.versions.query(cx);
             let mut listed=r.choices.iter().filter(|c|c.filename.to_lowercase().contains(&q)).collect::<Vec<_>>();
             if h.smallest{listed.sort_by_key(|c|(c.has_missing_sizes,c.total_bytes_known.unwrap_or(u64::MAX)));}
-            let (tools,choices)=h.versions.page(&listed,self.narrow,cx);
+            let (tools,choices)=h.versions.page(&listed,self,cx);
             body=body.child(actions(cx).child(section("Available versions"))
                 .child(button("hub-size","Smallest first").selected(h.smallest).on_click(cx.listener(|s,_,_,cx|{
                     let h=&mut s.model_view.hub;h.smallest=!h.smallest;h.versions.reset();cx.notify();

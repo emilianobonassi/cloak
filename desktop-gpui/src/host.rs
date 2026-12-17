@@ -108,7 +108,7 @@ pub struct Desk {
     pub host: Host,
     pub guide: Guide,
     pub prefs: Settings,
-    pub warning: Option<String>,
+    pub settings_file:crate::settings::SettingsFile,
 }
 
 impl Desk {
@@ -118,10 +118,7 @@ impl Desk {
     }
 
     pub fn open(host: Host, cx:&mut crate::gpui::Context<Self>) -> Self {
-        let (mut prefs, warning) = match Settings::load(&host.root) {
-            Ok(settings) => (settings, None),
-            Err(_) => (Settings::default(), Some("Settings couldn’t be read. This session uses local defaults. Your saved settings are unchanged.".into())),
-        };
+        let (mut prefs,settings_file)=crate::settings::SettingsFile::open(&host.root);
         if prefs.start_paused || host.paused{prefs.pause();}
         let archive=crate::library::Archive::open(host.root.clone());
         Self::finish_sessions_on_quit(cx);
@@ -131,7 +128,7 @@ impl Desk {
         Self::load_work(&archive,cx);
         cx.observe_self(|d,cx|{d.observe_activity(cx);if d.apps.running()||d.home.policy.is_some(){d.observe_policy(cx);}}).detach();
         let mut desk=Self { traffic:crate::traffic::Activity::listen(cx),activity:Default::default(),login:Default::default(),saved_hosts:crate::settings::SavedHosts::open(&archive,cx), quick:Default::default(),funds:crate::funds::Records::open(&archive,cx), regents:crate::regents::Shelf::open(&host.root,&archive,cx), workbench:Default::default(),home:Default::default(),apps:crate::apps::Apps::open(&host.root,cx),cloud:crate::cloud::Cloud::open(&host.root),copies:crate::backup::Copies::new(&host.root),packs:crate::packs::Packs::new(&host.root),broker:crate::broker::Broker::new(&host.root,cx),swarm:Default::default(),audio:Default::default(),web:Default::default(),studio:crate::notebook::Studio::loading(),files:crate::files::Files::loading(),check:None,profile:crate::profile::Profile::loading(),archive, chats:Default::default(), engine:crate::inference::Engine::new(prefs.model_retention,cx),
-            catalog:Default::default(),models:crate::inference::Models::scan(&host.root), host, prefs, guide: Guide::bundled(), warning };
+            catalog:Default::default(),models:crate::inference::Models::scan(&host.root), host, prefs, guide: Guide::bundled(), settings_file };
         desk.open_history(cx);
         desk.load_pins(cx);
         if desk.host.root.join("agent-home/packs.json").exists(){desk.reload_home(cx);}

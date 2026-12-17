@@ -58,7 +58,7 @@ impl Workspace{
             receipts.retain(|x|format!("{} {} {} {}",x.provider,x.service,x.id,status(x)).to_lowercase().contains(&query));
         }
         let bill=std::rc::Rc::new(summarize_spend_receipts(&receipts,self.cloud.range,"all",now));
-        let (tools,rows)=filter.page(&bill.receipts,self.narrow,cx);
+        let (tools,rows)=filter.page(&bill.receipts,self,cx);
         body=body.child(section("Spending history"))
             .child(h_flex().flex_wrap().gap_1().children([("today","Today"),("7d","7 days"),("30d","30 days"),("all","All")].into_iter().enumerate().map(|(i,(range,label))|{
                 button(("range",i),label).ghost().selected(self.cloud.range==range).on_click(cx.listener(move|s,_,_,cx|{
@@ -105,7 +105,7 @@ impl Workspace{
         page_scroll("usage",&self.scroll,self.narrow,cx).child(body).into_any_element()
     }
     fn open_receipt(&self,x:SpendReceipt,w:&mut Window,cx:&mut Context<Self>){
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,440.,move|dialog,w,cx|{
             let mut info=v_flex().gap_1().child(section(shown(&x)))
                 .child(caption(x.timestamp.with_timezone(&Local).format("%b %-d, %Y %H:%M:%S %Z").to_string(),cx));
             for (label,value) in [("Provider",x.provider.clone()),("Service",x.service.clone()),("Original reservation",usd(x.authorized_max_micro_usd)),
@@ -114,9 +114,9 @@ impl Workspace{
             }
             if x.status==SpendReceiptStatus::Ambiguous{info=info.child(caption("Check the provider’s records before trying again. The final charge is unknown.",cx));}
             let id=x.id.to_string();
-            dialog.title(dialog_heading("Receipt")).w((w.viewport_size().width-px(24.)).min(px(440.))).p(px(14.)).child(sheet("receipt-details",w)
+            dialog.title("Receipt").child(sheet("receipt-details",w)
                 .child(info.child(h_flex().flex_wrap().gap_2().child(button("copy-receipt","Copy ID").on_click(move|_,_,cx|copy(id.clone(),cx)))
-                    .child(button("receipt-done","Done").primary().on_click(|_,w,cx|w.close_dialog(cx))))))
+                    .child(dismiss("receipt-done","Done").primary()))))
         });
     }
 }
@@ -128,12 +128,12 @@ impl Workspace{
             cx.new(|cx|InputState::new(w,cx).default_value(amount.map(usd).unwrap_or_default())));
         let weak=cx.weak_entity();
         let first=Cell::new(true);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,420.,move|dialog,w,cx|{
             if first.replace(false){fields[0].update(cx,|i,cx|i.focus(w,cx));}
             let labels=["Per request","Daily","Monthly"];
             let mut controls=v_flex().gap_2().child(caption("Enter amounts in USD. Zero pauses paid requests.",cx));
             for (i,field) in fields.iter().enumerate(){
-                controls=controls.child(caption(labels[i],cx)).child(Input::new(field).id(("limit",i)).aria_label(labels[i]));
+                controls=controls.child(caption(labels[i],cx)).child(text_field(field).id(("limit",i)).aria_label(labels[i]));
             }
             let values=fields.each_ref().map(|field|{
                 let s=field.read(cx).value();
@@ -145,13 +145,13 @@ impl Workspace{
             }else{None};
             if stale||policy.is_none(){controls=controls.child(caption(if stale{"Limits changed in another window. Reopen this form."}else{"Enter three amounts. Use a decimal point and up to six decimal places."},cx).text_color(cx.theme().danger));}
             let weak=weak.clone();
-            controls=controls.child(h_flex().flex_wrap().gap_2().child(button("cancel-limits","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+            controls=controls.child(h_flex().flex_wrap().gap_2().child(dismiss("cancel-limits","Cancel"))
                 .child(button("save-limits","Save limits").primary().disabled(stale||policy.is_none())
                     .on_click(move|_,w,cx|if let Some(value)=&policy{
                         w.close_dialog(cx);
                         let _=weak.update(cx,|s,cx|s.change(w,cx,|p|p.cloud.spend=value.clone()));
                     })));
-            dialog.title(dialog_heading(compact_label(w,"Spending limits","Limits"))).w((w.viewport_size().width-px(24.)).min(px(420.))).p(px(14.)).child(sheet("spending-limits",w).child(controls))
+            dialog.title(compact_label(w,"Spending limits","Limits")).child(sheet("spending-limits",w).child(controls))
         });
     }
 }

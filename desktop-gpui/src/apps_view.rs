@@ -51,7 +51,7 @@ impl Workspace{
             "home"=>body.child(self.agent_home(cx)),
             _ if detail.is_some()=>{
                 let app=a.door.list_apps().into_iter().find(|a|Some(a.id.to_string().as_str())==detail);
-                body.child(self.link("all-clients","All apps",Area::Apps.home(),cx).ghost().icon(Glyph::ArrowLeft))
+                body.child(self.link("all-clients","All apps",Area::Apps.home(),cx).ghost().icon(chevron(false,cx)))
                     .child(match app{
                         Some(client)=>self.client_detail(client,cx),
                         None=>panel(cx).p_4().child(section("App disconnected")).child(caption("The previous key no longer works.",cx)),
@@ -126,7 +126,7 @@ impl Workspace{
                 .child(caption("Add a local client that supports OpenAI or Anthropic. Use a separate connection for each app so you can pause one without stopping the others.",cx)));
         }else{
             let rows=apps.iter().rev().filter(|a|a.name.to_lowercase().contains(&q)).collect::<Vec<_>>();
-            let (tools,slice)=search.page(&rows,self.narrow,cx);
+            let (tools,slice)=search.page(&rows,self,cx);
             if apps.len()>12||!q.is_empty(){body=body.child(tools);}
             let mut list=panel(cx);
             for (i,a) in slice.iter().enumerate(){
@@ -155,14 +155,14 @@ impl Workspace{
         if !label.is_empty(){field.update(cx,|f,cx|f.set_value(label.to_owned(),w,cx));}
         let first=Cell::new(true);
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,420.,move|dialog,w,cx|{
             if first.replace(false){field.update(cx,|i,cx|i.focus(w,cx));}
             let name=field.read(cx).value().trim().to_owned();
             let target=weak.clone();
             let content=v_flex().gap_3().child(caption("This key lets one app use local models. Access to personal information stays separate.",cx))
-                .child(Input::new(&field).aria_label("App name").id("client-name"))
+                .child(text_field(&field).aria_label("App name").id("client-name"))
                 .child(h_flex().flex_wrap().gap_2().justify_end()
-                    .child(button("cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                    .child(dismiss("cancel","Cancel"))
                     .child(button("create-client","Create key").primary().disabled(name.is_empty()).on_click(move|_,w,cx|{
                         w.close_dialog(cx);
                         let _=target.update(cx,|s,cx|{
@@ -173,7 +173,7 @@ impl Workspace{
                             }
                         });
                     })));
-            dialog.title(dialog_heading("Add app")).w((w.viewport_size().width-px(24.)).min(px(420.))).child(sheet("add-client",w).child(content))
+            dialog.title("Add app").child(sheet("add-client",w).child(content))
         });
     }
 
@@ -227,7 +227,7 @@ impl Workspace{
         let desk=self.desk.clone();
         let restore=desk.read(cx).apps.setup.links.get(&id).map(|t|t.address());
         let active=desk.read(cx).apps.door.list_apps().iter().any(|c|c.id==id);
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,435.,move|dialog,w,cx|{
             let target=desk.clone();
             let leave=desk.clone();
             let mut content=v_flex().gap_2().child(section(brief(&name,96)));
@@ -235,14 +235,14 @@ impl Workspace{
             if let Some(ref file)=restore{
                 content=content.child(section(file.clone())).child(caption("Restore the original file if it hasn’t changed since setup. Keeping the current file discards Cloak’s encrypted copy.",cx));
             }
-            content=content.child(h_flex().flex_wrap().gap_2().child(button("cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+            content=content.child(h_flex().flex_wrap().gap_2().child(dismiss("cancel","Cancel"))
                 .when(restore.is_some(),|v|v.child(button("keep-file","Keep current file").on_click(move|_,w,cx|{
                     leave.update(cx,|d,cx|d.detach_client(id,false,cx));w.close_dialog(cx);
                 })))
                 .child(button("remove-client",if restore.is_none(){"Disconnect"}else if active{"Restore & disconnect"}else{"Restore file"}).danger().on_click(move|_,w,cx|{
                     target.update(cx,|d,cx|d.detach_client(id,true,cx));w.close_dialog(cx);
                 })));
-            dialog.title(dialog_heading(if active{"Disconnect app?"}else{"Restore settings?"})).w((w.viewport_size().width-px(24.)).min(px(435.))).child(sheet("disconnect-confirm",w).child(content))
+            dialog.title(if active{"Disconnect app?"}else{"Restore settings?"}).child(sheet("disconnect-confirm",w).child(content))
         });
     }
     fn activity_page(&self,cx:&Context<Self>)->Div{
@@ -257,7 +257,7 @@ impl Workspace{
         let find=&self.apps.history;
         let q=find.query(cx);
         let entries=all.iter().filter(|a|format!("{} {} {} {} {}",a.app_name,a.stage,a.status_code,a.endpoint,a.model.as_deref().unwrap_or("")).to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,rows)=find.page(&entries,self.narrow,cx);
+        let (tools,rows)=find.page(&entries,self,cx);
         body=body.child(tools);
         for a in rows{
             let mut item=panel(cx).p_4().gap_1()
@@ -364,7 +364,7 @@ impl Workspace{
             let find=&self.apps.grants;
             let query=find.query(cx);
             let entries=access.log.iter().filter(|a|format!("{} {} {}",a.app_name,a.scope.title(),a.decision).to_lowercase().contains(&query)).collect::<Vec<_>>();
-            let (tools,slice)=find.page(&entries,self.narrow,cx);
+            let (tools,slice)=find.page(&entries,self,cx);
             body=body.child(section("Permission history")).child(tools);
             for a in slice{
                 let decision=match a.detail.as_str(){
@@ -395,7 +395,7 @@ impl Workspace{
         let find=&self.apps.terms;
         let q=find.query(cx);
         let rows=d.files.data.projects.iter().filter(|p|p.name.to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,slice)=find.page(&rows,self.narrow,cx);
+        let (tools,slice)=find.page(&rows,self,cx);
         if d.files.data.projects.len()>12||!q.is_empty(){part=part.child(tools);}
         for (i,p) in slice.iter().enumerate(){
             let key=p.id;
@@ -430,7 +430,7 @@ impl Workspace{
         body=body.child(panel(cx).p_4().gap_3()
             .child(section(label))
             .child(caption("Try a sample sentence. This preview stays in this window and clears when you leave.",cx))
-            .child(Input::new(&self.apps.example).id("mask-example").aria_label("Sample text"))
+            .child(text_field(&self.apps.example).id("mask-example").aria_label("Sample text"))
             .child(divider(cx)).child(caption(note,cx)).child(div().w_full().text_sm().child(brief(&masked,450))));
         let recent=a.door.list_recent_activity();
         let masked=recent.iter().map(|e|e.shielded_count).sum::<usize>();

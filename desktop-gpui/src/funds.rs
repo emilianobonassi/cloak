@@ -94,7 +94,7 @@ pub struct Funds {
 
 impl Funds {
     pub fn new(w: &mut Window, cx: &mut Context<Workspace>) -> Self {
-        let search = input("Network, asset or ID", w, cx);
+        let search = watch(filter_field("Network, asset or ID", w, cx),cx);
         let transaction = input("Public transaction ID", w, cx);
         cx.subscribe_in(&transaction, w, |s, field, event, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) && s.route==Area::Private.at("activity")
@@ -146,7 +146,7 @@ impl Funds {
                 .tabs()
                 .iter()
                 .filter(|t| !matches!(t.key, "activity" | "overview"))
-                .map(|t| (t.key, input("Filter saved reviews", w, cx)))
+                .map(|t| (t.key, watch(filter_field("Filter saved reviews", w, cx),cx)))
                 .collect(),
             row,
             filter: Filter::All,
@@ -196,7 +196,9 @@ impl Funds {
 }
 
 fn input(hint: &'static str, w: &mut Window, cx: &mut Context<Workspace>) -> Entity<InputState> {
-    let field = cx.new(|cx| InputState::new(w, cx).placeholder(hint));
+    watch(cx.new(|cx| InputState::new(w, cx).placeholder(hint)),cx)
+}
+fn watch(field:Entity<InputState>,cx:&mut Context<Workspace>)->Entity<InputState>{
     cx.subscribe(&field, |s, field, e, cx| {
         if matches!(e, InputEvent::Change) {
             if field == s.funds.search { s.funds.activity_scroll = UniformListScrollHandle::new(); }
@@ -213,7 +215,7 @@ impl Workspace {
         columns(self.narrow,cx,fields.iter().map(|(id,label,field)|{
             let label=label.clone();
             v_flex().min_w_0().gap_1().child(caption(label.clone(),cx))
-                .child(Input::new(field).small().id(*id).aria_label(label).text_align(TextAlign::Left))
+                .child(text_field(field).small().id(*id).aria_label(label))
         })).gap_2()
     }
 

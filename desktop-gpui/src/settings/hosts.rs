@@ -134,7 +134,7 @@ impl Workspace{
     fn view_host(&mut self,id:Option<Uuid>,w:&mut Window,cx:&mut Context<Self>){
         let v=&mut self.preferences.hosts;
         v.navigate(id.map_or(Screen::List,Screen::Detail));
-        v.models.field.update(cx,|f,cx|f.set_value("",w,cx));v.models.reset();
+        v.models.clear(w,cx);
         self.host_top();cx.notify();
     }
 
@@ -191,7 +191,7 @@ impl Workspace{
         let v=&mut self.preferences.hosts;
         v.writing=true;v.status=None;
         let filter=if matches!(v.screen,Screen::Detail(_)){&v.models}else{&v.filter};
-        filter.field.update(cx,|input,cx|input.set_value("",w,cx));filter.reset();
+        filter.clear(w,cx);
         w.focus(&self.focus,cx);cx.notify();
         // Finish the shared save even if the initiating window closes.
         let desk=self.desk.clone();
@@ -251,7 +251,7 @@ impl Workspace{
                 else{
                     match result{
                         Ok(Some(models))=>{
-                            v.models.field.update(cx,|f,cx|f.set_value("",w,cx));v.models.reset();
+                            v.models.clear(w,cx);
                             v.expanded=None;v.changes_only=false;
                             v.preview=Some((pending.host.clone(),Arc::new(models)));
                         }
@@ -286,7 +286,7 @@ impl Workspace{
             body=body.child(LiveRegion::new("host-status",status).text_sm());
         }
         let idle=!v.writing&&v.request.is_none();
-        let back=|label:&'static str,id:Option<Uuid>|button("host-back",label).ghost().icon(Glyph::ChevronLeft)
+        let back=|label:&'static str,id:Option<Uuid>|button("host-back",label).ghost().icon(chevron(false,cx))
             .disabled(v.writing).on_click(cx.listener(move|s,_,w,cx|s.view_host(id,w,cx)));
         let commit=|label:&'static str|button("host-save",if v.writing{"Saving…"}else{label}).primary().disabled(!idle||book.writing)
             .on_click(cx.listener(|s,_,w,cx|s.submit_device(w,cx)));
@@ -304,7 +304,7 @@ impl Workspace{
                 let query=v.filter.query(cx);
                 let mut matches:Vec<_>=book.rows.values().filter(|h|h.url.contains(&query)||h.label.to_lowercase().contains(&query)).collect();
                 matches.sort_by_cached_key(|h|(h.title().to_lowercase(),&h.url));
-                let (tools,page)=v.filter.page(&matches,self.narrow,cx);
+                let (tools,page)=v.filter.page(&matches,self,cx);
                 body=body.child(section(count(book.rows.len(),"host","hosts"))).child(tools);
                 if page.is_empty(){return body;}
                 body.child(panel(cx).children(page.iter().enumerate().map(|(index,h)|{
@@ -448,7 +448,7 @@ impl Workspace{
         if let Some(before)=previous{matches.extend(before.models.keys().filter(|id|!catalog.models.contains_key(*id)));}
         if !query.is_empty(){matches.retain(|id|id.to_lowercase().contains(&query)||describe(id).to_lowercase().contains(&query));}
         if matches.is_empty()&&query.is_empty(){return view.child(caption("The two lists match.",cx));}
-        let (controls,items)=v.models.page(&matches,self.narrow,cx);
+        let (controls,items)=v.models.page(&matches,self,cx);
         view=view.child(controls);
         if items.is_empty(){return view;}
         view.child(panel(cx).children(items.iter().enumerate().map(|(i,&id)|{

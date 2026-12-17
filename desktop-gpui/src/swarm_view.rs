@@ -15,7 +15,7 @@ pub struct SwarmView{
 }
 impl SwarmView{
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let filter=cx.new(|cx|InputState::new(w,cx).placeholder("Name, format or tag"));
+        let filter=filter_field("Name, format or tag",w,cx);
         cx.subscribe(&filter,|s,_,e,cx|if matches!(e,InputEvent::Change){s.search_swarm(0,cx);}).detach();
         let input=cx.new(|cx|InputState::new(w,cx).placeholder("SHA-256 or magnet link"));
         cx.subscribe(&input,|s,_,e,cx|match e{
@@ -85,7 +85,7 @@ impl Workspace{
             body=body.child(panel(cx).child(row(job,note,div().when(state.stop.is_some(),|c|c.child(button("swarm-stop","Stop").on_click(cx.listener(|s,_,_,cx|s.desk.update(cx,|d,cx|{d.swarm.stop();cx.notify();}))))),self.narrow,cx)));
         }else if !state.message.is_empty(){body=body.child(caption(state.message.clone(),cx));}
         if let Some(id)=&self.route.detail{
-            body=body.child(h_flex().child(self.link("all-swarm","Catalog",Area::Local.at("swarm"),cx).ghost().icon(Glyph::ChevronLeft)));
+            body=body.child(h_flex().child(self.link("all-swarm","Catalog",Area::Local.at("swarm"),cx).ghost().icon(chevron(false,cx))));
             if let Some(row)=view.selected.as_ref().filter(|r|&r.selection.id==id){body=body.child(self.package_view(row,cx));}
             else{body=body.child(caption("Choose the model again from the catalog.",cx));}
             return page.child(body).into_any_element();
@@ -121,7 +121,7 @@ impl Workspace{
                 .on_click(cx.listener(|s,_,_,cx|{s.swarm.tab=Page::Inspect;cx.notify();})));
         }
         let c=&v.criteria;
-        body=body.child(v_flex().gap_2().child(search("swarm-search",&v.filter,"Search offline catalog"))
+        body=body.child(v_flex().gap_2().child(self.page_search("swarm-search",&v.filter,"Search offline catalog"))
             .child(h_flex().gap_1().flex_wrap().children([(if self.narrow{"Hide .py & pickle"}else{"Hide Python & pickle"},c.safe_only),("Official",c.official_only),("Datasets",c.repo_type.is_some()),("Rare",c.health.is_some()),("Smallest",c.sort_by.is_some())].into_iter().enumerate().map(|(i,(label,active))|{
                 button(("swarm-filter",i),label).aria_selected(active).when(active,|b|b.icon(Glyph::Check)).on_click(cx.listener(move|s,_,_,cx|{
                     let c=&mut s.swarm.criteria;
@@ -137,10 +137,10 @@ impl Workspace{
         };
         let offset=c.offset.unwrap_or(0);
         let flip=|n|cx.listener(move|s,_,_,cx|{s.search_swarm(n,cx);s.scroll.set_offset(point(px(0.),px(0.)));});
-        body=body.child(h_flex().gap_2().flex_wrap()
+        body=body.child(h_flex().flex_row_dir(cx).gap_2().flex_wrap()
             .child(caption(format!("{}–{} of {}",number(offset as usize+1),number(offset as usize+found.items.len()),number(found.total as usize)),cx))
-            .child(tool("swarm-prev",Glyph::ChevronLeft,"Previous results").disabled(offset==0).on_click(flip(offset.saturating_sub(12))))
-            .child(tool("swarm-next",Glyph::ChevronRight,"Next results").disabled(!found.has_more).on_click(flip(offset+12))));
+            .child(tool("swarm-prev",chevron(false,cx),"Previous results").disabled(offset==0).on_click(flip(offset.saturating_sub(12))))
+            .child(tool("swarm-next",chevron(true,cx),"Next results").disabled(!found.has_more).on_click(flip(offset+12))));
         let mut list=panel(cx);
         for (i,r) in found.items.iter().enumerate(){
             let item=&r.item;
@@ -154,8 +154,7 @@ impl Workspace{
                     s.swarm.expanded=false;
                     s.swarm.selected=Some(Arc::new(r.clone()));
                     s.swarm.include.clear();
-                    s.swarm.files.field.update(cx,|f,cx|f.set_value("",w,cx));
-                    s.swarm.files.reset();
+                    s.swarm.files.clear(w,cx);
                     s.go(Area::Local.at("swarm").detail(id),w,cx);
                 }
             })));
@@ -167,7 +166,7 @@ fn swarm_inspect(&self,mut body:Div,cx:&Context<Self>)->Div{
         let query=v.input.read(cx).value().trim().to_owned();
         body=body.child(panel(cx).p_4().gap_3().child(section("Check a model offline"))
             .child(caption("Read a weight file, torrent or magnet link locally. Cloak never contacts a tracker during inspection.",cx))
-            .child(Input::new(&v.input).id("digest").aria_label("SHA-256 or magnet link").w_full().small().cleanable(true))
+            .child(text_field(&v.input).id("digest").aria_label("SHA-256 or magnet link").w_full().small().cleanable(true))
             .child(h_flex().gap_2().flex_wrap()
                 .child(button("check-hash","Inspect").primary().disabled(query.is_empty()).on_click(cx.listener(move|s,_,_,cx|s.inspect_swarm(Source::Text(query.clone()),cx))))
                 .child(button("check-file","Choose file…").on_click(cx.listener(|s,_,_,cx|s.inspect_weights(cx))))));
@@ -248,7 +247,7 @@ fn swarm_inspect(&self,mut body:Div,cx:&Context<Self>)->Div{
         }
         let q=v.files.query(cx);
         let rows=pkg.files.iter().filter(|f|q.is_empty()||f.path.to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,rows)=v.files.page(&rows,self.narrow,cx);
+        let (tools,rows)=v.files.page(&rows,self,cx);
         let mut files=panel(cx);
         for (i,f) in rows.iter().enumerate(){
             let path=f.path.clone();
@@ -341,7 +340,7 @@ impl Workspace{
         if r.matches.is_empty(){return body;}
         let q=v.local.query(cx);
         let matches=r.matches.iter().filter(|m|q.is_empty()||m.repo_id.to_lowercase().contains(&q)).collect::<Vec<_>>();
-        let (tools,records)=v.local.page(&matches,self.narrow,cx);
+        let (tools,records)=v.local.page(&matches,self,cx);
         body=body.child(tools);
         for (i,m) in records.iter().enumerate(){
             let mut card=panel(cx).gap_2().p_4().child(section(m.repo_id.clone()))

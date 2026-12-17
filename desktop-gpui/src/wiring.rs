@@ -356,7 +356,7 @@ impl Workspace{
 
     fn review_setup(&mut self,target:Target,w:&mut Window,cx:&mut Context<Self>){
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,452.,move|dialog,w,cx|{
             let action=weak.clone();
             let tool=target.clone();
             let Some(window)=weak.upgrade()else{return dialog;};
@@ -375,7 +375,7 @@ impl Workspace{
                 .child(caption("Cloak keeps an encrypted copy for undo. Quit the client before connecting.",cx))
                 .when(!ready,|v|v.child(caption(if paused{"Start the local API and resume connected apps to reserve this address."}else{"Start the local API to reserve the address for this client."},cx)))
                 .when(ready&&(!running||paused),|v|v.child(caption("Access will stay paused until you resume the local API.",cx)))
-                .child(h_flex().flex_wrap().gap_2().justify_end().child(button("cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(h_flex().flex_wrap().gap_2().justify_end().child(dismiss("cancel","Cancel"))
                     .child(button("setup-confirm",if ready{"Connect"}else if paused{"Start & resume"}else{"Start API"}).primary().disabled(busy).on_click(move|_,w,cx|{
                         let _=action.update(cx,|s,cx|{
                             if !ready{
@@ -404,7 +404,7 @@ impl Workspace{
                             }).detach();
                         });
                     })));
-            dialog.title(dialog_heading("Review setup")).w((w.viewport_size().width-px(24.)).min(px(452.))).child(sheet("setup-review",w).child(content))
+            dialog.title("Review setup").child(sheet("setup-review",w).child(content))
         });
     }
 }

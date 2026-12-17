@@ -25,7 +25,7 @@ impl Workspace{
             let query=state.browse.query(cx);
             let mut list=state.books.iter().filter(|(_,a)|a.label(cx).to_lowercase().contains(&query)).collect::<Vec<_>>();
             list.sort_by_key(|(_,a)|std::cmp::Reverse(a.opened));
-            let (bar,visible)=state.browse.page(&list,self.narrow,cx);
+            let (bar,visible)=state.browse.page(&list,self,cx);
             body=body.child(section("Open in this window")).child(bar);
             let mut rows=panel(cx);
             for(i,(id,a))in visible.iter().enumerate(){
@@ -77,7 +77,7 @@ impl Workspace{
                 button("add-source","Add references").primary().on_click(cx.listener(|s,_,_,cx|s.reference_page(Page::Add,cx))),self.narrow,cx)));
         }
         let rows=a.visible(cx);
-        let (bar,visible)=a.sources.page(&rows,self.narrow,cx);
+        let (bar,visible)=a.sources.page(&rows,self,cx);
         let mut tools=h_flex().flex_wrap().gap_2();
         for(i,label)in ["As added","Newest","Title"].into_iter().enumerate(){
             tools=tools.child(button(("source-sort",i),label).when_else(i==a.sort as usize,|v|v.primary(),|v|v.ghost())
@@ -125,8 +125,7 @@ impl Workspace{
                 .child(button("accept-references","Add to list").primary().on_click(cx.listener(|s,_,w,cx|{
                     if let Some(a)=s.collection_mut()&&let Some(batch)=a.review.take(){
                         a.data.sources.extend(batch.items);a.removed=None;a.unread=false;a.selected=None;
-                        a.doi.update(cx,|v,cx|v.set_value("",w,cx));a.sources.field.update(cx,|v,cx|v.set_value("",w,cx));
-                        a.sources.reset();s.reference_page(Page::Sources,cx);
+                        a.doi.update(cx,|v,cx|v.set_value("",w,cx));a.sources.clear(w,cx);s.reference_page(Page::Sources,cx);
                     }
                 })))
                 .child(button("drop-references","Cancel").on_click(cx.listener(|s,_,_,cx|if let Some(a)=s.collection_mut(){a.review=None;cx.notify();})));

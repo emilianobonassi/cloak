@@ -15,7 +15,7 @@ pub struct CloudView{
 }
 impl CloudView{
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let find=cx.new(|cx|InputState::new(w,cx).placeholder("Search providers, models and hosts"));
+        let find=filter_field("Search providers, models and hosts",w,cx);
         cx.subscribe(&find,|_,_,ev,cx|if matches!(ev,InputEvent::Change){cx.notify();}).detach();
         Self{find,show_proof:false,filter:0,compare:vec![],range:"30d",receipts:Browse::new(w,cx),models:Browse::new(w,cx)}
     }
@@ -70,7 +70,7 @@ impl Workspace{
             body=body.child(panel(cx).child(row(format!("Compare {} with…",cloud::title(*a)),"Choose a second route.",
                 button("clear-compare","Cancel").on_click(cx.listener(|s,_,_,cx|s.clear_compare(cx))),self.narrow,cx)));
         }
-        body=body.child(search("providers-filter",&v.find,"Search providers, models and hosts"))
+        body=body.child(self.page_search("providers-filter",&v.find,"Search providers, models and hosts"))
             .child(h_flex().flex_wrap().gap_1().children(["All","Configured","Enclave","Uses a deposit"].into_iter().enumerate().map(|(i,label)|{
                 button(("provider-filter",i),label).ghost().selected(v.filter==i).on_click(cx.listener(move|s,_,_,cx|{s.cloud.filter=i;cx.notify();}))
             })));
@@ -179,7 +179,7 @@ fn route_page(&self,r:Route,cx:&Context<Self>)->AnyElement{
             let label=match default{Some(m)=>format!("Default · {}",m.display_name),None if !entries.iter().any(|m|m.pricing.is_some())&&query.is_empty()=>"No prices supplied".into(),
                 None if d.prefs.cloud.defaults.contains_key(&r)=>"Saved default unavailable".into(),None=>"Choose a model".into()};
             body=body.child(caption(format!("{source} · {} · {label}",count(total,"model","models")),cx));
-            let (tools,slice)=self.cloud.models.page(&entries,self.narrow,cx);
+            let (tools,slice)=self.cloud.models.page(&entries,self,cx);
             if total>12||!query.is_empty(){body=body.child(tools);}
             let mut list=panel(cx);
             for (i,&m) in slice.iter().enumerate(){
@@ -286,7 +286,7 @@ fn cloud_input(&self,r:Route,entry:Entry,w:&mut Window,cx:&mut Context<Self>){
         let input=cx.new(|cx|InputState::new(w,cx).masked(key).placeholder(label).default_value(current.clone()));
         let first=Cell::new(true);
         let weak=cx.weak_entity();
-        w.open_dialog(cx,move|dialog,w,cx|{
+        crate::ui::modal(w,cx,450.,move|dialog,w,cx|{
             if first.replace(false){input.update(cx,|i,cx|i.focus(w,cx));}
             let text=Zeroizing::new(input.read(cx).text().to_string());
             let d=desk.read(cx);
@@ -301,11 +301,11 @@ fn cloud_input(&self,r:Route,entry:Entry,w:&mut Window,cx:&mut Context<Self>){
                 else{text.trim().is_empty()||text.split(',').all(|s|!s.trim().is_empty()&&s.trim().bytes().all(|b|b.is_ascii_alphanumeric()||b"_-./: ".contains(&b)))};
             let (weak,field)=(weak.clone(),input.clone());
             let mut contents=v_flex().gap_3().child(div().text_sm().child(help.clone()))
-                .child(Input::new(&input).aria_label(label).id("cloud-value").when(key,|i|i.mask_toggle()));
+                .child(text_field(&input).aria_label(label).id("cloud-value").when(key,|i|i.mask_toggle()));
             if stale{contents=contents.child(caption("This connection changed in another window. Reopen setup.",cx).text_color(cx.theme().danger));}
             else if !text.is_empty()&&!ok{contents=contents.child(caption(if key{"Check the key for spaces."}else{"Check the list for blank entries or special characters."},cx));}
             contents=contents.child(h_flex().flex_wrap().gap_2()
-                .child(button("route-cancel","Cancel").on_click(|_,w,cx|w.close_dialog(cx)))
+                .child(dismiss("route-cancel","Cancel"))
                 .child(button("route-commit",if key{"Use key"}else{"Save"}).primary().disabled(!ok||stale)
                     .on_click(move|_,w,cx|{
                         let text=Zeroizing::new(field.read(cx).text().to_string());
@@ -319,7 +319,7 @@ fn cloud_input(&self,r:Route,entry:Entry,w:&mut Window,cx:&mut Context<Self>){
                             s.change(w,cx,|p|if regions{p.cloud.regions=names;}else{p.cloud.openrouter_hosts=names;});
                         });
                     })));
-            dialog.title(dialog_heading(label)).w((w.viewport_size().width-px(24.)).min(px(450.))).p(px(14.)).child(sheet("set-route-value",w).child(contents))
+            dialog.title(label).child(sheet("set-route-value",w).child(contents))
         });
     }
     fn wallets(&self,cx:&Context<Self>)->AnyElement{

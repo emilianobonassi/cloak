@@ -103,11 +103,11 @@ impl Workspace{
         };
         trigger.on_click(move|_,w,cx|{
             let desk=desk.clone();
-            w.open_dialog(cx,move |dialog,w,cx|{
+            crate::ui::modal(w,cx,590.,move|dialog,w,cx|{
                 let narrow=w.viewport_size().width<w.rem_size()*36.;
-                dialog.title(dialog_heading("Network activity")).w((w.viewport_size().width-px(22.)).min(px(590.))).p(px(14.))
+                dialog.title("Network activity")
                     .child(sheet("transfer-detail",w).child(desk.read(cx).transfer_details(narrow,
-                        button("close-traffic","Done").on_click(|_,w,cx|w.close_dialog(cx)),cx)))
+                        dismiss("close-traffic","Done"),cx)))
             });
         })
     }

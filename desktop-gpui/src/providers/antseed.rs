@@ -114,7 +114,7 @@ impl Market{
     pub(super) fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
         let input=field("2000","Input",w,cx);
         let output=field("500","Output",w,cx);
-        let filter=field("","Model, seller, address or capability",w,cx);
+        let filter=filter_field("Model, seller, address or capability",w,cx);
         for control in [&input,&output,&filter]{
             cx.subscribe(control,|s,_,e,cx|if matches!(e,InputEvent::Change){s.work.providers.market.filter_rows(cx);cx.notify();}).detach();
         }
@@ -235,7 +235,7 @@ impl Workspace{
         let fields=line().w_full().child(number_field("ant-input","Input tokens",&m.input,cx)).child(number_field("ant-output","Output tokens",&m.output,cx));
         let mut box_=panel(cx).p_3().gap_2();
         if m.tab==Market{
-            let search=div().min_w_0().when_else(self.narrow,|v|v.w_full(),|v|v.flex_1()).child(search("ant-query",&m.filter,"Search offers"));
+            let search=div().min_w_0().when_else(self.narrow,|v|v.w_full(),|v|v.flex_1()).child(self.page_search("ant-query",&m.filter,"Search offers"));
             let top=if self.narrow{v_flex()}else{h_flex()};
             box_=box_.child(top.gap_3().items_end().child(search).child(div().when_else(self.narrow,|v|v.w_full(),|v|v.w(px(246.))).child(fields)));
             let groups=select("ant-group",&[(Group::Offers,"Offers"),(Group::Models,"Models"),(Group::Sellers,"Sellers")],
@@ -311,7 +311,7 @@ impl Workspace{
         body
     }
     fn ant_return(&self,cx:&Context<Self>)->Button{
-        button("ant-return","Network").icon(Glyph::ArrowLeft).on_click(cx.listener(|s,_,_,cx|s.ant_tab(Tab::Market,cx)))
+        button("ant-return","Network").icon(chevron(false,cx)).on_click(cx.listener(|s,_,_,cx|s.ant_tab(Tab::Market,cx)))
     }
     fn ant_rows(&self,cx:&Context<Self>)->Div{
         let m=&self.work.providers.market;

@@ -171,7 +171,7 @@ impl Workspace {
             body = body.child(section("Saved reviews"));
             if related.len() > 5 {
                 let filter = &self.funds.network_search[key];
-                body = body.child(search("funds-network-filter", filter, "Filter saved reviews"));
+                body = body.child(self.page_search("funds-network-filter", filter, "Filter saved reviews"));
                 let term = filter.read(cx).value().trim().to_lowercase();
                 related.retain(|e| e.matches(&term));
             }
@@ -240,7 +240,7 @@ impl Workspace {
                     cx.notify();
                 }))
         }));
-        body=body.child(search("funds-search",&self.funds.search,"Search activity")).child(filters);
+        body=body.child(self.page_search("funds-search",&self.funds.search,"Search activity")).child(filters);
         let content=if rows.is_empty(){
             let (title,detail,label)=if term.is_empty() && self.funds.filter==Filter::Open {
                 ("No open questions","No saved record is waiting for local review.","All activity")
@@ -262,7 +262,7 @@ impl Workspace {
         let field=&self.funds.transaction;
         panel(cx).p_4().gap_3().child(section("Follow up on a transaction")).child(chains)
             .child(caption("Use a public transaction ID beginning with 0x. Never enter a key.",cx))
-            .child(Input::new(field).id("funds-hash").aria_label("Public transaction ID").small())
+            .child(text_field(field).id("funds-hash").aria_label("Public transaction ID").small())
             .when_some(self.funds.input_error(),|v,error|v.child(caption(error,cx).text_color(cx.theme().danger)))
             .child(controls(cx).child(button("funds-track-review","Review ID").primary()
                 .disabled(field.read(cx).value().trim().is_empty()).on_click(cx.listener(|s,_,_,cx|s.track_transaction(cx)))))
@@ -363,10 +363,7 @@ impl Workspace {
         let mut body=stack().child(section(if n==0 {"Saved on this device"} else {"Review before saving"})).child(actions);
         if rows.len()>1 {
             let select=|index|cx.listener(move|s,_,w,cx|s.select_review(index,w,cx));
-            body=body.child(controls(cx)
-                .child(tool("funds-prev",chevron(false,cx),"Previous record").disabled(at==0).on_click(select(at.saturating_sub(1))))
-                .child(caption(format!("{} of {}",number(at+1),number(rows.len())),cx))
-                .child(tool("funds-next",chevron(true,cx),"Next record").disabled(at+1==rows.len()).on_click(select(at+1)))
+            body=body.child(pager(["funds-prev","funds-next"],"record",at,rows.len(),select,cx)
                 .child(caption(format!("{} new · {} already saved",number(n),number(rows.len()-n)),cx)
                     .when(self.narrow,|v|v.w_full().min_w_0())));
         }
@@ -374,7 +371,7 @@ impl Workspace {
             let chosen=self.funds.chosen_row(cx);
             let invalid=chosen.is_none()&&!self.funds.row.read(cx).value().trim().is_empty();
             body=body.child(controls(cx)
-                .child(div().w(rems(5.)).child(Input::new(&self.funds.row).small().id("funds-jump").aria_label("Record number")))
+                .child(div().w(rems(5.)).child(text_field(&self.funds.row).small().id("funds-jump").aria_label("Record number")))
                 .child(button("funds-jump-to","Go").disabled(chosen.is_none()).accessibility_label("Go to record")
                     .on_click(cx.listener(move|s,_,w,cx|if let Some(i)=chosen{s.select_review(i,w,cx);})))
                 .when(invalid,|v|v.child(caption(format!("Enter a row from 1 to {}.",number(rows.len())),cx).text_color(cx.theme().danger))));
@@ -662,28 +659,10 @@ impl Workspace {
         let last = items.len() - 1;
         let i = self.funds.code_index.min(last);
         let item = &items[i];
-        let step = |delta: isize| {
-            cx.listener(move |s, _, _, cx| {
-                s.funds.code_index = i.saturating_add_signed(delta).min(last);
-                cx.notify();
-            })
-        };
         let mut panel = panel(cx).p_4().gap_2().child(section("Changed contracts"));
-        if items.len() > 1 {
-            panel = panel.child(
-                controls(cx)
-                    .child(
-                        tool("code-previous", Glyph::ChevronLeft, "Previous changed contract")
-                            .disabled(i == 0)
-                            .on_click(step(-1)),
-                    )
-                    .child(caption(format!("{} of {}", i + 1, items.len()), cx))
-                    .child(
-                        tool("code-next", Glyph::ChevronRight, "Next changed contract")
-                            .disabled(i == last)
-                            .on_click(step(1)),
-                    ),
-            );
+        if items.len()>1 {
+            panel=panel.child(pager(["code-previous","code-next"],"changed contract",i,items.len(),|next|
+                cx.listener(move|s,_,_,cx|{s.funds.code_index=next;cx.notify();}),cx));
         }
         for (field, (name, value)) in
             [("Address", &item.address), ("Reference hash", &item.expected), ("Returned hash", &item.returned)]

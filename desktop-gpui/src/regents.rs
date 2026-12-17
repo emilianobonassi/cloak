@@ -88,7 +88,7 @@ pub struct Regents {
 
 impl Regents {
     pub fn new(w:&mut Window,cx:&mut Context<Workspace>)->Self{
-        let filter = cx.new(|cx| InputState::new(w,cx).placeholder("Find a Regents app"));
+        let filter = filter_field("Find a Regents app",w,cx);
         cx.subscribe_in(&filter,w,|s,_,e,w,cx|match e{
             InputEvent::PressEnter{..} => {
                 if let Some(entry)=s.matching_apps(cx).first(){s.open_product(entry.kind,w,cx);}
@@ -203,4 +203,3 @@ fn qr(code:Arc<qrcode::QrCode>,narrow:bool)->Div{
         }
     }).size(px(side)).flex_shrink_0())
 }
-

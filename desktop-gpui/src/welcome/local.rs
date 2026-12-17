@@ -184,4 +184,3 @@ impl Workspace{
                 self.link("tour-shortcuts","Shortcuts",Area::Settings.at("shortcuts"),cx),self.narrow,cx))
     }
 }
-
