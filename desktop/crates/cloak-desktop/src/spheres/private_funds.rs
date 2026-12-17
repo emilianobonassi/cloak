@@ -11,10 +11,10 @@ use std::path::Path;
 
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::sidecar_integrity::{locate_bundled_manifest, verify_sidecar_against_manifest};
-use cloak_desktop_service::LifecycleEvent;
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     HEGOTA_DEVNET_CHAIN_ID, PQAI_MAINNET_LOCKED, PrivateClearSignRequest, PrivateFundsRailId,
 };
+use cloak_desktop_service::{DesktopService, LifecycleEvent, ServiceError};
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{BreakUiMode, NoticeTone, dev_preview_banner, notice_banner, window_mount_hook};
 use gpui_kit::component::{h_flex, v_flex};
@@ -27,8 +27,8 @@ use crate::workspace::WorkspaceWindow;
 use self::models::rail_rows_for_mode_with_live;
 use self::state::{
     ActivePrivateModal, MoneriumEnvChoice, PqaiDevnetChoice, PrivateFundsUiState,
-    StagedConfirmEffect, ensure_window_eviction, ensure_window_inputs, sync_inputs_for_rail,
-    update_window_state, with_window_state,
+    StagedConfirmEffect, WalletRead, ensure_window_eviction, ensure_window_inputs,
+    sync_inputs_for_rail, update_window_state, with_window_state,
 };
 
 #[derive(Clone)]
@@ -364,6 +364,117 @@ impl WorkspaceWindow {
         {
             self.pf_update(cx, |s| s.on_break_ui_mode_changed(prev, next));
         }
+    }
+
+    fn load_wallet_view<T: Send + 'static>(
+        &self,
+        kind: WalletRead,
+        read: impl FnOnce(&DesktopService) -> Result<T, ServiceError> + Send + 'static,
+        apply: impl FnOnce(&mut PrivateFundsUiState, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal || self.service.is_fixture_mode() {
+            return;
+        }
+        let request = with_window_state(cx, &self.window_id, |s| {
+            if s.privacy_shield_hidden || s.wallet_views.pending.is_some() {
+                return None;
+            }
+            match kind {
+                WalletRead::Quote => {
+                    s.clear_sign_plan
+                        .as_ref()
+                        .filter(|p| p.rail == PrivateFundsRailId::Overview)?;
+                    s.wallet_views.quote = None;
+                }
+                WalletRead::Pool => s.wallet_views.pool = None,
+                WalletRead::Vaults => {
+                    s.wallet_views.vaults = None;
+                    s.wallet_views.sweep = None;
+                }
+                WalletRead::Sweep(_) => s.wallet_views.sweep = None,
+            }
+            let seq = s.next_async_seq();
+            s.wallet_views.pending = Some((kind, seq));
+            s.error_banner = None;
+            Some((
+                s.ui_generation,
+                seq,
+                s.last_service_generation,
+                s.last_policy_epoch,
+            ))
+        });
+        let Some((ui_gen, seq, generation, epoch)) = request else {
+            return;
+        };
+        cx.notify();
+        let current = move |svc: &DesktopService| {
+            svc.snapshot().is_ok_and(|s| {
+                !s.locked
+                    && !s.offline_session_enforced
+                    && s.tor_available
+                    && s.security_profile != SecurityProfile::LocalOnly
+                    && s.service_generation == generation
+                    && s.policy_epoch == epoch
+            })
+        };
+        let svc = self.service.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { current(&svc).then(|| read(&svc)) });
+        cx.spawn(async move |weak, cx| {
+            let result = work.await;
+            let _ = weak.update(cx, |this, cx| {
+                let valid = this.break_ui_mode(cx) == BreakUiMode::Normal && current(&this.service);
+                let mut expiry = None;
+                this.pf_update(cx, |s| {
+                    if s.wallet_views.pending != Some((kind, seq)) {
+                        return;
+                    }
+                    s.wallet_views.pending = None;
+                    let Some(result) = result
+                        .filter(|_| valid && s.ui_generation == ui_gen && !s.privacy_shield_hidden)
+                    else {
+                        s.clear_overview_data();
+                        return;
+                    };
+                    match result {
+                        Ok(value) => {
+                            apply(s, value);
+                            if kind == WalletRead::Quote
+                                && let Some(plan) = s.clear_sign_plan.clone()
+                            {
+                                expiry = state::quote_expiry(&plan, s.wallet_views.quote.as_ref());
+                                if expiry.is_some() {
+                                    s.record_local_preview(&plan);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if kind == WalletRead::Quote {
+                                s.discard_quote();
+                            } else if matches!(kind, WalletRead::Sweep(_)) {
+                                s.wallet_views.vaults = None;
+                            }
+                            s.set_error(err.to_string());
+                        }
+                    }
+                });
+                if let Some(deadline) = expiry {
+                    Self::repaint_at_expiry(deadline, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn repaint_at_expiry(deadline: chrono::DateTime<chrono::Utc>, cx: &mut Context<Self>) {
+        cx.spawn(async move |weak, cx| {
+            let lifetime = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
+            cx.background_executor().timer(lifetime).await;
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     pub(super) fn load_wallet_activity(&self, st: &PrivateFundsUiState, cx: &mut Context<Self>) {
@@ -789,19 +900,16 @@ impl WorkspaceWindow {
         let res = self.service.build_private_clear_sign_review(req);
         if let Ok(plan) = &res
             && plan.rail == PrivateFundsRailId::Overview
+            && let Some(deadline) = state::quote_expiry(plan, None)
         {
-            let lifetime = state::quote_lifetime(plan).unwrap_or_default();
             // Repaint at expiry. Session sync checks the current plan, including any replacement.
-            cx.spawn(async move |weak, cx| {
-                cx.background_executor().timer(lifetime).await;
-                let _ = weak.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
+            Self::repaint_at_expiry(deadline, cx);
         }
         self.pf_update(cx, |s| match res {
             Ok(plan) => {
                 let rev = plan.revision;
-                if plan.rail == PrivateFundsRailId::Overview {
+                s.discard_quote();
+                if plan.rail == PrivateFundsRailId::Overview && self.service.is_fixture_mode() {
                     s.record_local_preview(&plan);
                 }
                 s.clear_sign_plan = Some(plan);

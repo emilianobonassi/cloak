@@ -55,8 +55,8 @@ use thiserror::Error;
 use uuid::Uuid;
 use wallet_clear_sign_core::{
     AssetAmount, PrecisionProvenance, RailKind, ReviewPlanV1, ReviewSemantics, TxObservation,
-    TxStatus, U256, eip55_checksum, format_exact_decimal, parse_eip55_or_hex_address,
-    types::UNCERTAIN_DISPATCH_MESSAGE,
+    TxStatus, U256, eip55_checksum, format_exact_decimal, parse_checked_decimal,
+    parse_eip55_or_hex_address, types::UNCERTAIN_DISPATCH_MESSAGE,
 };
 
 use crate::domains::types::{PresenceEvidence, ServiceError};
@@ -424,6 +424,150 @@ pub struct EnsResolutionResult {
     pub ccip_used: bool,
 }
 
+// cloak-wallet is a separate executable. Project only the protocol fields needed for
+// display. Quote IDs, digests and circuit identifiers never reach the UI.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolStatsSnapshot {
+    pub chain_id: u64,
+    pub as_of_block: u64,
+    pub as_of_unix: i64,
+    pub stale_after_seconds: i32,
+    pub protocol: String,
+    pub tokens: Vec<PoolTokenStats>,
+}
+
+impl PoolStatsSnapshot {
+    pub fn is_stale(&self) -> bool {
+        let age = Utc::now().timestamp().saturating_sub(self.as_of_unix);
+        !(0..i64::from(self.stale_after_seconds)).contains(&age)
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolTokenStats {
+    pub token_symbol: String,
+    pub pool_balance_decimal: String,
+    pub deposits_24h: i64,
+    pub exits_24h: i64,
+}
+
+#[derive(Clone)]
+pub struct PrivateQuoteRequest {
+    pub source_chain_id: u64,
+    pub source_token_symbol: &'static str,
+    pub source_amount_decimal: String,
+    pub destination_chain_id: u64,
+    pub destination_token_symbol: &'static str,
+    pub max_slippage_bps: u32,
+    pub recipient_address: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivateQuotePreview {
+    #[serde(alias = "sellTokenSymbol")]
+    pub source_token_symbol: String,
+    #[serde(alias = "buyTokenSymbol")]
+    pub destination_token_symbol: String,
+    #[serde(alias = "minBuyAmountDecimal")]
+    pub min_received_decimal: String,
+    pub fee_decimal: String,
+    pub expires_at_unix: i64,
+    pub fresh_ephemeral_address: Option<String>,
+    pub estimated_ai_credits_usd: Option<String>,
+    pub expected_buy_amount_decimal: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EphemeralVaultStatus {
+    pub address_index: u32,
+    pub ephemeral_address: String,
+    pub destination_chain_id: u64,
+    pub polled_chain_id: Option<u64>,
+    pub live_usdc_decimal: String,
+    pub live_eth_decimal: String,
+    pub live_weth_decimal: Option<String>,
+    pub balance_read_failed: bool,
+    pub sweep_blocked_reason: Option<String>,
+    can_sweep_on_active_network: Option<bool>,
+    #[serde(skip)]
+    pub sweep_request_id: Option<Uuid>,
+}
+
+#[derive(Clone)]
+pub struct SweepSimulation {
+    pub address_index: u32,
+    pub pool: &'static str,
+    pub amount_decimal: String,
+    pub symbol: &'static str,
+}
+
+fn decode_wallet_view<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, ServiceError> {
+    T::deserialize(value).map_err(|_| {
+        ServiceError::Worker("Incomplete wallet response. Refresh and try again.".into())
+    })
+}
+
+impl OpenedWalletSession {
+    fn is_separate_address(&self, address: &str) -> bool {
+        let parse = |s: &str| parse_eip55_or_hex_address(s).ok().filter(|a| *a != [0; 20]);
+        self.public_address
+            .as_deref()
+            .and_then(parse)
+            .zip(parse(address))
+            .is_some_and(|(owner, other)| owner != other)
+    }
+
+    // Identical retries select the same snapshot. A different wallet, index or balance invalidates it.
+    fn sweep_id(&self, vault: &EphemeralVaultStatus) -> Uuid {
+        let binding = json!([self.instance_id, self.public_address, self.chain_id, vault]);
+        let digest = Sha256::digest(binding.to_string().as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Uuid::from_bytes(bytes)
+    }
+}
+
+impl PrivateQuoteRequest {
+    fn preview(&self, reply: Value) -> Result<PrivateQuotePreview, ServiceError> {
+        if reply["sourceChainId"] != self.source_chain_id
+            || reply["destinationChainId"] != self.destination_chain_id
+            || reply["isolatedTorCircuitId"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(ServiceError::PlanDigestMismatch);
+        }
+        let preview: PrivateQuotePreview = decode_wallet_view(&reply)?;
+        if preview.source_token_symbol != self.source_token_symbol
+            || preview.destination_token_symbol != self.destination_token_symbol
+        {
+            return Err(ServiceError::PlanDigestMismatch);
+        }
+        if preview.expires_at_unix <= Utc::now().timestamp()
+            || parse_checked_decimal(&preview.min_received_decimal, 18)?.is_zero()
+        {
+            return Err(ServiceError::Worker(
+                "Quote expired or too small. Request another quote.".into(),
+            ));
+        }
+        parse_checked_decimal(&preview.fee_decimal, 18)?;
+        for amount in [
+            &preview.estimated_ai_credits_usd,
+            &preview.expected_buy_amount_decimal,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            parse_checked_decimal(amount, 18)?;
+        }
+        Ok(preview)
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeedCreateResult {
@@ -575,7 +719,7 @@ pub struct LiveClearSignDispatchOutcome {
     pub summary: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenedWalletSession {
     instance_id: u64,
     chain_id: u64,
@@ -2597,6 +2741,264 @@ impl DesktopService {
             }),
             Err(err) => Err(err.into_service_error()),
         }
+    }
+
+    fn wallet_preview_op(
+        &self,
+        op: &'static str,
+        chain: Option<u64>,
+        fields: Value,
+    ) -> Result<(Value, OpenedWalletSession), ServiceError> {
+        let slot = custody_slot_for_service(self);
+        let session = || {
+            let g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return Err(ServiceError::Locked("Private Funds".into()));
+            }
+            if g.fixture_mode
+                || !g.meta.tor_available
+                || g.meta.offline_session_enforced
+                || wire_to_profile(&g.meta.security_profile) == SecurityProfile::LocalOnly
+            {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Connect Private Funds through Tor.".into(),
+                ));
+            }
+            let version = (g.meta.service_generation, g.meta.policy_epoch);
+            drop(g);
+            let opened = slot
+                .wallet_opened
+                .lock()
+                .ok()
+                .and_then(|w| w.clone())
+                .filter(|w| chain.is_none_or(|id| id == w.chain_id))
+                .ok_or_else(|| {
+                    ServiceError::ExecutionBlocked(
+                        "Open the wallet on the selected network.".into(),
+                    )
+                })?;
+            Ok((version, opened))
+        };
+        let (version, wallet) = session()?;
+        let Value::Object(fields) = fields else {
+            return Err(ServiceError::Worker("Invalid wallet request.".into()));
+        };
+        let (reply, instance) = self
+            .call_wallet_op_with_id(op, fields, true, DEFAULT_RPC_TIMEOUT)
+            .map_err(CustodyBridgeError::into_service_error)?;
+        let (current, opened) = session()?;
+        if version != current
+            || instance != wallet.instance_id
+            || wallet != opened
+            || reply["routedViaTor"] == false
+        {
+            return Err(ServiceError::ExecutionBlocked(
+                "Wallet connection changed. Refresh and try again.".into(),
+            ));
+        }
+        Ok((reply, wallet))
+    }
+
+    pub fn sync_privacy_pool(&self, chain_id: u64) -> Result<PoolStatsSnapshot, ServiceError> {
+        let (state, _) = self.wallet_preview_op("privacyPoolsSync", Some(chain_id), json!({}))?;
+        let stats: PoolStatsSnapshot = decode_wallet_view(&state["poolStats"])?;
+        if state["chainId"] != chain_id
+            || state["supportedOnChain"] != true
+            || state["perTxTorIsolated"] != true
+            || state["syncedBlock"] != stats.as_of_block
+            || stats.as_of_block == 0
+            || stats.chain_id != chain_id
+            || stats.protocol != "privacy_pools_v2"
+        {
+            return Err(ServiceError::Worker(
+                "Couldn’t verify the selected pool over Tor. Sync again.".into(),
+            ));
+        }
+        Ok(stats)
+    }
+
+    pub fn private_ai_fund_quote(
+        &self,
+        request: PrivateQuoteRequest,
+    ) -> Result<PrivateQuotePreview, ServiceError> {
+        let target = match (
+            request.destination_chain_id,
+            request.destination_token_symbol,
+        ) {
+            (1, "ETH") => "zkapiEth",
+            (8453, "USDC") => "veniceBaseUsdc",
+            (4217, "USDC.e") => "boundlessTempoUsdce",
+            _ => {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Choose a supported AI provider.".into(),
+                ));
+            }
+        };
+        let (reply, wallet) = self.wallet_preview_op(
+            "privateAiFundQuote",
+            Some(request.source_chain_id),
+            json!({
+                "target": target,
+                "sourceChainId": request.source_chain_id,
+                "sourceTokenSymbol": request.source_token_symbol,
+                "sourceAmountDecimal": request.source_amount_decimal,
+                "maxSlippageBps": request.max_slippage_bps,
+                "requireIsolatedTorCircuit": true,
+                "destinationDepositAddress": request.recipient_address,
+            }),
+        )?;
+        if reply["target"] != target
+            || reply["destinationDepositAddress"] != json!(request.recipient_address)
+            || reply["sourceAmountDecimal"] != request.source_amount_decimal
+            || !reply["estimatedAiCreditsUsd"].is_string()
+        {
+            return Err(ServiceError::PlanDigestMismatch);
+        }
+        let preview = request.preview(reply)?;
+        let address = preview
+            .fresh_ephemeral_address
+            .as_deref()
+            .unwrap_or_default();
+        if !wallet.is_separate_address(address)
+            || request
+                .recipient_address
+                .as_deref()
+                .is_some_and(|dest| dest.eq_ignore_ascii_case(address))
+        {
+            return Err(ServiceError::Worker(
+                "Couldn’t verify the one-time address. Request a new quote.".into(),
+            ));
+        }
+        Ok(preview)
+    }
+
+    pub fn private_swap_quote(
+        &self,
+        request: PrivateQuoteRequest,
+    ) -> Result<PrivateQuotePreview, ServiceError> {
+        let (reply, _) = self.wallet_preview_op(
+            "privateSwapQuote",
+            Some(request.source_chain_id),
+            json!({
+                "sourceChainId": request.source_chain_id,
+                "destinationChainId": request.destination_chain_id,
+                "sellTokenSymbol": request.source_token_symbol,
+                "buyTokenSymbol": request.destination_token_symbol,
+                "sellAmountDecimal": request.source_amount_decimal,
+                "maxSlippageBps": request.max_slippage_bps,
+                "recipientAddress": request.recipient_address,
+            }),
+        )?;
+        if reply["sellAmountDecimal"] != request.source_amount_decimal
+            || reply["recipientAddress"] != json!(request.recipient_address)
+            || reply["slippageBps"] != request.max_slippage_bps
+            || !reply["expectedBuyAmountDecimal"].is_string()
+            || !reply["freshEphemeralAddress"].is_null()
+        {
+            return Err(ServiceError::PlanDigestMismatch);
+        }
+        request.preview(reply)
+    }
+
+    pub fn ephemeral_vaults(&self) -> Result<Vec<EphemeralVaultStatus>, ServiceError> {
+        let (reply, wallet) = self.wallet_preview_op("ephemeralVaults", None, json!({}))?;
+        let mut vaults: Vec<EphemeralVaultStatus> = decode_wallet_view(&reply["vaults"])?;
+        let mut indices = BTreeSet::new();
+        let mut addresses = BTreeSet::new();
+        for v in &mut vaults {
+            if !indices.insert(v.address_index)
+                || !addresses.insert(v.ephemeral_address.trim().to_ascii_lowercase())
+                || !wallet.is_separate_address(&v.ephemeral_address)
+                || v.polled_chain_id.is_some_and(|id| id != wallet.chain_id)
+            {
+                return Err(ServiceError::Worker(
+                    "Couldn’t verify the wallet’s one-time addresses. Refresh vaults.".into(),
+                ));
+            }
+            if v.polled_chain_id.is_none() || v.balance_read_failed {
+                continue;
+            }
+            parse_checked_decimal(&v.live_usdc_decimal, 6)?;
+            parse_checked_decimal(&v.live_eth_decimal, 18)?;
+            if let Some(weth) = &v.live_weth_decimal {
+                parse_checked_decimal(weth, 18)?;
+            }
+            if v.can_sweep_on_active_network == Some(true) && v.sweep_blocked_reason.is_none() {
+                v.sweep_request_id = Some(wallet.sweep_id(v));
+            }
+        }
+        Ok(vaults)
+    }
+
+    /// Balance preview only. The wallet has no dry-run fee RPC. Never submit a sweep.
+    pub fn simulate_owner_pool_sweep(
+        &self,
+        address_index: u32,
+        request_id: Uuid,
+    ) -> Result<SweepSimulation, ServiceError> {
+        if request_id.is_nil() {
+            return Err(ServiceError::ExecutionBlocked(
+                "Refresh vaults to start a preview.".into(),
+            ));
+        }
+        let vault = self
+            .ephemeral_vaults()?
+            .into_iter()
+            .find(|v| v.address_index == address_index && v.sweep_request_id == Some(request_id))
+            .ok_or_else(|| {
+                ServiceError::ExecutionBlocked(
+                    "Vault or balance changed. Refresh vaults before previewing.".into(),
+                )
+            })?;
+        let chain = vault
+            .polled_chain_id
+            .ok_or(ServiceError::PlanDigestMismatch)?;
+        let (reply, wallet) = self.wallet_preview_op("poolStats", Some(chain), json!({}))?;
+        let stats: PoolStatsSnapshot = decode_wallet_view(&reply)?;
+        let (protocol, pool) = if chain == 8453 {
+            ("privacy_pools_v2", "Privacy Pools v2")
+        } else {
+            ("railgun", "RAILGUN")
+        };
+        if wallet.sweep_id(&vault) != request_id
+            || stats.chain_id != chain
+            || stats.protocol != protocol
+            || stats.as_of_block == 0
+            || stats.is_stale()
+        {
+            return Err(ServiceError::Worker(
+                "Pool data unavailable. Refresh the wallet and try again.".into(),
+            ));
+        }
+        // Match the engine's token priority and ETH dust reserve. This is not a gas quote.
+        let (symbol, amount_decimal) = if !parse_checked_decimal(&vault.live_usdc_decimal, 6)?
+            .is_zero()
+        {
+            ("USDC", vault.live_usdc_decimal)
+        } else if let Some(weth) = vault.live_weth_decimal.filter(|_| chain != 8453)
+            && !parse_checked_decimal(&weth, 18)?.is_zero()
+        {
+            ("WETH", weth)
+        } else {
+            let reserve = if matches!(chain, 8453 | 42161 | 137) {
+                "0.0002"
+            } else {
+                "0.003"
+            };
+            let amount = parse_checked_decimal(&vault.live_eth_decimal, 18)?
+                .checked_sub(parse_checked_decimal(reserve, 18)?)
+                .filter(|n| !n.is_zero())
+                .ok_or_else(|| {
+                    ServiceError::ExecutionBlocked("No ETH remains after the gas reserve.".into())
+                })?;
+            ("ETH", format_exact_decimal(amount, 18, true))
+        };
+        Ok(SweepSimulation {
+            address_index,
+            pool,
+            amount_decimal,
+            symbol,
+        })
     }
 
     /// Scans live ERC-20 token approvals via `cloak-wallet`'s `allowanceScan` over Private Funds Tor.

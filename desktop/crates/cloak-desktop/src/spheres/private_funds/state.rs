@@ -16,8 +16,9 @@ use cloak_core::sidecar_integrity::{
     verify_sidecar_before_spawn,
 };
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
-    AllRailsRuntimeStatus, EnsResolutionResult, LiveClearSignDispatchOutcome, LiveHardwareDevice,
-    OWNED_CLIPBOARD_MARKER, RailRuntimeStatus, VaultBackupResult, random_clipboard_salt,
+    AllRailsRuntimeStatus, EnsResolutionResult, EphemeralVaultStatus, LiveClearSignDispatchOutcome,
+    LiveHardwareDevice, OWNED_CLIPBOARD_MARKER, PoolStatsSnapshot, PrivateQuotePreview,
+    RailRuntimeStatus, SweepSimulation, VaultBackupResult, random_clipboard_salt,
     salted_clipboard_digest,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
@@ -43,6 +44,23 @@ pub enum OverviewTab {
     Activity,
     FundAi,
     Swaps,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum WalletRead {
+    Pool,
+    Quote,
+    Vaults,
+    Sweep(u32),
+}
+
+#[derive(Clone, Default)]
+pub struct WalletViews {
+    pub pending: Option<(WalletRead, u64)>,
+    pub pool: Option<PoolStatsSnapshot>,
+    pub quote: Option<PrivateQuotePreview>,
+    pub vaults: Option<std::sync::Arc<[EphemeralVaultStatus]>>,
+    pub sweep: Option<SweepSimulation>,
 }
 
 #[derive(Clone, Default)]
@@ -71,13 +89,18 @@ pub enum FixtureSweep {
     Confirmed,
 }
 
-pub fn quote_lifetime(plan: &PrivateClearSignPlan) -> Option<Duration> {
-    let expiry =
-        chrono::DateTime::parse_from_rfc3339(&plan.approval_binding.expires_at_rfc3339).ok()?;
-    (expiry.to_utc() - chrono::Utc::now())
-        .to_std()
-        .ok()
-        .filter(|d| !d.is_zero())
+pub fn quote_expiry(
+    plan: &PrivateClearSignPlan,
+    quote: Option<&PrivateQuotePreview>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let local = chrono::DateTime::parse_from_rfc3339(&plan.approval_binding.expires_at_rfc3339)
+        .ok()?
+        .to_utc();
+    let expiry = match quote {
+        Some(q) => local.min(chrono::DateTime::from_timestamp(q.expires_at_unix, 0)?),
+        None => local,
+    };
+    (expiry > chrono::Utc::now()).then_some(expiry)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -422,6 +445,8 @@ pub struct PrivateFundsUiState {
     pub activity: ActivityView,
     pub quote_source: BridgeAsset,
     pub quote_target: BridgeAsset,
+    pub swap_to_base: bool,
+    pub wallet_views: WalletViews,
     pub slippage_bps: u64,
     #[cfg(any(test, feature = "fixture-pilot"))]
     pub fixture_vaults: BTreeMap<uuid::Uuid, FixtureSweep>,
@@ -559,6 +584,8 @@ impl Default for PrivateFundsUiState {
             activity: ActivityView::default(),
             quote_source: BridgeAsset::BaseUsdc,
             quote_target: BridgeAsset::EthereumEth,
+            swap_to_base: true,
+            wallet_views: WalletViews::default(),
             slippage_bps: 50,
             #[cfg(any(test, feature = "fixture-pilot"))]
             fixture_vaults: BTreeMap::new(),
@@ -820,6 +847,8 @@ impl PrivateFundsUiState {
 
     pub fn bump_generation(&mut self) -> u64 {
         self.rails_status_gen = None;
+        self.wallet_views = WalletViews::default();
+        self.discard_quote();
         self.ui_generation = self.ui_generation.saturating_add(1);
         self.ui_generation
     }
@@ -850,6 +879,11 @@ impl PrivateFundsUiState {
     }
 
     pub fn apply_rails_runtime_status(&mut self, status: AllRailsRuntimeStatus) {
+        if self.wallet_public_address != status.wallet_opened_address
+            || self.wallet_chain_id != status.wallet_chain_id
+        {
+            self.clear_overview_data();
+        }
         self.zcash_spendable_zatoshis = status.zcash_spendable_zatoshis;
         self.zcash_synced_height = status.zcash_synced_height;
         self.zcash_tip_height = status.zcash_tip_height;
@@ -1106,6 +1140,10 @@ impl PrivateFundsUiState {
     }
 
     pub fn discard_quote(&mut self) {
+        self.wallet_views.quote = None;
+        if matches!(self.wallet_views.pending, Some((WalletRead::Quote, _))) {
+            self.wallet_views.pending = None;
+        }
         if self
             .clear_sign_plan
             .as_ref()
@@ -1132,11 +1170,26 @@ impl PrivateFundsUiState {
     }
 
     pub fn sync_with_session(&mut self, sess: &AppSession) {
+        if self.active_modal != ActivePrivateModal::PrivacyAudit {
+            self.wallet_views.vaults = None;
+            self.wallet_views.sweep = None;
+            if matches!(
+                self.wallet_views.pending,
+                Some((WalletRead::Vaults | WalletRead::Sweep(_), _))
+            ) {
+                self.wallet_views.pending = None;
+            }
+        }
+        if self.active_modal != ActivePrivateModal::ClearSign {
+            self.discard_quote();
+        }
         if self.privacy_shield_hidden {
             self.activity.load = ActivityLoad::Idle;
+            self.wallet_views = WalletViews::default();
             self.discard_quote();
         } else if self.clear_sign_plan.as_ref().is_some_and(|plan| {
-            plan.rail == PrivateFundsRailId::Overview && quote_lifetime(plan).is_none()
+            plan.rail == PrivateFundsRailId::Overview
+                && quote_expiry(plan, self.wallet_views.quote.as_ref()).is_none()
         }) {
             self.discard_quote();
             self.set_status("Preview expired. Review the request again.");
@@ -1175,7 +1228,6 @@ impl PrivateFundsUiState {
                     Some("Posture or generation changed — acknowledgments cleared.".into());
             }
         } else if tor_dropped {
-            self.discard_quote();
             self.bump_generation();
             self.tor_probe_gen = None;
             self.ens_resolve_gen = None;
@@ -1259,6 +1311,7 @@ impl PrivateFundsUiState {
 
     pub fn clear_overview_data(&mut self) {
         self.discard_quote();
+        self.wallet_views = WalletViews::default();
         self.activity = ActivityView::default();
         #[cfg(any(test, feature = "fixture-pilot"))]
         self.fixture_vaults.clear();

@@ -1,6 +1,9 @@
 //! Schema-driven row models & `/break-ui` data-boundary fixtures for all 11 rails.
 //! Honesty contract: `BreakUiMode::Normal` NEVER fabricates balances, notes, hardware, or allowances.
 
+use cloak_desktop_service::domains::wallet_review::custody_bridge::{
+    EphemeralVaultStatus, PoolStatsSnapshot,
+};
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, PrivateFundsRailId, format_eur_cents, format_iban_display,
     format_zatoshis_exact,
@@ -99,6 +102,43 @@ pub fn mask_if_shielded(value: &str, hidden: bool) -> String {
 
 pub fn sanitize_untrusted(raw: &str) -> String {
     UntrustedText::new(UntrustedSource::CallerNote, raw).sanitized_display()
+}
+
+pub fn pool_summary(stats: &PoolStatsSnapshot) -> String {
+    let mut parts = vec![format!("Block {}", stats.as_of_block)];
+    if stats.is_stale() {
+        parts.push("Sync for recent activity".into());
+    }
+    if let Some(usdc) = stats.tokens.iter().find(|t| t.token_symbol == "USDC") {
+        parts.push(format!(
+            "{} USDC · Reported in 24h · {} deposits, {} exits",
+            usdc.pool_balance_decimal, usdc.deposits_24h, usdc.exits_24h
+        ));
+    }
+    parts.join(" · ")
+}
+
+pub fn vault_summary(v: &EphemeralVaultStatus) -> String {
+    let Some(chain) = v.polled_chain_id else {
+        return format!(
+            "Open the wallet on chain {} to check balances.",
+            v.destination_chain_id
+        );
+    };
+    if v.balance_read_failed {
+        return "Couldn’t read balances. Refresh vaults to retry.".into();
+    }
+    let mut summary = format!(
+        "Chain {chain} · {} USDC · {} ETH",
+        v.live_usdc_decimal, v.live_eth_decimal
+    );
+    if let Some(weth) = &v.live_weth_decimal {
+        summary.push_str(&format!(" · {weth} WETH"));
+    }
+    if let Some(reason) = &v.sweep_blocked_reason {
+        summary.push_str(&format!(" · {}", sanitize_untrusted(reason)));
+    }
+    summary
 }
 
 pub fn hardware_devices_for_mode(mode: BreakUiMode) -> Vec<HardwareDeviceRow> {

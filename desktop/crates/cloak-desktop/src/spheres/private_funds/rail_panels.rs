@@ -12,7 +12,7 @@ use cloak_core::zama::{
     SEPOLIA_USDC_ADDRESS, SEPOLIA_WRAPPER_REGISTRY_ADDRESS, ZAMA_MAINNET_AUDITED,
 };
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
-    RailConnectionState, ZeroizingText,
+    PrivateQuoteRequest, RailConnectionState, ZeroizingText,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AZTEC_MAINNET_LOCKED, HEGOTA_DEVNET_CHAIN_ID, MONERIUM_EURE_GNOSIS_V2_HEX, MONERIUM_PROD_HOST,
@@ -71,7 +71,7 @@ use super::models::{
 use super::shell::{choice_bar, input_strip, pf_row};
 use super::state::{
     ActivePrivateModal, LocalDefiModule, MoneriumEnvChoice, NativeSignerSubTab, OverviewTab,
-    PqaiDevnetChoice, PrivateFundsUiState, SharedInputs, StagedConfirmEffect,
+    PqaiDevnetChoice, PrivateFundsUiState, SharedInputs, StagedConfirmEffect, WalletRead,
     copy_owned_secret_to_clipboard, ensure_window_inputs, locate_and_verify_sidecar_binary,
     parse_nonzero_evm_addr, parse_positive_decimal_units, parse_positive_micro_usd,
     scrub_owned_clipboard_if_matching, wipe_opt_secret, with_window_state,
@@ -989,78 +989,139 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use BridgeAsset::{BaseUsdc, EthereumEth, TempoUsdce};
-        let assets = [BaseUsdc, EthereumEth, TempoUsdce].map(|asset| (asset, asset.short_label()));
+        let fixture = self.service.is_fixture_mode();
+        let ai = st.overview_tab == OverviewTab::FundAi;
+        let live_swap = !ai && !fixture;
+        let mut assets =
+            [BaseUsdc, EthereumEth, TempoUsdce].map(|asset| (asset, asset.short_label()));
+        if live_swap {
+            assets[1].1 = "Ethereum WETH";
+        }
         let providers = [
             (EthereumEth, "zkAPI"),
             (BaseUsdc, "Venice"),
             (TempoUsdce, "Boundless"),
         ];
-        let ai = st.overview_tab == OverviewTab::FundAi;
         let (src, dst) = (st.quote_source, st.quote_target);
-        let targets = if ai { &providers } else { &assets };
         let decimals = src.relay_decimals() as u8;
-        let amount = parse_positive_decimal_units(&st.amount_draft, decimals);
+        let precision = if fixture { decimals } else { decimals.min(8) };
+        let amount = parse_positive_decimal_units(&st.amount_draft, precision);
         let recipient = if st.recipient_draft.trim().is_empty() && ai {
-            Ok("No provider deposit address".into())
+            Ok(None)
         } else {
-            parse_nonzero_evm_addr(&st.recipient_draft)
+            parse_nonzero_evm_addr(&st.recipient_draft).map(Some)
         };
         let hint = if !p.network_allowed {
             Some(p.headline.as_str())
-        } else if !ai && src == dst {
+        } else if !fixture && self.break_ui_mode(cx) != BreakUiMode::Normal {
+            Some("Leave the preview to request a wallet quote.")
+        } else if !fixture && st.wallet_chain_id != Some(src.chain_id()) {
+            Some("Open the source wallet in Vault & Seed.")
+        } else if !ai && fixture && src == dst {
             Some("Choose different assets for the swap.")
         } else if amount.is_err() {
-            Some("Enter a positive amount in the source asset’s units.")
+            Some(if precision == 8 {
+                "Enter a positive amount with up to eight decimal places."
+            } else {
+                "Enter a positive amount in the source asset’s units."
+            })
         } else if recipient.is_err() {
             Some("Enter a valid, nonzero Ethereum address. Check mixed-case spelling.")
+        } else if ai
+            && !fixture
+            && st
+                .wallet_public_address
+                .as_ref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(st.recipient_draft.trim()))
+        {
+            Some("Use the provider’s deposit address or leave it blank.")
         } else {
             None
         };
         let exact = amount
-            .map(|u| format_exact_decimal(u, decimals, true))
+            .map(|u| format_exact_decimal(u, precision, true))
             .unwrap_or_default();
-        let Some((_, destination)) = targets.iter().find(|(asset, _)| *asset == dst) else {
-            return quiet_value("Destination unavailable.", cx).into_any_element();
-        };
-        let route = if ai {
-            format!("{destination} ({})", dst.short_label())
+        let wid = &self.window_id;
+        let (to, route, destination_chain_id, destination_token_symbol) = if live_swap {
+            // CoW exchanges tokens on one chain. Across bridges the same token.
+            let bar = choice_bar(
+                "pf-quote-target",
+                st.swap_to_base,
+                &[(true, "Base WETH"), (false, "Ethereum USDC")],
+                wid,
+                |s, base| {
+                    s.swap_to_base = base;
+                    s.discard_quote();
+                },
+                cx,
+            );
+            if st.swap_to_base {
+                (bar, "Base WETH".to_owned(), 8453, "WETH")
+            } else {
+                (bar, "Ethereum USDC".to_owned(), 1, "USDC")
+            }
         } else {
-            dst.short_label().to_owned()
+            let targets = if ai { &providers } else { &assets };
+            let Some((_, destination)) = targets.iter().find(|(asset, _)| *asset == dst) else {
+                return quiet_value("Destination unavailable.", cx).into_any_element();
+            };
+            let bar = choice_bar(
+                "pf-quote-target",
+                dst,
+                targets,
+                wid,
+                |s, asset| {
+                    s.quote_target = asset;
+                    s.discard_quote();
+                },
+                cx,
+            );
+            let route = if ai {
+                format!("{destination} ({})", dst.short_label())
+            } else {
+                dst.short_label().to_owned()
+            };
+            (bar, route, dst.chain_id(), dst.symbol())
+        };
+        let source = if live_swap && src == EthereumEth {
+            "WETH"
+        } else {
+            src.symbol()
+        };
+        let request = PrivateQuoteRequest {
+            source_chain_id: src.chain_id(),
+            source_token_symbol: source,
+            source_amount_decimal: exact.clone(),
+            destination_chain_id,
+            destination_token_symbol,
+            max_slippage_bps: st.slippage_bps as u32,
+            recipient_address: recipient.unwrap_or_default(),
         };
         let mut spec = RailClearSignSpec::simple(
             PrivateFundsRailId::Overview,
             pick(ai, "preview.fund_ai", "preview.swap"),
             pick(ai, "Fund AI", "Swap assets"),
             (src.chain_id(), true),
-            recipient.unwrap_or_default(),
+            request
+                .recipient_address
+                .clone()
+                .unwrap_or_else(|| "No provider deposit address".into()),
             format!(
-                "{exact} {} → {route} · Max slippage {}.{:02}%",
-                src.short_label(),
+                "{exact} {} {source} → {route} · Max slippage {}.{:02}%",
+                src.chain_name(),
                 st.slippage_bps / 100,
                 st.slippage_bps % 100
             ),
             "Preview only. No signature or transfer.",
         );
-        spec.token = Some((src.symbol().into(), decimals));
-        let wid = &self.window_id;
+        spec.token = Some((source.into(), decimals));
         let from = choice_bar(
             "pf-quote-source",
             src,
-            &assets,
+            if fixture { &assets } else { &assets[..2] },
             wid,
             |s, asset| {
                 s.quote_source = asset;
-                s.discard_quote();
-            },
-            cx,
-        );
-        let to = choice_bar(
-            "pf-quote-target",
-            dst,
-            targets,
-            wid,
-            |s, asset| {
-                s.quote_target = asset;
                 s.discard_quote();
             },
             cx,
@@ -1084,30 +1145,46 @@ impl WorkspaceWindow {
             ("pf-quote-address", 180., |i| &i.recipient),
             cx,
         );
-        let review = self.cs_btn(
+        let review = btn(
             "pf-quote-preview",
-            "Review request",
-            (true, hint.is_some()),
-            spec,
-            None,
-            cx,
+            pick(fixture, "Review request", "Preview quote"),
+            Btn::Primary,
+            hint.is_some() || st.wallet_views.pending.is_some(),
+            cx.listener(move |this, _, _, cx| {
+                this.stage_rail_clear_sign(spec.clone(), None, cx);
+                if !fixture {
+                    let request = request.clone();
+                    this.load_wallet_view(
+                        WalletRead::Quote,
+                        move |svc| {
+                            if ai {
+                                svc.private_ai_fund_quote(request)
+                            } else {
+                                svc.private_swap_quote(request)
+                            }
+                        },
+                        |s, quote| s.wallet_views.quote = Some(quote),
+                        cx,
+                    );
+                }
+            }),
         );
         let destination_label = pick(ai, "Optional provider address", "Recipient address");
-        let note = if self.service.is_fixture_mode() {
-            "Simulation only. No funds move."
-        } else if ai {
-            "Mainnet preview only. Live quotes and one-time addresses are unavailable."
+        let note = if fixture {
+            "Fixture preview. No funds move."
+        } else if live_swap && src.chain_id() == destination_chain_id {
+            "Mainnet preview only. CoW receives the recipient address to price this swap."
         } else {
-            "Mainnet preview only. Live swap quotes are unavailable."
+            "Mainnet preview only. No signature or transfer."
         };
         let rows = [
             pf_row("From", "", from, cx),
-            pf_row(pick(ai, "Provider", "To"), dst.short_label(), to, cx),
+            pf_row(pick(ai, "Provider", "To"), route, to, cx),
             pf_row("Max slippage", "", slip, cx),
             input,
             pf_row(
                 destination_label,
-                hint.unwrap_or("Preview expires after five minutes.")
+                hint.unwrap_or("Editing any field cancels the preview.")
                     .to_owned(),
                 review,
                 cx,
@@ -1347,43 +1424,69 @@ impl WorkspaceWindow {
         let ens_busy = st.ens_resolve_gen.is_some();
         let connected = st.wallet_chain_id == Some(cid) && st.wallet_sidecar_ready();
         let fixture = self.service.is_fixture_mode();
+        let live = !fixture && self.break_ui_mode(cx) == BreakUiMode::Normal;
+        let syncing = matches!(st.wallet_views.pending, Some((WalletRead::Pool, _)));
         let pool_detail = if !net {
             p.headline.clone()
-        } else if fixture {
-            "Test amounts fill the deposit review. No deposit is sent.".into()
+        } else if !live {
+            "Fixture preview. Presets fill the deposit amount.".into()
+        } else if st.privacy_shield_hidden {
+            "Select Show Balances to sync the pool.".into()
         } else if !connected {
-            format!("Pool unavailable. Open your {chain} wallet and refresh.")
+            format!("Open your {chain} wallet in Vault & Seed.")
+        } else if let Some(stats) = &st.wallet_views.pool {
+            super::models::pool_summary(stats)
         } else {
-            "Choose a preset to fill the deposit amount. Live pool statistics and sync are unavailable.".into()
+            "Sync to check pool activity. Event counts can include repeat deposits.".into()
         };
         // USDC denominations from the wallet engine's CANONICAL_BUCKETS, never inferred crowd sizes.
-        let presets = wrap_bar().children(["100", "500", "1000", "5000"].map(|amount| {
-            let mut deposit = shield.clone();
-            deposit.amount_display = format!("{amount} USDC");
-            btn(
-                format!("ppv2-amount-{amount}"),
-                deposit.amount_display.clone(),
-                Btn::Ghost,
-                !net || (!connected && !fixture)
-                    || st.rails_status_gen.is_some()
-                    || st.clear_sign_dispatch_gen.is_some(),
-                cx.listener(move |this, _, window, cx| {
-                    ensure_window_inputs(window, cx, &this.window_id);
-                    let input = with_window_state(cx, &this.window_id, |s| {
-                        s.invalidate_clear_sign("Deposit amount changed.");
-                        s.amount_draft = amount.into();
-                        s.inputs.as_ref().map(|i| i.amount.clone())
-                    });
-                    if let Some(input) = input {
-                        input.update(cx, |i, cx| i.set_value(amount, window, cx));
-                    }
-                    if !deposit.target_address.is_empty() {
-                        this.stage_rail_clear_sign(deposit.clone(), None, cx);
-                    }
-                    cx.notify();
-                }),
-            )
-        }));
+        let presets = wrap_bar()
+            .when(live, |bar| {
+                bar.child(btn(
+                    "ppv2-sync",
+                    pick(syncing, "Syncing…", "Sync pool"),
+                    Btn::Ghost,
+                    !net || !connected
+                        || st.privacy_shield_hidden
+                        || st.wallet_views.pending.is_some()
+                        || st.clear_sign_dispatch_gen.is_some(),
+                    cx.listener(move |this, _, _, cx| {
+                        this.load_wallet_view(
+                            WalletRead::Pool,
+                            move |svc| svc.sync_privacy_pool(cid),
+                            |s, stats| s.wallet_views.pool = Some(stats),
+                            cx,
+                        );
+                    }),
+                ))
+            })
+            .children(["100", "500", "1000", "5000"].map(|amount| {
+                let mut deposit = shield.clone();
+                deposit.amount_display = format!("{amount} USDC");
+                btn(
+                    format!("ppv2-amount-{amount}"),
+                    deposit.amount_display.clone(),
+                    Btn::Ghost,
+                    !net || (!connected && !fixture)
+                        || st.rails_status_gen.is_some()
+                        || st.clear_sign_dispatch_gen.is_some(),
+                    cx.listener(move |this, _, window, cx| {
+                        ensure_window_inputs(window, cx, &this.window_id);
+                        let input = with_window_state(cx, &this.window_id, |s| {
+                            s.invalidate_clear_sign("Deposit amount changed.");
+                            s.amount_draft = amount.into();
+                            s.inputs.as_ref().map(|i| i.amount.clone())
+                        });
+                        if let Some(input) = input {
+                            input.update(cx, |i, cx| i.set_value(amount, window, cx));
+                        }
+                        if !deposit.target_address.is_empty() {
+                            this.stage_rail_clear_sign(deposit.clone(), None, cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+            }));
         let mut rows = vec![
             self.rail_runtime_status_row(st, PrivateFundsRailId::PrivacyPoolsV2, cx),
             pf_row(format!("{chain} pool"), pool_detail, presets, cx),
@@ -1486,6 +1589,10 @@ impl WorkspaceWindow {
                 |s, c| {
                     if s.ppv2_chain != c {
                         s.ppv2_chain = c;
+                        s.wallet_views.pool = None;
+                        if matches!(s.wallet_views.pending, Some((WalletRead::Pool, _))) {
+                            s.wallet_views.pending = None;
+                        }
                         s.invalidate_clear_sign(
                             "Privacy Pools v2 network changed — re-stage review.",
                         );

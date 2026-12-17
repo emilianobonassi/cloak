@@ -36,7 +36,7 @@ use super::rail_panels::ppv2_chain_meta;
 use super::shell::{choice_bar, input_strip, pf_row};
 use super::state::{
     ActivePrivateModal, AllowanceItem, MoneriumEnvChoice, PrivateFundsUiState, StagedConfirmEffect,
-    copy_owned_secret_to_clipboard, ensure_window_inputs, parse_nonzero_evm_addr,
+    WalletRead, copy_owned_secret_to_clipboard, ensure_window_inputs, parse_nonzero_evm_addr,
     scrub_owned_clipboard_if_matching, wipe_opt_secret, wipe_secret_string, with_window_state,
 };
 
@@ -250,7 +250,6 @@ impl WorkspaceWindow {
                 s.seed_status_note = None;
             }
             s.bump_generation();
-            s.discard_quote();
             s.pending_input_sync = Some(s.active_rail);
             s.active_modal = ActivePrivateModal::None;
             (true, revealed)
@@ -273,7 +272,10 @@ impl WorkspaceWindow {
         if let Some(plan) = &st.clear_sign_plan
             && plan.rail == PrivateFundsRailId::Overview
         {
-            let expiry = &plan.approval_binding.expires_at_rfc3339;
+            let quoted = st.wallet_views.quote.as_ref();
+            let expiry = super::state::quote_expiry(plan, quoted)
+                .map(|time| time.to_rfc3339())
+                .unwrap_or_else(|| "Expired".into());
             let body = col()
                 .child(kv_sub(
                     "Request",
@@ -289,10 +291,52 @@ impl WorkspaceWindow {
                     div(),
                     cx,
                 ))
+                .when(
+                    matches!(st.wallet_views.pending, Some((WalletRead::Quote, _))),
+                    |body| body.child(quiet_value("Getting a quote over Tor…", cx)),
+                )
+                .when_some(quoted, |body, q| {
+                    let unit = &q.destination_token_symbol;
+                    body.child(kv_sub(
+                        "Minimum received",
+                        format!("Fee · {} {}", q.fee_decimal, q.source_token_symbol),
+                        format!("{} {unit}", q.min_received_decimal),
+                        cx,
+                    ))
+                    .when_some(q.expected_buy_amount_decimal.as_ref(), |body, amount| {
+                        body.child(kv_sub(
+                            "Expected amount",
+                            "Before slippage",
+                            format!("{amount} {unit}"),
+                            cx,
+                        ))
+                    })
+                    .when_some(q.estimated_ai_credits_usd.as_ref(), |body, credits| {
+                        body.child(kv_sub(
+                            "Estimated credits",
+                            "Provider pricing may vary.",
+                            format!("${credits}"),
+                            cx,
+                        ))
+                    })
+                    .when_some(
+                        q.fresh_ephemeral_address.clone(),
+                        |body, address| {
+                            body.child(selectable_row(
+                                "pf-quote-one-time",
+                                "One-time address · Preview only",
+                                address,
+                                true,
+                                div(),
+                                cx,
+                            ))
+                        },
+                    )
+                })
                 .child(kv_sub(
                     "Expires",
                     "Editing any field cancels this preview.",
-                    expiry.clone(),
+                    expiry,
                     cx,
                 ));
             #[cfg(any(test, feature = "fixture-pilot"))]
@@ -627,7 +671,7 @@ impl WorkspaceWindow {
                             now.policy_epoch,
                         );
                         if current.approval_binding.approval_id != id
-                            || super::state::quote_lifetime(current).is_none()
+                            || super::state::quote_expiry(current, None).is_none()
                             || g.stale
                             || g.posture_blocked
                             || s.active_modal != ActivePrivateModal::ClearSign
@@ -2086,30 +2130,34 @@ impl WorkspaceWindow {
         } else {
             pick(tor_available, "Active", "Tor required")
         };
-        let blocked = offline_or_local || !tor_available || st.privacy_shield_hidden;
         let fixture = self.service.is_fixture_mode();
+        let preview = self.break_ui_mode(cx) != BreakUiMode::Normal;
+        let blocked = offline_or_local || !tor_available || st.privacy_shield_hidden;
+        let views = &st.wallet_views;
         let detail = if blocked {
             "Unlock Private Funds, show balances and connect through Tor."
         } else if fixture {
-            "Simulation only. Settle a Fund AI sample to add a one-time vault."
-        } else if st.wallet_chain_id.is_some() {
-            "Wallet connected. Live vault balances and sweeps are unavailable."
+            "Fixture preview. Settle a Fund AI sample to add a test vault."
+        } else if preview {
+            "Leave the preview to check wallet balances."
+        } else if st.wallet_chain_id.is_none() {
+            "Open a wallet in Vault & Seed to check balances."
+        } else if views.vaults.as_ref().is_some_and(|rows| rows.is_empty()) {
+            "No one-time vaults in this wallet."
         } else {
-            "No wallet connection verified. Refresh checks wallet status only."
+            "Check balances over Tor. Sweep previews never move funds."
         };
-        let probing = st.rails_status_gen.is_some();
+        let probing = matches!(views.pending, Some((WalletRead::Vaults, _)));
         let body = col().child(pf_row(
             "One-time vaults",
             detail,
             btn(
                 "pf-audit-refresh",
-                pick(
-                    probing,
-                    "Refreshing…",
-                    pick(fixture, "Refresh vaults", "Refresh wallet"),
-                ),
+                pick(probing, "Refreshing…", "Refresh vaults"),
                 Btn::Ghost,
-                blocked || probing,
+                blocked
+                    || views.pending.is_some()
+                    || (!fixture && (preview || st.wallet_chain_id.is_none())),
                 cx.listener(|this, _, _, cx| {
                     #[cfg(any(test, feature = "fixture-pilot"))]
                     if this.service.is_fixture_mode() {
@@ -2122,11 +2170,66 @@ impl WorkspaceWindow {
                         });
                         return;
                     }
-                    this.refresh_private_rails_runtime_status(cx);
+                    this.load_wallet_view(
+                        WalletRead::Vaults,
+                        DesktopService::ephemeral_vaults,
+                        |s, vaults| s.wallet_views.vaults = Some(vaults.into()),
+                        cx,
+                    );
                 }),
             ),
             cx,
         ));
+        let body = body.when(!blocked && !fixture && !preview, |body| {
+            body.children(
+                views
+                    .vaults
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|vault| {
+                        let index = vault.address_index;
+                        let checking =
+                            matches!(views.pending, Some((WalletRead::Sweep(i), _)) if i == index);
+                        let action = wrap_bar().when_some(vault.sweep_request_id, |bar, id| {
+                            bar.child(btn(
+                                format!("pf-sweep-preview-{index}"),
+                                pick(checking, "Checking…", "Preview sweep to my pool"),
+                                Btn::Ghost,
+                                views.pending.is_some(),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.load_wallet_view(
+                                        WalletRead::Sweep(index),
+                                        move |svc| svc.simulate_owner_pool_sweep(index, id),
+                                        |s, simulation| s.wallet_views.sweep = Some(simulation),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        });
+                        let mut detail = format!(
+                            "{} · {}",
+                            vault.ephemeral_address,
+                            super::models::vault_summary(vault)
+                        );
+                        if let Some(sim) = views.sweep.as_ref().filter(|v| v.address_index == index)
+                        {
+                            detail.push_str(&format!(
+                                " · Preview only · {} {} to your {} pool. Exact fees unavailable.",
+                                sim.amount_decimal, sim.symbol, sim.pool
+                            ));
+                        }
+                        selectable_row(
+                            format!("pf-vault-{index}"),
+                            format!("Vault #{index}"),
+                            detail,
+                            true,
+                            action,
+                            cx,
+                        )
+                    }),
+            )
+        });
         #[cfg(any(test, feature = "fixture-pilot"))]
         let body = body.when(!blocked && fixture, |body| {
             body.children(
@@ -2146,11 +2249,6 @@ impl WorkspaceWindow {
             ("Private Funds Tor", "Separate from AI traffic", connection),
             ("Network reads", "Multiple providers over Tor", reads),
             ("Proofs", "Local proofs and bulk screening", "Policy"),
-            (
-                "One-time addresses",
-                "Wallet audit unavailable",
-                "Not verified",
-            ),
         ];
         let body = body
             .child(section_kv(
@@ -2165,7 +2263,7 @@ impl WorkspaceWindow {
         self.modal_chrome(
             "private-audit-modal",
             "Vaults and privacy",
-            "Wallet status and privacy settings. Sweeps can only return funds to your own pool.",
+            "Wallet status and privacy settings. Sweep previews are read-only.",
             body,
             cx,
         )
