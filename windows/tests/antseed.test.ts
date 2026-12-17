@@ -2,11 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   ANTSEED_OS_CAPABILITY_MATRIX,
+  buildWashFlaggedSet,
   estimateOfferJobUsd,
   filterAndSortAntscanOffers,
   formatOfferPrice,
   hasSpareCapacity,
   isFreeOffer,
+  isOfferWashFlagged,
   routeForOffer,
   validateAntseedRoute,
   type AntscanOfferDto,
@@ -72,4 +74,29 @@ test("antseed 3-OS capability matrix honestly distinguishes macOS native Colony 
   assert.ok(mac && mac.colony.includes("Built-in"));
   assert.ok(win && win.colony.includes("Gated"));
   assert.ok(lin && lin.colony.includes("Gated"));
+});
+
+test("antseed wash-flag matching ignores malformed sellers and non-string sellerAddress without throwing", () => {
+  for (const bad of [undefined, null, {}, "nope", 42, true]) {
+    assert.equal(buildWashFlaggedSet(bad).size, 0);
+  }
+  const washSet = buildWashFlaggedSet([
+    null,
+    undefined,
+    "0x1111",
+    99,
+    { trust: { washFlagged: true } },
+    { address: 12345, trust: { washFlagged: true } },
+    { address: null, trust: { washFlagged: true } },
+    { address: "0x1111", trust: "bad" },
+    { address: "0x2222", trust: null },
+    { address: "0x3333", trust: { washFlagged: false } },
+    { address: "0xAaBbCc", trust: { washFlagged: true } },
+  ]);
+  assert.deepEqual([...washSet], ["0xaabbcc"]);
+  assert.equal(isOfferWashFlagged({ sellerAddress: "0xAABBCC" }, washSet), true);
+  assert.equal(isOfferWashFlagged({ sellerAddress: "0x3333" }, washSet), false);
+  for (const badAddr of [undefined, null, 123, {}, [], true]) {
+    assert.equal(isOfferWashFlagged({ sellerAddress: badAddr }, washSet), false);
+  }
 });

@@ -182,6 +182,7 @@ public final class ColonyWorker {
     private var poolCodeTask: Task<Void, Never>?
     private var poolProbeTask: Task<Void, Never>?
     private var activeRequests: [String: Task<Void, Never>] = [:]
+    var hasActiveRequests: Bool { !activeRequests.isEmpty }
     private var sentOutput = Set<String>()
     private var startedStreams = Set<String>()
     private var backoffSeconds: UInt64 = 1
@@ -1074,38 +1075,6 @@ public final class ColonyWorker {
     private func serveRequest(
         _ frame: [String: Any], id: String, connection conn: any ColonyPoolConnection, generation gen: UInt64
     ) async {
-        do {
-            try await executeServeRequest(frame, id: id, connection: conn, generation: gen)
-        } catch let failure as AntseedFailure {
-            if !Task.isCancelled && !startedStreams.contains(id) {
-                await sendResponseError(id: id, message: failure.words, on: conn, generation: gen)
-            }
-        } catch {
-            if !Task.isCancelled && !startedStreams.contains(id) {
-                await sendResponseError(
-                    id: id, message: "Local model server error: \(error.localizedDescription)", on: conn, generation: gen
-                )
-            }
-        }
-    }
-
-    private func executeServeRequest(
-        _ frame: [String: Any], id: String, connection conn: any ColonyPoolConnection, generation gen: UInt64
-    ) async throws {
-        guard frame["method"] as? String == ColonyE2E.routeMethod,
-              frame["path"] as? String == ColonyE2E.routePath,
-              let bodyB64 = frame["body"] as? String,
-              let body = Data(base64Encoded: bodyB64) else {
-            throw AntseedFailure("Unsupported route")
-        }
-        guard ColonyE2E.isSealed(body) else { throw AntseedFailure(ColonyE2E.Failure.notEncrypted.localizedDescription) }
-        guard let session, let workerKeys = keys, phase == .sharing else {
-            throw AntseedFailure("Worker is not currently sharing")
-        }
-        let sealed = try ColonyE2E.inspectRequest(body, workerAddress: workerKeys.address, crypto: crypto)
-        guard sealed.model == session.plan.service else { throw AntseedFailure("Not serving \(sealed.model)") }
-
-        let isCheck = frame["check"] as? Bool == true
         var owed: (channel: String, price: ColonyServicePrice)?
         var answered: ColonyUsageParser.Counts?
         defer {
@@ -1129,6 +1098,50 @@ public final class ColonyWorker {
                 ledger.finished(id)
             }
         }
+        do {
+            try await executeServeRequest(
+                frame, id: id, connection: conn, generation: gen, owed: &owed, answered: &answered
+            )
+        } catch let failure as AntseedFailure {
+            if !Task.isCancelled && !startedStreams.contains(id) {
+                await sendResponseError(id: id, message: failure.words, on: conn, generation: gen)
+            }
+        } catch {
+            if !Task.isCancelled && !startedStreams.contains(id) {
+                await sendResponseError(
+                    id: id, message: "Local model server error: \(error.localizedDescription)", on: conn, generation: gen
+                )
+            }
+        }
+    }
+
+    private func executeServeRequest(
+        _ frame: [String: Any],
+        id: String,
+        connection conn: any ColonyPoolConnection,
+        generation gen: UInt64,
+        owed: inout (channel: String, price: ColonyServicePrice)?,
+        answered: inout ColonyUsageParser.Counts?
+    ) async throws {
+        guard frame["method"] as? String == ColonyE2E.routeMethod,
+              frame["path"] as? String == ColonyE2E.routePath,
+              let bodyB64 = frame["body"] as? String,
+              let body = Data(base64Encoded: bodyB64) else {
+            throw AntseedFailure("Unsupported route")
+        }
+        guard ColonyE2E.isSealed(body) else { throw AntseedFailure(ColonyE2E.Failure.notEncrypted.localizedDescription) }
+        guard let session, let workerKeys = keys, phase == .sharing else {
+            throw AntseedFailure("Worker is not currently sharing")
+        }
+        let sealed: ColonyE2E.SealedRequest
+        do {
+            sealed = try ColonyE2E.inspectRequest(body, workerAddress: workerKeys.address, crypto: crypto)
+        } catch {
+            throw AntseedFailure(error.localizedDescription)
+        }
+        guard sealed.model == session.plan.service else { throw AntseedFailure("Not serving \(sealed.model)") }
+
+        let isCheck = frame["check"] as? Bool == true
 
         var checkMaxTokens: Int?
         var admittedKind = "paid"
@@ -1162,7 +1175,12 @@ public final class ColonyWorker {
         }
 
         guard !Task.isCancelled, connectionGeneration == gen, connection === conn else { return }
-        let opened = try ColonyE2E.decrypt(sealed, key: workerKeys.encryption)
+        let opened: ColonyE2E.OpenedRequest
+        do {
+            opened = try ColonyE2E.decrypt(sealed, key: workerKeys.encryption)
+        } catch {
+            throw AntseedFailure(error.localizedDescription)
+        }
         guard var inner = try? JSONSerialization.jsonObject(with: opened.body) as? [String: Any] else {
             throw AntseedFailure("Decrypted request is not a JSON object")
         }

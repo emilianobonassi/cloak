@@ -122,6 +122,7 @@ struct SendToPrivateWalletSheet: View {
     @State private var directShieldReceipt: (txHash: String, detail: String, tone: Tone)?
     @State private var freshDarkbloomDest: String?
     @State private var allocatingDarkbloom = false
+    @State private var allocateGeneration: UInt64 = 0
     @State private var sweepingVaultIndex: UInt32?
     @State private var vaultsLimit = 4
     @State private var openedShieldedPane = false
@@ -345,19 +346,32 @@ struct SendToPrivateWalletSheet: View {
             }
             TMFlowLayout(spacing: 8) {
                 Button(allocatingDarkbloom ? "Deriving…" : (freshDarkbloomDest == nil ? "Step 1: Fresh Staging Address" : "New Staging Address")) {
+                    allocateGeneration &+= 1
+                    let gen = allocateGeneration
+                    let expectedKind = activeSource?.kind
+                    let expectedRail = rail
                     allocatingDarkbloom = true
                     errorMessage = nil
-                    let cid: UInt64 = rail == .privacyPoolsV2 ? 8453 : 1
+                    let cid: UInt64 = expectedRail == .privacyPoolsV2 ? 8453 : 1
                     let purpose = isAntseed ? "antseed_payout" : "darkbloom_payout"
                     let label = "\(externalPayoutName) Payout"
                     Task {
-                        defer { allocatingDarkbloom = false }
+                        defer {
+                            if gen == allocateGeneration && activeSource?.kind == expectedKind && rail == expectedRail {
+                                allocatingDarkbloom = false
+                            }
+                        }
                         do {
-                            freshDarkbloomDest = try await shielded.allocateEphemeralRecipient(
+                            let addr = try await shielded.allocateEphemeralRecipient(
                                 purpose: purpose, destinationLabel: label, chainId: cid
                             ).address
+                            guard gen == allocateGeneration, activeSource?.kind == expectedKind, rail == expectedRail else { return }
+                            freshDarkbloomDest = addr
                             _ = try? await shielded.loadEphemeralVaults()
-                        } catch { errorMessage = ShieldedWallet.message(for: error) }
+                        } catch {
+                            guard gen == allocateGeneration, activeSource?.kind == expectedKind, rail == expectedRail else { return }
+                            errorMessage = ShieldedWallet.message(for: error)
+                        }
                     }
                 }.controlSize(.small).disabled(!guardsReady || allocatingDarkbloom)
                 if !isAntseed {
@@ -425,6 +439,9 @@ struct SendToPrivateWalletSheet: View {
         step1TxRef = nil
         completedShield = nil
         directShieldReceipt = nil
+        freshDarkbloomDest = nil
+        allocatingDarkbloom = false
+        allocateGeneration &+= 1
     }
     private func fillFraction(_ fraction: Double, from src: CloakFundedSourceWallet) {
         if rail == .privacyPoolsV2 && asset == "ETH" {

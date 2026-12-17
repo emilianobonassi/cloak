@@ -5,8 +5,9 @@ import { errText, formatDateTime } from "../lib/format"
 import { usePolling, useSeqGuard } from "../lib/hooks"
 import { platformLabel } from "../lib/platform"
 import {
-  ANTSEED_OS_CAPABILITY_MATRIX, ANTSEED_WORKLOADS, estimateOfferJobUsd, filterAndSortAntscanOffers,
-  formatOfferPrice, formatUsd, hasSpareCapacity, isFreeOffer, offerKey, routeForOffer, validCount,
+  ANTSEED_OS_CAPABILITY_MATRIX, ANTSEED_WORKLOADS, buildWashFlaggedSet, estimateOfferJobUsd,
+  filterAndSortAntscanOffers, formatOfferPrice, formatUsd, hasSpareCapacity, isFreeOffer,
+  isOfferWashFlagged, offerKey, routeForOffer, validCount,
   type AntscanMarketplaceDto, type AntscanSort, type AntseedBuyerProbeDto, type WorkloadPresetId,
 } from "../lib/antseed"
 import { formatCount, type AppStateSnapshot } from "../types/cloak"
@@ -59,6 +60,11 @@ export function AntseedView({ state, onOpenGeneral, onStartTor, onOpenFunds, onA
   useLayoutEffect(() => {
     setAntscanBusy(false)
     setBuyerBusy(false)
+    if (!buyerAllowed) {
+      setBuyer(null)
+      setBuyerErr(null)
+    }
+    if (!marketAllowed) setAntscanErr(null)
     setTick(Date.now())
     return () => {
       marketSeq.invalidate()
@@ -99,7 +105,11 @@ export function AntseedView({ state, onOpenGeneral, onStartTor, onOpenFunds, onA
   }, [marketAllowed, marketSeq, antscan?.updatedAt])
 
   const probeBuyer = useCallback(async () => {
-    if (!buyerAllowed) return setBuyer(null)
+    if (!buyerAllowed) {
+      setBuyer(null)
+      setBuyerErr(null)
+      return
+    }
     const req = buyerSeq.next()
     setBuyerBusy(true)
     try {
@@ -121,9 +131,7 @@ export function AntseedView({ state, onOpenGeneral, onStartTor, onOpenFunds, onA
   usePolling(true, 60_000, () => setTick(Date.now()))
 
   const offers = antscan?.offerings ?? []
-  const washSet = useMemo(() => new Set(
-    (antscan?.sellers ?? []).filter((s) => s.trust?.washFlagged).map((s) => s.address.toLowerCase()),
-  ), [antscan?.sellers])
+  const washSet = useMemo(() => buildWashFlaggedSet(antscan?.sellers), [antscan?.sellers])
   const routeCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const o of offers) {
@@ -243,7 +251,7 @@ export function AntseedView({ state, onOpenGeneral, onStartTor, onOpenFunds, onA
             title="Couldn't refresh Antscan"
             actions={(
               <div className="flex flex-wrap gap-1.5">
-                {viaTor && <ActionBtn onClick={onStartTor}>Start Tor</ActionBtn>}
+                {viaTor && marketAllowed && <ActionBtn onClick={onStartTor}>Start Tor</ActionBtn>}
                 <ActionBtn disabled={antscanBusy || !marketAllowed} onClick={() => void loadAntscan()}>Retry</ActionBtn>
               </div>
             )}
@@ -320,7 +328,7 @@ export function AntseedView({ state, onOpenGeneral, onStartTor, onOpenFunds, onA
                 const shared = route ? routeCounts.get(route) ?? 0 : 0
                 const est = estimateOfferJobUsd(o, workload)
                 const pinned = pinnedKeys.includes(key)
-                const wash = Boolean(o.sellerAddress && washSet.has(o.sellerAddress.toLowerCase()))
+                const wash = isOfferWashFlagged(o, washSet)
                 const cap = validCount(o.currentLoad) && validCount(o.maxConcurrency) && o.maxConcurrency > 0
                   ? `${formatCount(o.currentLoad)}/${formatCount(o.maxConcurrency)} slots` : null
                 const jobText = isFree ? "Free" : est != null ? `${formatUsd(est)} / job` : formatOfferPrice(o)

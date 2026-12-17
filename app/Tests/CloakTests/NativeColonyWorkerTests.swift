@@ -103,6 +103,34 @@ private struct MockColonyInference: ColonyLocalInferenceClient {
     }
 }
 
+private struct StubPaidColonyCrypto: ColonyCryptoClient {
+    let base = LiveColonyCryptoClient()
+    func generateWorkerKey() throws -> (privateKeyHex: String, address: String) { try base.generateWorkerKey() }
+    func addressFromPrivateKey(_ privateKeyHex: String) throws -> String { try base.addressFromPrivateKey(privateKeyHex) }
+    func keccak256Hex(_ data: Data) throws -> String { try base.keccak256Hex(data) }
+    func personalSignUTF8(privateKeyHex: String, message: String) throws -> String {
+        try base.personalSignUTF8(privateKeyHex: privateKeyHex, message: message)
+    }
+    func verifyBuyerBinding(
+        workers: [String], channelHex: String, exp: UInt64, ciphertext: Data, sigHex: String, claimedBuyer: String
+    ) throws -> (valid: Bool, bindingHex: String?) {
+        let digest = SHA256.hash(data: ciphertext).map { String(format: "%02x", $0) }.joined()
+        return (true, "0x" + digest)
+    }
+    func verifySpendingAuth(
+        channelHex: String, cumulativeAmount: String, metadataHex: String, signatureHex: String,
+        buyer: String, worker: String, deposit: UInt64, chainId: UInt64, channelsAddress: String
+    ) throws -> (attributed: UInt64, cumulative: UInt64) { (1_000, 1_000) }
+    func signPayoutAuth(
+        privateKeyHex: String, chainId: UInt64, pool: String, worker: String, payout: String, nonce: UInt64, deadline: UInt64
+    ) throws -> ColonyPayoutLink {
+        try base.signPayoutAuth(
+            privateKeyHex: privateKeyHex, chainId: chainId, pool: pool, worker: worker,
+            payout: payout, nonce: nonce, deadline: deadline
+        )
+    }
+}
+
 private func hexToData(_ hex: String) throws -> Data {
     let clean = hex.hasPrefix("0x") ? String(hex.dropFirst(2)) : hex
     var out = Data()
@@ -827,5 +855,167 @@ struct NativeColonyWorkerTests {
         #expect(worker.phase == .paused)
         #expect(worker.message?.contains("thermal pressure is high") == true)
         #expect(await worker.stopAndConfirm(expectedLeaseId: 101))
+    }
+
+    @Test("Mid-stream throw emits zero response-error, marks ledger interrupted, and preserves E2E error messages")
+    @MainActor
+    func midStreamThrowSuppressesResponseErrorMarksInterruptedAndPreservesE2EErrors() async throws {
+        let crypto = StubPaidColonyCrypto()
+        let transport = MockColonyTransport()
+        let encKey = P256.KeyAgreement.PrivateKey()
+        let testKeys = try ColonyWorkerKeys.ephemeral(
+            privateKeyHex: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80",
+            encryption: encKey,
+            crypto: crypto
+        )
+        let buyerHex = "0x" + String(repeating: "3c", count: 20)
+        let poolHex = "0x" + String(repeating: "a8", count: 20)
+        let channelHex = "0x" + String(repeating: "cd", count: 32)
+        var chTuple = Data(repeating: 0, count: 9 * 32)
+        chTuple.replaceSubrange(12..<32, with: Data(repeating: 0x3c, count: 20))
+        chTuple.replaceSubrange(44..<64, with: Data(repeating: 0xa8, count: 20))
+        chTuple[94] = 0x27
+        chTuple[95] = 0x10
+        chTuple[8 * 32 + 31] = 1
+        let chTupleHex = "0x" + chTuple.map { String(format: "%02x", $0) }.joined()
+
+        let thrownCount = Mutex(0)
+        let model = AntseedLocalModel(server: "mlx-serve", baseURL: "http://127.0.0.1:11234", model: "qwen3.5-9b")
+        let mockInference = MockColonyInference { _, _, _, onSSEEvent in
+            try await onSSEEvent(#"data: {"choices":[{"delta":{"content":"Hi"}}]}"#, nil)
+            thrownCount.withLock { $0 += 1 }
+            throw URLError(.networkConnectionLost)
+        }
+        var parts = AntseedMode.Parts(
+            find: { .missing },
+            run: { _, _, _ in Antseed.Output(status: 0, stdout: "", stderr: "") },
+            fetchMarket: { () async throws(AntseedFailure) in throw AntseedFailure("unused") },
+            allowsCloud: { true },
+            allowsServing: { true },
+            localModels: { [model] },
+            acquireWorkLease: { _ in .success(102) }
+        )
+        parts.colonyCrypto = crypto
+        parts.colonyTransport = transport
+        parts.colonyInference = mockInference
+        parts.colonyKeyLoader = { _ in testKeys }
+        parts.colonyChainFactory = { urls in
+            ColonyChainClient(rpcURLs: urls, timeout: 2, crypto: crypto) { _, body, _ in
+                let req = (try? JSONSerialization.jsonObject(with: body) as? [String: Any]) ?? [:]
+                switch req["method"] as? String {
+                case "eth_chainId": return Data(#"{"jsonrpc":"2.0","id":1,"result":"0x2105"}"#.utf8)
+                case "eth_call": return Data(#"{"jsonrpc":"2.0","id":1,"result":"\#(chTupleHex)"}"#.utf8)
+                default: return Data(#"{"jsonrpc":"2.0","id":1,"result":"0x"}"#.utf8)
+                }
+            }
+        }
+
+        let worker = AntseedMode(parts: parts).colony
+        worker.plan.pool = "wss://pool.example.org"
+        worker.plan.service = "qwen3.5-9b"
+        worker.plan.modelID = model.id
+        worker.start(model: model)
+        for _ in 0..<100 where transport.latestConnection == nil { try? await Task.sleep(for: .milliseconds(5)) }
+        let conn = try #require(transport.latestConnection)
+        conn.pushIncoming(#"{"t":"challenge","version":1,"pool":"p1","nonce":"n1","seller":"\#(poolHex)"}"#)
+        for _ in 0..<100 where !conn.sentFrames.contains(where: { $0["t"] as? String == "hello" }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let welcome = #"{"t":"welcome","workerId":"w1","accepted":["qwen3.5-9b"],"rejected":[],"#
+            + #""workerShareBps":8500,"prices":{"qwen3.5-9b":{"inputUsdPerMillion":1,"outputUsdPerMillion":1}}}"#
+        conn.pushIncoming(welcome)
+        for _ in 0..<100 where worker.phase != .sharing { try? await Task.sleep(for: .milliseconds(5)) }
+
+        func makeSealedBody(prompt: String, paid: Bool, tamperWK: Bool = false) throws -> String {
+            let eph = P256.KeyAgreement.PrivateKey()
+            let shared = try eph.sharedSecretFromKeyAgreement(with: encKey.publicKey)
+            let salt = eph.publicKey.x963Representation + encKey.publicKey.x963Representation
+            let derived = shared.hkdfDerivedSymmetricKey(
+                using: SHA256.self, salt: salt, sharedInfo: Data(ColonyE2E.domain.utf8), outputByteCount: 64
+            ).withUnsafeBytes { Data($0) }
+            let wrapKey = SymmetricKey(data: derived.prefix(32))
+            let contentKey = SymmetricKey(size: .bits256)
+            let workerLower = testKeys.address.lowercased()
+            var wk = try ColonyE2E.sealGCM(
+                wrapKey, seq: 0, aad: Data("\(ColonyE2E.domain)|wrap|\(workerLower)|qwen3.5-9b".utf8),
+                contentKey.withUnsafeBytes { Data($0) }
+            )
+            if tamperWK { wk[0] ^= 0xFF }
+            let inner = Data(#"{"model":"qwen3.5-9b","stream":true,"messages":[{"role":"user","content":"\#(prompt)"}]}"#.utf8)
+            let ct = try ColonyE2E.sealGCM(
+                contentKey, seq: 0, aad: Data("\(ColonyE2E.domain)|req|POST /v1/chat/completions|\(workerLower)|qwen3.5-9b".utf8),
+                inner
+            )
+            var env: [String: Any] = [
+                "v": 3,
+                "recipients": [[
+                    "worker": testKeys.address,
+                    "epk": eph.publicKey.x963Representation.base64EncodedString(),
+                    "wk": wk.base64EncodedString(),
+                ]],
+                "ct": ct.base64EncodedString(),
+            ]
+            if paid {
+                env["buyer"] = buyerHex
+                env["channel"] = channelHex
+                env["exp"] = UInt64(Date().timeIntervalSince1970) + 300
+                env["sig"] = "0x00"
+                env["pay"] = ["cumulativeAmount": "1000", "metadata": "0x00", "signature": "0x00"]
+            }
+            return try JSONSerialization.data(withJSONObject: ["model": "qwen3.5-9b", "antseed_e2e": env]).base64EncodedString()
+        }
+
+        func pushRequest(id: String, bodyB64: String, check: Bool) throws {
+            let payload: [String: Any] = [
+                "t": "request", "id": id, "method": "POST", "path": "/v1/chat/completions", "body": bodyB64, "check": check,
+            ]
+            conn.pushIncoming(try String(data: JSONSerialization.data(withJSONObject: payload), encoding: .utf8)!)
+        }
+
+        // 1. inspectRequest failure emits ColonyE2E.Failure message directly (not "Local model server error:")
+        let badVerB64 = try JSONSerialization.data(
+            withJSONObject: ["model": "qwen3.5-9b", "antseed_e2e": ["v": 99]]
+        ).base64EncodedString()
+        try pushRequest(id: "bad-ver", bodyB64: badVerB64, check: true)
+        for _ in 0..<100 where !conn.sentFrames.contains(where: { $0["id"] as? String == "bad-ver" && $0["t"] as? String == "response-error" }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let badVerErr = try #require(
+            conn.sentFrames.first(where: { $0["id"] as? String == "bad-ver" && $0["t"] as? String == "response-error" })?["message"] as? String
+        )
+        #expect(badVerErr == ColonyE2E.Failure.unsupportedVersion.localizedDescription)
+
+        // 2. decrypt failure emits localizedDescription directly (not "Local model server error:")
+        try pushRequest(id: "bad-dec", bodyB64: try makeSealedBody(prompt: "bad", paid: false, tamperWK: true), check: true)
+        for _ in 0..<100 where !conn.sentFrames.contains(where: { $0["id"] as? String == "bad-dec" && $0["t"] as? String == "response-error" }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let badDecErr = try #require(
+            conn.sentFrames.first(where: { $0["id"] as? String == "bad-dec" && $0["t"] as? String == "response-error" })?["message"] as? String
+        )
+        #expect(!badDecErr.hasPrefix("Local model server error:"))
+
+        // 3. Two paid mid-stream throws emit response-start + response-chunk, zero response-error, and mark ledger interrupted
+        for (idx, reqId) in ["paid-1", "paid-2"].enumerated() {
+            try pushRequest(id: reqId, bodyB64: try makeSealedBody(prompt: "p-\(idx)", paid: true), check: false)
+            for _ in 0..<200 where thrownCount.withLock({ $0 }) <= idx || worker.hasActiveRequests {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let frames = conn.sentFrames.filter { $0["id"] as? String == reqId }
+            #expect(frames.contains { $0["t"] as? String == "response-start" })
+            #expect(frames.contains { $0["t"] as? String == "response-chunk" })
+            #expect(!frames.contains { $0["t"] as? String == "response-error" })
+        }
+
+        // 4. Third paid request on same channel is rejected by the ledger's interrupted-answer cooldown
+        try pushRequest(id: "paid-3", bodyB64: try makeSealedBody(prompt: "p-2", paid: true), check: false)
+        for _ in 0..<200 where !conn.sentFrames.contains(where: { $0["id"] as? String == "paid-3" && $0["t"] as? String == "response-error" }) {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let cooldownErr = try #require(
+            conn.sentFrames.first(where: { $0["id"] as? String == "paid-3" && $0["t"] as? String == "response-error" })?["message"] as? String
+        )
+        #expect(cooldownErr.contains("2 answers on this channel were cut off recently"))
+        #expect(await worker.stopAndConfirm(expectedLeaseId: 102))
     }
 }

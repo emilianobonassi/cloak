@@ -146,6 +146,23 @@ export function formatOfferPrice(o: AntscanOfferDto): string {
 
 export const offerKey = (o: AntscanOfferDto): string => `${o.id}|${o.peerId ?? ""}|${o.provider ?? ""}|${o.service}`
 
+export function buildWashFlaggedSet(sellers: unknown): Set<string> {
+  const out = new Set<string>()
+  if (!Array.isArray(sellers)) return out
+  for (const s of sellers) {
+    if (!s || typeof s !== "object") continue
+    const rec = s as { address?: unknown; trust?: { washFlagged?: unknown } | null }
+    if (rec.trust && typeof rec.trust === "object" && rec.trust.washFlagged && typeof rec.address === "string") {
+      out.add(rec.address.toLowerCase())
+    }
+  }
+  return out
+}
+
+export function isOfferWashFlagged(offer: { sellerAddress?: unknown }, washSet: ReadonlySet<string>): boolean {
+  return typeof offer.sellerAddress === "string" && washSet.has(offer.sellerAddress.toLowerCase())
+}
+
 export interface AntscanFilterOptions {
   query: string
   freeOnly: boolean
