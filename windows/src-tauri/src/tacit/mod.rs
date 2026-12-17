@@ -196,8 +196,11 @@ pub(crate) async fn run_tacit_action(
                     "Local prover health probe is paused in Local only / Offline mode.".into(),
                 ));
             }
-            let client = cloak_core::build_strict_loopback_client(Duration::from_secs(3))
-                .map_err(|e| AppError::Runtime(e.to_string()))?;
+            let client = cloak_core::build_strict_loopback_client(
+                Some(Duration::from_secs(2)),
+                Duration::from_secs(3),
+            )
+            .map_err(|e| AppError::Runtime(e.to_string()))?;
             let resp = client.get(PROVER_HEALTH_URL).send().await.map_err(|_| {
                 AppError::Runtime("No local tacit-prover answered on 127.0.0.1:47815.".into())
             })?;
