@@ -53,6 +53,24 @@ fn main() {
     code.push_str("];\n");
 
     fs::write(&out_file, code).expect("write offline_docs_bundle.rs");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        // `ort-sys` statically links CoreML ObjC objects referencing `___isPlatformVersionAtLeast`,
+        // which lives in `libclang_rt.osx.a` (omitted by `rustc`'s `-nodefaultlibs` on release link).
+        println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+        if let Ok(out) = std::process::Command::new("clang")
+            .arg("--print-resource-dir")
+            .output()
+            && out.status.success()
+        {
+            let res_dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let darwin_dir = PathBuf::from(&res_dir).join("lib/darwin");
+            if !res_dir.is_empty() && darwin_dir.join("libclang_rt.osx.a").is_file() {
+                println!("cargo:rustc-link-search=native={}", darwin_dir.display());
+                println!("cargo:rustc-link-lib=static=clang_rt.osx");
+            }
+        }
+    }
 }
 
 fn validate_relative_page_path(rel: &str) -> Result<(), String> {
