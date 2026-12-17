@@ -1231,6 +1231,64 @@ pub(crate) fn parse_hex_u64_strict(raw: Option<&str>) -> Option<u64> {
     u64::from_str_radix(raw?.trim().strip_prefix("0x")?, 16).ok()
 }
 
+pub(crate) fn parse_hex_u128_strict(raw: Option<&str>) -> Option<u128> {
+    u128::from_str_radix(raw?.trim().strip_prefix("0x")?, 16).ok()
+}
+
+pub(crate) fn parse_nonzero_tx_hash(raw: Option<&str>, place: &'static str) -> Result<String, Failure> {
+    let s = raw.map(str::trim).ok_or_else(|| {
+        Failure::new(
+            Code::Network,
+            "Submission endpoint returned no transaction hash; reconcile against on-chain nullifiers before retrying.",
+            place,
+        )
+    })?;
+    let hex_body = s.strip_prefix("0x").ok_or_else(|| {
+        Failure::new(Code::Network, "Submission endpoint returned a malformed transaction hash.", place)
+    })?;
+    if hex_body.len() != 64
+        || !hex_body.bytes().all(|b| b.is_ascii_hexdigit())
+        || hex_body.bytes().all(|b| b == b'0')
+    {
+        return Err(Failure::new(
+            Code::Network,
+            "Submission endpoint returned an invalid or all-zero transaction hash.",
+            place,
+        ));
+    }
+    Ok(s.to_owned())
+}
+
+pub(crate) fn extract_verified_asp_root(asp: &Value) -> Result<String, Failure> {
+    Failure::reject_if(
+        asp["rootMatchesOnChain"] != Value::Bool(true),
+        "ASP association-set leaves failed Poseidon LeanIMT verification against ASPRegistry.latestASPRoot().",
+        "pp asp root_mismatch",
+    )?;
+    asp["onChainRoot"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::rejected("ASP sync returned an empty or missing on-chain root.", "pp asp missing_root"))
+}
+
+pub(crate) fn resolve_finalized_block(fin: &Value, require_finalized: bool) -> Result<Option<u64>, Failure> {
+    if fin["status"] == "finalized" {
+        return Ok(Some(
+            parse_hex_u64_strict(fin["blockNumber"].as_str())
+                .ok_or_else(|| Failure::network("pp rpc finalized_block"))?,
+        ));
+    }
+    if require_finalized {
+        return Err(Failure::rejected(
+            "RPC finality tag is unavailable; refusing unsafe unfinalized Privacy Pools sync.",
+            "pp rpc finality_unavailable",
+        ));
+    }
+    Ok(None)
+}
+
 pub(crate) fn parse_string_array(val: &Value) -> Vec<String> {
     val.as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
