@@ -245,6 +245,7 @@ public struct Turn: Codable, Identifiable, Sendable, Equatable {
     public var steps: [Step]?
     public var tokens: Tokens?
     public var nearSignature: NearResponseSignature?
+    public var nearProof: NearProof?
     public var surplusReceipt: SurplusTurnReceipt?
     public var attachments: [AttachedFile]?
     public var cloudUsage: CloudUsageReceipt?
@@ -252,12 +253,22 @@ public struct Turn: Codable, Identifiable, Sendable, Equatable {
 
     public init(
         id: UUID = UUID(), original: String, reworded: String?, answer: String? = nil, thinking: String? = nil,
-        steps: [Step]? = nil, nearSignature: NearResponseSignature? = nil, surplusReceipt: SurplusTurnReceipt? = nil,
+        steps: [Step]? = nil, nearSignature: NearResponseSignature? = nil, nearProof: NearProof? = nil,
+        surplusReceipt: SurplusTurnReceipt? = nil,
         attachments: [AttachedFile]? = nil, cloudUsage: CloudUsageReceipt? = nil, answeredAt: Date? = nil
     ) {
-        self.id = id; self.original = original; self.reworded = reworded; self.answer = answer; self.thinking = thinking
-        self.steps = steps; self.nearSignature = nearSignature; self.surplusReceipt = surplusReceipt
-        self.attachments = attachments; self.cloudUsage = cloudUsage; self.answeredAt = answeredAt
+        self.id = id
+        self.original = original
+        self.reworded = reworded
+        self.answer = answer
+        self.thinking = thinking
+        self.steps = steps
+        self.nearSignature = nearSignature
+        self.nearProof = nearProof
+        self.surplusReceipt = surplusReceipt
+        self.attachments = attachments
+        self.cloudUsage = cloudUsage
+        self.answeredAt = answeredAt
     }
 
     public var sent: String { reworded ?? original }

@@ -556,37 +556,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let ordered = list.first(where: { $0.id == preferredID }).map { [$0] + list.filter { $0.id != preferredID } } ?? list
                     return try NearModel.openAIModelsJSON(for: ordered)
                 },
-                nearComplete: { body in
-                    let (route, proofAge, defaultModel, allowedModels, requireSignature) = await MainActor.run {
+                nearCompleteVerified: { body in
+                    let cfg = await MainActor.run {
                         let s = AppSettings.standard
-                        return (resolveNearRoute(), s.proofFreshness, s.nearModel, nearMode.allowedModelIDs, s.nearRequireSignature)
+                        return (
+                            route: resolveNearRoute(), proofAge: s.proofFreshness, defaultModel: s.nearModel,
+                            allowedModels: nearMode.allowedModelIDs, requireSignature: s.nearRequireSignature,
+                            gen: nearMode.currentCheckGeneration
+                        )
                     }
-                    guard let route else {
-                        throw LocalServerDiscovery.DiscoveryError.unreachable("Start Cloak to route NEAR AI through Tor, or turn off Tor for NEAR in Settings.")
+                    guard let route = cfg.route else {
+                        throw LocalServerDiscovery.DiscoveryError.unreachable(
+                            "Start Cloak to route NEAR AI through Tor, or turn off Tor for NEAR in Settings."
+                        )
                     }
                     do throws(NearStop) {
-                        let data = try await near.complete(defaultModel: defaultModel, allowedModels: allowedModels, route: route, proofAge: proofAge, key: { try NearKeychain.key() }, body: body, requireSignature: requireSignature)
-                        await MainActor.run { nearMode.noteKeyVerified() }
-                        return data
+                        let res = try await near.completeWithEvidence(
+                            defaultModel: cfg.defaultModel, allowedModels: cfg.allowedModels, route: route,
+                            proofAge: cfg.proofAge, key: { try NearKeychain.key() }, body: body,
+                            requireSignature: cfg.requireSignature
+                        )
+                        let model = ((try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["model"] as? String)
+                            ?? cfg.defaultModel
+                        await MainActor.run {
+                            nearMode.recordVerifiedProof(res.proof, model: model, route: route, generation: cfg.gen)
+                        }
+                        return res
                     } catch {
-                        if error.kind == .key || (error.kind == .status && [401, 403].contains(error.code)) { await MainActor.run { nearMode.noteKeyRejected() } }
+                        if error.kind == .key || (error.kind == .status && [401, 403].contains(error.code)) {
+                            await MainActor.run { nearMode.noteKeyRejected(generation: cfg.gen) }
+                        }
                         throw error
                     }
                 },
                 nearStream: { body, onChunk in
-                    let (route, proofAge, defaultModel, allowedModels, requireSignature) = await MainActor.run {
+                    let cfg = await MainActor.run {
                         let s = AppSettings.standard
-                        return (resolveNearRoute(), s.proofFreshness, s.nearModel, nearMode.allowedModelIDs, s.nearRequireSignature)
+                        return (
+                            route: resolveNearRoute(), proofAge: s.proofFreshness, defaultModel: s.nearModel,
+                            allowedModels: nearMode.allowedModelIDs, requireSignature: s.nearRequireSignature,
+                            gen: nearMode.currentCheckGeneration
+                        )
                     }
-                    guard let route else {
-                        throw LocalServerDiscovery.DiscoveryError.unreachable("Start Cloak to route NEAR AI through Tor, or turn off Tor for NEAR in Settings.")
+                    guard let route = cfg.route else {
+                        throw LocalServerDiscovery.DiscoveryError.unreachable(
+                            "Start Cloak to route NEAR AI through Tor, or turn off Tor for NEAR in Settings."
+                        )
                     }
                     do {
-                        let res = try await near.completeStream(defaultModel: defaultModel, allowedModels: allowedModels, route: route, proofAge: proofAge, key: { try NearKeychain.key() }, body: body, requireSignature: requireSignature, onChunk: onChunk)
-                        await MainActor.run { nearMode.noteKeyVerified() }
+                        let res = try await near.completeStream(
+                            defaultModel: cfg.defaultModel, allowedModels: cfg.allowedModels, route: route,
+                            proofAge: cfg.proofAge, key: { try NearKeychain.key() }, body: body,
+                            requireSignature: cfg.requireSignature, onChunk: onChunk
+                        )
+                        let model = ((try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["model"] as? String)
+                            ?? cfg.defaultModel
+                        await MainActor.run {
+                            nearMode.recordVerifiedProof(res.proof, model: model, route: route, generation: cfg.gen)
+                        }
                         return res
                     } catch let error as NearStop {
-                        if error.kind == .key || (error.kind == .status && [401, 403].contains(error.code)) { await MainActor.run { nearMode.noteKeyRejected() } }
+                        if error.kind == .key || (error.kind == .status && [401, 403].contains(error.code)) {
+                            await MainActor.run { nearMode.noteKeyRejected(generation: cfg.gen) }
+                        }
                         throw error
                     }
                 },

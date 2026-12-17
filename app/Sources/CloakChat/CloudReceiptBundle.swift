@@ -108,7 +108,11 @@ public struct CloudReceiptBundle: Codable, Equatable, Sendable {
             providerEvidenceNote = receipt.providerEvidenceNote
             usage = receipt.usage
             let execScope: String? = if receipt.nearSignature?.isVerified == true {
-                "Verified NEAR response signature (see provider attestation scope)."
+                "Verified NEAR response signature (Intel TDX + NVIDIA GPU enclave attested; "
+                    + "proves enclave server & Ed25519 key, not model weights or host non-retention)."
+            } else if receipt.nearProof != nil {
+                "Intel TDX + NVIDIA GPU enclave attested "
+                    + "(proves enclave server & key, not model weights or host non-retention)."
             } else if receipt.phala != nil {
                 "Verified Phala gateway hardware attestation and receipt; downstream serving hosts are vouched by the gateway."
             } else {

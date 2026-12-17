@@ -281,15 +281,40 @@ public struct SentCloudReceipt: Codable, Identifiable, Sendable, Equatable {
     public let wireMessages: [CloudWireMessage], replacements: [CloudRequestReplacement], replacementCount: Int, includedContext: CloudIncludedContext
     public var spending: CloudSpendingSummary
     public let rewrittenLocally: Bool, degradedNotice: String?, sentAt: Date
-    public var restoredPlaceholderCount: Int, nearSignature: NearResponseSignature?, usage: CloudUsageReceipt?, surplusReceipt: SurplusTurnReceipt?
-    public var phala: PhalaEvidence?, providerEvidenceNote: String?
+    public var nearProof: NearProof?
+    public var restoredPlaceholderCount: Int
+    public var nearSignature: NearResponseSignature?
+    public var usage: CloudUsageReceipt?
+    public var surplusReceipt: SurplusTurnReceipt?
+    public var phala: PhalaEvidence?
+    public var providerEvidenceNote: String?
 
-    public init(from prepared: PreparedCloudRequest, sentAt: Date = .now, restoredPlaceholderCount: Int = 0, nearSignature: NearResponseSignature? = nil, usage: CloudUsageReceipt? = nil, surplusReceipt: SurplusTurnReceipt? = nil, providerEvidenceNote: String? = nil) {
-        conversationID = prepared.conversationID; turnID = prepared.turnID; providerName = prepared.providerName; modelName = prepared.modelName
-        destination = prepared.destination; transport = prepared.transport; outgoingText = prepared.outgoingText; wireMessages = prepared.wireMessages
-        replacements = prepared.replacements; replacementCount = prepared.replacementCount; includedContext = prepared.includedContext; spending = prepared.spending
-        rewrittenLocally = prepared.rewrittenLocally; degradedNotice = prepared.degradedNotice; self.sentAt = sentAt
-        self.restoredPlaceholderCount = restoredPlaceholderCount; self.nearSignature = nearSignature; self.usage = usage; self.surplusReceipt = surplusReceipt; self.providerEvidenceNote = providerEvidenceNote
+    public init(
+        from prepared: PreparedCloudRequest, sentAt: Date = .now, restoredPlaceholderCount: Int = 0,
+        nearSignature: NearResponseSignature? = nil, nearProof: NearProof? = nil, usage: CloudUsageReceipt? = nil,
+        surplusReceipt: SurplusTurnReceipt? = nil, providerEvidenceNote: String? = nil
+    ) {
+        conversationID = prepared.conversationID
+        turnID = prepared.turnID
+        providerName = prepared.providerName
+        modelName = prepared.modelName
+        destination = prepared.destination
+        transport = prepared.transport
+        outgoingText = prepared.outgoingText
+        wireMessages = prepared.wireMessages
+        replacements = prepared.replacements
+        replacementCount = prepared.replacementCount
+        includedContext = prepared.includedContext
+        spending = prepared.spending
+        rewrittenLocally = prepared.rewrittenLocally
+        degradedNotice = prepared.degradedNotice
+        self.sentAt = sentAt
+        self.restoredPlaceholderCount = restoredPlaceholderCount
+        self.nearSignature = nearSignature
+        self.nearProof = nearProof
+        self.usage = usage
+        self.surplusReceipt = surplusReceipt
+        self.providerEvidenceNote = providerEvidenceNote
     }
 }
 

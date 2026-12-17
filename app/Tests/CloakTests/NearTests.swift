@@ -111,7 +111,8 @@ struct NearTests {
                 "name": "read_file",
                 "description": "Reads a file",
                 "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
-                "strict": true
+                "strict": true,
+                "unsupported_fn_key": "drop-me"
               }
             }
           ],
@@ -140,7 +141,8 @@ struct NearTests {
         #expect(tools.count == 1)
         let fn = try #require(tools[0]["function"] as? [String: Any])
         #expect(fn["name"] as? String == "read_file")
-        #expect(fn["strict"] == nil)
+        #expect(fn["strict"] as? Bool == true)
+        #expect(fn["unsupported_fn_key"] == nil)
 
         let choice = try #require(clean["tool_choice"] as? [String: Any])
         let choiceFn = try #require(choice["function"] as? [String: Any])

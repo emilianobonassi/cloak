@@ -140,11 +140,21 @@ struct TrustProofsSheet: View {
                             .tip("Runs a fresh Intel TDX + NVIDIA GPU hardware attestation check now.")
                     }
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { statusBlock.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); actionBlock }
-                    VStack(alignment: .leading, spacing: 8) { statusBlock; HStack { Spacer(minLength: 0); actionBlock } }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+                    statusBlock
+                } trailing: {
+                    actionBlock
                 }
-                if let stop = near.checkStop { Text(verbatim: stop.text).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+                if let stop = near.checkStop {
+                    Text(verbatim: stop.text)
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                if let mk = near.proof?.modelKey, !mk.isEmpty {
+                    CopyableAddressRow("Model key", value: mk, copyTitle: "Copy model key")
+                }
+                if let gw = near.proof?.gatewayTlsKeySha256, !gw.isEmpty {
+                    CopyableAddressRow("Gateway TLS", value: gw, copyTitle: "Copy gateway TLS pin")
+                }
                 if let latest = near.cryptoSessions.first {
                     LabeledContent("Connection") {
                         HStack(spacing: 4) {
@@ -192,9 +202,10 @@ struct TrustProofsSheet: View {
                     .arrivalPulse(.trustProofsVerify, cornerRadius: 7)
                     .tip("Re-hashes this app binary, Apple signature, and bundled runtime manifests on disk.")
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { versionText.fixedSize(horizontal: true, vertical: false); verifyActions }
-                    VStack(alignment: .trailing, spacing: 6) { versionText; verifyActions }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) {
+                    versionText
+                } trailing: {
+                    verifyActions
                 }
             }
             if let v = verification {
@@ -363,9 +374,10 @@ struct TrustProofsSheet: View {
             }
         }
         return Section("Expiry Alerts") {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { statusBlock.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); actionButtons }
-                VStack(alignment: .leading, spacing: 8) { statusBlock; HStack { Spacer(minLength: 0); actionButtons } }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+                statusBlock
+            } trailing: {
+                actionButtons
             }
             if let notice = testAlertNotice ?? (notifPermission == .unavailable ? ExpiryNotificationPermission.lastError : nil) {
                 Label(notice, systemImage: testAlertPassed == true ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -411,9 +423,10 @@ struct TrustProofsSheet: View {
             Button("Export…") { Task { await exportBundle(receipts: receipts) } }.buttonStyle(.cloakProminent).controlSize(.small).fixedSize().disabled(fileBusy)
         }
         return Section("Receipts") {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { headerInfo.frame(minWidth: 160, idealWidth: 220, maxWidth: .infinity, alignment: .leading); headerButtons }
-                VStack(alignment: .leading, spacing: 8) { headerInfo; HStack { Spacer(minLength: 0); headerButtons } }
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8, trailingWrap: .trailing) {
+                headerInfo
+            } trailing: {
+                headerButtons
             }
             ForEach(receipts.prefix(5)) { receipt in
                 let subtitle = receiptSubtitle(receipt)
@@ -430,10 +443,7 @@ struct TrustProofsSheet: View {
                     }
                     Button("Inspect") { inspectedReceipt = receipt }.controlSize(.mini).fixedSize()
                 }
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { info.frame(minWidth: 120, idealWidth: 160, maxWidth: .infinity, alignment: .leading); controls }
-                    VStack(alignment: .leading, spacing: 6) { info.frame(maxWidth: .infinity, alignment: .leading); HStack { Spacer(minLength: 0); controls } }
-                }
+                AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, minSpacer: 8, trailingWrap: .trailing) { info } trailing: { controls }
             }
             if receipts.count > 5 {
                 let extra = receipts.count - 5

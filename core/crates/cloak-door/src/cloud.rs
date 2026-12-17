@@ -50,9 +50,21 @@ impl NearRoute {
     pub gpus: usize, pub model_key: String, pub gateway_tls_key_sha256: String, pub tls_protocol: Option<String>, pub tls_cipher_suite: Option<String>,
     pub tls_key_exchange: Option<String>, pub hybrid_pqc: bool, }
 impl NearAttestationProof {
-    pub fn summary(&self) -> String { let s = if self.model_servers == 1 { "1 server".into() } else { format!("{} servers", self.model_servers) };
-        let g = if self.gpus == 1 { "1 GPU".into() } else { format!("{} GPUs", self.gpus) };
-        format!("NEAR TEE verified ({s}, {g}{})", if self.hybrid_pqc { " · PQ-TLS" } else { "" }) } }
+    pub fn summary(&self) -> String {
+        let s = if self.model_servers == 1 {
+            "1 server".into()
+        } else {
+            format!("{} servers", self.model_servers)
+        };
+        let g = if self.gpus == 1 {
+            "1 GPU".into()
+        } else {
+            format!("{} GPUs", self.gpus)
+        };
+        let pq = if self.hybrid_pqc { " · PQ-TLS" } else { "" };
+        format!("Intel TDX + GPU TEE ({s}, {g} · E2EE v4{pq})")
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct PhalaProof { pub passed_at: u64, pub keyset_digest: String,
     pub not_after: u64, pub tls_key_sha256: String, pub app_id: String, pub compose_sha256: String, pub repo_url: String, pub repo_commit: String,
     pub tls_protocol: Option<String>, pub tls_cipher_suite: Option<String>, pub tls_key_exchange: Option<String>, pub hybrid_pqc: bool, }
@@ -784,6 +796,171 @@ fn phala_door_body(body: &[u8]) -> Result<Vec<u8>, DoorFailure> { let Ok(Value::
         return Err(DoorFailure::invalid("The body must be a JSON object.")); };
     if fields.get("model").and_then(Value::as_str).is_none_or(|m| m.trim().is_empty() || m == "cloak-local") { fields.insert("model".into(), json!(DEFAULT_PHALA_MODEL)); }
     Ok(Value::Object(fields).to_string().into_bytes()) }
+const NEAR_TOP_KEYS: &[&str] = &[
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "n",
+    "seed",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "parallel_tool_calls",
+];
+
+const NEAR_MSG_KEYS: &[&str] = &[
+    "role",
+    "tool_call_id",
+    "content",
+    "name",
+    "reasoning_content",
+    "reasoning",
+    "refusal",
+    "tool_calls",
+];
+
+fn clean_near_tool_call(val: &Value) -> Option<Value> {
+    let obj = val.as_object()?;
+    let func = obj.get("function")?.as_object()?;
+    let name = func.get("name")?.as_str()?;
+    let args = func
+        .get("arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("function");
+    let mut tc = serde_json::Map::from_iter([
+        ("type".into(), json!(kind)),
+        (
+            "function".into(),
+            json!({ "name": name, "arguments": args }),
+        ),
+    ]);
+    if let Some(id) = obj.get("id").and_then(Value::as_str) {
+        tc.insert("id".into(), json!(id));
+    }
+    if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
+        tc.insert("index".into(), json!(idx));
+    }
+    Some(Value::Object(tc))
+}
+
+fn clean_near_tool(val: &Value) -> Option<Value> {
+    let obj = val.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("function") {
+        return None;
+    }
+    let func = obj.get("function")?.as_object()?;
+    let name = func.get("name")?.as_str()?;
+    let mut cf = serde_json::Map::from_iter([("name".into(), json!(name))]);
+    if let Some(d) = func.get("description").and_then(Value::as_str) {
+        cf.insert("description".into(), json!(d));
+    }
+    if let Some(p) = func.get("parameters").filter(|p| !p.is_null()) {
+        cf.insert("parameters".into(), p.clone());
+    }
+    if let Some(s) = func.get("strict").and_then(Value::as_bool) {
+        cf.insert("strict".into(), json!(s));
+    }
+    Some(json!({ "type": "function", "function": Value::Object(cf) }))
+}
+
+/// Strips OpenAI client extensions rejected by `cloak-near`'s strict E2EE v4 schema.
+pub fn sanitize_near_door_body(
+    body: &[u8],
+    stream: bool,
+) -> Result<(String, Vec<u8>), DoorFailure> {
+    let Ok(Value::Object(raw)) = serde_json::from_slice::<Value>(body) else {
+        return Err(DoorFailure::invalid("The body must be a JSON object."));
+    };
+    let Some(raw_msgs) = raw.get("messages").and_then(Value::as_array) else {
+        return Err(DoorFailure::invalid(
+            "NEAR chat request must include a nonempty messages array.",
+        ));
+    };
+    let model = raw
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "cloak-local")
+        .unwrap_or(DEFAULT_NEAR_MODEL)
+        .to_string();
+    let mut out: serde_json::Map<String, Value> = raw
+        .iter()
+        .filter(|(k, v)| NEAR_TOP_KEYS.contains(&k.as_str()) && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut msgs = Vec::with_capacity(raw_msgs.len());
+    for item in raw_msgs {
+        let Some(msg) = item.as_object() else {
+            return Err(DoorFailure::invalid(
+                "Each NEAR chat message must be a JSON object.",
+            ));
+        };
+        let mut cm = serde_json::Map::new();
+        for (k, v) in msg
+            .iter()
+            .filter(|(k, v)| NEAR_MSG_KEYS.contains(&k.as_str()) && !v.is_null())
+        {
+            if k == "tool_calls" {
+                if let Some(calls) = v.as_array() {
+                    let cleaned = calls.iter().filter_map(clean_near_tool_call).collect();
+                    cm.insert(k.clone(), Value::Array(cleaned));
+                }
+            } else {
+                cm.insert(k.clone(), v.clone());
+            }
+        }
+        msgs.push(Value::Object(cm));
+    }
+    if msgs.is_empty() {
+        return Err(DoorFailure::invalid(
+            "NEAR chat request must include a nonempty messages array.",
+        ));
+    }
+    out.insert("messages".into(), Value::Array(msgs));
+    if let Some(tools) = raw.get("tools").and_then(Value::as_array) {
+        let cleaned: Vec<Value> = tools.iter().filter_map(clean_near_tool).collect();
+        if !cleaned.is_empty() {
+            out.insert("tools".into(), Value::Array(cleaned));
+            if let Some(tc) = raw.get("tool_choice") {
+                if tc.is_string() {
+                    out.insert("tool_choice".into(), tc.clone());
+                } else if let Some(n) = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    out.insert(
+                        "tool_choice".into(),
+                        json!({ "type": "function", "function": { "name": n } }),
+                    );
+                }
+            }
+        }
+    }
+    out.insert("model".into(), Value::String(model.clone()));
+    out.insert("stream".into(), Value::Bool(stream));
+    if stream {
+        let inc = raw
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        out.insert("stream_options".into(), json!({ "include_usage": inc }));
+    }
+    let bytes = serde_json::to_vec(&Value::Object(out)).map_err(|e| {
+        DoorFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "near_encode_failed",
+            e.to_string(),
+        )
+    })?;
+    Ok((model, bytes))
+}
 /// A helper stop before anything reached the provider is relabelled so the spend hold is released.
 fn unsent_stop(failure: DoorFailure, sent: bool, code: &'static str) -> DoorFailure {
     if !sent && !crate::hold::nothing_charged(&failure) { DoorFailure::new(failure.status, code, failure.message).with_detail(failure.detail) } else { failure } }
@@ -984,7 +1161,30 @@ impl CompositeUpstreamAdapter {
         }
         let via_tor = if route == DoorRoute::PrimeInference { s.prime_tor } else if route == DoorRoute::Pearl { s.pearl_tor } else if matches!(route, DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito) { s.orbio_tor } else { s.token_tor }; if via_tor {
             Ok(crate::openai_compat::CompatTransport::via_sender(self.venice_sender(true).await?, identity, true)) } else if let Ok(sender) = self.venice_sender(false).await {
-            Ok(crate::openai_compat::CompatTransport::via_sender(sender, identity, false)) } else { crate::openai_compat::CompatTransport::direct() } } }
+            Ok(crate::openai_compat::CompatTransport::via_sender(sender, identity, false))
+        } else {
+            crate::openai_compat::CompatTransport::direct()
+        }
+    }
+    async fn prepare_near_door(
+        &self,
+        openai_body: &[u8],
+        stream: bool,
+    ) -> Result<(CloudRouteSettings, NearRoute, String, String, Vec<u8>, NearSidecarClient), DoorFailure> {
+        let s = self.current_settings();
+        let via = self.proof_route(DoorRoute::Near, s.near_tor)?;
+        self.check_credentials_unlocked()?;
+        let key = self
+            .credentials
+            .lock()
+            .ok()
+            .and_then(|c| c.near_api_key().map(str::to_string))
+            .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
+        let (model, body) = sanitize_near_door_body(openai_body, stream)?;
+        let client = self.build_near_client(DoorRoute::Near).await?;
+        Ok((s, via, key, model, body, client))
+    }
+}
 impl UpstreamAdapter for CompositeUpstreamAdapter {
     fn list_models<'a>(&'a self, route: DoorRoute) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { Box::pin(async move { match route {
                 DoorRoute::Local => self.local.list_models(route).await, DoorRoute::Near => { let s = self.current_settings();
@@ -1018,14 +1218,24 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
         })
     }
     fn complete<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { Box::pin(async move { match route {
-                DoorRoute::Local => self.local.complete(route, openai_body, identity).await, DoorRoute::Near => { let s = self.current_settings();
-                    let via = self.proof_route(route, s.near_tor)?;
-                    self.check_credentials_unlocked()?;
-                    let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
-                        .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
-                    let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string))
-                        .filter(|m| !m.trim().is_empty() && m != "cloak-local").unwrap_or_else(|| DEFAULT_NEAR_MODEL.into()); let res = self.build_near_client(route).await?
-                        .ask(&model, &key, &openai_body, via, s.proof_age_secs, s.near_require_pq, s.near_require_signature).await.map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?; Ok(res.reply_bytes) }
+                DoorRoute::Local => self.local.complete(route, openai_body, identity).await,
+                DoorRoute::Near => {
+                    let (s, via, key, model, body, client) =
+                        self.prepare_near_door(&openai_body, false).await?;
+                    let res = client
+                        .ask(
+                            &model,
+                            &key,
+                            &body,
+                            via,
+                            s.proof_age_secs,
+                            s.near_require_pq,
+                            s.near_require_signature,
+                        )
+                        .await
+                        .map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?;
+                    Ok(res.reply_bytes)
+                }
                 DoorRoute::Phala => { let s = self.current_settings(); let via = self.proof_route(route, s.token_tor)?;
                     self.check_credentials_unlocked()?;
                     let key = self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))
@@ -1120,14 +1330,20 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     let raw = self.complete(route, openai_body, identity).await?;
                     return crate::provider_stream::completion_stream(raw, route.destination_host(), None, redaction_map);
                 }
-                let via = self.proof_route(route, s.near_tor)?;
-                self.check_credentials_unlocked()?;
-                let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
-                    .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
-                let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string))
-                    .filter(|m| !m.trim().is_empty() && m != "cloak-local").unwrap_or_else(|| DEFAULT_NEAR_MODEL.into());
-                let handle = self.build_near_client(route).await?
-                    .ask_stream(&model, &key, &openai_body, via, s.proof_age_secs, s.near_require_pq, false, redaction_map).await
+                let (s, via, key, model, body, client) =
+                    self.prepare_near_door(&openai_body, true).await?;
+                let handle = client
+                    .ask_stream(
+                        &model,
+                        &key,
+                        &body,
+                        via,
+                        s.proof_age_secs,
+                        s.near_require_pq,
+                        false,
+                        redaction_map,
+                    )
+                    .await
                     .map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?;
                 return Ok(handle.rx);
             }
@@ -1541,5 +1757,150 @@ mod tests { use super::*;
         let sent_body: Value = serde_json::from_str(req0["body"].as_str().unwrap()).unwrap();
         assert_eq!(sent_body["stream"], json!(true));
         assert_eq!(sent_body["stream_options"]["include_usage"], json!(true));
+    }
+
+    #[test]
+    fn sanitize_near_door_body_strips_coding_agent_extensions_and_preserves_tools() {
+        let raw = br#"{
+            "model": "cloak-local",
+            "stream": true,
+            "store": false,
+            "user": "agent-session-123",
+            "metadata": {"trace": "drop"},
+            "reasoning_effort": "high",
+            "prompt_cache_key": "cache-1",
+            "service_tier": "auto",
+            "temperature": 0.2,
+            "max_tokens": null,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "inspect"}], "cache_control": {"type": "ephemeral"}},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_1", "index": 0, "type": "function", "extra": 1, "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}", "ignored": true}}
+                    ]
+                }
+            ],
+            "tools": [
+                {"type": "function", "extra_top": true, "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object"}, "strict": true, "bogus": 1}},
+                {"type": "web_search"}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "read_file", "extra": 2}}
+        }"#;
+        let (model, non_stream) = sanitize_near_door_body(raw, false).unwrap();
+        assert_eq!(model, DEFAULT_NEAR_MODEL);
+        let parsed: Value = serde_json::from_slice(&non_stream).unwrap();
+        assert_eq!(parsed["model"], json!(DEFAULT_NEAR_MODEL));
+        assert_eq!(parsed["stream"], json!(false));
+        assert!(parsed.get("stream_options").is_none());
+        assert_eq!(parsed["temperature"], json!(0.2));
+        for forbidden in ["store", "user", "metadata", "reasoning_effort", "prompt_cache_key", "service_tier", "max_tokens"] {
+            assert!(parsed.get(forbidden).is_none(), "must strip {forbidden}");
+        }
+        let msgs = parsed["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].get("cache_control").is_none());
+        assert!(msgs[0]["content"].is_array());
+        assert!(msgs[1].get("content").is_none());
+        let call = &msgs[1]["tool_calls"][0];
+        assert_eq!(call["id"], json!("call_1"));
+        assert_eq!(call["index"], json!(0));
+        assert!(call.get("extra").is_none());
+        assert!(call["function"].get("ignored").is_none());
+        let tools = parsed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["strict"], json!(true));
+        assert!(tools[0].get("extra_top").is_none());
+        assert!(tools[0]["function"].get("bogus").is_none());
+        assert_eq!(parsed["tool_choice"], json!({"type": "function", "function": {"name": "read_file"}}));
+
+        let (m2, stream_bytes) = sanitize_near_door_body(raw, true).unwrap();
+        assert_eq!(m2, DEFAULT_NEAR_MODEL);
+        let streamed: Value = serde_json::from_slice(&stream_bytes).unwrap();
+        assert_eq!(streamed["stream"], json!(true));
+        assert_eq!(streamed["stream_options"], json!({"include_usage": true}));
+
+        assert!(sanitize_near_door_body(b"not json", false).is_err());
+        assert!(sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B"}"#, false).is_err());
+        assert!(
+            sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B","messages":[]}"#, false)
+                .is_err()
+        );
+        assert!(
+            sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B","messages":[123]}"#, false)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn near_door_require_signature_stream_falls_back_with_stream_false_and_sanitized_body() {
+        let _guard = NEAR_HELPER_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured.jsonl");
+        let mock = dir.path().join("mock-cloak-near-sig");
+        let script = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  printf '{{\"answer\":\"replied\",\"sent\":true,\"proof\":{{\"passed_at\":1764630000,\"model_servers\":2,\"gpus\":8,\"model_key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"gateway_tls_key_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tls_protocol\":\"TLSv1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"}},\"reply\":{{\"id\":\"chatcmpl-sig\",\"model\":\"Qwen/Qwen3.8-27B\",\"choices\":[{{\"index\":0,\"finish_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":\"Verified coding answer\"}}}}]}},\"signature\":{{\"status\":\"verified\",\"kind\":\"provider_tee\",\"chat_id\":\"chatcmpl-sig\",\"signing_algo\":\"ed25519\",\"signing_address\":\"0x123\",\"request_hash\":\"11\",\"response_hash\":\"22\"}}}}\\n'\ndone\n",
+            captured.display()
+        );
+        std::fs::write(&mock, script).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut creds = EncryptedCredentialStore::open(
+            dir.path().join("creds.sealed"),
+            SecretStore::new(dir.path()),
+        )
+        .unwrap();
+        creds.set_near_api_key(Some("near-live-key".into())).unwrap();
+        let creds = Arc::new(Mutex::new(creds));
+        let settings = Arc::new(Mutex::new(CloudRouteSettings {
+            near_tor: false,
+            near_require_signature: true,
+            ..Default::default()
+        }));
+        let source = mock.clone();
+        let adapter = CompositeUpstreamAdapter::new(
+            Arc::new(LoopbackUpstreamAdapter::new(None).unwrap()),
+            creds,
+            settings,
+        )
+        .with_near_client(Arc::new(move |_| {
+            let m = source.clone();
+            Box::pin(async move { Ok(NearSidecarClient::new(m)) })
+        }));
+        let coding_req = br#"{"model":"cloak-local","stream":true,"store":false,"user":"claude-code","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
+        let mut rx = adapter
+            .complete_stream(
+                DoorRoute::Near,
+                coding_req,
+                &fresh_64_hex_identity(),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let crate::provider_stream::StreamEvent::TextDelta { text } = ev {
+                out.push_str(&text);
+            }
+        }
+        assert_eq!(out, "Verified coding answer");
+        let sent_line: Value = serde_json::from_str(
+            std::fs::read_to_string(&captured)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sent_line["request"], json!("ask"));
+        assert_eq!(sent_line["require_signature"], json!(true));
+        assert_eq!(sent_line["body"]["stream"], json!(false));
+        assert_eq!(sent_line["body"]["model"], json!(DEFAULT_NEAR_MODEL));
+        assert!(sent_line["body"].get("store").is_none());
+        assert!(sent_line["body"].get("user").is_none());
+        shutdown_near_helper();
     }
 }

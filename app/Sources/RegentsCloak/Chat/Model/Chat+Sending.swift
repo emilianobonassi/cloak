@@ -29,13 +29,17 @@ extension Chat {
             runSendTask(turn) {
                 do {
                     let answer = try await self.nearMode.send(turn, in: shielded.wire, route: route, model: targetNearModel, restoreMap: shielded.map.isEmpty ? nil : shielded.map)
+                    self.sentCloudReceipts[turn]?.nearProof = answer.proof
                     if let signature = answer.signature { self.sentCloudReceipts[turn]?.nearSignature = signature }
                     let modelMeta = self.nearMode.models.first { $0.id == targetNearModel } ?? NearModel.defaultCatalog.first { $0.id == targetNearModel }
                     let usage = CloudUsageReceipt.forNearCompletion(
                         promptTokens: answer.tokens?.input, answerTokens: answer.tokens?.output,
                         inputPerMillionUSD: modelMeta?.inputPricePerMillion.map { Decimal($0) },
                         outputPerMillionUSD: modelMeta?.outputPricePerMillion.map { Decimal($0) })
-                    self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: shielded.map, tokens: answer.tokens, nearSignature: answer.signature, usage: usage)
+                    self.completeTurn(
+                        turn, in: id, rawText: answer.text, restoreMap: shielded.map,
+                        tokens: answer.tokens, nearSignature: answer.signature, nearProof: answer.proof, usage: usage
+                    )
                 } catch is CancellationError {
                     self.sent(turn, in: id, answer: nil, tokens: nil)
                 } catch let error as NearStop {
@@ -341,12 +345,15 @@ extension Chat {
 
     private func completeTurn(
         _ turn: UUID, in id: UUID, rawText: String, restoreMap: RedactionMap,
-        tokens: Tokens? = nil, nearSignature: NearResponseSignature? = nil,
+        tokens: Tokens? = nil, nearSignature: NearResponseSignature? = nil, nearProof: NearProof? = nil,
         usage: CloudUsageReceipt? = nil, surplusReceipt: SurplusTurnReceipt? = nil
     ) {
         if let usage { applyUsageReceipt(usage, for: turn) }
         let restored = restoreAnswer(rawText, turn: turn, using: restoreMap)
-        finish(turn, in: id, .success(restored), tokens: tokens, nearSignature: nearSignature, cloudUsage: usage, surplusReceipt: surplusReceipt)
+        finish(
+            turn, in: id, .success(restored), tokens: tokens, nearSignature: nearSignature,
+            nearProof: nearProof, cloudUsage: usage, surplusReceipt: surplusReceipt
+        )
     }
 
     private static func makeTokens(prompt: Int?, answer: Int?) -> Tokens? {
@@ -420,7 +427,7 @@ extension Chat {
 
     private func finish(
         _ turn: UUID, in id: UUID, _ result: Result<String, SendStop.Reason>,
-        tokens: Tokens? = nil, nearSignature: NearResponseSignature? = nil,
+        tokens: Tokens? = nil, nearSignature: NearResponseSignature? = nil, nearProof: NearProof? = nil,
         cloudUsage: CloudUsageReceipt? = nil, surplusReceipt: SurplusTurnReceipt? = nil
     ) {
         if case .failure(let reason) = result {
@@ -429,7 +436,10 @@ extension Chat {
             if Self.shouldRotateTorIdentity(for: reason) { identities[id] = Self.newIdentity() }
             if conversations.contains(where: { $0.id == id }) { sendStops[turn] = SendStop(reason: reason) }
         }
-        sent(turn, in: id, answer: try? result.get(), tokens: tokens, nearSignature: nearSignature, cloudUsage: cloudUsage, surplusReceipt: surplusReceipt)
+        sent(
+            turn, in: id, answer: try? result.get(), tokens: tokens, nearSignature: nearSignature,
+            nearProof: nearProof, cloudUsage: cloudUsage, surplusReceipt: surplusReceipt
+        )
     }
 
     private static func shouldRotateTorIdentity(for reason: SendStop.Reason) -> Bool {
@@ -476,7 +486,7 @@ extension Chat {
 
     private func sent(
         _ turn: UUID, in id: UUID, answer: String?, tokens: Tokens?,
-        nearSignature: NearResponseSignature? = nil, cloudUsage: CloudUsageReceipt? = nil,
+        nearSignature: NearResponseSignature? = nil, nearProof: NearProof? = nil, cloudUsage: CloudUsageReceipt? = nil,
         surplusReceipt: SurplusTurnReceipt? = nil
     ) {
         if let presses = sending[turn]?.presses, presses > 1 { sending[turn]?.presses -= 1 } else { sending[turn] = nil }
@@ -486,6 +496,7 @@ extension Chat {
         conversation.turns[index].answer = answer
         conversation.turns[index].tokens = tokens
         conversation.turns[index].nearSignature = nearSignature
+        conversation.turns[index].nearProof = nearProof
         conversation.turns[index].cloudUsage = cloudUsage
         conversation.turns[index].answeredAt = .now
         if let surplusReceipt { conversation.turns[index].surplusReceipt = surplusReceipt }

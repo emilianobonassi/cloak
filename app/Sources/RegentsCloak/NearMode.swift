@@ -82,7 +82,8 @@ final class NearMode: NearKeyedMode {
     private(set) var checking: Date?
     private(set) var checkStop: NearStop?
     @ObservationIgnored private var checks = 0
-    @ObservationIgnored private var checkGeneration = 0
+    @ObservationIgnored private var checkGeneration: UInt64 = 0
+    @ObservationIgnored private var modelsGeneration: UInt64 = 0
     @ObservationIgnored private var presses: UInt64 = 0
     @ObservationIgnored private var activeStreamTasks: [UUID: Task<(text: String, proof: NearProof, tokens: Tokens?, signature: NearResponseSignature?), any Error>] = [:]
     @ObservationIgnored var keyGeneration: UInt64 = 0
@@ -127,34 +128,64 @@ final class NearMode: NearKeyedMode {
         return now.timeIntervalSince(p.passedAt) >= limit
     }
 
+    var currentCheckGeneration: UInt64 { checkGeneration }
     var route: NearRoute? { resolveRoute(allowed: settings.effectiveSecurityProfile.allowsNear, useTor: settings.nearTor) }
 
     func clearSensitiveState() {
-        checkGeneration += 1; checks = 0; proofsByModel = [:]; checkStop = nil; checking = nil
-        activeStreamTasks.values.forEach { $0.cancel() }; activeStreamTasks = [:]; partial = [:]
-        keyVerification = .unchecked; cryptoSessions = []; modelsError = nil; hasLoadedLiveModels = false; models = NearModel.defaultCatalog
+        checkGeneration &+= 1
+        modelsGeneration &+= 1
+        checks = 0
+        proofsByModel = [:]
+        checkStop = nil
+        checking = nil
+        loadingModels = false
+        activeStreamTasks.values.forEach { $0.cancel() }
+        activeStreamTasks = [:]
+        partial = [:]
+        keyVerification = .unchecked
+        cryptoSessions = []
+        modelsError = nil
+        hasLoadedLiveModels = false
+        models = NearModel.defaultCatalog
+    }
+    func recordVerifiedProof(_ proof: NearProof, model: String, route: NearRoute, generation: UInt64) {
+        guard checkGeneration == generation, self.route == route, !settings.offlineSessionEnforced else { return }
+        let target = allowedModelIDs.contains(model) ? model : selectedModelID
+        proofsByModel[target] = proof
+        recordCryptoSession(from: proof, route: route)
+        checkStop = nil
+        noteKeyVerified()
     }
     func stop(_ turn: UUID) {
         partial[turn] = nil
         activeStreamTasks[turn]?.cancel()
     }
     func noteKeyVerified() { if hasKey == true { keyVerification = .verified } }
-    func noteKeyRejected() { if hasKey == true { keyVerification = .rejected } }
+    func noteKeyRejected(generation: UInt64? = nil) {
+        if let generation, checkGeneration != generation { return }
+        if hasKey == true { keyVerification = .rejected }
+    }
 
     func refreshModels(force: Bool = false) async {
-        guard let route, !loadingModels, (!hasLoadedLiveModels || force) else { return }
+        guard let route, (!loadingModels || force), (!hasLoadedLiveModels || force) else { return }
+        modelsGeneration &+= 1
+        let mGen = modelsGeneration
         let gen = checkGeneration
-        loadingModels = true; modelsError = nil; defer { loadingModels = false }
+        loadingModels = true
+        modelsError = nil
+        defer { if modelsGeneration == mGen { loadingModels = false } }
         do throws(NearStop) {
             let live = try await near.models(route: route)
-            guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
+            guard mGen == modelsGeneration, gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
             CloudModelFreshnessStore.shared.observe(
                 provider: "near",
                 items: live.map { CloudModelFreshness.Item(id: $0.id, createdAt: $0.createdAt) }
             )
-            models = live; hasLoadedLiveModels = true; modelsError = nil
+            models = live
+            hasLoadedLiveModels = true
+            modelsError = nil
         } catch {
-            guard gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
+            guard mGen == modelsGeneration, gen == checkGeneration, self.route != nil, !Task.isCancelled else { return }
             modeLogger.error("NEAR model catalog refresh stopped: \(error.kind.rawValue, privacy: .public) \(error.text, privacy: .private)")
             rotateTorIfNeeded(after: error, useTor: settings.nearTor)
             modelsError = settings.nearTor && [.fetch, .connect, .send, .status].contains(error.kind)
@@ -175,7 +206,8 @@ final class NearMode: NearKeyedMode {
     func check(model: String? = nil, fresh: Bool = false) async {
         guard let route else { return }
         let target = model ?? selectedModelID, proofAge: ProofFreshness = fresh ? .everyMessage : settings.proofFreshness
-        checkGeneration += 1; let gen = checkGeneration
+        checkGeneration &+= 1
+        let gen = checkGeneration
         if checking == nil { checking = .now }; checks += 1
         defer { if checks > 0 { checks -= 1 }; if checks == 0 { checking = nil } }
         do throws(NearStop) {
@@ -192,7 +224,7 @@ final class NearMode: NearKeyedMode {
 
     func send(
         _ turn: UUID, in conversation: Conversation, route: NearRoute, model: String? = nil, restoreMap: RedactionMap? = nil
-    ) async throws -> (text: String, tokens: Tokens?, signature: NearResponseSignature?) {
+    ) async throws -> (text: String, proof: NearProof, tokens: Tokens?, signature: NearResponseSignature?) {
         guard !settings.offlineSessionEnforced else {
             throw NearStop(kind: .request, sent: false, text: "NEAR AI is disabled while Offline Session is enabled.")
         }
@@ -238,7 +270,7 @@ final class NearMode: NearKeyedMode {
             if self.route == route && checkGeneration == gen {
                 proofsByModel[target] = answer.proof; recordCryptoSession(from: answer.proof, route: route); checkStop = nil; keyVerification = .verified
             }
-            return (answer.text, answer.tokens, answer.signature)
+            return (answer.text, answer.proof, answer.tokens, answer.signature)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as NearStop {
@@ -248,7 +280,7 @@ final class NearMode: NearKeyedMode {
         }
     }
 
-    private func recordSendFailure(_ error: NearStop, for target: String, route: NearRoute, gen: Int) {
+    private func recordSendFailure(_ error: NearStop, for target: String, route: NearRoute, gen: UInt64) {
         if self.route == route && checkGeneration == gen {
             rotateTorIfNeeded(after: error, useTor: settings.nearTor)
             switch error.kind {
@@ -260,12 +292,24 @@ final class NearMode: NearKeyedMode {
         }
     }
 
-    func didSaveKey() { checkGeneration += 1; rotateTorIdentities(); keyVerification = .unchecked; checkStop = nil }
-    func didRemoveKey() { checkGeneration += 1; rotateTorIdentities(); keyVerification = .unchecked; proofsByModel = [:]; checkStop = nil }
+    func didSaveKey() {
+        checkGeneration &+= 1
+        rotateTorIdentities()
+        keyVerification = .unchecked
+        checkStop = nil
+    }
+    func didRemoveKey() {
+        checkGeneration &+= 1
+        rotateTorIdentities()
+        keyVerification = .unchecked
+        proofsByModel = [:]
+        checkStop = nil
+    }
 
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     func applyBreakUIFixture(hasKey: Bool?, keyVerification: KeyVerification, models: [NearModel], modelsError: String?, proof: NearProof?, checkStop: NearStop?) {
-        keyGeneration &+= 1; checkGeneration += 1
+        keyGeneration &+= 1
+        checkGeneration &+= 1
         self.hasKey = hasKey; self.keyVerification = keyVerification; self.models = models; self.hasLoadedLiveModels = true; self.modelsError = modelsError
         self.proofsByModel = proof.map { [selectedModelID: $0] } ?? [:]; self.checkStop = checkStop
     }
