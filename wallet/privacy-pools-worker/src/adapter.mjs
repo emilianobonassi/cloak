@@ -663,7 +663,8 @@ export async function scanNotesForAccount({
     } catch { /* ASP note-events optional; fall back to bounded on-chain Note logs */ }
   }
   const tailStart = aspOk ? (highestAspBlock + 1n > startBlock ? highestAspBlock + 1n : startBlock) : (BigInt(snapshotBlock) + 1n > startBlock ? BigInt(snapshotBlock) + 1n : startBlock);
-  let scanComplete = aspOk;
+  let scanComplete = aspOk && highestAspBlock >= endBlock;
+  let scannedToBlock = aspOk && highestAspBlock >= startBlock ? highestAspBlock : (startBlock > 0n ? startBlock - 1n : 0n);
   if (tailStart <= endBlock && endBlock - tailStart <= 50_000n) {
     const logs = await fetchTypedLogsRange(rpc, poolVault, [NOTE_EVENT_TOPIC], tailStart, endBlock);
     for (const log of logs) {
@@ -674,7 +675,12 @@ export async function scanNotesForAccount({
         }
       } catch { /* skip malformed log */ }
     }
-    if (!aspOk && tailStart === startBlock) scanComplete = true;
+    if (aspOk || tailStart === startBlock) {
+      scanComplete = true;
+      scannedToBlock = endBlock;
+    }
+  } else if (aspOk && highestAspBlock >= startBlock) {
+    scanComplete = true;
   }
   const { cryptoService, ncs } = await getNoteServices();
   const known = new Set(knownCommitments.map(String)), discoveredNotes = [];
@@ -700,7 +706,7 @@ export async function scanNotesForAccount({
       });
     } catch { scanComplete = false; break; /* never advance scan cursor past an RPC failure */ }
   }
-  return { discoveredNotes, scannedToBlock: scanComplete ? endBlock.toString() : null, scanComplete };
+  return { discoveredNotes, scannedToBlock: scanComplete ? scannedToBlock.toString() : null, scanComplete };
 }
 
 export async function quoteYieldDeposit({ rpcUrl, shareTokenAddress, ppRouterAddress, underlyingBudgetRaw, opId, brokerHttp }) {

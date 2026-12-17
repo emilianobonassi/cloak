@@ -533,7 +533,7 @@ async fn rewording_tor_identities_streaming_and_guest_door() {
         .body(r#"{"model":"cloak-local","stream":true,"messages":[{"role":"user","content":"Meet me at the north gate"}]}"#)
         .send().await.unwrap();
     assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+    assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream; charset=utf-8");
     let id1 = mock.identities.lock().unwrap().last().cloned().unwrap();
     assert_eq!(id1.len(), 64);
     *mock.failure.lock().unwrap() = Some(DoorFailure::new(
@@ -1697,5 +1697,56 @@ async fn internal_project_agent_token_is_scoped_to_responses_with_policy_even_wh
     .await;
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(*mock.last_route.lock().unwrap(), Some(DoorRoute::Local));
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn hermes_long_prompts_cloak_alias_and_pearl_strict_model_resolution() {
+    // 1. effective_model resolves "cloak"/"cloak/cloak" on Tempo/zkAPI, rejects unknown models, and keeps Pearl strict (SM-03).
+    let listed = vec!["provider/alpha".to_string(), "provider/beta".to_string()];
+    assert_eq!(
+        effective_model(DoorRoute::Tempo, &listed, None, "cloak", Some("provider/beta"), false, false).unwrap(),
+        "provider/beta"
+    );
+    assert_eq!(
+        effective_model(DoorRoute::Zkapi, &listed, None, "cloak/cloak", None, false, false).unwrap(),
+        "provider/alpha"
+    );
+    assert_eq!(
+        effective_model(DoorRoute::Tempo, &listed, None, "unknown/model", None, false, false).unwrap_err().status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        effective_model(DoorRoute::Pearl, &listed, None, "cloak", Some("provider/alpha"), false, false).unwrap_err().code,
+        "pearl_model_not_found"
+    );
+
+    // 2. >10k-char prompts pass on Local & NEAR (non-rewording) and fail 413 on Venice (rewording).
+    let mut cfg = CloakConfig::default();
+    cfg.set_security_profile(SecurityProfile::PrivateCloud);
+    let mock = Arc::new(MockUpstream::listing(&["m-1"], &[]));
+    let state = DoorState::new(cfg, SpendLedger::in_memory(), mock);
+    state.set_reworder(Arc::new(|t| Box::pin(async move { Ok(t) })));
+    let created = state.create_app("HermesLongPrompt");
+    let (key, app_id) = (created.one_time_api_key, created.app.id);
+    let srv = DoorServer::bind(state.clone(), 0).await.unwrap();
+    let client = no_proxy_client();
+    let long_body = serde_json::to_vec(&json!({
+        "model": "m-1",
+        "messages": [{"role": "user", "content": "x".repeat(12_000)}]
+    }))
+    .unwrap();
+    for (route, want) in [
+        (DoorRoute::Local, StatusCode::OK),
+        (DoorRoute::Near, StatusCode::OK),
+        (DoorRoute::Venice, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let mut p = state.list_apps()[0].policy.clone();
+        p.local_only = route == DoorRoute::Local;
+        p.route = Some(route);
+        state.set_app_policy(app_id, p);
+        let r = post_door(&client, &srv, &key, "/v1/chat/completions", &[], long_body.clone()).await;
+        assert_eq!(r.status(), want, "route={route:?}");
+    }
     srv.shutdown().await;
 }

@@ -687,9 +687,9 @@ fn effective_model(
         | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified | DoorRoute::Phala => {
             pick.ok_or_else(|| miss(unavailable_code(route), &format!("{} lists no models right now.", route.provider_name())))
         }
-        DoorRoute::Tempo | DoorRoute::Zkapi if anthropic || is_virtual_alias => pick.ok_or_else(|| {
-            DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", "The provider lists no models right now.")
-        }),
+        DoorRoute::Tempo | DoorRoute::Zkapi if anthropic || is_virtual_alias || matches!(asked, "cloak" | "cloak/cloak") => {
+            pick.ok_or_else(|| DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", "The provider lists no models right now."))
+        }
         DoorRoute::Tempo | DoorRoute::Zkapi => Err(DoorFailure::new(StatusCode::NOT_FOUND, "model_not_found", format!("The provider has no model {asked}."))),
         DoorRoute::Pearl => Err(DoorFailure::new(StatusCode::NOT_FOUND, "pearl_model_not_found", format!("Pearl does not list model '{asked}'."))),
     }
@@ -1317,10 +1317,38 @@ async fn handle_context_posture(State(s): State<DoorState>, h: HeaderMap) -> Res
 
 async fn handle_private_pay_capabilities(State(state): State<DoorState>, headers: HeaderMap) -> Response {
     if let Err(e) = admit_request(&state, &headers, Side::Host) { return e.into_http_response(false); }
+    let cfg = state.config();
+    let (profile, offline) = (cfg.effective_security_profile(), cfg.offline_session_enforced);
+    let ledger_path = state.taskmarket_data_dir().join("wallet").join("shielded-grants.json");
+    let (active_scopes, pending_proposals, ledger_corrupt) = cloak_core::ShieldedGrantLedger::read_only_counts(&ledger_path);
+    let blockers: Vec<&'static str> = [
+        offline.then_some("strict_offline_session"),
+        (profile == cloak_core::SecurityProfile::LocalOnly).then_some("local_only_profile"),
+        ledger_corrupt.then_some("shielded_grant_ledger_corrupt"),
+        (active_scopes == 0).then_some("no_shielded_grant_scope"),
+    ].into_iter().flatten().collect();
+    let next_action = match blockers.first().copied() {
+        Some("strict_offline_session") => "disable_strict_offline_session",
+        Some("local_only_profile") => "switch_security_profile_to_anon_or_private_cloud",
+        Some("shielded_grant_ledger_corrupt") => "recover_shielded_grant_ledger",
+        Some("no_shielded_grant_scope") => "owner_create_shielded_grant_scope",
+        _ => "propose_private_pay_for_human_approval",
+    };
     context_api::json_ok(json!({
         "supported": true, "mode": "propose_only_host_touch_id",
         "rails": ["privacy-pools-v2-base-usdc", "privacy-pools-v2-eth"],
-        "zeroSecretBoundary": true, "publicStreamForbidden": true
+        "railPosture": {
+            "privacyPoolsV2": "live_tor_required",
+            "railgunMainnet": "audit_locked_preview_only",
+            "railgunSepolia": "testnet_live"
+        },
+        "zeroSecretBoundary": true, "publicStreamForbidden": true,
+        "readiness": {
+            "canPropose": blockers.is_empty(), "securityProfile": format!("{profile:?}"),
+            "offlineEnforced": offline, "torEnforced": cfg.firewall_snapshot.token_tor || profile.enforces_tor_and_cover(),
+            "activeGrantScopes": active_scopes, "pendingOwnerProposals": pending_proposals,
+            "blockers": blockers, "nextAction": next_action
+        }
     }))
 }
 
@@ -1391,7 +1419,7 @@ async fn handle_private_pay_propose(State(state): State<DoorState>, headers: Hea
     }
     let cfg = state.config();
     let sym = p.asset_symbol.trim().to_ascii_uppercase();
-    let decimals = if matches!(sym.as_str(), "USDC" | "USDT" | "DAI") { 1e6 } else { 1e18 };
+    let decimals = if matches!(sym.as_str(), "USDC" | "USDT") { 1e6 } else { 1e18 };
     // Host-owned guardrail input (never trusted from caller) + file-locked atomic ledger update.
     let guard_input = cloak_core::GuardrailInput {
         action: cloak_core::GuardrailAction::FundAi,
@@ -1976,7 +2004,10 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     let pearl_data_dir = (route == DoorRoute::Pearl).then(|| state.taskmarket_data_dir());
     let mut pearl_guard = if let Some(ref pdir) = pearl_data_dir {
         match cloak_core::PearlReservationGuard::reserve(pdir, held_micro_usd_est) {
-            Ok(g) => Some(g),
+            Ok(mut g) => {
+                g.set_privacy_masked_count(masked_count.min(u32::MAX as usize) as u32);
+                Some(g)
+            }
             Err(e) => {
                 return reject_before_send(
                     reservation_id,
@@ -1996,7 +2027,7 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
     };
     let is_streaming_compat = streaming
         && matches!(wire, WireFormat::ChatCompletions)
-        && (matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Surplus)
+        && (matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Venice | DoorRoute::Surplus)
             || crate::cloud::CompositeUpstreamAdapter::is_compat_route(route));
     if is_streaming_compat {
         let map = shield_policy.mask_entities.then(|| state.lock_inner().redaction_maps.get(&session_key).cloned()).flatten();
@@ -2032,7 +2063,10 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             while let Some(ev) = {
                 tokio::select! {
                     biased;
-                    _ = tx.closed(), if matches!(route, DoorRoute::Local | DoorRoute::Near) => { client_disconnected = true; None }
+                    _ = tx.closed(), if matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Venice) => {
+                        client_disconnected = true;
+                        None
+                    }
                     event = rx.recv() => event,
                 }
             } {
@@ -2267,7 +2301,7 @@ fn settle_pearl_door_guard(
         &st.profile,
         cloak_core::PearlReceiptInput {
             endpoint_host, model_id, upstream_request_id, usage, estimated_micro_usd,
-            status, partial_stream, client_stopped, raw_summary,
+            status, partial_stream, client_stopped, raw_summary, ..Default::default()
         },
     );
     let _ = active.settle_with_receipt(receipt);

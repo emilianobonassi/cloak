@@ -371,6 +371,12 @@ pub struct Opened {
     pub synced_block: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_recovery_keys: Vec<String>,
+    #[serde(default)]
+    pub railgun_execution_allowed_on_chain: bool,
+    #[serde(default)]
+    pub has_native_railgun_pool: bool,
+    #[serde(default)]
+    pub recovery_complete: bool,
 }
 
 #[derive(Serialize)]

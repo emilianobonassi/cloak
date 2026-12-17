@@ -133,9 +133,9 @@ pub(crate) fn nothing_charged(failure: &DoorFailure) -> bool {
             | "invalid_identity" | "orbio_tor_not_qualified" | "orbio_worker_unavailable"
             | "orbio_trust_policy_outdated" | "orbio_broker_blocked" | "orbio_incognito_unavailable"
             | "orbio_gateway_unavailable" | "orbio_profile_blocked" | "orbio_scope_required" | "orbio_not_connected"
-            | "opengradient_not_configured" | "opengradient_tor_not_qualified" | "opengradient_profile_blocked"
-            | "opengradient_wallet_missing" | "opengradient_payment_pending" | "opengradient_budget_rejected"
-            | "opengradient_disallowed_url" | "opengradient_unsupported"
+            | "opengradient_not_configured" | "opengradient_tor_not_qualified" | "opengradient_wallet_missing"
+            | "opengradient_payment_pending" | "opengradient_payment_error" | "opengradient_disallowed_url"
+            | "opengradient_unsupported_request" | "opengradient_registry_error"
             | "pearl_not_configured" | "pearl_residency_mismatch" | "pearl_profile_blocked"
             | "pearl_redirect_refused" | "pearl_unauthorized" | "pearl_credit_exhausted"
             | "pearl_model_not_found" | "pearl_bad_request" | "pearl_rate_limited"
@@ -233,6 +233,10 @@ mod tests {
             (502, "zkapi_failed", false), (409, "surplus_payment_uncertain", true), (503, "tor_not_running", true),
             (503, "near_sidecar_missing", true), (502, "near_not_sent", true), (501, "chutes_e2ee_not_configured", true),
             (502, "phala_not_sent", true), (503, "phala_no_verified_host", true), (502, "phala_receipt_failed", false),
+            (409, "opengradient_payment_uncertain", false), (503, "opengradient_registry_error", true),
+            (422, "opengradient_unsupported_request", true), (402, "opengradient_payment_error", true),
+            (403, "security_profile_blocked", true), (402, "budget_limit_exceeded", true),
+            (502, "opengradient_verification_failed", false), (502, "opengradient_upstream_error", false),
         ];
         for &(status, code, released) in kinds {
             assert_eq!(nothing_charged(&DoorFailure::new(axum::http::StatusCode::from_u16(status).unwrap(), code, "")), released, "{status} {code}");

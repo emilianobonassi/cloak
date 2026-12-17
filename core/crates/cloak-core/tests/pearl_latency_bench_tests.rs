@@ -105,6 +105,7 @@ fn m6_ac16_local_mediation_p95_within_25ms_budget() {
                 partial_stream: false,
                 client_stopped: false,
                 raw_summary: "Completed via Pearl EU",
+                ..Default::default()
             },
         );
         let mem_elapsed = start.elapsed().as_micros();

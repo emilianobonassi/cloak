@@ -109,8 +109,6 @@ fn select(message: &Value) -> Result<Option<Draft>, DoorFailure> {
         }
         _ => return Err(DoorFailure::invalid("Each user message needs its content: text, or a list of parts.")),
     };
-    let count = characters(&draft.texts);
-    if count > MAX_CHARACTERS { return Err(too_long(count)); }
     Ok(Some(draft))
 }
 
@@ -157,7 +155,13 @@ impl Memory {
             let replay = continues.then(|| self.transcript.get(index)).flatten().and_then(|e| e.user.clone());
             let user = match (replay, &message.draft) {
                 (Some(r), _) => r,
-                (None, Some(draft)) => draft.message(&message.value, reword(draft.texts.clone()).await?).ok_or(RewriteStop::Refused)?,
+                (None, Some(draft)) => {
+                    let count = characters(&draft.texts);
+                    if count > MAX_CHARACTERS {
+                        return Err(too_long(count));
+                    }
+                    draft.message(&message.value, reword(draft.texts.clone()).await?).ok_or(RewriteStop::Refused)?
+                }
                 (None, None) => message.value.clone(),
             };
             size += serde_json::to_vec(&user).unwrap_or_default().len();
@@ -353,7 +357,7 @@ mod tests {
 
     #[test]
     fn user_content_the_mac_would_not_send_is_refused() {
-        let (invalid, too_long) = ((StatusCode::BAD_REQUEST, "invalid_request_error"), (StatusCode::PAYLOAD_TOO_LARGE, "input_too_long"));
+        let invalid = (StatusCode::BAD_REQUEST, "invalid_request_error");
         for content in [
             json!(42), json!({"text": "hello"}), json!(["hello"]), json!([{"type": "text"}]),
             json!([{"type": "text", "text": 7}]), json!([{"text": "a part with no type"}]),
@@ -366,9 +370,6 @@ mod tests {
             assert_eq!(refusal(json!({"role": "user", "content": content})), invalid, "{content}");
         }
         assert_eq!(refusal(json!({"role": "user"})), invalid);
-        assert_eq!(refusal(json!({"role": "user", "content": "\u{e9}".repeat(10_001)})), too_long);
-        let split = json!([{"type": "text", "text": "a".repeat(6_000)}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}, {"type": "text", "text": "b".repeat(4_001)}]);
-        assert_eq!(refusal(json!({"role": "user", "content": split})), too_long);
     }
 
     #[test]
@@ -379,8 +380,38 @@ mod tests {
             {"type": "file", "file": {"file_data": "data:application/pdf;base64,AAAA", "filename": "a.pdf"}},
             {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
         ]);
-        for content in [json!(null), json!("\u{e9}".repeat(10_000)), json!(" ".repeat(20_000)), parts] {
+        let long_split = json!([
+            {"type": "text", "text": "a".repeat(6_000)},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "b".repeat(4_001)},
+        ]);
+        let allowed = [
+            json!(null),
+            json!("\u{e9}".repeat(10_000)),
+            json!("\u{e9}".repeat(12_000)),
+            json!(" ".repeat(20_000)),
+            parts,
+            long_split,
+        ];
+        for content in allowed {
             assert!(read_user(json!({"role": "user", "content": content})).is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn memory_rewrite_refuses_messages_over_10000_chars() {
+        let reword: Reworder = std::sync::Arc::new(|t| Box::pin(async move { Ok(t) }));
+        let split = json!([
+            {"type": "text", "text": "a".repeat(6_000)},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "b".repeat(4_001)},
+        ]);
+        for content in [json!("\u{e9}".repeat(10_001)), split] {
+            let asked = read_user(json!({"role": "user", "content": content})).unwrap();
+            let err = Memory::default().rewrite(&asked, &reword).await.unwrap_err();
+            assert_eq!((err.status, err.code), (StatusCode::PAYLOAD_TOO_LARGE, "input_too_long"));
+        }
+        let ok_asked = read_user(json!({"role": "user", "content": "\u{e9}".repeat(10_000)})).unwrap();
+        assert!(Memory::default().rewrite(&ok_asked, &reword).await.is_ok());
     }
 }

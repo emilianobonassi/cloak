@@ -50,9 +50,21 @@ impl NearRoute {
     pub gpus: usize, pub model_key: String, pub gateway_tls_key_sha256: String, pub tls_protocol: Option<String>, pub tls_cipher_suite: Option<String>,
     pub tls_key_exchange: Option<String>, pub hybrid_pqc: bool, }
 impl NearAttestationProof {
-    pub fn summary(&self) -> String { let s = if self.model_servers == 1 { "1 server".into() } else { format!("{} servers", self.model_servers) };
-        let g = if self.gpus == 1 { "1 GPU".into() } else { format!("{} GPUs", self.gpus) };
-        format!("NEAR TEE verified ({s}, {g}{})", if self.hybrid_pqc { " · PQ-TLS" } else { "" }) } }
+    pub fn summary(&self) -> String {
+        let s = if self.model_servers == 1 {
+            "1 server".into()
+        } else {
+            format!("{} servers", self.model_servers)
+        };
+        let g = if self.gpus == 1 {
+            "1 GPU".into()
+        } else {
+            format!("{} GPUs", self.gpus)
+        };
+        let pq = if self.hybrid_pqc { " · PQ-TLS" } else { "" };
+        format!("Intel TDX + GPU TEE ({s}, {g} · E2EE v4{pq})")
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct PhalaProof { pub passed_at: u64, pub keyset_digest: String,
     pub not_after: u64, pub tls_key_sha256: String, pub app_id: String, pub compose_sha256: String, pub repo_url: String, pub repo_commit: String,
     pub tls_protocol: Option<String>, pub tls_cipher_suite: Option<String>, pub tls_key_exchange: Option<String>, pub hybrid_pqc: bool, }
@@ -553,7 +565,72 @@ impl VeniceClient {
         let st = ans.status; let body = ans.whole().await?; if st != 200 { return Err(VeniceStop::answered(st, &body, true)); } Ok(body) }
     async fn ask_with_wallet(&self, sign_in: &str, openai_body: &[u8]) -> Result<VeniceAnswer, VeniceStop> {
         let hdrs = BTreeMap::from([("sign-in-with-x", sign_in.into()), ("content-type", "application/json".into())]);
-        self.sender.venice_stream(&self.identity, "POST", &self.chat_url(), hdrs, Some(openai_body)).await } }
+        self.sender.venice_stream(&self.identity, "POST", &self.chat_url(), hdrs, Some(openai_body)).await
+    }
+    pub(crate) async fn open_chat_answer(
+        &self, api_key: Option<&str>, sign_in: Option<&str>, openai_body: &[u8], stream: bool,
+    ) -> Result<VeniceAnswer, DoorFailure> {
+        let mut hdrs = BTreeMap::from([("content-type", "application/json".into())]);
+        if stream { hdrs.insert("accept", "text/event-stream, application/json".into()); }
+        let is_key = if let Some(key) = api_key {
+            let trimmed = key.trim();
+            if trimmed.is_empty() { return Err(DoorFailure::new(StatusCode::UNAUTHORIZED, "venice_api_key_missing", VENICE_KEY_WORDS)); }
+            hdrs.insert("authorization", format!("Bearer {trimmed}"));
+            true
+        } else {
+            hdrs.insert("sign-in-with-x", sign_in.unwrap_or_default().into());
+            false
+        };
+        let map_err = |s| if is_key { venice_send_failure(s, self.via_tor) } else { venice_wallet_failure(s, self.via_tor) };
+        let a = self.sender.venice_stream(&self.identity, "POST", &self.chat_url(), hdrs, Some(openai_body))
+            .await.map_err(map_err)?;
+        if is_key {
+            return if (200..300).contains(&a.status) { Ok(a) } else { Err(map_venice_http_error(a.status)) };
+        }
+        if a.status == 200 { return Ok(a); }
+        let st = a.status;
+        let body = a.whole().await.map_err(|s| venice_wallet_failure(s, self.via_tor))?;
+        Err(venice_wallet_failure(VeniceStop::answered(st, &body, true), self.via_tor))
+    }
+}
+fn spawn_sender_sse_stream<S: FnOnce(bool) + Send + 'static>(
+    mut ans: VeniceAnswer, host: &'static str, model: Option<String>,
+    redaction_map: Option<cloak_core::RedactionMap>, via_tor: bool, fail_code: &'static str, on_settled: S,
+) -> tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent> {
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut tr = crate::provider_stream::IncrementalSseTranslator::new(host, model, redaction_map);
+        let mut settled = false;
+        loop {
+            match ans.piece().await {
+                Ok(Some(bytes)) => {
+                    for ev in tr.push_bytes(&bytes) {
+                        if matches!(ev, crate::provider_stream::StreamEvent::Completed { .. }) { settled = true; }
+                        if tx.send(ev).await.is_err() { on_settled(settled); return; }
+                    }
+                    if tr.is_finished() { on_settled(settled); return; }
+                }
+                Ok(None) => {
+                    for ev in tr.finish_eof() {
+                        if matches!(ev, crate::provider_stream::StreamEvent::Completed { .. }) { settled = true; }
+                        let _ = tx.send(ev).await;
+                    }
+                    on_settled(settled); return;
+                }
+                Err(stop) => {
+                    let ev = crate::provider_stream::StreamEvent::Failed {
+                        code: fail_code.into(),
+                        message: stop.kind.words(via_tor).into(),
+                    };
+                    let _ = tx.send(ev).await;
+                    on_settled(false);
+                    return;
+                }
+            }
+        }
+    });
+    rx
+}
 #[derive(Debug, Clone)] pub struct SurplusCompletionResult { pub body: Vec<u8>, pub receipt: SurplusTurnReceipt, pub payment_scheme: Option<SurplusPaymentScheme>, }
 pub struct SurplusStreamHandle { pub receipt: SurplusTurnReceipt, pub rx: tokio::sync::mpsc::Receiver<crate::provider_stream::StreamEvent>, pub payment_scheme: Option<SurplusPaymentScheme>, }
 #[derive(Clone)] pub struct SurplusClient { sender: Arc<SenderSidecarClient>, identity: String, via_tor: bool }
@@ -654,7 +731,8 @@ impl SurplusClient {
         prefer_permit2_upto: bool, spend_policy: Option<&SpendPolicy>, redaction_map: Option<cloak_core::RedactionMap>, on_signing: F, on_settled: S,
     ) -> Result<SurplusStreamHandle, DoorFailure>
     where F: FnMut(SurplusPaymentGuard) -> Result<(), String>, S: FnOnce(bool) + Send + 'static {
-        let (mut ans, payment_scheme) = self.send_inference_stream(openai_body, true, require_zdr, privacy_level, route_objective, min_discount_pct, provider_pin,
+        let (ans, payment_scheme) = self.send_inference_stream(
+            openai_body, true, require_zdr, privacy_level, route_objective, min_discount_pct, provider_pin,
             api_key, wallet, max_turn_micro_usd, prefer_permit2_upto, spend_policy, on_signing).await?;
         let mut receipt = SurplusTurnReceipt::from_headers(requested_model, &ans.headers, payment_scheme);
         let is_json = ans.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")).is_some_and(|(_, v)| v.to_ascii_lowercase().starts_with("application/json"));
@@ -665,38 +743,10 @@ impl SurplusClient {
             let rx = crate::provider_stream::completion_stream(body, DoorRoute::Surplus.destination_host(), requested_model.map(str::to_string), redaction_map)?;
             return Ok(SurplusStreamHandle { receipt, rx, payment_scheme });
         }
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let model_owned = requested_model.map(str::to_string);
-        let via_tor = self.via_tor;
-        tokio::spawn(async move {
-            let mut translator = crate::provider_stream::IncrementalSseTranslator::new(DoorRoute::Surplus.destination_host(), model_owned, redaction_map);
-            let mut settled = false;
-            loop {
-                match ans.piece().await {
-                    Ok(Some(bytes)) => {
-                        for ev in translator.push_bytes(&bytes) {
-                            let done = matches!(ev, crate::provider_stream::StreamEvent::Completed { .. });
-                            if done { settled = true; }
-                            if tx.send(ev).await.is_err() { on_settled(settled); return; }
-                        }
-                        if translator.is_finished() { on_settled(settled); return; }
-                    }
-                    Ok(None) => {
-                        for ev in translator.finish_eof() {
-                            if matches!(ev, crate::provider_stream::StreamEvent::Completed { .. }) { settled = true; }
-                            let _ = tx.send(ev).await;
-                        }
-                        on_settled(settled);
-                        return;
-                    }
-                    Err(stop) => {
-                        let _ = tx.send(crate::provider_stream::StreamEvent::Failed { code: "surplus_stream_failed".into(), message: stop.kind.words(via_tor).into() }).await;
-                        on_settled(false);
-                        return;
-                    }
-                }
-            }
-        });
+        let rx = spawn_sender_sse_stream(
+            ans, DoorRoute::Surplus.destination_host(), requested_model.map(str::to_string),
+            redaction_map, self.via_tor, "surplus_stream_failed", on_settled,
+        );
         Ok(SurplusStreamHandle { receipt, rx, payment_scheme })
     }
     #[allow(clippy::too_many_arguments)] pub async fn probe_route<F: FnMut(SurplusPaymentGuard) -> Result<(), String>>(
@@ -761,7 +811,13 @@ fn venice_door_list(listed: &[u8], all_tiers: bool) -> Result<Vec<u8>, DoorFailu
     #[derive(Deserialize)] struct Entry { id: String, #[serde(rename = "type")] kind: String, created: Option<i64>, model_spec: Spec }
     #[derive(Deserialize)] struct Spec { #[serde(rename = "name")] _n: String, privacy: Privacy, offline: bool, #[serde(rename = "availableContextTokens")] _c: i64, capabilities: Caps, pricing: Prices, deprecation: Option<Dep> }
     #[derive(Deserialize, PartialEq)] #[serde(rename_all = "lowercase")] enum Privacy { Private, Anonymized }
-    #[derive(Deserialize)] struct Caps { #[serde(rename = "supportsTeeAttestation")] tee: bool }
+    #[derive(Deserialize)] struct Caps {
+        #[serde(rename = "supportsTeeAttestation", default)] tee: bool,
+        #[serde(rename = "supportsFunctionCalling", default)] tools: bool,
+        #[serde(rename = "supportsReasoning", default)] reasoning: bool,
+        #[serde(rename = "supportsVision", default)] vision: bool,
+        #[serde(rename = "optimizedForCode", default)] code: bool,
+    }
     #[derive(Deserialize)] struct Prices { input: Price, output: Price }
     #[derive(Deserialize)] struct Price { usd: f64 }
     #[derive(Deserialize)] struct Dep { #[serde(rename = "autoRemap")] auto_remap: bool }
@@ -769,21 +825,202 @@ fn venice_door_list(listed: &[u8], all_tiers: bool) -> Result<Vec<u8>, DoorFailu
         .filter_map(|e| serde_json::from_value::<Entry>(e).ok()).filter(|e| e.kind == "text" && !e.model_spec.deprecation.as_ref().is_some_and(|d| d.auto_remap)
             && !e.model_spec.offline && (all_tiers || e.model_spec.capabilities.tee || e.model_spec.privacy == Privacy::Private))
         .map(|e| {
-            let mut obj = json!({"id": e.id, "object": "model", "owned_by": "venice-ai", "pricing": {"input": e.model_spec.pricing.input.usd, "output": e.model_spec.pricing.output.usd}});
+            let c = &e.model_spec.capabilities;
+            let tier = if c.tee { "tee" } else if e.model_spec.privacy == Privacy::Private { "private" } else { "anonymous" };
+            let mut obj = json!({
+                "id": e.id, "object": "model", "owned_by": "venice-ai", "tier": tier,
+                "pricing": {"input": e.model_spec.pricing.input.usd, "output": e.model_spec.pricing.output.usd},
+                "capabilities": {"tee": c.tee, "tools": c.tools, "reasoning": c.reasoning, "vision": c.vision, "code": c.code}
+            });
             if let Some(ts) = e.created { obj["created"] = json!(ts); }
             obj
         })
         .collect(); Ok(json!({"object": "list", "data": data}).to_string().into_bytes()) }
 fn venice_send_failure(stop: VeniceStop, via_tor: bool) -> DoorFailure { let (st, code, kind) = if stop.sent { (StatusCode::BAD_GATEWAY, "venice_failed", VeniceStopKind::Failed)
     } else { (StatusCode::SERVICE_UNAVAILABLE, "venice_unavailable", VeniceStopKind::Unreachable) }; DoorFailure::new(st, code, kind.words(via_tor)).with_detail(stop.detail) }
-fn venice_door_body(body: &[u8]) -> Result<Vec<u8>, DoorFailure> { let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(body) else {
-        return Err(DoorFailure::invalid("The body must be a JSON object.")); };
-    fields.entry("venice_parameters").or_insert_with(|| json!({"include_venice_system_prompt": false, "enable_web_search": "off"}));
-    Ok(Value::Object(fields).to_string().into_bytes()) }
+fn venice_door_body(body: &[u8], stream: bool) -> Result<Vec<u8>, DoorFailure> {
+    let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(body) else {
+        return Err(DoorFailure::invalid("The body must be a JSON object."));
+    };
+    fields.insert("stream".into(), Value::Bool(stream));
+    if stream { fields.entry("stream_options").or_insert_with(|| json!({"include_usage": true})); }
+    let vp = fields.entry("venice_parameters").or_insert_with(|| json!({}));
+    if !vp.is_object() { *vp = json!({}); }
+    if let Some(obj) = vp.as_object_mut() {
+        obj.entry("include_venice_system_prompt").or_insert_with(|| json!(false));
+        obj.insert("enable_web_search".into(), json!("off"));
+    }
+    Ok(Value::Object(fields).to_string().into_bytes())
+}
 fn phala_door_body(body: &[u8]) -> Result<Vec<u8>, DoorFailure> { let Ok(Value::Object(mut fields)) = serde_json::from_slice::<Value>(body) else {
         return Err(DoorFailure::invalid("The body must be a JSON object.")); };
     if fields.get("model").and_then(Value::as_str).is_none_or(|m| m.trim().is_empty() || m == "cloak-local") { fields.insert("model".into(), json!(DEFAULT_PHALA_MODEL)); }
     Ok(Value::Object(fields).to_string().into_bytes()) }
+const NEAR_TOP_KEYS: &[&str] = &[
+    "temperature",
+    "top_p",
+    "max_tokens",
+    "max_completion_tokens",
+    "n",
+    "seed",
+    "stop",
+    "presence_penalty",
+    "frequency_penalty",
+    "parallel_tool_calls",
+];
+
+const NEAR_MSG_KEYS: &[&str] = &[
+    "role",
+    "tool_call_id",
+    "content",
+    "name",
+    "reasoning_content",
+    "reasoning",
+    "refusal",
+    "tool_calls",
+];
+
+fn clean_near_tool_call(val: &Value) -> Option<Value> {
+    let obj = val.as_object()?;
+    let func = obj.get("function")?.as_object()?;
+    let name = func.get("name")?.as_str()?;
+    let args = func
+        .get("arguments")
+        .and_then(Value::as_str)
+        .unwrap_or("{}");
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("function");
+    let mut tc = serde_json::Map::from_iter([
+        ("type".into(), json!(kind)),
+        (
+            "function".into(),
+            json!({ "name": name, "arguments": args }),
+        ),
+    ]);
+    if let Some(id) = obj.get("id").and_then(Value::as_str) {
+        tc.insert("id".into(), json!(id));
+    }
+    if let Some(idx) = obj.get("index").and_then(Value::as_u64) {
+        tc.insert("index".into(), json!(idx));
+    }
+    Some(Value::Object(tc))
+}
+
+fn clean_near_tool(val: &Value) -> Option<Value> {
+    let obj = val.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("function") {
+        return None;
+    }
+    let func = obj.get("function")?.as_object()?;
+    let name = func.get("name")?.as_str()?;
+    let mut cf = serde_json::Map::from_iter([("name".into(), json!(name))]);
+    if let Some(d) = func.get("description").and_then(Value::as_str) {
+        cf.insert("description".into(), json!(d));
+    }
+    if let Some(p) = func.get("parameters").filter(|p| !p.is_null()) {
+        cf.insert("parameters".into(), p.clone());
+    }
+    if let Some(s) = func.get("strict").and_then(Value::as_bool) {
+        cf.insert("strict".into(), json!(s));
+    }
+    Some(json!({ "type": "function", "function": Value::Object(cf) }))
+}
+
+/// Strips OpenAI client extensions rejected by `cloak-near`'s strict E2EE v4 schema.
+pub fn sanitize_near_door_body(
+    body: &[u8],
+    stream: bool,
+) -> Result<(String, Vec<u8>), DoorFailure> {
+    let Ok(Value::Object(raw)) = serde_json::from_slice::<Value>(body) else {
+        return Err(DoorFailure::invalid("The body must be a JSON object."));
+    };
+    let Some(raw_msgs) = raw.get("messages").and_then(Value::as_array) else {
+        return Err(DoorFailure::invalid(
+            "NEAR chat request must include a nonempty messages array.",
+        ));
+    };
+    let model = raw
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "cloak-local")
+        .unwrap_or(DEFAULT_NEAR_MODEL)
+        .to_string();
+    let mut out: serde_json::Map<String, Value> = raw
+        .iter()
+        .filter(|(k, v)| NEAR_TOP_KEYS.contains(&k.as_str()) && !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut msgs = Vec::with_capacity(raw_msgs.len());
+    for item in raw_msgs {
+        let Some(msg) = item.as_object() else {
+            return Err(DoorFailure::invalid(
+                "Each NEAR chat message must be a JSON object.",
+            ));
+        };
+        let mut cm = serde_json::Map::new();
+        for (k, v) in msg
+            .iter()
+            .filter(|(k, v)| NEAR_MSG_KEYS.contains(&k.as_str()) && !v.is_null())
+        {
+            if k == "tool_calls" {
+                if let Some(calls) = v.as_array() {
+                    let cleaned = calls.iter().filter_map(clean_near_tool_call).collect();
+                    cm.insert(k.clone(), Value::Array(cleaned));
+                }
+            } else {
+                cm.insert(k.clone(), v.clone());
+            }
+        }
+        msgs.push(Value::Object(cm));
+    }
+    if msgs.is_empty() {
+        return Err(DoorFailure::invalid(
+            "NEAR chat request must include a nonempty messages array.",
+        ));
+    }
+    out.insert("messages".into(), Value::Array(msgs));
+    if let Some(tools) = raw.get("tools").and_then(Value::as_array) {
+        let cleaned: Vec<Value> = tools.iter().filter_map(clean_near_tool).collect();
+        if !cleaned.is_empty() {
+            out.insert("tools".into(), Value::Array(cleaned));
+            if let Some(tc) = raw.get("tool_choice") {
+                if tc.is_string() {
+                    out.insert("tool_choice".into(), tc.clone());
+                } else if let Some(n) = tc
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    out.insert(
+                        "tool_choice".into(),
+                        json!({ "type": "function", "function": { "name": n } }),
+                    );
+                }
+            }
+        }
+    }
+    out.insert("model".into(), Value::String(model.clone()));
+    out.insert("stream".into(), Value::Bool(stream));
+    if stream {
+        let inc = raw
+            .get("stream_options")
+            .and_then(|o| o.get("include_usage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        out.insert("stream_options".into(), json!({ "include_usage": inc }));
+    }
+    let bytes = serde_json::to_vec(&Value::Object(out)).map_err(|e| {
+        DoorFailure::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "near_encode_failed",
+            e.to_string(),
+        )
+    })?;
+    Ok((model, bytes))
+}
 /// A helper stop before anything reached the provider is relabelled so the spend hold is released.
 fn unsent_stop(failure: DoorFailure, sent: bool, code: &'static str) -> DoorFailure {
     if !sent && !crate::hold::nothing_charged(&failure) { DoorFailure::new(failure.status, code, failure.message).with_detail(failure.detail) } else { failure } }
@@ -904,6 +1141,24 @@ impl CompositeUpstreamAdapter {
         }
         Ok(())
     }
+    async fn open_venice_answer(&self, openai_body: &[u8], identity: &str, stream: bool) -> Result<(VeniceAnswer, bool), DoorFailure> {
+        let s = self.current_settings();
+        let body = venice_door_body(openai_body, stream)?;
+        let payer = self.venice_payer(s.venice_pays)?;
+        let sender = self.venice_sender(s.token_tor).await?;
+        let client = VeniceClient::new(Arc::clone(&sender), identity, s.token_tor);
+        let ans = match payer {
+            VenicePayer::Key(key) => client.open_chat_answer(Some(&key), None, &body, stream).await?,
+            VenicePayer::Wallet { address, key } => {
+                let sign_in = sender
+                    .venice_sign_in(&key, &address, &client.chat_url())
+                    .await
+                    .map_err(|st| venice_wallet_failure(st, s.token_tor))?;
+                client.open_chat_answer(None, Some(&sign_in), &body, stream).await?
+            }
+        };
+        Ok((ans, s.token_tor))
+    }
     fn venice_payer(&self, pays: VenicePays) -> Result<VenicePayer, DoorFailure> {
         self.check_credentials_unlocked()?;
         let guard = self.credentials.lock().ok(); match pays {
@@ -984,7 +1239,30 @@ impl CompositeUpstreamAdapter {
         }
         let via_tor = if route == DoorRoute::PrimeInference { s.prime_tor } else if route == DoorRoute::Pearl { s.pearl_tor } else if matches!(route, DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito) { s.orbio_tor } else { s.token_tor }; if via_tor {
             Ok(crate::openai_compat::CompatTransport::via_sender(self.venice_sender(true).await?, identity, true)) } else if let Ok(sender) = self.venice_sender(false).await {
-            Ok(crate::openai_compat::CompatTransport::via_sender(sender, identity, false)) } else { crate::openai_compat::CompatTransport::direct() } } }
+            Ok(crate::openai_compat::CompatTransport::via_sender(sender, identity, false))
+        } else {
+            crate::openai_compat::CompatTransport::direct()
+        }
+    }
+    async fn prepare_near_door(
+        &self,
+        openai_body: &[u8],
+        stream: bool,
+    ) -> Result<(CloudRouteSettings, NearRoute, String, String, Vec<u8>, NearSidecarClient), DoorFailure> {
+        let s = self.current_settings();
+        let via = self.proof_route(DoorRoute::Near, s.near_tor)?;
+        self.check_credentials_unlocked()?;
+        let key = self
+            .credentials
+            .lock()
+            .ok()
+            .and_then(|c| c.near_api_key().map(str::to_string))
+            .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
+        let (model, body) = sanitize_near_door_body(openai_body, stream)?;
+        let client = self.build_near_client(DoorRoute::Near).await?;
+        Ok((s, via, key, model, body, client))
+    }
+}
 impl UpstreamAdapter for CompositeUpstreamAdapter {
     fn list_models<'a>(&'a self, route: DoorRoute) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { Box::pin(async move { match route {
                 DoorRoute::Local => self.local.list_models(route).await, DoorRoute::Near => { let s = self.current_settings();
@@ -1018,25 +1296,35 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
         })
     }
     fn complete<'a>(&'a self, route: DoorRoute, openai_body: Vec<u8>, identity: &'a str) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> { Box::pin(async move { match route {
-                DoorRoute::Local => self.local.complete(route, openai_body, identity).await, DoorRoute::Near => { let s = self.current_settings();
-                    let via = self.proof_route(route, s.near_tor)?;
-                    self.check_credentials_unlocked()?;
-                    let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
-                        .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
-                    let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string))
-                        .filter(|m| !m.trim().is_empty() && m != "cloak-local").unwrap_or_else(|| DEFAULT_NEAR_MODEL.into()); let res = self.build_near_client(route).await?
-                        .ask(&model, &key, &openai_body, via, s.proof_age_secs, s.near_require_pq, s.near_require_signature).await.map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?; Ok(res.reply_bytes) }
+                DoorRoute::Local => self.local.complete(route, openai_body, identity).await,
+                DoorRoute::Near => {
+                    let (s, via, key, model, body, client) =
+                        self.prepare_near_door(&openai_body, false).await?;
+                    let res = client
+                        .ask(
+                            &model,
+                            &key,
+                            &body,
+                            via,
+                            s.proof_age_secs,
+                            s.near_require_pq,
+                            s.near_require_signature,
+                        )
+                        .await
+                        .map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?;
+                    Ok(res.reply_bytes)
+                }
                 DoorRoute::Phala => { let s = self.current_settings(); let via = self.proof_route(route, s.token_tor)?;
                     self.check_credentials_unlocked()?;
                     let key = self.credentials.lock().ok().and_then(|c| c.provider_api_key(route.as_str()).map(str::to_string))
                         .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "phala_api_key_missing", PHALA_KEY_WORDS))?;
                     let res = self.build_near_client(route).await?.phala_ask(&key, &phala_door_body(&openai_body)?, via, s.proof_age_secs).await
                         .map_err(|stop| unsent_stop(stop.failure, stop.sent, "phala_not_sent"))?; Ok(res.reply_bytes) }
-                DoorRoute::Venice => { let s = self.current_settings(); let body = venice_door_body(&openai_body)?; let payer = self.venice_payer(s.venice_pays)?;
-                    let sender = self.venice_sender(s.token_tor).await?; let client = VeniceClient::new(Arc::clone(&sender), identity, s.token_tor); match payer {
-                        VenicePayer::Key(key) => client.chat_completions(&key, &body).await, VenicePayer::Wallet { address, key } => {
-                            let sign_in = sender.venice_sign_in(&key, &address, &client.chat_url()).await.map_err(|st| venice_wallet_failure(st, s.token_tor))?;
-                            client.wallet_chat_completions(&sign_in, &body).await.map_err(|st| venice_wallet_failure(st, s.token_tor)) } } } DoorRoute::Tempo => {
+                DoorRoute::Venice => {
+                    let (ans, tor) = self.open_venice_answer(&openai_body, identity, false).await?;
+                    ans.whole().await.map_err(|s| venice_send_failure(s, tor))
+                }
+                DoorRoute::Tempo => {
                     self.check_credentials_unlocked()?;
                     let Some(key) = self.credentials.lock().ok().and_then(|c| c.wallet_signing_key_for_kind(WalletKind::Tempo)) else {
                         return Err(DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "tempo_wallet_required", "Boundless needs a Tempo wallet with USDC.e. Set one up in Private Cloud, then try again."));
@@ -1120,16 +1408,35 @@ impl UpstreamAdapter for CompositeUpstreamAdapter {
                     let raw = self.complete(route, openai_body, identity).await?;
                     return crate::provider_stream::completion_stream(raw, route.destination_host(), None, redaction_map);
                 }
-                let via = self.proof_route(route, s.near_tor)?;
-                self.check_credentials_unlocked()?;
-                let key = self.credentials.lock().ok().and_then(|c| c.near_api_key().map(str::to_string))
-                    .ok_or_else(|| DoorFailure::new(StatusCode::UNAUTHORIZED, "near_api_key_missing", NEAR_KEY_WORDS))?;
-                let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string))
-                    .filter(|m| !m.trim().is_empty() && m != "cloak-local").unwrap_or_else(|| DEFAULT_NEAR_MODEL.into());
-                let handle = self.build_near_client(route).await?
-                    .ask_stream(&model, &key, &openai_body, via, s.proof_age_secs, s.near_require_pq, false, redaction_map).await
+                let (s, via, key, model, body, client) =
+                    self.prepare_near_door(&openai_body, true).await?;
+                let handle = client
+                    .ask_stream(
+                        &model,
+                        &key,
+                        &body,
+                        via,
+                        s.proof_age_secs,
+                        s.near_require_pq,
+                        false,
+                        redaction_map,
+                    )
+                    .await
                     .map_err(|stop| unsent_stop(stop.failure, stop.sent, "near_not_sent"))?;
                 return Ok(handle.rx);
+            }
+            if route == DoorRoute::Venice {
+                let model = serde_json::from_slice::<Value>(&openai_body).ok().and_then(|v| v.get("model")?.as_str().map(str::to_string));
+                let (ans, tor) = self.open_venice_answer(&openai_body, identity, true).await?;
+                let is_json = ans.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .is_some_and(|(_, v)| v.to_ascii_lowercase().starts_with("application/json"));
+                if is_json {
+                    let body = ans.whole().await.map_err(|s| venice_send_failure(s, tor))?;
+                    return crate::provider_stream::completion_stream(body, DoorRoute::Venice.destination_host(), model, redaction_map);
+                }
+                return Ok(spawn_sender_sse_stream(
+                    ans, DoorRoute::Venice.destination_host(), model, redaction_map, tor, "venice_stream_failed", |_| {},
+                ));
             }
             if route == DoorRoute::Surplus {
                 let s = self.current_settings(); let (api_key, wallet) = self.surplus_credentials()?;
@@ -1541,5 +1848,234 @@ mod tests { use super::*;
         let sent_body: Value = serde_json::from_str(req0["body"].as_str().unwrap()).unwrap();
         assert_eq!(sent_body["stream"], json!(true));
         assert_eq!(sent_body["stream_options"]["include_usage"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn venice_10x_capabilities_body_and_live_stream_with_cost_and_tools() {
+        let rich_models = json!({"object": "list", "data": [{
+            "id": "qwen-coder-tee", "type": "text", "created": 1764630000i64,
+            "model_spec": {
+                "name": "Qwen Coder TEE", "privacy": "private", "offline": false, "availableContextTokens": 131072,
+                "capabilities": {"supportsTeeAttestation": true, "supportsFunctionCalling": true, "supportsReasoning": true, "supportsVision": false, "optimizedForCode": true},
+                "pricing": {"input": {"usd": 0.25}, "output": {"usd": 0.90}}
+            }
+        }]});
+        let listed: Value = serde_json::from_slice(&venice_door_list(rich_models.to_string().as_bytes(), false).unwrap()).unwrap();
+        let m0 = &listed["data"][0];
+        assert_eq!(m0["tier"], json!("tee"));
+        assert_eq!(m0["capabilities"], json!({"tee": true, "tools": true, "reasoning": true, "vision": false, "code": true}));
+
+        let raw_req = br#"{"model":"qwen-coder-tee","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lookup"}}],"reasoning_effort":"high","venice_parameters":{"enable_web_search":"on","custom":1}}"#;
+        let streamed_req: Value = serde_json::from_slice(&venice_door_body(raw_req, true).unwrap()).unwrap();
+        assert_eq!(streamed_req["stream"], json!(true));
+        assert_eq!(streamed_req["stream_options"]["include_usage"], json!(true));
+        assert_eq!(streamed_req["reasoning_effort"], json!("high"));
+        assert_eq!(streamed_req["venice_parameters"]["enable_web_search"], json!("off"));
+        assert_eq!(streamed_req["venice_parameters"]["include_venice_system_prompt"], json!(false));
+        assert_eq!(streamed_req["venice_parameters"]["custom"], json!(1));
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let kept = Arc::clone(&asked);
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_TURN, &[]);
+                let Ok(Some((SENDER_FRAME_REQUEST, p))) = read_wire_frame(&mut s) else { continue; };
+                let req: Value = serde_json::from_slice(&p).unwrap();
+                kept.lock().unwrap().push(req.clone());
+                if req["op"] == "venice_sign" {
+                    let _ = write_wire_frame(&mut s, SENDER_FRAME_ANSWER, json!({"ok": {"signature": "0xsig"}}).to_string().as_bytes());
+                    continue;
+                }
+                let hdrs = json!({"content-type": "text/event-stream", "x-balance-remaining": "8.50"});
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_HEAD, json!({"status": 200, "headers": hdrs}).to_string().as_bytes());
+                let c1 = "data: {\"id\":\"vs-1\",\"model\":\"qwen-coder-tee\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi [EM\",\"reasoning_content\":\"Check [EM\"}}]}\n\n";
+                let c2 = "data: {\"id\":\"vs-1\",\"model\":\"qwen-coder-tee\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"AIL_1]!\",\"reasoning_content\":\"AIL_1]\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"email\\\":\\\"[EMAIL_1]\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+                let c3 = "data: {\"id\":\"vs-1\",\"model\":\"qwen-coder-tee\",\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":40},\"cost\":{\"usd\":0.05,\"diem\":0.20}}\n\ndata: [DONE]\n\n";
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_PIECE, c1.as_bytes());
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_PIECE, c2.as_bytes());
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_PIECE, c3.as_bytes());
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_ANSWER, json!({"ok": {}}).to_string().as_bytes());
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut creds = EncryptedCredentialStore::open(dir.path().join("creds.sealed"), SecretStore::new(dir.path())).unwrap();
+        creds.set_venice_api_key(Some("venice-key".into())).unwrap();
+        creds.create_wallet(WalletKind::Venice, "Venice").unwrap();
+        let creds = Arc::new(Mutex::new(creds));
+        let settings = Arc::new(Mutex::new(CloudRouteSettings { token_tor: true, venice_pays: VenicePays::Key, ..Default::default() }));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let adapter = CompositeUpstreamAdapter::new(Arc::new(LoopbackUpstreamAdapter::new(None).unwrap()), Arc::clone(&creds), Arc::clone(&settings));
+        adapter.set_vm_sender_client(Some(counted(addr, &opened)));
+
+        for pays in [VenicePays::Key, VenicePays::Wallet] {
+            settings.lock().unwrap().venice_pays = pays;
+            let mut map = cloak_core::RedactionMap::new();
+            let _ = map.mask("Email alice@example.com", &[]);
+            let mut rx = adapter.complete_stream(DoorRoute::Venice, raw_req.to_vec(), &fresh_64_hex_identity(), Some(map)).await.unwrap();
+            let (mut text, mut reasoning, mut tools, mut got_cost) = (String::new(), String::new(), Vec::new(), None);
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    crate::provider_stream::StreamEvent::TextDelta { text: t } => text.push_str(&t),
+                    crate::provider_stream::StreamEvent::ReasoningDelta { text: r } => reasoning.push_str(&r),
+                    crate::provider_stream::StreamEvent::Completed { tool_calls, cost, .. } => { tools = tool_calls; got_cost = cost; }
+                    _ => {}
+                }
+            }
+            assert_eq!(text, "Hi alice@example.com!");
+            assert_eq!(reasoning, "Check alice@example.com");
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].arguments, "{\"email\":\"[EMAIL_1]\"}", "tool_calls must never be unmasked");
+            let vc = got_cost.expect("VeniceCost must be preserved on completed stream");
+            assert_eq!(vc.diem_micro_units(), Some(200_000));
+            assert_eq!(vc.usd_micro_units(), Some(50_000));
+        }
+        assert!(asked.lock().unwrap().iter().any(|r| r["op"] == "venice_sign"));
+    }
+
+    #[test]
+    fn sanitize_near_door_body_strips_coding_agent_extensions_and_preserves_tools() {
+        let raw = br#"{
+            "model": "cloak-local",
+            "stream": true,
+            "store": false,
+            "user": "agent-session-123",
+            "metadata": {"trace": "drop"},
+            "reasoning_effort": "high",
+            "prompt_cache_key": "cache-1",
+            "service_tier": "auto",
+            "temperature": 0.2,
+            "max_tokens": null,
+            "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "inspect"}], "cache_control": {"type": "ephemeral"}},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {"id": "call_1", "index": 0, "type": "function", "extra": 1, "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}", "ignored": true}}
+                    ]
+                }
+            ],
+            "tools": [
+                {"type": "function", "extra_top": true, "function": {"name": "read_file", "description": "Read", "parameters": {"type": "object"}, "strict": true, "bogus": 1}},
+                {"type": "web_search"}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "read_file", "extra": 2}}
+        }"#;
+        let (model, non_stream) = sanitize_near_door_body(raw, false).unwrap();
+        assert_eq!(model, DEFAULT_NEAR_MODEL);
+        let parsed: Value = serde_json::from_slice(&non_stream).unwrap();
+        assert_eq!(parsed["model"], json!(DEFAULT_NEAR_MODEL));
+        assert_eq!(parsed["stream"], json!(false));
+        assert!(parsed.get("stream_options").is_none());
+        assert_eq!(parsed["temperature"], json!(0.2));
+        for forbidden in ["store", "user", "metadata", "reasoning_effort", "prompt_cache_key", "service_tier", "max_tokens"] {
+            assert!(parsed.get(forbidden).is_none(), "must strip {forbidden}");
+        }
+        let msgs = parsed["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].get("cache_control").is_none());
+        assert!(msgs[0]["content"].is_array());
+        assert!(msgs[1].get("content").is_none());
+        let call = &msgs[1]["tool_calls"][0];
+        assert_eq!(call["id"], json!("call_1"));
+        assert_eq!(call["index"], json!(0));
+        assert!(call.get("extra").is_none());
+        assert!(call["function"].get("ignored").is_none());
+        let tools = parsed["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["function"]["strict"], json!(true));
+        assert!(tools[0].get("extra_top").is_none());
+        assert!(tools[0]["function"].get("bogus").is_none());
+        assert_eq!(parsed["tool_choice"], json!({"type": "function", "function": {"name": "read_file"}}));
+
+        let (m2, stream_bytes) = sanitize_near_door_body(raw, true).unwrap();
+        assert_eq!(m2, DEFAULT_NEAR_MODEL);
+        let streamed: Value = serde_json::from_slice(&stream_bytes).unwrap();
+        assert_eq!(streamed["stream"], json!(true));
+        assert_eq!(streamed["stream_options"], json!({"include_usage": true}));
+
+        assert!(sanitize_near_door_body(b"not json", false).is_err());
+        assert!(sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B"}"#, false).is_err());
+        assert!(
+            sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B","messages":[]}"#, false)
+                .is_err()
+        );
+        assert!(
+            sanitize_near_door_body(br#"{"model":"Qwen/Qwen3.8-27B","messages":[123]}"#, false)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn near_door_require_signature_stream_falls_back_with_stream_false_and_sanitized_body() {
+        let _guard = NEAR_HELPER_TEST_LOCK.lock().await;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("captured.jsonl");
+        let mock = dir.path().join("mock-cloak-near-sig");
+        let script = format!(
+            "#!/bin/sh\nwhile IFS= read -r line; do\n  printf '%s\\n' \"$line\" >> '{}'\n  printf '{{\"answer\":\"replied\",\"sent\":true,\"proof\":{{\"passed_at\":1764630000,\"model_servers\":2,\"gpus\":8,\"model_key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"gateway_tls_key_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"tls_protocol\":\"TLSv1.3\",\"tls_key_exchange\":\"X25519MLKEM768\"}},\"reply\":{{\"id\":\"chatcmpl-sig\",\"model\":\"Qwen/Qwen3.8-27B\",\"choices\":[{{\"index\":0,\"finish_reason\":\"stop\",\"message\":{{\"role\":\"assistant\",\"content\":\"Verified coding answer\"}}}}]}},\"signature\":{{\"status\":\"verified\",\"kind\":\"provider_tee\",\"chat_id\":\"chatcmpl-sig\",\"signing_algo\":\"ed25519\",\"signing_address\":\"0x123\",\"request_hash\":\"11\",\"response_hash\":\"22\"}}}}\\n'\ndone\n",
+            captured.display()
+        );
+        std::fs::write(&mock, script).unwrap();
+        std::fs::set_permissions(&mock, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut creds = EncryptedCredentialStore::open(
+            dir.path().join("creds.sealed"),
+            SecretStore::new(dir.path()),
+        )
+        .unwrap();
+        creds.set_near_api_key(Some("near-live-key".into())).unwrap();
+        let creds = Arc::new(Mutex::new(creds));
+        let settings = Arc::new(Mutex::new(CloudRouteSettings {
+            near_tor: false,
+            near_require_signature: true,
+            ..Default::default()
+        }));
+        let source = mock.clone();
+        let adapter = CompositeUpstreamAdapter::new(
+            Arc::new(LoopbackUpstreamAdapter::new(None).unwrap()),
+            creds,
+            settings,
+        )
+        .with_near_client(Arc::new(move |_| {
+            let m = source.clone();
+            Box::pin(async move { Ok(NearSidecarClient::new(m)) })
+        }));
+        let coding_req = br#"{"model":"cloak-local","stream":true,"store":false,"user":"claude-code","messages":[{"role":"user","content":"hi"}]}"#.to_vec();
+        let mut rx = adapter
+            .complete_stream(
+                DoorRoute::Near,
+                coding_req,
+                &fresh_64_hex_identity(),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            if let crate::provider_stream::StreamEvent::TextDelta { text } = ev {
+                out.push_str(&text);
+            }
+        }
+        assert_eq!(out, "Verified coding answer");
+        let sent_line: Value = serde_json::from_str(
+            std::fs::read_to_string(&captured)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sent_line["request"], json!("ask"));
+        assert_eq!(sent_line["require_signature"], json!(true));
+        assert_eq!(sent_line["body"]["stream"], json!(false));
+        assert_eq!(sent_line["body"]["model"], json!(DEFAULT_NEAR_MODEL));
+        assert!(sent_line["body"].get("store").is_none());
+        assert!(sent_line["body"].get("user").is_none());
+        shutdown_near_helper();
     }
 }

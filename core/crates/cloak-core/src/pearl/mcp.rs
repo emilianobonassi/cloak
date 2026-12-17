@@ -6,14 +6,14 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
-use crate::privacy_shield::PrivacyShield;
+use crate::privacy_shield::{PrivacyShield, PrivacyShieldPolicy};
 use crate::security_profile::SecurityProfile;
 
 use super::{
-    PEARL_DASHBOARD_URL, PearlError, PearlPersistedState, PearlSpendCapDecision,
-    canonicalize_and_gate_tool_call, check_pearl_spend_cap, enforce_pearl_profile,
-    load_pearl_state, pearl_active_spend_summary, resolve_model_strict,
-    validate_json_against_schema,
+    PEARL_CODING_AGENTS, PEARL_DASHBOARD_URL, PearlError, PearlPersistedState,
+    PearlSpendCapDecision, canonicalize_and_gate_tool_call, check_pearl_spend_cap,
+    enforce_pearl_profile, load_pearl_state, pearl_active_spend_summary, preview_pearl_egress,
+    resolve_model_strict, summarize_pearl_telemetry, validate_json_against_schema,
 };
 
 pub const PEARL_MCP_READ_TOOLS: &[&str] = &[
@@ -242,33 +242,24 @@ pub fn dispatch_pearl_mcp_tool(
                 .then(|| profile.daily_spend_cap_micro_usd.saturating_sub(spend.effective_today_micro_usd));
             let sel_ok = profile.selected_model_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 .is_some_and(|sel| state.cached_catalog.as_ref().is_some_and(|c| c.models.iter().any(|m| m.id == sel)));
+            let agents: Vec<Value> = PEARL_CODING_AGENTS.iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect();
             Ok(json!({
-                "provider": "pearl",
-                "offlineSessionEnforced": ctx.offline_session_enforced,
+                "provider": "pearl", "offlineSessionEnforced": ctx.offline_session_enforced,
                 "allowedBySecurityProfile": !ctx.offline_session_enforced && enforce_pearl_profile(effective_profile).is_ok(),
-                "securityProfile": effective_profile.as_str(),
-                "hasApiKey": ctx.has_api_key,
-                "residency": profile.residency,
-                "residencyLabel": profile.residency.label(),
-                "residencyValid": profile.resolved_base_url().is_ok(),
-                "resolvedBaseUrl": profile.resolved_base_url().ok(),
-                "storePrompts": profile.store_prompts,
-                "storePromptsNotice": profile.store_prompts.honesty_label(),
-                "dashboardUrl": PEARL_DASHBOARD_URL,
-                "viaTor": profile.via_tor,
-                "torRunning": ctx.tor_running,
-                "selectedModelId": profile.selected_model_id,
-                "selectedModelAvailable": sel_ok,
+                "securityProfile": effective_profile.as_str(), "hasApiKey": ctx.has_api_key,
+                "residency": profile.residency, "residencyLabel": profile.residency.label(),
+                "residencyValid": profile.resolved_base_url().is_ok(), "resolvedBaseUrl": profile.resolved_base_url().ok(),
+                "storePrompts": profile.store_prompts, "storePromptsNotice": profile.store_prompts.honesty_label(),
+                "dashboardUrl": PEARL_DASHBOARD_URL, "viaTor": profile.via_tor, "torRunning": ctx.tor_running,
+                "selectedModelId": profile.selected_model_id, "selectedModelAvailable": sel_ok,
                 "cachedModelCount": state.cached_catalog.as_ref().map_or(0, |c| c.models.len()),
-                "spentTodayMicroUsd": spend.settled_today_micro_usd,
-                "inFlightReservedMicroUsd": spend.in_flight_reserved_micro_usd,
-                "dailySpendCapMicroUsd": profile.daily_spend_cap_micro_usd,
-                "dailyRemainingMicroUsd": daily_rem,
-                "perRequestCapMicroUsd": profile.per_request_cap_micro_usd,
-                "maxConcurrency": profile.effective_concurrency(),
-                "quarantinedCorruptPath": state.quarantined_corrupt_path,
-                "readiness": readiness,
-                "actionGraph": readiness["actionGraph"],
+                "spentTodayMicroUsd": spend.settled_today_micro_usd, "inFlightReservedMicroUsd": spend.in_flight_reserved_micro_usd,
+                "sessionSpentMicroUsd": spend.session_settled_micro_usd, "sessionEffectiveMicroUsd": spend.session_effective_micro_usd,
+                "dailySpendCapMicroUsd": profile.daily_spend_cap_micro_usd, "dailyRemainingMicroUsd": daily_rem,
+                "perRequestCapMicroUsd": profile.per_request_cap_micro_usd, "sessionSpendCapMicroUsd": profile.session_spend_cap_micro_usd,
+                "maxConcurrency": profile.effective_concurrency(), "telemetry": summarize_pearl_telemetry(&state),
+                "codingAgents": agents, "quarantinedCorruptPath": state.quarantined_corrupt_path,
+                "readiness": readiness, "actionGraph": readiness["actionGraph"],
             }))
         }
         "cloak_pearl_list_models" => {
@@ -277,14 +268,10 @@ pub fn dispatch_pearl_mcp_tool(
             let Some(snap) = state.cached_catalog else {
                 let fallback = "No cached Pearl catalog yet. Connect and refresh GET /models first.";
                 return Ok(json!({
-                    "models": [], "cached": false,
-                    "message": readiness["nextStep"].as_str().unwrap_or(fallback),
-                    "readinessState": readiness["state"],
-                    "whoCanUnblock": readiness["whoCanUnblock"],
-                    "nextStep": readiness["nextStep"],
-                    "uiRoute": readiness["uiRoute"],
-                    "dashboardUrl": PEARL_DASHBOARD_URL,
-                    "actionGraph": readiness["actionGraph"],
+                    "models": [], "cached": false, "message": readiness["nextStep"].as_str().unwrap_or(fallback),
+                    "readinessState": readiness["state"], "whoCanUnblock": readiness["whoCanUnblock"],
+                    "nextStep": readiness["nextStep"], "uiRoute": readiness["uiRoute"],
+                    "dashboardUrl": PEARL_DASHBOARD_URL, "actionGraph": readiness["actionGraph"],
                 }));
             };
             let filtered: Vec<_> = snap.models.iter().filter(|m| {
@@ -318,9 +305,7 @@ pub fn dispatch_pearl_mcp_tool(
             if profile.via_tor && !ctx.tor_running { return Err(PearlError::TorRequired); }
             let model = args.get("model").and_then(Value::as_str).unwrap_or("").trim();
             if model.is_empty() {
-                return Err(PearlError::BadRequest(
-                    "Specify an explicit Pearl model ID from cloak_pearl_list_models.".into(),
-                ));
+                return Err(PearlError::BadRequest("Specify an explicit Pearl model ID from cloak_pearl_list_models.".into()));
             }
             let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
             let secrets = PrivacyShield::detect_secrets(prompt);
@@ -338,11 +323,13 @@ pub fn dispatch_pearl_mcp_tool(
             if let PearlSpendCapDecision::Blocked { reason } = cap_decision {
                 return Err(PearlError::SpendCapExceeded(reason));
             }
+            let preview = preview_pearl_egress(&state, Some(&rec.id), "", prompt, &PrivacyShieldPolicy::default());
             Ok(json!({
-                "status": "pendingHumanApproval",
-                "requiresOwnerAuth": ctx.is_remote_lease || est >= 500_000,
-                "model": rec.id, "residency": profile.residency,
-                "endpoint": format!("{base}/chat/completions"),
+                "status": "pendingHumanApproval", "requiresOwnerAuth": ctx.is_remote_lease || est >= 500_000,
+                "model": rec.id, "residency": profile.residency, "residencyHost": preview.residency_host,
+                "viaTor": profile.via_tor, "transportLabel": preview.transport_label,
+                "privacyMaskedCount": preview.masked_pii_count, "estimatedCachedSavingsPct": preview.estimated_cached_savings_pct,
+                "localAiCostMicroUsd": 0, "endpoint": format!("{base}/chat/completions"),
                 "storePromptsNotice": profile.store_prompts.honesty_label(),
                 "estimatedMicroUsd": est, "capDecision": cap_decision,
             }))
@@ -350,12 +337,20 @@ pub fn dispatch_pearl_mcp_tool(
         "cloak_pearl_audit_receipts" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 100) as usize;
             let spend = pearl_active_spend_summary(ctx.data_dir, now);
-            let items: Vec<_> = state.recent_receipts.into_iter().take(limit).collect();
+            let custom = profile.custom_base_url.as_deref();
+            let items: Vec<Value> = state.recent_receipts.iter().take(limit).filter_map(|r| {
+                let mut v = serde_json::to_value(r).ok()?;
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("residencyVerified".into(), json!(r.residency_verified(custom)));
+                    obj.insert("transportLabel".into(), json!(r.transport_label()));
+                }
+                Some(v)
+            }).collect();
             Ok(json!({
-                "spentTodayMicroUsd": spend.settled_today_micro_usd,
-                "inFlightReservedMicroUsd": spend.in_flight_reserved_micro_usd,
-                "effectiveTodayMicroUsd": spend.effective_today_micro_usd,
-                "dailySpendCapMicroUsd": profile.daily_spend_cap_micro_usd,
+                "spentTodayMicroUsd": spend.settled_today_micro_usd, "inFlightReservedMicroUsd": spend.in_flight_reserved_micro_usd,
+                "effectiveTodayMicroUsd": spend.effective_today_micro_usd, "sessionSpentMicroUsd": spend.session_settled_micro_usd,
+                "sessionEffectiveMicroUsd": spend.session_effective_micro_usd, "dailySpendCapMicroUsd": profile.daily_spend_cap_micro_usd,
+                "sessionSpendCapMicroUsd": profile.session_spend_cap_micro_usd, "telemetry": summarize_pearl_telemetry(&state),
                 "count": items.len(), "receipts": items,
             }))
         }

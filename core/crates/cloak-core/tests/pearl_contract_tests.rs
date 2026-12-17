@@ -376,6 +376,7 @@ fn state_persistence_corrupt_quarantine_mcp_tools_and_mediation_latency() {
             partial_stream: false,
             client_stopped: false,
             raw_summary: "Sent with sk-prl-infapi-0123456789abcdef01234567",
+            ..Default::default()
         },
     ));
     assert!(!st.recent_receipts[0].redacted_summary.contains("sk-prl-infapi-0123456789"));

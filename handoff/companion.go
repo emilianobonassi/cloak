@@ -290,7 +290,11 @@ func loadOrCreateTLSConfig(storagePath, certPath, keyPath string) (*tls.Config, 
 
 func decodeKeyOrSigBytes(raw string) ([]byte, error) {
 	trimmed := strings.TrimSpace(raw)
-	for _, prefix := range []string{"p256-der-base64:", "p256-raw-base64:", "p256-x963-base64:", "p256-spki-base64:", "ed25519-base64:", "ecdsa-p256-sha256="} {
+	prefixes := []string{
+		"p256-der-base64:", "p256-raw-base64:", "p256-x963-base64:", "p256-spki-base64:",
+		"ed25519-base64:", "ecdsa-p256-sha256=", "ed25519=",
+	}
+	for _, prefix := range prefixes {
 		if strings.HasPrefix(strings.ToLower(trimmed), prefix) {
 			trimmed = strings.TrimSpace(trimmed[len(prefix):])
 			break

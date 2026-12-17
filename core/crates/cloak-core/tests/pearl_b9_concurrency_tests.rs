@@ -31,6 +31,7 @@ fn sample_receipt(
             partial_stream: status == "partial_stream",
             client_stopped: status == "client_stopped",
             raw_summary: "Completed turn",
+            ..Default::default()
         },
     )
 }
@@ -642,4 +643,138 @@ fn pearl_readiness_and_action_graph_cover_every_user_state_and_tor_gate() {
             .iter()
             .any(|v| v == "cloak_pearl_propose_run")
     );
+}
+
+#[test]
+fn pearl_10x_verified_receipts_telemetry_egress_preview_and_session_cap() {
+    use cloak_core::{
+        PEARL_CODING_AGENTS, PrivacyShieldPolicy, pearl_reset_session_spend, preview_pearl_egress,
+        summarize_pearl_telemetry,
+    };
+
+    // 1. All 8 flagship coding agents are exported with canonical IDs.
+    let agent_ids: Vec<&str> = PEARL_CODING_AGENTS.iter().map(|(id, _, _)| *id).collect();
+    assert_eq!(
+        agent_ids,
+        [
+            "claude-code",
+            "codex",
+            "hermes",
+            "grok-build",
+            "opencode",
+            "aider",
+            "continue",
+            "cline"
+        ]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let mut st = PearlPersistedState::default();
+    st.profile.residency = PearlResidency::EnterpriseEu;
+    st.profile.via_tor = true;
+    st.profile.daily_spend_cap_micro_usd = 1_000_000;
+    st.profile.session_spend_cap_micro_usd = 250_000;
+    st.profile.per_request_cap_micro_usd = 500_000;
+    st.profile.selected_model_id = Some("pearl/eu-coder".into());
+    st.cached_catalog = Some(PearlCatalogSnapshot {
+        residency: PearlResidency::EnterpriseEu,
+        endpoint_origin: "inference-eu.pearlresearch.ai".into(),
+        key_fingerprint_prefix: "aabbccddeeff".into(),
+        fetched_at: now,
+        models: vec![PearlModelRecord {
+            id: "pearl/eu-coder".into(),
+            owned_by: Some("pearl".into()),
+            context_window: Some(128_000),
+            max_output_tokens: Some(8_192),
+            quantization: None,
+            input_usd_per_mtok: Some(1.0),
+            output_usd_per_mtok: Some(2.0),
+            cached_input_usd_per_mtok: Some(0.2),
+            capabilities: vec![],
+            supported_parameters: vec![],
+            created: None,
+        }],
+    });
+    save_pearl_state(dir.path(), &st).unwrap();
+
+    // 2. Local Privacy Shield egress preview blocks secrets and masks PII at $0 cost.
+    let policy = PrivacyShieldPolicy::default();
+    let blocked = preview_pearl_egress(
+        &st,
+        None,
+        "System",
+        "Use sk-prl-infapi-0123456789abcdef01234567",
+        &policy,
+    );
+    assert!(!blocked.allowed);
+    assert!(!blocked.blocked_secrets.is_empty());
+    assert_eq!(blocked.local_ai_micro_usd, 0);
+    assert_eq!(blocked.residency_host, "inference-eu.pearlresearch.ai");
+    assert_eq!(blocked.transport_label, "Tor · TLS 1.3");
+
+    let masked = preview_pearl_egress(
+        &st,
+        None,
+        "System",
+        "Email alice@example.com about /Users/alice/report.pdf",
+        &policy,
+    );
+    assert!(masked.allowed);
+    assert!(masked.masked_pii_count >= 2);
+    assert!(!masked.preview_prompt.contains("alice@example.com"));
+    assert_eq!(masked.estimated_cached_savings_pct, Some(80));
+    assert!(masked.estimated_micro_usd.unwrap_or(0) > 0);
+
+    // 3. Session cap blocks independently of daily cap, and reset restores session without touching daily spend!
+    let mut g = PearlReservationGuard::reserve(dir.path(), 200_000).unwrap();
+    g.set_privacy_masked_count(3);
+    let usage = cloak_core::NormalizedTokenUsage {
+        prompt_tokens: Some(200),
+        completion_tokens: Some(100),
+        cached_prompt_tokens: Some(150),
+        ..Default::default()
+    };
+    let receipt = PearlUsageReceipt::new_redacted(
+        &st.profile,
+        PearlReceiptInput {
+            endpoint_host: "inference-eu.pearlresearch.ai",
+            model_id: "pearl/eu-coder",
+            upstream_request_id: Some("req-10x"),
+            usage: Some(&usage),
+            estimated_micro_usd: Some(200_000),
+            status: "completed",
+            latency_ms: Some(142),
+            raw_summary: "Completed",
+            ..Default::default()
+        },
+    );
+    assert!(receipt.residency_verified(None));
+    assert_eq!(receipt.transport_label(), "Tor · TLS 1.3");
+    g.settle_with_receipt(receipt).unwrap();
+
+    // Next 100k turn exceeds 250k session cap even though daily cap is 1M.
+    let err = PearlReservationGuard::reserve(dir.path(), 100_000).unwrap_err();
+    assert!(matches!(err, PearlError::SpendCapExceeded(_)));
+
+    let summary_before = pearl_active_spend_summary(dir.path(), now);
+    assert_eq!(summary_before.settled_today_micro_usd, 200_000);
+    assert_eq!(summary_before.session_settled_micro_usd, 200_000);
+
+    // Reset session spend: session drops to 0, durable daily spend stays 200_000!
+    let summary_after = pearl_reset_session_spend(dir.path(), now);
+    assert_eq!(summary_after.session_settled_micro_usd, 0);
+    assert_eq!(summary_after.settled_today_micro_usd, 200_000);
+    let mut g2 = PearlReservationGuard::reserve(dir.path(), 100_000).unwrap();
+    g2.release_pre_charge().unwrap();
+
+    // 4. Telemetry summarizes latency, cache hit %, verified receipts, and masked count.
+    let loaded = load_pearl_state(dir.path());
+    let tel = summarize_pearl_telemetry(&loaded);
+    assert_eq!(tel.avg_latency_ms, Some(142));
+    assert_eq!(tel.cache_hit_pct, Some(75));
+    assert_eq!(tel.cached_tokens_saved, 150);
+    assert_eq!(tel.verified_receipt_count, 1);
+    assert_eq!(tel.total_receipt_count, 1);
+    assert_eq!(tel.total_privacy_masked, 3);
 }

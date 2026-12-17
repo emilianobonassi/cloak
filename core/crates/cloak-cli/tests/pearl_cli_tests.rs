@@ -62,6 +62,7 @@ fn m6_cli_pearl_status_models_validate_json_receipts_and_offline_honesty() {
             partial_stream: false,
             client_stopped: false,
             raw_summary: &format!("Completed with token {fake_key}"),
+            ..Default::default()
         },
     );
     let state = PearlPersistedState {

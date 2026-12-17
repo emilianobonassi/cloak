@@ -3335,6 +3335,8 @@ impl WorkWorkbenchView {
                         settled_today_micro_usd: 0,
                         in_flight_reserved_micro_usd: 0,
                         effective_today_micro_usd: 0,
+                        session_settled_micro_usd: 0,
+                        session_effective_micro_usd: 0,
                         active_turns: 0,
                         daily_spend: st.daily_spend.clone(),
                     };
