@@ -5699,7 +5699,7 @@ impl WorkspaceWindow {
                 format!(
                     "Memory Fit Estimate ({})",
                     selected_bytes.map_or_else(
-                        || "4 GB placeholder".into(),
+                        || "4 GB default estimate".into(),
                         |b| format!("{} weights", format_bytes(b))
                     )
                 ),

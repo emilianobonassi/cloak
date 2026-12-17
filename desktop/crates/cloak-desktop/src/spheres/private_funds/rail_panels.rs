@@ -1043,8 +1043,8 @@ impl WorkspaceWindow {
                 ),
                 (
                     "Swaps · Fund AI · Bridge",
-                    "CoW · Across · CCTP".into(),
-                    "Ephemeral vaults isolated from EOA",
+                    "Coming in next wallet wave".into(),
+                    "CoW · Across · CCTP (ephemeral vaults isolated from EOA)",
                 ),
                 ("SEAL Backup Gate", bkp.into(), "0600 encrypted archive"),
             ],

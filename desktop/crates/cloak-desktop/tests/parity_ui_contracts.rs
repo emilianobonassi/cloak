@@ -1281,6 +1281,20 @@ fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
             CloakSphere::Cloud,
         ),
         (
+            "mac.window.showCredits",
+            CloakDestination::Cloud {
+                sub: CloudSubRoute::Overview,
+            },
+            CloakSphere::Cloud,
+        ),
+        (
+            "mac.window.showTrustProofs",
+            CloakDestination::Settings {
+                sub: SettingsSubRoute::StatusAndProofs,
+            },
+            CloakSphere::Settings,
+        ),
+        (
             "mac.window.showShieldedWallet",
             CloakDestination::PrivateFunds {
                 sub: PrivateFundsSubRoute::Zcash,
@@ -1324,4 +1338,152 @@ fn wallet_and_window_dispatch_contracts(cx: &mut TestAppContext) {
     });
     stamp_win("mac.window.showLocalModelsSettings");
     stamp_win("mac.window.showUpdatesInSettings");
+
+    // Leaving PrivateFunds::Zcash above (L1286 -> Local L1306) hard-locks the session; re-unlock.
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.select_sphere(CloakSphere::Apps, window, cx));
+        window.render_frame(cx);
+    });
+    unlock_if_locked(&svc, &mut vcx, &view);
+
+    // Wave 6C: open_main_window / window_ready + 4 remaining mac.window hooks (8 total w/ above).
+    let tauri_cmd = matrix_ids_for_category("tauri.command");
+    for (dest, sphere) in [
+        (
+            CloakDestination::Local {
+                sub: LocalSubRoute::Overview,
+            },
+            CloakSphere::Local,
+        ),
+        (
+            CloakDestination::Apps {
+                sub: AppsSubRoute::AppsAndRules,
+            },
+            CloakSphere::Apps,
+        ),
+        (
+            CloakDestination::Settings {
+                sub: SettingsSubRoute::General,
+            },
+            CloakSphere::Settings,
+        ),
+    ] {
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                let _ = v.poll_activation_signal(window, cx);
+                v.navigate_destination(dest.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(view.read(cx).active_sphere(), sphere);
+            assert_eq!(view.read(cx).last_routed_destination(cx), Some(dest));
+        });
+    }
+    for id in [
+        "tauri.command.open_main_window",
+        "tauri.command.window_ready",
+    ] {
+        assert!(tauri_cmd.contains(id), "unknown {id}");
+        emit_pass(id, tid);
+    }
+
+    let seed_tid = svc
+        .workspace_new_thread(
+            cloak_desktop_service::domains::workspace_agent::ChatMode::Ask,
+            Some("Wave 6C Seed".into()),
+        )
+        .active_thread_id;
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| v.select_sphere(CloakSphere::Local, window, cx));
+        window.render_frame(cx);
+        let dest = CloakDestination::Chat {
+            item_id: Some(seed_tid.clone()),
+        };
+        view.update(cx, |v, cx| v.navigate_destination(dest.clone(), window, cx));
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Chat);
+        assert_eq!(view.read(cx).last_routed_destination(cx), Some(dest));
+    });
+    assert_eq!(svc.workspace_agent_snapshot().active_thread_id, seed_tid);
+    stamp_win("mac.window.continueLastChat");
+
+    vcx.update(|window, cx| {
+        let opened = view.update(cx, |v, cx| {
+            v.open_local_chat_with_draft("Wave 6C draft check", window, cx)
+        });
+        assert!(opened);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Chat);
+    });
+    let snap_after_draft = svc.workspace_agent_snapshot();
+    assert_ne!(snap_after_draft.active_thread_id, seed_tid);
+    assert_eq!(
+        snap_after_draft
+            .active_thread
+            .as_deref()
+            .map(|t| t.draft.as_str()),
+        Some("Wave 6C draft check")
+    );
+    stamp_win("mac.window.openLocalChatWithDraft");
+
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.navigate_destination(
+                CloakDestination::Work {
+                    sub: WorkSubRoute::Taskmarket,
+                    item_id: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.open_taskmarket_draft(
+                "tm-w6c-1",
+                "Verify release notes",
+                Some(8453),
+                "Check checksums",
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Chat);
+
+        view.update(cx, |v, cx| {
+            v.select_sphere(CloakSphere::Settings, window, cx)
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.open_taskmarket_draft(
+                "tm-w6c-2",
+                "Background draft",
+                Some(8453),
+                "Do not steal focus",
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Settings);
+    });
+    let ws_tm = svc.workspace_agent_snapshot();
+    for want_task in ["tm-w6c-1", "tm-w6c-2"] {
+        assert!(
+            ws_tm.thread_summaries.iter().any(|s| {
+                svc.workspace_thread_by_id(&s.id)
+                    .is_some_and(|t| t.work_task_id.as_deref() == Some(want_task))
+            }),
+            "missing isolated taskmarket thread for {want_task}"
+        );
+    }
+    stamp_win("mac.window.openTaskmarketDraft");
+
+    vcx.update(|window, cx| {
+        assert!(!view.read(cx).is_onboarding_open());
+        view.update(cx, |v, cx| v.replay_onboarding_and_tour(window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).is_onboarding_open());
+    });
+    stamp_win("mac.window.showTour");
 }

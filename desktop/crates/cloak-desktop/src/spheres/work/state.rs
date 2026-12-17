@@ -2504,10 +2504,47 @@ impl WorkWorkbenchView {
             return self.execute_arkhai_approved_drawer(&ds, cx);
         }
         let dm = format!(
-            "Preview staged with verified ApprovalBindingV3 JCS SHA-256 (epoch {}, gen {}).",
+            "Local preview only — not queued in Proposals Inbox or broadcast (ApprovalBindingV3 JCS SHA-256, epoch {}, gen {}).",
             snap.policy_epoch, snap.service_generation
         );
-        self.finish_drawer_ok(dm, format!("Preview staged for {op}."), false, cx);
+        self.finish_drawer_ok(
+            dm,
+            format!("Local preview staged for {op} (not queued)."),
+            false,
+            cx,
+        );
+    }
+
+    pub(crate) fn decline_staged_proposal(&mut self, cx: &mut Cx) {
+        let Some(ds) = self.proposal_drawer.clone() else {
+            return;
+        };
+        if ds.operation_id == "arkhai.approve_agent_proposal.v3"
+            && self.break_ui_mode(cx) == BreakUiMode::Normal
+        {
+            let Some(snap) = self.snapshot_or_fail(cx) else {
+                return;
+            };
+            if snap.locked {
+                return self.fail("Unlock Cloak before declining an Arkhai proposal.", cx);
+            }
+            let Some(dir) = self.data_dir() else {
+                return self.fail("Profile data directory is unavailable.", cx);
+            };
+            let Ok(j) = ArkhaiJournal::open(&dir) else {
+                return self.fail("Could not open Arkhai journal.", cx);
+            };
+            if let Err(e) = j.resolve_proposal(&ds.row_id, false, chrono::Utc::now()) {
+                return self.fail(format!("Proposal decline failed: {e}"), cx);
+            }
+            self.proposal_drawer = None;
+            self.load_arkhai_snapshot(cx);
+            self.succeed(format!("Declined Arkhai proposal {}.", ds.row_id), cx);
+            return;
+        }
+        self.proposal_drawer = None;
+        self.status_notice = Some("Local preview dismissed with zero effect.".into());
+        cx.notify();
     }
 
     pub(crate) fn batch_reconcile_active_tab(&mut self, cx: &mut Cx) {
@@ -2602,17 +2639,28 @@ impl WorkWorkbenchView {
         self.open_taskmarket_row(row.clone(), TaskDetailIntent::IsolatedChat, w, cx);
     }
 
-    fn launch_isolated_taskmarket_draft_ready(
+    pub(super) fn launch_isolated_taskmarket_draft_in_window(
         &mut self,
         row: &WorkItemRow,
-        w: &mut Window,
         cx: &mut Cx,
-    ) {
+    ) -> Option<bool> {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
+            return None;
+        }
+        let snap = self.snapshot_or_fail(cx)?;
+        if snap.locked {
+            self.fail(
+                "Unlock Cloak before opening an isolated Taskmarket draft.",
+                cx,
+            );
+            return None;
+        }
         if row.flagged_untrusted {
-            return self.fail(
+            self.fail(
                 "Refusing isolated draft launch for flagged/untrusted task brief.",
                 cx,
             );
+            return None;
         }
         let draft = match IsolatedTaskmarketDraft::build(
             &row.id,
@@ -2622,7 +2670,10 @@ impl WorkWorkbenchView {
             &row.subtitle,
         ) {
             Ok(d) => d,
-            Err(e) => return self.fail(e, cx),
+            Err(e) => {
+                self.fail(e, cx);
+                return None;
+            }
         };
         debug_assert!(draft.invariants_hold());
         let _ = self.service.workspace_open_isolated_work_thread(
@@ -2634,14 +2685,44 @@ impl WorkWorkbenchView {
         self.tm.last_selected_id = Some(row.id.clone());
         self.tm.last_isolated_draft = Some(draft);
         self.tm.pending_detail_retry = None;
-        if let Some(ws) = self.workspace.upgrade() {
-            ws.update(cx, |ws, cx| ws.select_sphere(CloakSphere::Chat, w, cx));
-        }
-        let m = format!(
-            "Opened isolated Local Chat thread for {} (personal AI Profile & Memory excluded).",
-            row.id
-        );
+        Some(self.active_tab == WorkTabId::Taskmarket)
+    }
+
+    pub(super) fn finish_isolated_taskmarket_draft_notice(
+        &mut self,
+        row_id: &str,
+        activated: bool,
+        cx: &mut Cx,
+    ) {
+        let m = if activated {
+            format!(
+                "Opened isolated Local Chat thread for {row_id} (personal AI Profile & Memory excluded)."
+            )
+        } else {
+            format!("Taskmarket draft prepared in Chat for {row_id}.")
+        };
         self.succeed(m, cx);
+    }
+
+    fn launch_isolated_taskmarket_draft_ready(
+        &mut self,
+        row: &WorkItemRow,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        let Some(on_tm_tab) = self.launch_isolated_taskmarket_draft_in_window(row, cx) else {
+            return;
+        };
+        let mut activated = false;
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| {
+                if on_tm_tab && ws.should_activate_taskmarket_draft(cx) {
+                    ws.select_sphere(CloakSphere::Chat, w, cx);
+                    activated = true;
+                }
+            });
+        }
+        self.finish_isolated_taskmarket_draft_notice(&row.id, activated, cx);
     }
 
     pub(crate) fn run_pearl_zero_dollar_egress_preview(&mut self, cx: &mut Cx) {

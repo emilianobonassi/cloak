@@ -812,11 +812,7 @@ impl WorkWorkbenchView {
                 cx.notify();
             }
         });
-        let on_dec = cx.listener(|t, _, _, cx| {
-            t.proposal_drawer = None;
-            t.status_notice = Some("Proposal declined safely with zero effect.".into());
-            cx.notify();
-        });
+        let on_dec = cx.listener(|t, _, _, cx| t.decline_staged_proposal(cx));
         let on_ok = cx.listener(|t, _, _, cx| t.approve_staged_proposal(cx));
         let dec = act_btn("work-proposal-decline", "Decline", Btn::Ghost, on_dec);
         let app = btn(

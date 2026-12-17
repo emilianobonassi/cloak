@@ -1326,6 +1326,31 @@ impl WorkspaceWindow {
         )
     }
 
+    /// Opens a fresh isolated Local Chat thread pre-populated with `draft` without clobbering
+    /// the previously active thread's draft. Returns `false` if locked or creation fails.
+    pub fn open_local_chat_with_draft(
+        &mut self,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return false;
+        }
+        let prev_id = self.save_active_chat_draft(window, cx);
+        let Some(tid) =
+            self.create_isolated_thread_for_route("local", "Local Chat", Some(draft), cx)
+        else {
+            if !prev_id.is_empty() {
+                let _ = self.service.workspace_select_thread(&prev_id);
+            }
+            return false;
+        };
+        self.bind_chat_thread(&tid, window, cx);
+        self.navigate_destination(CloakDestination::Chat { item_id: Some(tid) }, window, cx);
+        true
+    }
+
     fn ensure_quick_bar_input(
         &mut self,
         window: &mut Window,

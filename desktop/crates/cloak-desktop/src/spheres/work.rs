@@ -53,6 +53,62 @@ impl WorkspaceWindow {
         })
     }
 
+    pub(crate) fn should_activate_taskmarket_draft(&self, cx: &App) -> bool {
+        let unlocked =
+            self.service.snapshot().is_ok_and(|s| !s.locked) && !self.session.read(cx).locked;
+        let dictating = matches!(
+            self.service.voice_snapshot().dictation_state,
+            cloak_desktop_service::domains::voice::DictationState::Listening { .. }
+        );
+        unlocked
+            && self.active_sphere() == CloakSphere::Work
+            && !dictating
+            && !crate::spheres::chat::popout::is_popout_chat_focused(None, cx)
+    }
+
+    pub fn open_taskmarket_draft(
+        &mut self,
+        task_id: &str,
+        title: &str,
+        chain_id: Option<u64>,
+        subtitle: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = self.work_view(cx);
+        let row = schema::WorkItemRow {
+            id: task_id.to_owned(),
+            tab: schema::WorkTabId::Taskmarket,
+            title: title.to_owned(),
+            subtitle: subtitle.to_owned(),
+            identifier: task_id.to_owned(),
+            facet: "Taskmarket".into(),
+            status_label: "Open".into(),
+            amount_micro_usd: None,
+            amount_display: None,
+            chain_id,
+            needs_reconcile: false,
+            flagged_untrusted: false,
+            supports_isolated_draft: true,
+            proposal_operation_id: None,
+            detail_notes: Vec::new(),
+            public_brief: None,
+        };
+        let can_activate = self.should_activate_taskmarket_draft(cx);
+        let Some(on_tm_tab) = view.update(cx, |v, cx| {
+            v.launch_isolated_taskmarket_draft_in_window(&row, cx)
+        }) else {
+            return;
+        };
+        let activated = on_tm_tab && can_activate;
+        if activated {
+            self.select_sphere(CloakSphere::Chat, window, cx);
+        }
+        view.update(cx, |v, cx| {
+            v.finish_isolated_taskmarket_draft_notice(task_id, activated, cx)
+        });
+    }
+
     pub fn apply_work_sub_route(
         &mut self,
         sub: Option<&str>,

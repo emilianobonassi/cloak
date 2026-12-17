@@ -197,7 +197,7 @@ const TOUR_ROUTES: &[TourRouteSpec] = &[
         id: "regents",
         name: "Regents",
         shortcut_digit: "7",
-        headline: "Today, Identities & Mobile Pairing",
+        headline: "All Apps, Identities & Mobile Pairing",
         example: concat!(
             "Browse Regents apps, check agent identities, and pair Regents Mobile to monitor ",
             "active runs or approve sensitive actions from your phone."
@@ -288,11 +288,11 @@ fn step_eyebrow_and_title(step: usize) -> (&'static str, &'static str, &'static 
 }
 
 impl WorkspaceWindow {
-    pub(crate) fn replay_onboarding_and_tour(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn is_onboarding_open(&self) -> bool {
+        self.onboarding.modal_open || self.onboarding.tour_open
+    }
+
+    pub fn replay_onboarding_and_tour(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.session.read(cx).locked {
             return;
         }

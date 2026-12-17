@@ -297,7 +297,7 @@ pub(crate) fn render_review_card(
                 can_apply,
                 can_undo,
                 needs_review_again,
-                is_sample && has_any_pending && !has_conflict,
+                cloak_ui_kit::SHOW_BREAK_UI && is_sample && has_any_pending && !has_conflict,
             ),
             cx,
         ))
@@ -548,11 +548,12 @@ fn render_review_action_bar(
                     .ghost()
                     .label("Simulate external edit")
                     .on_click(move |_, _, cx| {
-                        let _ = svc.workspace_simulate_external_edit();
+                        let msg = match svc.workspace_simulate_external_edit() {
+                            Ok(_) => "Modified index.md externally — click Apply to test conflict refusal.".to_owned(),
+                            Err(e) => format!("Could not simulate external edit: {e}"),
+                        };
                         ui_c.update(cx, |u, cx| {
-                            u.bump_gen_and_toast(
-                                "Modified index.md externally — click Apply to test conflict refusal.",
-                            );
+                            u.bump_gen_and_toast(msg);
                             cx.notify();
                         });
                         par.update(cx, |_, cx| cx.notify());
