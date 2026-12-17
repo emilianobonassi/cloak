@@ -16,8 +16,8 @@ use crate::app_platform::{
     DEFAULT_GUARD_MAX_BYTES, DomainMcpCallContext, guard_untrusted_text, mcp_tool_def,
 };
 use crate::gnosis_vpn::policy::{
-    GnosisVpnActionKind, GnosisVpnPostureInput, GnosisVpnRuntimeEnv, create_agent_proposal,
-    inspect_gnosis_vpn_status_with_runner,
+    GnosisVpnActionKind, GnosisVpnPostureInput, GnosisVpnProposalCreateRequest,
+    GnosisVpnRuntimeEnv, create_agent_proposal, inspect_gnosis_vpn_status_with_runner,
 };
 use crate::gnosis_vpn::protocol::VerifiedProcessCtlRunner;
 use crate::gnosis_vpn::verify::{
@@ -313,13 +313,15 @@ pub fn dispatch_gnosis_vpn_mcp_tool_with_runner(
             let caller = ctx.caller_label.as_deref().unwrap_or("Connected Agent");
             let prop = create_agent_proposal(
                 data_dir,
-                action,
-                dest,
-                caller,
-                rationale,
-                eff_profile,
-                ctx.offline_session_enforced,
-                ttl,
+                GnosisVpnProposalCreateRequest {
+                    action,
+                    destination_id: dest,
+                    proposed_by: caller,
+                    rationale,
+                    profile: eff_profile,
+                    offline_session_enforced: ctx.offline_session_enforced,
+                    ttl_seconds: ttl,
+                },
                 now,
             )
             .map_err(|e| (400, e.code(), e.to_string()))?;

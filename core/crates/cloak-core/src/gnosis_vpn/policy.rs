@@ -1007,17 +1007,31 @@ pub fn teardown_gnosis_vpn_for_posture_with_runner(
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct GnosisVpnProposalCreateRequest<'a> {
+    pub action: GnosisVpnActionKind,
+    pub destination_id: Option<String>,
+    pub proposed_by: &'a str,
+    pub rationale: &'a str,
+    pub profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+    pub ttl_seconds: i64,
+}
+
 pub fn create_agent_proposal(
     data_dir: &Path,
-    action: GnosisVpnActionKind,
-    destination_id: Option<String>,
-    proposed_by: &str,
-    rationale: &str,
-    profile: SecurityProfile,
-    offline_session_enforced: bool,
-    ttl_seconds: i64,
+    req: GnosisVpnProposalCreateRequest<'_>,
     now: DateTime<Utc>,
 ) -> Result<GnosisVpnProposal, GnosisVpnError> {
+    let GnosisVpnProposalCreateRequest {
+        action,
+        destination_id,
+        proposed_by,
+        rationale,
+        profile,
+        offline_session_enforced,
+        ttl_seconds,
+    } = req;
     let clean_dest = match action {
         GnosisVpnActionKind::Connect => {
             let raw = destination_id.as_deref().ok_or_else(|| {

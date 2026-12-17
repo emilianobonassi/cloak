@@ -1,4 +1,4 @@
-import CloakChat
+@testable import CloakChat
 import CloakControl
 import CloakFFI
 import Foundation
@@ -53,14 +53,18 @@ struct GnosisVpnTests {
     @Test func generationGuardRejectsStaleTokensAndRegressingRevisions() {
         var guardState = GnosisVpnGenerationGuard()
         let first = guardState.generation
-        #expect(guardState.accept(token: first, revision: 2))
-        #expect(!guardState.accept(token: first, revision: 1))
+        let acceptedFirst = guardState.accept(token: first, revision: 2)
+        #expect(acceptedFirst)
+        let acceptedRegressed = guardState.accept(token: first, revision: 1)
+        #expect(!acceptedRegressed)
 
         let second = guardState.invalidate()
         #expect(second != first)
         #expect(!guardState.isCurrent(first))
-        #expect(!guardState.accept(token: first, revision: 3))
-        #expect(guardState.accept(token: second, revision: 3))
+        let acceptedStale = guardState.accept(token: first, revision: 3)
+        #expect(!acceptedStale)
+        let acceptedSecond = guardState.accept(token: second, revision: 3)
+        #expect(acceptedSecond)
     }
 
     @Test func displayHelpersShortenAddressesAndMapStates() {
@@ -74,6 +78,7 @@ struct GnosisVpnTests {
 
     @Test func ffiStatusAndPinRoundTripWorkWithoutPrivilegedDaemon() async throws {
         let tmp = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
             .appendingPathComponent("cloak-gvpn-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmp) }
