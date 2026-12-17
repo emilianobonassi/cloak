@@ -5,6 +5,7 @@ mod details;
 mod picker;
 pub(crate) mod popout;
 mod review;
+pub(crate) mod saved_work;
 mod sidebar;
 mod state;
 
@@ -32,8 +33,9 @@ use cloak_desktop_service::domains::workspace_agent::project_commit::{
     FileDiskState, FileRecoveryStatus, ReviewState,
 };
 use cloak_desktop_service::{
-    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant, StagedPatch,
-    TurnSubmissionOutcome, WorkspaceMessage, is_check_report_stale,
+    AgentRunState, ChatMode, ConversationThread, DesktopService, GuestCheckState, ProjectGrant,
+    StagedPatch, TurnSubmissionOutcome, WorkspaceMessage, compute_check_binding,
+    is_check_report_stale,
 };
 use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
 use cloak_ui_kit::{
@@ -2756,16 +2758,23 @@ fn render_guest_check_comparison_card(
                 .file_name()
                 .is_some_and(|n| n == "notebook.py")
     });
-    let scope_note = thread
+    let current_binding = compute_check_binding(patch, grant);
+    let report_stale = thread.check_report.as_ref().is_some_and(|report| {
+        matches!(patch.guest_check, GuestCheckState::Stale { .. })
+            || is_check_report_stale(thread, patch, grant, report)
+    });
+    let awaiting = matches!(patch.guest_check, GuestCheckState::AwaitingApproval { .. });
+    let current_plan = thread
+        .check_plan_preview
+        .as_ref()
+        .filter(|plan| plan.binding == current_binding);
+    let current_report = thread
         .check_report
         .as_ref()
+        .filter(|_| !report_stale && !awaiting);
+    let scope_note = current_report
         .map(|r| r.scope.summary.clone())
-        .or_else(|| {
-            thread
-                .check_plan_preview
-                .as_ref()
-                .map(|p| p.scope.summary.clone())
-        })
+        .or_else(|| current_plan.map(|p| p.scope.summary.clone()))
         .unwrap_or_else(|| {
             let noun = if selected_count == 1 { "file" } else { "files" };
             format!(
@@ -2898,10 +2907,7 @@ fn render_guest_check_comparison_card(
                 .min_w_0()
                 .overflow_y_scroll()
                 .when_some(
-                    thread
-                        .check_plan_preview
-                        .as_ref()
-                        .filter(|_| thread.check_report.is_none()),
+                    current_plan.filter(|_| current_report.is_none()),
                     |body, plan| {
                         body.child(
                             h_flex()
@@ -2952,8 +2958,11 @@ fn render_guest_check_comparison_card(
                     },
                 )
                 .when_some(thread.check_report.as_ref(), |body, report| {
-                    let stale = is_check_report_stale(thread, patch, grant, report);
-                    body.child(render_guest_check_report_excerpts(report, stale, cx))
+                    let stale = report_stale;
+                    let show_scope = stale || report.scope.summary != scope_note;
+                    body.child(render_guest_check_report_excerpts(
+                        report, stale, show_scope, cx,
+                    ))
                 }),
         )
 }
@@ -2961,6 +2970,7 @@ fn render_guest_check_comparison_card(
 fn render_guest_check_report_excerpts(
     report: &CheckReport,
     stale: bool,
+    show_scope: bool,
     cx: &App,
 ) -> Stateful<Div> {
     let heading = if stale {
@@ -3006,6 +3016,14 @@ fn render_guest_check_report_excerpts(
                 })
                 .child(heading),
         )
+        .when(show_scope, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("Checked scope: {}", report.scope.summary)),
+            )
+        })
         .child(
             h_flex()
                 .w_full()

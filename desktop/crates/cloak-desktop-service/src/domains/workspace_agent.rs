@@ -9,6 +9,7 @@ pub mod gate_store;
 pub mod project_commit;
 pub mod protocol;
 pub mod runtime;
+pub mod saved_chat;
 
 use chrono::Utc;
 use cloak_core::approval_contract::ApprovalBindingV3;
@@ -45,6 +46,7 @@ use self::runtime::{
     prepare_ask_dispatch, probe_available_disk_bytes, resolve_default_local_model_choice,
     spawn_agent_turn, spawn_ask_turn,
 };
+use self::saved_chat::{OrphanedRecoveryRecord, SavedChatThreadMeta, hydrate_saved_chat_sidecars};
 use crate::domains::types::ServiceError;
 use crate::service::{
     DesktopService, ServiceInner, broadcast_workspace_update, build_policy_snapshot,
@@ -1116,6 +1118,8 @@ pub(crate) struct WorkspaceAgentState {
     pub(crate) active_thread_id: String,
     pub(crate) previous_active_thread_id: Option<String>,
     pub(crate) threads: Vec<Arc<ConversationThread>>,
+    pub(crate) saved_chat_meta: BTreeMap<String, SavedChatThreadMeta>,
+    pub(crate) orphaned_recovery: Vec<OrphanedRecoveryRecord>,
     pub(crate) deleted_thread_ids: BTreeSet<String>,
     pub(crate) grants: BTreeMap<String, ProjectGrant>,
     pub(crate) workspace_root: PathBuf,
@@ -1317,6 +1321,13 @@ impl WorkspaceAgentState {
                 .then_with(|| b.gate_store_seq.cmp(&a.gate_store_seq))
         });
 
+        let deleted_thread_ids = gate_store.tombstoned_sessions().clone();
+        let saved_chat_meta = hydrate_saved_chat_sidecars(
+            &gate_store,
+            &deleted_thread_ids,
+            &mut threads,
+            &default_local,
+        );
         let next_msg_id = threads
             .iter()
             .flat_map(|t| t.messages.iter().map(|m| m.id))
@@ -1342,14 +1353,21 @@ impl WorkspaceAgentState {
 
         let commit_intents = CommitIntentStore::new(&workspace_root);
         let mut reconciled_intent_ops: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut orphaned_recovery: Vec<OrphanedRecoveryRecord> = Vec::new();
         if let Ok(unresolved) = commit_intents.list_unresolved_intents() {
             for intent in unresolved {
                 let reconciled = intent.reconcile_interrupted();
-                let target_tid = if threads.iter().any(|t| t.id == intent.thread_id) {
-                    intent.thread_id.clone()
-                } else {
-                    active_id.clone()
-                };
+                if !threads.iter().any(|t| t.id == intent.thread_id) {
+                    let record = OrphanedRecoveryRecord::from_commit(&intent, &reconciled);
+                    if !orphaned_recovery
+                        .iter()
+                        .any(|r| r.operation_id == record.operation_id)
+                    {
+                        orphaned_recovery.push(record);
+                    }
+                    continue;
+                }
+                let target_tid = intent.thread_id.clone();
                 reconciled_intent_ops
                     .entry(target_tid.clone())
                     .or_default()
@@ -1388,7 +1406,9 @@ impl WorkspaceAgentState {
             active_thread_id: active_id,
             previous_active_thread_id: None,
             threads,
-            deleted_thread_ids: BTreeSet::new(),
+            saved_chat_meta,
+            orphaned_recovery,
+            deleted_thread_ids,
             grants: BTreeMap::new(),
             workspace_root,
             readonly_host_dir,
@@ -2967,6 +2987,13 @@ impl DesktopService {
                 }
             });
         if changed {
+            if let Some(meta) = g.workspace_agent.saved_chat_meta.get_mut(thread_id)
+                && meta.draft != draft
+            {
+                meta.draft = draft.to_owned();
+                meta.draft_rev = meta.draft_rev.saturating_add(1);
+                meta.content_rev = meta.content_rev.saturating_add(1);
+            }
             g.workspace_agent.bump_search_revision();
         }
     }
@@ -3240,6 +3267,7 @@ impl DesktopService {
             t.draft.clear();
         }
         g.workspace_agent.clear_thread_commit_intents(thread_id);
+        g.workspace_agent.saved_chat_meta.remove(thread_id);
         g.workspace_agent
             .deleted_thread_ids
             .insert(thread_id.to_owned());
@@ -3296,9 +3324,12 @@ impl DesktopService {
     }
 
     fn apply_thread_saved_locked(ws: &mut WorkspaceAgentState, thread_id: &str, saved: bool) {
-        let has_content = ws
-            .thread_by_id(thread_id)
-            .is_some_and(|t| !t.messages.is_empty() || t.title != "New conversation");
+        let has_content = ws.thread_by_id(thread_id).is_some_and(|t| {
+            !t.messages.is_empty()
+                || t.title != "New conversation"
+                || !t.draft.is_empty()
+                || !t.queued_followups.is_empty()
+        });
         match ws
             .gate_store
             .set_session_retention(thread_id, retention_for(saved))
@@ -4122,6 +4153,16 @@ impl DesktopService {
         trimmed: &str,
         cloud_disclosure_approved: bool,
     ) -> Result<TurnSubmissionOutcome, ServiceError> {
+        self.execute_turn_internal_opts(thread_id, trimmed, cloud_disclosure_approved, true)
+    }
+
+    pub(crate) fn execute_turn_internal_opts(
+        &self,
+        thread_id: &str,
+        trimmed: &str,
+        cloud_disclosure_approved: bool,
+        restore_draft_on_fail: bool,
+    ) -> Result<TurnSubmissionOutcome, ServiceError> {
         let is_local_route = {
             let g = self.lock_inner();
             if g.workspace_agent.gate_store.is_tombstoned(thread_id) {
@@ -4263,6 +4304,7 @@ impl DesktopService {
             });
         }
 
+        let restore_unsent = restore_draft_on_fail.then_some(trimmed);
         let route_def = route_by_id(&route_id);
         // Gate 1: Reject unsupported attachments BEFORE sending (`PRD §7.1`).
         if has_unsupported_att {
@@ -4272,7 +4314,7 @@ impl DesktopService {
                 policy_epoch,
                 "Remove unsupported attachments before sending. Your draft was preserved.".into(),
                 None,
-                Some(trimmed),
+                restore_unsent,
             ));
         }
 
@@ -4286,7 +4328,9 @@ impl DesktopService {
                 route_def.display_name
             );
             if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
-                t.draft = trimmed.to_owned();
+                if restore_draft_on_fail {
+                    t.draft = trimmed.to_owned();
+                }
                 t.route_change_prompt = Some(reason.clone());
                 t.last_submission_rejected = Some(reason.clone());
                 t.run_state = AgentRunState::Stopped;
@@ -4336,7 +4380,7 @@ impl DesktopService {
                 )
                 .to_owned(),
                 None,
-                Some(trimmed),
+                restore_unsent,
             ));
         }
 
@@ -4415,7 +4459,6 @@ impl DesktopService {
 
         let pref_audit = resolve_turn_preferences(&g, mode, route_def.is_cloud, exclude_personal);
 
-        let restore_unsent = Some(trimmed);
         // Ask mode: dispatch through real `cloak-door` (zero fake echo or fabricated receipt!).
         if mode == ChatMode::Ask {
             let edit_ask = looks_like_edit_request(trimmed);
@@ -4485,7 +4528,11 @@ impl DesktopService {
                     selected_model: task_model_label,
                     user_msg,
                     asst_msg_id,
-                    original_draft: trimmed.to_owned(),
+                    original_draft: if restore_draft_on_fail {
+                        trimmed.to_owned()
+                    } else {
+                        String::new()
+                    },
                     prepared,
                     cancel,
                     managed_llama,

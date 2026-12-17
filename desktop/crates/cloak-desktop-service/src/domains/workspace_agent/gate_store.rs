@@ -271,6 +271,21 @@ impl HostGateStore {
                 )),
             }
         }
+        let tombstones_path = self.tombstones_path();
+        if tombstones_path.is_file() {
+            match self.secret_store.load_sealed_json::<BTreeSet<String>>(
+                &tombstones_path,
+                Self::tombstones_aad().as_bytes(),
+            ) {
+                Ok(Some(ids)) => {
+                    self.tombstoned_sessions = ids;
+                }
+                Ok(None) => {}
+                Err(e) => self
+                    .load_errors
+                    .push(format!("Could not decrypt deleted-chat tombstones: {e}")),
+            }
+        }
         let entries = match fs::read_dir(&self.root_dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -305,6 +320,9 @@ impl HostGateStore {
                 .load_sealed_json::<SealedSessionPayload>(&path, aad.as_bytes())
             {
                 Ok(Some(payload)) => {
+                    if self.tombstoned_sessions.contains(&payload.session_id) {
+                        continue;
+                    }
                     if Self::sanitize_session_id(&payload.session_id) != safe_id {
                         self.load_errors.push(format!(
                             "Ignored sealed chat '{safe_id}': session ID mismatch."
@@ -430,6 +448,7 @@ impl HostGateStore {
                     return Err(GateStoreError::Storage(msg));
                 }
             }
+            self.remove_sealed_sidecar(session_id, "draft")?;
             if let Some(b) = self.sessions.get_mut(session_id) {
                 b.retention = GateSessionRetention::UnsavedRamOnly;
                 b.disk_bytes = 0;
@@ -496,8 +515,11 @@ impl HostGateStore {
                 limit: MAX_UNSAVED_SESSION_RAM_BYTES,
             });
         }
-        let next_seq = bucket.last_seq.saturating_add(1);
-        let next_epoch = bucket.epoch.saturating_add(1);
+        let prev_seq = bucket.last_seq;
+        let prev_epoch = bucket.epoch;
+        let prev_ram = bucket.ram_bytes;
+        let next_seq = prev_seq.saturating_add(1);
+        let next_epoch = prev_epoch.saturating_add(1);
         bucket.records.push(GateRecordEntry {
             record_id: format!("rec-{session_id}-{next_seq}"),
             session_id: session_id.to_owned(),
@@ -510,9 +532,17 @@ impl HostGateStore {
         });
         bucket.last_seq = next_seq;
         bucket.epoch = next_epoch;
-        bucket.ram_bytes = bucket.ram_bytes.saturating_add(entry_bytes);
-        if bucket.retention == GateSessionRetention::SavedEncrypted {
-            self.flush_encrypted_session(session_id)?;
+        bucket.ram_bytes = prev_ram.saturating_add(entry_bytes);
+        if bucket.retention == GateSessionRetention::SavedEncrypted
+            && let Err(err) = self.flush_encrypted_session(session_id)
+        {
+            if let Some(b) = self.sessions.get_mut(session_id) {
+                b.records.pop();
+                b.last_seq = prev_seq;
+                b.epoch = prev_epoch;
+                b.ram_bytes = prev_ram;
+            }
+            return Err(err);
         }
         Ok((next_seq, next_epoch))
     }
@@ -532,7 +562,34 @@ impl HostGateStore {
                 return Err(GateStoreError::Storage(msg));
             }
         }
-        self.tombstoned_sessions.insert(session_id.to_owned());
+        if let Err(err) = self.remove_sealed_sidecar(session_id, "draft") {
+            let msg = err.to_string();
+            if let Some(b) = self.sessions.get_mut(session_id) {
+                b.last_error = Some(msg);
+            }
+            return Err(err);
+        }
+        let mut next_tombstones = self.tombstoned_sessions.clone();
+        next_tombstones.insert(session_id.to_owned());
+        let tombstones_path = self.tombstones_path();
+        if let Err(err) = fs::create_dir_all(&self.root_dir)
+            .map_err(|e| format!("create gate_store dir: {e}"))
+            .and_then(|()| {
+                self.secret_store
+                    .save_sealed_json(
+                        &tombstones_path,
+                        &next_tombstones,
+                        Self::tombstones_aad().as_bytes(),
+                    )
+                    .map_err(|e| e.to_string())
+            })
+        {
+            if let Some(b) = self.sessions.get_mut(session_id) {
+                b.last_error = Some(err.clone());
+            }
+            return Err(GateStoreError::Storage(err));
+        }
+        self.tombstoned_sessions = next_tombstones;
         if let Some(removed) = self.sessions.remove(session_id) {
             for rec in removed.records {
                 for blob_id in rec.blob_refs {
@@ -550,6 +607,86 @@ impl HostGateStore {
 
     pub(crate) fn is_tombstoned(&self, session_id: &str) -> bool {
         self.tombstoned_sessions.contains(session_id)
+    }
+
+    pub(crate) fn tombstoned_sessions(&self) -> &BTreeSet<String> {
+        &self.tombstoned_sessions
+    }
+
+    pub(crate) fn safe_id_matches(session_id: &str, safe_id: &str) -> bool {
+        !safe_id.is_empty() && Self::sanitize_session_id(session_id) == safe_id
+    }
+
+    pub(crate) fn save_sealed_sidecar<T: Serialize>(
+        &self,
+        session_id: &str,
+        suffix: &str,
+        value: &T,
+    ) -> Result<(), GateStoreError> {
+        let safe_id = Self::sanitize_session_id(session_id);
+        if safe_id.is_empty() {
+            return Err(GateStoreError::Storage("Invalid empty session ID.".into()));
+        }
+        let path = self.sidecar_path(&safe_id, suffix);
+        let aad = Self::sidecar_aad(&safe_id, suffix);
+        fs::create_dir_all(&self.root_dir)
+            .map_err(|e| GateStoreError::Storage(format!("create gate_store dir: {e}")))?;
+        self.secret_store
+            .save_sealed_json(&path, value, aad.as_bytes())
+            .map_err(|e| GateStoreError::Storage(e.to_string()))
+    }
+
+    pub(crate) fn load_sealed_sidecar<T: serde::de::DeserializeOwned>(
+        &self,
+        session_id: &str,
+        suffix: &str,
+    ) -> Result<Option<T>, GateStoreError> {
+        let safe_id = Self::sanitize_session_id(session_id);
+        if safe_id.is_empty() {
+            return Ok(None);
+        }
+        let path = self.sidecar_path(&safe_id, suffix);
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let aad = Self::sidecar_aad(&safe_id, suffix);
+        self.secret_store
+            .load_sealed_json(&path, aad.as_bytes())
+            .map_err(|e| GateStoreError::Storage(e.to_string()))
+    }
+
+    pub(crate) fn remove_sealed_sidecar(
+        &self,
+        session_id: &str,
+        suffix: &str,
+    ) -> Result<(), GateStoreError> {
+        let safe_id = Self::sanitize_session_id(session_id);
+        if safe_id.is_empty() {
+            return Ok(());
+        }
+        let path = self.sidecar_path(&safe_id, suffix);
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(GateStoreError::Storage(format!(
+                "Could not remove encrypted sidecar file: {e}"
+            ))),
+        }
+    }
+
+    pub(crate) fn list_sidecar_safe_ids(&self, suffix: &str) -> Vec<String> {
+        let tail = format!(".{suffix}.sealed");
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|name| name.strip_suffix(&tail).map(str::to_owned))
+            .filter(|id| !id.is_empty())
+            .collect();
+        ids.sort();
+        ids
     }
 
     pub(crate) fn status_for(&self, session_id: &str, default_saved: bool) -> GateStoreStatus {
@@ -617,6 +754,23 @@ impl HostGateStore {
 
     fn legacy_meta_path(&self) -> PathBuf {
         self.root_dir.join("legacy-import-meta.sealed")
+    }
+
+    fn tombstones_aad() -> &'static str {
+        "cloak.gatestore.v1|tombstones"
+    }
+
+    fn tombstones_path(&self) -> PathBuf {
+        self.root_dir.join("tombstones.sealed")
+    }
+
+    fn sidecar_aad(safe_session_id: &str, suffix: &str) -> String {
+        format!("cloak.gatestore.v1|{safe_session_id}|{suffix}")
+    }
+
+    fn sidecar_path(&self, safe_session_id: &str, suffix: &str) -> PathBuf {
+        self.root_dir
+            .join(format!("{safe_session_id}.{suffix}.sealed"))
     }
 
     fn sealed_path(&self, session_id: &str) -> PathBuf {

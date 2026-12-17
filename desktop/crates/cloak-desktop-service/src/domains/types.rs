@@ -306,6 +306,31 @@ pub struct ServiceSnapshot {
     pub recent_audit: Vec<RedactedEventSummary>,
 }
 
+/// Scope binding every saved-chat persistence acknowledgment to a single service generation,
+/// workspace root, thread ID, and thread generation so stale or cross-workspace acks are ignored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAckScope {
+    pub service_gen: u64,
+    pub workspace_id: String,
+    pub thread_id: String,
+    pub thread_gen: u64,
+}
+
+/// Result of attempting to persist a saved-chat snapshot revision (`snapshot_seq`).
+/// Delivered in-order (never coalesced) so an older acknowledgment (e.g. `41`) never clears a
+/// newer failure or hides a pending snapshot (`43`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSaveAck {
+    pub scope: SaveAckScope,
+    pub snapshot_seq: u64,
+    pub content_rev: u64,
+    pub draft_rev: u64,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ServiceEventKind {
@@ -335,6 +360,10 @@ pub enum ServiceEventKind {
     },
     WorkspaceUpdated {
         thread_id: Option<String>,
+        event_seq: u64,
+    },
+    SaveAck {
+        ack: ThreadSaveAck,
     },
     SnapshotResync {
         snapshot: Box<ServiceSnapshot>,
@@ -348,7 +377,7 @@ impl ServiceEventKind {
     pub fn is_durable(&self) -> bool {
         !matches!(
             self,
-            Self::ProgressCoalesced { .. } | Self::WorkspaceUpdated { .. }
+            Self::ProgressCoalesced { .. } | Self::WorkspaceUpdated { .. } | Self::SaveAck { .. }
         )
     }
 }
@@ -418,9 +447,29 @@ impl EventSubscriber {
                 // High-rate progress coalesces independently and never crowds out durable events.
                 self.coalesced_progress = Some(event);
             }
-            ServiceEventKind::WorkspaceUpdated { .. } => {
+            ServiceEventKind::WorkspaceUpdated {
+                ref thread_id,
+                event_seq,
+            } => {
                 // High-rate chat/agent stream updates coalesce without crowding durable events.
-                self.coalesced_workspace = Some(event);
+                // When two different threads coalesce before drain, clear `thread_id` to `None`
+                // so receivers refetch all open thread views while retaining the latest `event_seq`.
+                let merged_thread_id =
+                    match self.coalesced_workspace.as_ref().map(|prev| &prev.kind) {
+                        Some(ServiceEventKind::WorkspaceUpdated {
+                            thread_id: prev_tid,
+                            ..
+                        }) if prev_tid != thread_id => None,
+                        _ => thread_id.clone(),
+                    };
+                self.coalesced_workspace = Some(ServiceEvent {
+                    seq: event.seq,
+                    service_generation: event.service_generation,
+                    kind: ServiceEventKind::WorkspaceUpdated {
+                        thread_id: merged_thread_id,
+                        event_seq,
+                    },
+                });
             }
             _ => {
                 if self.queue.len() >= self.capacity {

@@ -1385,7 +1385,7 @@ fn offline_guide_manifest_pages_search_links_and_damaged_fallbacks() {
         GuideLinkTarget::Blocked { .. }
     ));
 
-    // Damaged search index degrades gracefully while keeping all 52 pages browsable!
+    // Damaged search index degrades gracefully while keeping all manifest pages browsable!
     let mut dummy_bodies = BTreeMap::new();
     for p in &guide.pages {
         if let Some(md) = guide.page_markdown(&p.key) {

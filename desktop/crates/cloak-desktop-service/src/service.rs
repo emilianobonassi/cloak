@@ -24,8 +24,8 @@ pub use crate::domains::types::{
     DOOR_GATEWAY_POLICY_VERSION, DispatchFaultInjector, DoorCoverSnapshot, DoorGatewayConfig,
     DoorGatewayPolicy, DoorGatewaySnapshot, DoorParanoidSnapshot, DoorRewriteSnapshot,
     DrainOutcome, EventSubscriber, HostInterruptionPoint, LifecycleEvent, MAX_DOOR_PORT,
-    MIN_DOOR_PORT, PresenceEvidence, ProverLeaseHandle, STREAM_CHUNKS, ServiceError, ServiceEvent,
-    ServiceEventKind, ServiceSnapshot, TeardownAck,
+    MIN_DOOR_PORT, PresenceEvidence, ProverLeaseHandle, STREAM_CHUNKS, SaveAckScope, ServiceError,
+    ServiceEvent, ServiceEventKind, ServiceSnapshot, TeardownAck, ThreadSaveAck,
 };
 use crate::domains::workspace_agent::WorkspaceAgentState;
 #[cfg(any(test, feature = "fixture-pilot"))]
@@ -51,6 +51,7 @@ pub(crate) struct ServiceInner {
     pub(crate) active_prover: Option<ProverLeaseHandle>,
     pub(crate) governor: MemoryGovernor,
     pub(crate) subscribers: Vec<Arc<Mutex<EventSubscriber>>>,
+    pub(crate) next_event_seq: u64,
     pub(crate) chat: ChatReplayState,
     pub(crate) chat_stream_cursor: usize,
     pub(crate) db_path: PathBuf,
@@ -168,6 +169,7 @@ impl DesktopService {
             active_prover: None,
             governor,
             subscribers: Vec::new(),
+            next_event_seq: 0,
             chat: ChatReplayState {
                 messages: Vec::new(),
                 total_chunks_emitted: 0,
@@ -275,6 +277,7 @@ impl DesktopService {
             active_prover: None,
             governor,
             subscribers: Vec::new(),
+            next_event_seq: 0,
             chat: ChatReplayState {
                 messages: initial_messages,
                 total_chunks_emitted: 0,
@@ -405,6 +408,19 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         let cursor = g.ledger.last_audit_seq().unwrap_or(0);
         let sub = Arc::new(Mutex::new(EventSubscriber::new(capacity, cursor)));
+        g.subscribers.push(Arc::clone(&sub));
+        sub
+    }
+
+    /// Subscribes to service events (`WorkspaceUpdated { thread_id, event_seq }`, `SaveAck`, and
+    /// durable ledger events) starting from an optional durable ledger cursor.
+    pub fn subscribe_events(&self, cursor: Option<u64>) -> Arc<Mutex<EventSubscriber>> {
+        let mut g = self.inner.lock().expect("service lock");
+        let live_cursor = g.ledger.last_audit_seq().unwrap_or(0);
+        let sub = Arc::new(Mutex::new(EventSubscriber::new(
+            DEFAULT_EVENT_QUEUE_CAPACITY,
+            cursor.unwrap_or(live_cursor),
+        )));
         g.subscribers.push(Arc::clone(&sub));
         sub
     }
@@ -546,12 +562,30 @@ pub(crate) fn broadcast_event(g: &mut ServiceInner, event: ServiceEvent) {
 pub(crate) fn broadcast_workspace_update(g: &mut ServiceInner, thread_id: Option<String>) {
     let seq = g.ledger.last_audit_seq().unwrap_or(0);
     let sgen = g.meta.service_generation;
+    g.next_event_seq = g.next_event_seq.saturating_add(1);
+    let event_seq = g.next_event_seq;
     broadcast_event(
         g,
         ServiceEvent {
             seq,
             service_generation: sgen,
-            kind: ServiceEventKind::WorkspaceUpdated { thread_id },
+            kind: ServiceEventKind::WorkspaceUpdated {
+                thread_id,
+                event_seq,
+            },
+        },
+    );
+}
+
+pub(crate) fn broadcast_save_ack(g: &mut ServiceInner, ack: ThreadSaveAck) {
+    let seq = g.ledger.last_audit_seq().unwrap_or(0);
+    let sgen = g.meta.service_generation;
+    broadcast_event(
+        g,
+        ServiceEvent {
+            seq,
+            service_generation: sgen,
+            kind: ServiceEventKind::SaveAck { ack },
         },
     );
 }

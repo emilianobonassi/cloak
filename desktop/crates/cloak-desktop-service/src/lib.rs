@@ -30,6 +30,11 @@ pub use domains::kv_cache::{
     run_document_recipe_on_folder, save_document_recipe,
 };
 pub use domains::workspace_agent::catalog::LocalPickerModel;
+pub use domains::workspace_agent::saved_chat::{
+    DeleteThreadAction, DeleteThreadError, DeleteThreadPolicy, DraftConflict, EditDraftError,
+    FlushSaveResult, FlushSaveTarget, OrphanedRecoveryRecord, QueueDraftError, SavedThreadView,
+    StartTurnError, StartTurnResult, WaitingItem, WaitingItemConflict, WaitingItemError,
+};
 pub use domains::workspace_agent::{
     AgentRunState, AppliedUndoRecord, ChatMode, ConversationThread, GuestCheckState, ProjectGrant,
     RouteLock, StagedFileEdit, StagedFileStatus, StagedPatch, ThreadSidebarSummary,
@@ -63,5 +68,6 @@ pub use runtime_bridge::{ChannelEventSink, HostEvent, HostEventSink, RuntimeBrid
 pub use service::{
     ChatMessage, ChatReplayState, DesktopService, DispatchFaultInjector, DrainOutcome,
     EventSubscriber, HostInterruptionPoint, LifecycleEvent, PresenceEvidence, ProverLeaseHandle,
-    ServiceError, ServiceEvent, ServiceEventKind, ServiceSnapshot, TeardownAck,
+    SaveAckScope, ServiceError, ServiceEvent, ServiceEventKind, ServiceSnapshot, TeardownAck,
+    ThreadSaveAck,
 };

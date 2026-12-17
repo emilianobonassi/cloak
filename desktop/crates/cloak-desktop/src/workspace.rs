@@ -1490,9 +1490,12 @@ impl WorkspaceWindow {
                 self.sync_updater_posture(cx);
                 self.sync_native_tray_state(cx);
             }
-            ServiceEventKind::WorkspaceUpdated { thread_id } => {
+            ServiceEventKind::WorkspaceUpdated { thread_id, .. } => {
                 self.sync_chat_unread_state(thread_id.as_deref(), cx);
                 self.maybe_notify_background_reply(thread_id.as_deref(), cx);
+                cx.notify();
+            }
+            ServiceEventKind::SaveAck { .. } => {
                 cx.notify();
             }
             ServiceEventKind::ProgressCoalesced { .. } => {}
