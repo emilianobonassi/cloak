@@ -5,6 +5,8 @@ mod feedback;
 mod panel;
 pub(crate) use panel::Presentation;
 mod schema;
+mod sections;
+pub(crate) use sections::SettingsAnchor;
 mod tabs_primary;
 mod tabs_system;
 mod theme;
@@ -325,6 +327,7 @@ impl WorkspaceWindow {
         let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
         let active_tab = st.active_tab;
+        let sections = st.d.sections.clone();
         let can_back = !st.d.back_stack.is_empty();
         let can_forward = !st.d.forward_stack.is_empty();
         let search_query = st.draft(SettingsInputField::Search).to_owned();
@@ -383,6 +386,14 @@ impl WorkspaceWindow {
                 SettingsTab::Feedback => self.render_tab_feedback(narrow, cx),
             }
         };
+
+        if let Some(target) = sections.pending {
+            SettingsGlobal::mutate_ui(&self.window_id, &db_path, cx, |ui| {
+                ui.d.sections.pending = None
+            });
+            target.scroll_to(window, cx);
+            window.on_next_frame(|window, _| window.refresh());
+        }
 
         let tab_meta = active_tab.meta();
         let detail_inner = v_flex()
@@ -578,6 +589,9 @@ impl WorkspaceWindow {
                     .pt(px(if narrow { 16. } else { 28. }))
                     .pb(px(24.))
                     .overflow_y_scroll()
+                    .when(search_query.trim().is_empty(), |el| {
+                        el.track_scroll(&sections.scroll)
+                    })
                     .child(detail_inner),
             );
 
@@ -923,8 +937,8 @@ impl WorkspaceWindow {
                 )
         };
         let mut rows = Vec::with_capacity(total);
-        for &(id, title, subtitle, tab, _) in hits {
-            let meta = tab.meta();
+        for &(id, title, subtitle, anchor, _) in hits {
+            let meta = anchor.tab().meta();
             rows.push(
                 result(
                     id.into(),
@@ -934,7 +948,7 @@ impl WorkspaceWindow {
                     settings_squircle_spec(meta.id),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.update_settings_ui(cx, |s| s.select_tab(tab))
+                    this.update_settings_ui(cx, |s| s.reveal(anchor))
                 }))
                 .into_any_element(),
             );

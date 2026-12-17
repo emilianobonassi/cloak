@@ -1,5 +1,6 @@
 //! System Settings tabs (7–10): Status & Proofs, Advanced, Developer, Feedback.
 
+use super::SettingsAnchor;
 use super::schema::{
     RuntimePackGroup, SettingsGlobal, SettingsInputField, SettingsTab, effective_formal_spec_rows,
     profile_wire_str, receipt_schema_version_label,
@@ -494,6 +495,7 @@ impl WorkspaceWindow {
         let db_path = self.service.db_path();
         let break_mode = self.break_ui_mode(cx);
         let (st, _) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let sections = st.d.sections.clone();
         let bundle = st.d.verified_bundle.clone();
         let show_proofs = st.d.show_proofs;
         let technical = st.d.show_technical;
@@ -607,18 +609,22 @@ impl WorkspaceWindow {
                 ),
                 label_row("Memory", quiet_value(mem, cx)),
                 label_row("Last check", quiet_value(last_check, cx)),
-                label_row(
-                    "Trust & Proofs",
-                    self.action_btn(
-                        "settings-open-proofs",
-                        pick(show_proofs, "Hide", "Open…"),
-                        BtnStyle::Default,
-                        false,
-                        |this, _, cx| {
-                            this.update_settings_ui(cx, |s| s.d.show_proofs = !s.d.show_proofs)
-                        },
-                        cx,
+                sections.mark(
+                    SettingsAnchor::TrustProofs,
+                    label_row(
+                        "Trust & Proofs",
+                        self.action_btn(
+                            "settings-open-proofs",
+                            pick(show_proofs, "Hide", "Open…"),
+                            BtnStyle::Default,
+                            false,
+                            |this, _, cx| {
+                                this.update_settings_ui(cx, |s| s.d.show_proofs = !s.d.show_proofs)
+                            },
+                            cx,
+                        ),
                     ),
+                    cx,
                 ),
                 label_row(
                     "Diagnostics",
@@ -631,20 +637,24 @@ impl WorkspaceWindow {
                         cx,
                     ),
                 ),
-                label_row(
-                    "Welcome",
-                    self.action_btn(
-                        "settings-replay-onboarding",
-                        "Open…",
-                        BtnStyle::Default,
-                        sess.locked,
-                        |this, w, cx| {
-                            this.in_workspace(w, cx, |ws, w, cx| {
-                                ws.replay_onboarding_and_tour(w, cx)
-                            })
-                        },
-                        cx,
+                sections.mark(
+                    SettingsAnchor::Onboarding,
+                    label_row(
+                        "Welcome",
+                        self.action_btn(
+                            "settings-replay-onboarding",
+                            "Open…",
+                            BtnStyle::Default,
+                            sess.locked,
+                            |this, w, cx| {
+                                this.in_workspace(w, cx, |ws, w, cx| {
+                                    ws.replay_onboarding_and_tour(w, cx)
+                                })
+                            },
+                            cx,
+                        ),
                     ),
+                    cx,
                 ),
                 label_row(
                     "Credits",
@@ -687,7 +697,7 @@ impl WorkspaceWindow {
             .when(!door.rewrite.model_installed, |el| {
                 el.children(self.status_model(cx))
             })
-            .child(status)
+            .child(sections.mark(SettingsAnchor::StatusAndProofs, status, cx))
             .when(show_proofs, |el| {
                 el.child(settings_section(
                     "settings-group-trust-bundle",
@@ -698,11 +708,15 @@ impl WorkspaceWindow {
                 ))
             })
             .child(self.render_runtime_packs_col(narrow, break_mode, cx))
-            .child(settings_section(
-                "settings-group-verification",
-                "Verification",
-                None,
-                verify_rows,
+            .child(sections.mark(
+                SettingsAnchor::Verification,
+                settings_section(
+                    "settings-group-verification",
+                    "Verification",
+                    None,
+                    verify_rows,
+                    cx,
+                ),
                 cx,
             ))
             .child(settings_section(
@@ -1041,6 +1055,7 @@ impl WorkspaceWindow {
         let db_path = self.service.db_path();
         let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let sections = st.d.sections.clone();
         let (prefs, inputs) = (prefs.clone(), st.inputs.clone());
         let in_break_ui = break_mode != BreakUiMode::Normal;
         let door = self.service.door_gateway_snapshot();
@@ -1611,40 +1626,54 @@ impl WorkspaceWindow {
         ]);
 
         settings_pane("settings-pane-advanced")
-            .child(settings_section(
-                "settings-group-cover-traffic",
-                "Cover Traffic",
-                None,
-                cover_rows,
+            .child(sections.mark(
+                SettingsAnchor::CoverTraffic,
+                settings_section(
+                    "settings-group-cover-traffic",
+                    "Cover Traffic",
+                    None,
+                    cover_rows,
+                    cx,
+                ),
                 cx,
             ))
-            .child(settings_section(
-                "settings-group-models",
-                "Models",
-                None,
-                model_rows,
+            .child(sections.mark(
+                SettingsAnchor::Models,
+                settings_section("settings-group-models", "Models", None, model_rows, cx),
                 cx,
             ))
-            .child(settings_section(
-                "settings-group-agent-tooltips",
-                "Agent Inspection",
-                None,
-                [inspection],
+            .child(sections.mark(
+                SettingsAnchor::AgentTooltips,
+                settings_section(
+                    "settings-group-agent-tooltips",
+                    "Agent Inspection",
+                    None,
+                    [inspection],
+                    cx,
+                ),
                 cx,
             ))
             .child(super::group_rows("settings-restore", [restore_row], cx))
-            .child(settings_section(
-                "settings-group-door-spend",
-                "Connected Apps & Spend Guard",
-                None,
-                door_spend_rows,
+            .child(sections.mark(
+                SettingsAnchor::SpendGuard,
+                settings_section(
+                    "settings-group-door-spend",
+                    "Connected Apps & Spend Guard",
+                    None,
+                    door_spend_rows,
+                    cx,
+                ),
                 cx,
             ))
-            .child(settings_section(
-                "settings-group-prompt-rewriter",
-                "Prompt Rewriter",
-                None,
-                rewriter_rows,
+            .child(sections.mark(
+                SettingsAnchor::PromptRewriter,
+                settings_section(
+                    "settings-group-prompt-rewriter",
+                    "Prompt Rewriter",
+                    None,
+                    rewriter_rows,
+                    cx,
+                ),
                 cx,
             ))
     }
@@ -2017,6 +2046,7 @@ impl WorkspaceWindow {
         let db_path = self.service.db_path();
         let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let sections = st.d.sections.clone();
         let inputs = st.inputs.clone();
         let port_error = st.d.door_port_error.clone();
         let port_changed =
@@ -2338,7 +2368,8 @@ impl WorkspaceWindow {
             cx,
         );
         settings_pane("settings-pane-developer")
-            .child(settings_section("settings-group-connected-server","Connected Apps Server",None,ports,cx))
+            .child(sections.mark(SettingsAnchor::Server,
+                settings_section("settings-group-connected-server", "Connected Apps Server", None, ports, cx), cx))
             .child(settings_section("settings-group-spawned-commands","Spawned Commands",None,[
                 commands.w_full().min_w_0().min_h(px(167.)).p_3().text_size(px(13.)).into_any_element()
             ],cx))
@@ -2347,7 +2378,7 @@ impl WorkspaceWindow {
             .child(settings_section("settings-group-live-diagnostics","Live Diagnostics",None,live_diag_rows,cx))
             .child(settings_section("settings-group-helpers","Bundled Helpers",None,helper_rows,cx))
             .when(cloak_ui_kit::SHOW_BREAK_UI, |el| {
-                el.child(settings_section(
+                el.child(sections.mark(SettingsAnchor::BreakUi, settings_section(
                     "settings-group-break-ui",
                     "BreakUI Worst-Case Stress Mode (Dev-Only)",
                     Some(
@@ -2377,9 +2408,9 @@ impl WorkspaceWindow {
                         ),
                     ],
                     cx,
-                ))
+                ), cx))
             })
-            .child(settings_section(
+            .child(sections.mark(SettingsAnchor::Migration, settings_section(
                 "settings-group-migration",
                 "Lossless Legacy Migration Dry-Run Inspector",
                 Some(
@@ -2389,7 +2420,7 @@ impl WorkspaceWindow {
                 ),
                 mig_rows,
                 cx,
-            ))
+            ), cx))
             .child(section_sub(
                 "Shell Chrome, 6-Sector Command Wheel & Cached Transient Handles",
                 format!(
@@ -2403,6 +2434,6 @@ impl WorkspaceWindow {
             .when_some(chrome_notice, |el, msg| {
                 el.child(banner(NoticeTone::InfoBlue, "Chrome Lifecycle", msg, cx))
             })
-            .child(super::group_rows("settings-group-chrome-preview", chrome_rows, cx))
+            .child(sections.mark(SettingsAnchor::Chrome, super::group_rows("settings-group-chrome-preview", chrome_rows, cx), cx))
     }
 }

@@ -1,4 +1,5 @@
 //! Interface and Themes use the same visual choices and sizing as macOS Settings.
+use super::SettingsAnchor;
 use super::{
     group_rows, info_row,
     schema::{ColorSchemePref, InterfaceStylePref, PaneDensityPref, SettingsGlobal, SurfaceTheme},
@@ -316,7 +317,8 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn render_tab_themes(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (_, prefs) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        let sections = st.d.sections.clone();
         let (light, dark) = (prefs.palette(false), prefs.palette(true));
         let disabled = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
         let mut pane = settings_pane("settings-pane-themes").gap(px(30.));
@@ -377,12 +379,17 @@ impl WorkspaceWindow {
                 .flex_wrap()
                 .children(buttons);
             let tint = self.tint_row(tint_id, "Tint controls with active theme", note, cx);
-            pane = pane.child(section(
+            let group = section(
                 title,
                 cx.theme().is_dark() == night,
                 group_rows(id, [strip.into_any_element(), tint], cx),
                 cx,
-            ));
+            );
+            pane = if night == cx.theme().is_dark() {
+                pane.child(sections.mark(SettingsAnchor::Themes, group, cx))
+            } else {
+                pane.child(group)
+            };
         }
         pane
     }
@@ -392,7 +399,8 @@ impl WorkspaceWindow {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let (_, p) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        let (st, p) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        let sections = st.d.sections.clone();
         let (scheme, style, density, auto) = (
             p.color_scheme,
             p.interface_style,
@@ -615,10 +623,14 @@ impl WorkspaceWindow {
         };
         settings_pane("settings-pane-interface")
             .gap(px(28.))
-            .child(section(
-                "Appearance",
-                false,
-                group_rows("settings-group-appearance", [thumbs, tint], cx),
+            .child(sections.mark(
+                SettingsAnchor::Appearance,
+                section(
+                    "Appearance",
+                    false,
+                    group_rows("settings-group-appearance", [thumbs, tint], cx),
+                    cx,
+                ),
                 cx,
             ))
             .child(section(

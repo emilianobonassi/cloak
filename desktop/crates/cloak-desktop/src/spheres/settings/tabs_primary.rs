@@ -1,5 +1,6 @@
 //! Primary Settings tabs (1–6): General, Remote Hosts, Interface, Themes, Shortcuts, Notifications.
 
+use super::SettingsAnchor;
 use super::schema::{
     ExternalConfirmOrigin, PaneDensityPref, RemoteHostEntry, RemoteHostProtocol, SettingsGlobal,
     SettingsInputField, SettingsTab, effective_remote_hosts, profile_wire_str,
@@ -527,6 +528,7 @@ impl WorkspaceWindow {
         let db_path = self.service.db_path();
         let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let sections = st.d.sections.clone();
         let (prefs, inputs) = (prefs.clone(), st.inputs.clone());
         #[cfg(target_os = "macos")]
         let login = st.d.login_item;
@@ -1135,11 +1137,15 @@ impl WorkspaceWindow {
             )
         };
         let mut device_rows = Vec::new();
-        host_rows.push(wide_row(
-            narrow,
-            "Display Locale (Presentation Only)",
-            "Formats numbers for display without altering exact integer quantities.",
-            locale_btns,
+        host_rows.push(sections.mark(
+            SettingsAnchor::Locale,
+            wide_row(
+                narrow,
+                "Display Locale (Presentation Only)",
+                "Formats numbers for display without altering exact integer quantities.",
+                locale_btns,
+                cx,
+            ),
             cx,
         ));
         #[cfg(target_os = "macos")]
@@ -1359,7 +1365,7 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        profile_rows.push(info_row("settings-paranoid","Paranoid Mode",
+        profile_rows.push(sections.mark(SettingsAnchor::ParanoidMode, info_row("settings-paranoid","Paranoid Mode",
             "Uses Anon only, Tor, cover traffic and prompt rewriting. Chats stay in memory until you turn it off.",
             Switch::new("settings-paranoid-mode")
                 .checked(door.paranoid.enabled)
@@ -1385,7 +1391,7 @@ impl WorkspaceWindow {
                     this.toggle_paranoid_mode_from_ui(*val, cx);
                 })),
             cx,
-        ));
+        ), cx));
         if door.paranoid.enabled {
             let prereq_detail = door
                 .paranoid
@@ -1410,7 +1416,7 @@ impl WorkspaceWindow {
             ));
         }
         host_rows.extend([
-            row(
+            sections.mark(SettingsAnchor::OfflineSession, row(
                 narrow,
                 "Offline Session",
                 "Pauses all cloud routes, signed updates, CloakDoor, and remote hosts immediately.",
@@ -1444,7 +1450,7 @@ impl WorkspaceWindow {
                     cx,
                 ),
                 cx,
-            ),
+            ), cx),
             wide_row(
                 narrow,
                 "Connected Apps Server",
@@ -1771,17 +1777,29 @@ impl WorkspaceWindow {
             general = general.children(controls.take());
         }
         general
-            .child(group_rows("settings-host-os-section", update_rows, cx))
-            .child(self.render_runtime_packs_col(narrow, break_mode, cx))
-            .child(settings_section(
-                "settings-group-profile",
-                "Connections",
-                None,
-                profile_rows,
+            .child(sections.mark(
+                SettingsAnchor::Updates,
+                group_rows("settings-host-os-section", update_rows, cx),
                 cx,
             ))
-            .child(tor)
-            .child(firewall)
+            .child(sections.mark(
+                SettingsAnchor::RuntimePacks,
+                self.render_runtime_packs_col(narrow, break_mode, cx),
+                cx,
+            ))
+            .child(sections.mark(
+                SettingsAnchor::Connections,
+                settings_section(
+                    "settings-group-profile",
+                    "Connections",
+                    None,
+                    profile_rows,
+                    cx,
+                ),
+                cx,
+            ))
+            .child(sections.mark(SettingsAnchor::Tor, tor, cx))
+            .child(sections.mark(SettingsAnchor::Firewall, firewall, cx))
             .child(settings_section(
                 "settings-client-info",
                 "Client Info",
@@ -1797,18 +1815,20 @@ impl WorkspaceWindow {
                 wallet_rows,
                 cx,
             ))
-            .child(settings_section(
-                "settings-group-device",
-                "Launch & History",
-                None,
-                device_rows,
+            .child(sections.mark(
+                SettingsAnchor::History,
+                settings_section(
+                    "settings-group-device",
+                    "Launch & History",
+                    None,
+                    device_rows,
+                    cx,
+                ),
                 cx,
             ))
-            .child(settings_section(
-                "settings-group-voice",
-                "Voice",
-                None,
-                voice_rows,
+            .child(sections.mark(
+                SettingsAnchor::Voice,
+                settings_section("settings-group-voice", "Voice", None, voice_rows, cx),
                 cx,
             ))
             .children(controls)
@@ -2106,6 +2126,7 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let mode = self.break_ui_mode(cx);
         let (ui, prefs) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        let sections = ui.d.sections.clone();
         let mut hosts = effective_remote_hosts(mode, &prefs.remote_hosts);
         let empty = hosts.is_empty();
         let inputs = ui.inputs.clone();
@@ -2222,7 +2243,7 @@ impl WorkspaceWindow {
             cx,
         );
         settings_pane("settings-pane-remote-hosts")
-            .child(hosts_panel)
+            .child(sections.mark(SettingsAnchor::RemoteHosts, hosts_panel, cx))
             .child(settings_section(
                 "settings-group-other-devices",
                 "Install Cloak on Other Devices",
@@ -2248,6 +2269,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        let sections = st.d.sections.clone();
         let shortcuts = prefs.shortcuts.clone();
         let recording = st.d.recording_shortcut_id.clone();
         let error = st.d.shortcut_error.clone();
@@ -2440,7 +2462,8 @@ impl WorkspaceWindow {
         app.push(binding("Open Settings", "⌘,", "Ctrl+,"));
         settings_pane("settings-pane-shortcuts")
             .when_some(error, |el, msg| el.child(banner(NoticeTone::SecurityOrange, "Shortcut Refused", msg, cx)))
-            .child(settings_section("settings-group-global-shortcuts","Global Shortcuts",None,global,cx))
+            .child(sections.mark(SettingsAnchor::Shortcuts,
+                settings_section("settings-group-global-shortcuts", "Global Shortcuts", None, global, cx), cx))
             .child(settings_section("settings-group-app-shortcuts","App & Chat Shortcuts",None,app,cx))
             .when(mac, |el|el.child(settings_section("settings-group-services","macOS Integration",None,[
                 info_row("settings-services","Services & Apple Shortcuts","View the Services and keyboard shortcuts installed on this Mac.",
@@ -2457,6 +2480,7 @@ impl WorkspaceWindow {
     pub(super) fn render_tab_notifications(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
+        let sections = st.d.sections.clone();
         let (prefs, last_test) = (prefs.clone(), st.d.last_notification_test.clone());
         let enabled = prefs.allow_notifications;
 
@@ -2545,40 +2569,44 @@ impl WorkspaceWindow {
                 cx,
             );
         settings_pane("settings-pane-notifications")
-            .child(settings_section(
-                "settings-group-notif-master",
-                "General",
-                None,
-                [
-                    info_row(
-                        "notif-master",
-                        "Allow Notifications",
-                        "Master switch for all Cloak desktop banners.",
-                        self.pref_switch(
+            .child(sections.mark(
+                SettingsAnchor::Notifications,
+                settings_section(
+                    "settings-group-notif-master",
+                    "General",
+                    None,
+                    [
+                        info_row(
                             "notif-master",
-                            enabled,
-                            disabled,
-                            "Allow notifications",
-                            |p, v| p.allow_notifications = v,
+                            "Allow Notifications",
+                            "Master switch for all Cloak desktop banners.",
+                            self.pref_switch(
+                                "notif-master",
+                                enabled,
+                                disabled,
+                                "Allow notifications",
+                                |p, v| p.allow_notifications = v,
+                                cx,
+                            ),
                             cx,
                         ),
-                        cx,
-                    ),
-                    info_row(
-                        "notif-sound",
-                        "Play notification sound",
-                        "Use the system alert chime when Cloak delivers a banner.",
-                        self.pref_switch(
+                        info_row(
                             "notif-sound",
-                            prefs.play_notification_sound,
-                            !enabled || disabled,
                             "Play notification sound",
-                            |p, v| p.play_notification_sound = v,
+                            "Use the system alert chime when Cloak delivers a banner.",
+                            self.pref_switch(
+                                "notif-sound",
+                                prefs.play_notification_sound,
+                                !enabled || disabled,
+                                "Play notification sound",
+                                |p, v| p.play_notification_sound = v,
+                                cx,
+                            ),
                             cx,
                         ),
-                        cx,
-                    ),
-                ],
+                    ],
+                    cx,
+                ),
                 cx,
             ))
             .child(settings_section(

@@ -4,7 +4,7 @@
 pub mod command_wheel;
 pub use command_wheel::{CommandWheelOverlayState, QuickBarOverlayState};
 
-use crate::spheres::settings::ExternalConfirmOrigin;
+use crate::spheres::settings::{ExternalConfirmOrigin, SettingsAnchor};
 use crate::state::{CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
@@ -628,6 +628,11 @@ impl WorkspaceWindow {
         } else {
             // Best-effort redacted audit log in `DesktopService` for standard host routes.
             let _ = self.service.handle_deep_link(raw_url);
+        }
+        if matches!(dest, CloakDestination::Settings { .. })
+            && let Some(anchor) = SettingsAnchor::from_link(raw_url)
+        {
+            return self.open_settings_at(anchor, window, cx);
         }
         self.navigate_destination(dest, window, cx)
     }

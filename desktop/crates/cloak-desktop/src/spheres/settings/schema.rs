@@ -2,6 +2,7 @@
 //! search index, persist-before-commit atomic field storage, native `InputState` registry with
 //! `on_window_closed` eviction, and `/break-ui` worst-case data boundary fixtures.
 
+use super::SettingsAnchor;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::FirewallRewriteMode;
 use cloak_core::security_profile::SecurityProfile;
@@ -274,154 +275,182 @@ impl SettingsTab {
     }
 }
 
-/// Declarative search index across all 10 Settings tabs: `(id, title, subtitle, tab, keywords)`.
+/// Declarative search index across all 10 Settings tabs: `(id, title, subtitle, section, keywords)`.
 pub type SearchHit = (
     &'static str,
     &'static str,
     &'static str,
-    SettingsTab,
+    SettingsAnchor,
     &'static str,
 );
 
 pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
     (
         "search.profile",
-        "Global Security Profile & Offline Session",
-        "Choose Local only, Anon only, or All modes and manage Offline Session",
-        SettingsTab::General,
-        "security profile local tor anon offline cloud",
+        "Connections & Security Profile",
+        "Choose Local only, Anon only or All modes",
+        SettingsAnchor::Connections,
+        "security profile local anon cloud",
+    ),
+    (
+        "search.offline",
+        "Offline Session",
+        "Pause network connections and remote hosts",
+        SettingsAnchor::OfflineSession,
+        "security network cloud strict",
+    ),
+    (
+        "search.tor",
+        "Tor",
+        "Check proxy status and manage the Connected Apps server",
+        SettingsAnchor::Tor,
+        "connections privacy onion",
+    ),
+    (
+        "search.firewall",
+        "Firewall",
+        "Inspect the current level and open firewall rules",
+        SettingsAnchor::Firewall,
+        "rules secrets security",
+    ),
+    (
+        "search.verification",
+        "Verification",
+        "Check the app signature and compare the installed build",
+        SettingsAnchor::Verification,
+        "proofs hash checksum binary compare",
     ),
     (
         "search.paranoid",
         "Paranoid Mode",
         "Use Anon only with Tor, cover traffic, and prompt rewriting",
-        SettingsTab::General,
+        SettingsAnchor::ParanoidMode,
         "paranoid mode tor cover rewrite ephemeral high security",
     ),
     (
         "search.updates",
         "Signed Software Updates",
         "Paused automatically with Local only, Anon only, or Offline Session",
-        SettingsTab::General,
+        SettingsAnchor::Updates,
         "update sparkle channel version pq",
     ),
     (
         "search.locale",
         "Display Locale & Number Formatting",
         "Presentation-only decimal separators for en-US, de-DE, and fr-FR",
-        SettingsTab::General,
+        SettingsAnchor::Locale,
         "locale decimal language number",
     ),
     (
         "search.history",
         "Launch at Login & Save Chat History",
         "Start in tray/menu bar and control whether chats persist encrypted on disk",
-        SettingsTab::General,
+        SettingsAnchor::History,
         "login startup history ephemeral save dock menu bar app icon",
     ),
     (
         "search.voice",
         "Read aloud",
         "Use Supertonic 3 to read new answers on this device",
-        SettingsTab::General,
+        SettingsAnchor::Voice,
         "speech voice english answer download read aloud supertonic",
     ),
     (
         "search.remote",
         "Remote Hosts & SSH Tunnels",
         "Add LAN, Tailscale, or SSH-forwarded OpenAI/Ollama servers",
-        SettingsTab::RemoteHosts,
+        SettingsAnchor::RemoteHosts,
         "remote host ssh ollama tailscale server",
     ),
     (
         "search.interface",
         "Appearance, Surface Style & Density",
         "Switch Auto/Light/Dark, Classic/Glass style, sidebar, and Compact panes",
-        SettingsTab::Interface,
+        SettingsAnchor::Appearance,
         "auto light dark appearance color scheme classic glass tint customize sidebar always show collapse pane comfortable compact density",
     ),
     (
         "search.themes",
         "Light & Dark Surface Themes",
         "Independent Light and Dark reading palettes with accent tinting",
-        SettingsTab::Themes,
+        SettingsAnchor::Themes,
         "theme color palette tint default warm paper coastal linen alpine crisp contrast abyssal slate warm charcoal oled midnight",
     ),
     (
         "search.shortcuts",
         "Global Hotkeys & Shortcut Recorder",
         "Configure Quick Bar, 6-Sector Command Wheel, and Pop-Out Chat",
-        SettingsTab::Shortcuts,
+        SettingsAnchor::Shortcuts,
         "shortcut hotkey recorder quick bar wheel popout",
     ),
     (
         "search.notifications",
         "Notification Categories & Sound",
         "Control redacted security, download, chat reply, and Work banners",
-        SettingsTab::Notifications,
+        SettingsAnchor::Notifications,
         "notification alerts sound banner bell",
     ),
     (
         "search.proofs",
         "Trust & Proofs Bundle & Formal Catalog",
         "Verify canonical SHA-256 receipt bundles and inspect formal verification specs",
-        SettingsTab::StatusAndProofs,
+        SettingsAnchor::TrustProofs,
         "proof trust receipt tla z3 lean formal status fingerprint apple signature release key compare terminal commands",
     ),
     (
         "search.port",
         "CloakDoor Localhost Port",
         "Configure the loopback port used by Connected Apps (default 8742)",
-        SettingsTab::Developer,
+        SettingsAnchor::Server,
         "port 8742 localhost door incognito connected apps server",
     ),
     (
         "search.cover",
         "Tor Cover Traffic",
         "Bounded random public page fetches over isolated Tor circuits",
-        SettingsTab::Advanced,
+        SettingsAnchor::CoverTraffic,
         "cover traffic tor decoy circuit noise",
     ),
     (
         "search.rewriter",
         "Prompt Rewriter",
         "Local grammar-constrained prompt rewording before cloud dispatch",
-        SettingsTab::Advanced,
+        SettingsAnchor::PromptRewriter,
         "prompt rewriter reword grammar stylometry review automatic",
     ),
     (
         "search.spend",
         "Spend Guard Daily & Per-Call Caps",
         "Exact integer micro-USD daily, monthly, and per-call limits",
-        SettingsTab::Advanced,
+        SettingsAnchor::SpendGuard,
         "spend cap budget usd limit",
     ),
     (
         "search.models",
         "Models",
         "Free memory, NEAR hardware check, Venice Anonymous and encrypted KV cache",
-        SettingsTab::Advanced,
+        SettingsAnchor::Models,
         "memory timeout idle hardware proof venice kv shred",
     ),
     (
         "search.tooltips",
         "Show Agent Tooltips",
         "Opt-in hover popovers, Element IDs, CLI commands, endpoints, and MCP tools for agents",
-        SettingsTab::Advanced,
+        SettingsAnchor::AgentTooltips,
         "agent tooltip mcp element copy hover cli endpoint",
     ),
     (
         "search.onboarding",
         "Replay Onboarding & Tour",
         "Reopen the Welcome to Cloak walkthrough and inline Route Tour examples",
-        SettingsTab::StatusAndProofs,
+        SettingsAnchor::Onboarding,
         "onboarding welcome tour walkthrough first run guide",
     ),
     (
         "search.packs",
         "Categorized Optional Runtime Packs",
         "Local AI, Private Cloud & Sealed Sandbox, and Private Money packs",
-        SettingsTab::General,
+        SettingsAnchor::RuntimePacks,
         "runtime pack vm tor zcash aztec mlx",
     ),
     #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
@@ -429,28 +458,28 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "search.breakui",
         "BreakUI Worst-Case Stress Toggle",
         "Switch Live, Worst case, Empty, One, and 1,000-row virtualized datasets",
-        SettingsTab::Developer,
+        SettingsAnchor::BreakUi,
         "breakui worst stress developer 1000 narrow",
     ),
     (
         "search.migration",
         "Lossless Legacy Migration Dry-Run Inspector",
         "Inspect macOS Keychain/.conversation or Win/Linux SQLite without mutating data",
-        SettingsTab::Developer,
+        SettingsAnchor::Migration,
         "migration keychain sqlite rollback legacy upgrade",
     ),
     (
         "search.chrome",
         "Shell Chrome & 6-Sector Command Wheel",
         "Inspect cached transient window reuse, Tray hero, and Offline wheel gating",
-        SettingsTab::Developer,
+        SettingsAnchor::Chrome,
         "tray wheel chrome hud tripwire metal",
     ),
     (
         "search.feedback",
         "Feedback, Secret Scrubbing & Support",
         "Scrub secrets locally before copying feedback or redacted diagnostics",
-        SettingsTab::Feedback,
+        SettingsAnchor::Feedback,
         "feedback bug scrub patchbay github diagnostics",
     ),
 ];
@@ -462,10 +491,13 @@ pub fn search_settings(query: &str) -> Vec<&'static SearchHit> {
     }
     SETTINGS_SEARCH_INDEX
         .iter()
-        .filter(|(_, title, sub, tab, kw)| {
+        .filter(|(_, _, _, anchor, _)| {
+            cloak_ui_kit::SHOW_BREAK_UI || *anchor != SettingsAnchor::BreakUi
+        })
+        .filter(|(_, title, sub, anchor, kw)| {
             title.to_ascii_lowercase().contains(&q)
                 || sub.to_ascii_lowercase().contains(&q)
-                || tab.meta().title.to_ascii_lowercase().contains(&q)
+                || anchor.tab().meta().title.to_ascii_lowercase().contains(&q)
                 || kw.contains(&q)
         })
         .collect()
@@ -861,8 +893,9 @@ pub struct VerifiedBundleSummary {
 /// Defaultable transient per-window state (no duplicated persisted preferences).
 #[derive(Default)]
 pub struct SettingsTransient {
-    pub back_stack: Vec<SettingsTab>,
-    pub forward_stack: Vec<SettingsTab>,
+    pub(super) sections: super::sections::Sections,
+    pub back_stack: Vec<(SettingsTab, Option<SettingsAnchor>)>,
+    pub forward_stack: Vec<(SettingsTab, Option<SettingsAnchor>)>,
     pub drafts: [String; INPUT_SPECS.len()],
     pub narrow_preview_320: bool,
     pub host_form_error: Option<String>,
@@ -998,13 +1031,16 @@ impl SettingsUiState {
         self.clear_draft(SettingsInputField::Search);
         self.d.recording_shortcut_id = None;
         if self.active_tab != next {
-            self.d.back_stack.push(self.active_tab);
+            self.d
+                .back_stack
+                .push((self.active_tab, self.d.sections.selected));
             if self.d.back_stack.len() > 24 {
                 self.d.back_stack.remove(0);
             }
             self.d.forward_stack.clear();
             self.active_tab = next;
         }
+        self.d.sections = Default::default();
     }
 
     pub fn step_history(&mut self, forward: bool) {
@@ -1013,15 +1049,19 @@ impl SettingsUiState {
         } else {
             self.d.back_stack.pop()
         };
-        if let Some(target) = next {
+        if let Some((tab, anchor)) = next {
+            let current = (self.active_tab, self.d.sections.selected);
             if forward {
-                self.d.back_stack.push(self.active_tab);
+                self.d.back_stack.push(current);
             } else {
-                self.d.forward_stack.push(self.active_tab);
+                self.d.forward_stack.push(current);
             }
-            self.active_tab = target;
-            self.clear_draft(SettingsInputField::Search);
-            self.d.recording_shortcut_id = None;
+            self.active_tab = tab;
+            if let Some(anchor) = anchor {
+                self.reveal(anchor);
+            } else {
+                self.select_tab(tab);
+            }
         }
     }
 
@@ -2025,6 +2065,7 @@ impl SettingsGlobal {
         if let Some(ui) = cx.global_mut::<Self>().windows.get_mut(window_id) {
             ui.inputs = None;
             ui.input_subs.clear();
+            ui.d.sections = Default::default();
             ui.d.recording_shortcut_id = None;
             if matches!(
                 ui.d.pending_external_browser,
@@ -2275,6 +2316,7 @@ impl SettingsGlobal {
                     ui.d.popout_chat.close_on_lock(&mut ui.d.chrome_manager);
                     ui.d.pending_external_browser = None;
                     ui.d.recording_shortcut_id = None;
+                    ui.d.sections = Default::default();
                     ui.d.restore_confirm_open = false;
                     ui.d.test_notif_seq = ui.d.test_notif_seq.saturating_add(1);
                     ui.d.drafts = Default::default();

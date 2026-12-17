@@ -1,4 +1,5 @@
 //! Local drafts stay in the Settings window. Only explicit actions can copy or export a report.
+use super::SettingsAnchor;
 use super::{BtnStyle, SettingsGlobal, group_rows, settings_pane, tabs_primary::settings_section};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::{diagnostics::redact_diagnostic_text, scrub_engine::ScrubEngine};
@@ -160,6 +161,11 @@ impl WorkspaceWindow {
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let sections = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx)
+            .0
+            .d
+            .sections
+            .clone();
         let preview = self.is_any_break_ui_active(cx);
         let version = crate::updater::current_bundle_identity(cx).short_version;
         let copy = |id: &'static str, label: &'static str, text: &'static str| {
@@ -216,11 +222,11 @@ impl WorkspaceWindow {
                 cx,
             ));
         settings_pane("settings-pane-feedback")
-            .child(group_rows("settings-group-feedback-form",[
+            .child(sections.mark(SettingsAnchor::Feedback, group_rows("settings-group-feedback-form",[
                 action_row(narrow,"Feedback & Bug Report","Write feedback and attach images up to 25 MB. Review the scrubbed text before sharing.",
                     self.action_btn("settings-feedback-open","Open Form…",BtnStyle::Primary,false,
                         |this,w,cx|this.open_feedback_form(w,cx),cx).small(),cx)
-            ],cx))
+            ],cx), cx))
             .child(settings_section("settings-group-reports","Diagnostics",None,[
                 action_row(narrow,"Diagnostic Report","Nothing is sent. Read and copy a redacted report before you share it.",
                     self.action_btn("settings-gen-diagnostics","Create Report…",BtnStyle::Default,false,|this,w,cx|this.open_diagnostic_report(w,cx),cx).small(),cx)
