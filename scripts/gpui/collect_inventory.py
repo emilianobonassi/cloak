@@ -167,7 +167,16 @@ def extract_ffi_inventory(text: str) -> tuple[list[tuple[str, int]], list[tuple[
                     literals.append((lit, base_line + offset))
 
     # 2. All dotted `"namespace.op"` match arms across `dispatch.rs`
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    _scan_ffi_literals(text, 1, seen_lit, literals)
+
+    return namespaces, literals
+
+
+def _scan_ffi_literals(
+    text: str, base_line: int, seen_lit: set[str], literals: list[tuple[str, int]]
+) -> None:
+    for offset, line in enumerate(text.splitlines()):
+        lineno = base_line + offset
         if "=>" not in line:
             for lit in re.findall(r'\bif\s+op\s*==\s*"([a-z][a-z0-9_]*\.[a-z0-9_]+)"', line):
                 if lit not in seen_lit:
@@ -182,7 +191,24 @@ def extract_ffi_inventory(text: str) -> tuple[list[tuple[str, int]], list[tuple[
                 seen_lit.add(lit)
                 literals.append((lit, lineno))
 
-    return namespaces, literals
+
+def _scan_pub_fn_literals(
+    path: Path, fn_name: str, seen_lit: set[str], literals: list[tuple[str, int]]
+) -> None:
+    if not path.exists():
+        return
+    text = read_text(path)
+    m = re.search(rf"pub\s+fn\s+{re.escape(fn_name)}\s*\(", text)
+    if not m:
+        return
+    start = m.start()
+    m_next = re.search(
+        r"\n(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+|\n#\[cfg\(test\)\]|$",
+        text[start + 10 :],
+    )
+    body = text[start : start + 10 + m_next.start()] if m_next else text[start:]
+    base_line = text[:start].count("\n") + 1
+    _scan_ffi_literals(body, base_line, seen_lit, literals)
 
 
 def collect_live_rows(root: Path = ROOT) -> list[dict[str, Any]]:
@@ -320,6 +346,12 @@ def collect_live_rows(root: Path = ROOT) -> list[dict[str, Any]]:
     ffi_path = root / "core/crates/cloak-ffi/src/dispatch.rs"
     if ffi_path.exists():
         nss, lits = extract_ffi_inventory(read_text(ffi_path))
+        seen_lit = {lit for lit, _ in lits}
+        for rel, fn_name in [
+            ("core/crates/cloak-core/src/science.rs", "dispatch_science_action"),
+            ("core/crates/cloak-core/src/notebooks/mod.rs", "dispatch_notebooks_action"),
+        ]:
+            _scan_pub_fn_literals(root / rel, fn_name, seen_lit, lits)
         for ns, ln in nss:
             add(f"ffi.namespace.{ns}", "ffi", ln)
         for lit, ln in lits:
