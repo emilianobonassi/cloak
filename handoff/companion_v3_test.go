@@ -499,10 +499,12 @@ func TestOfflineAdminBindNoneRevokesWithoutSocketOrTLS(t *testing.T) {
 func TestAztecZkTlsHandoffRoutesSummaryAndApprovalBindingV3(t *testing.T) {
 	srv, tok, _ := newTestPairedServer(t)
 
-	// GET /v1/device advertises aztec-zktls capability even for legacy-paired devices
+	// GET /v1/device advertises aztec-zktls capability on macOS only (matching server.go)
 	devW := wantStatus(t, doReq(srv, tok, "GET", "/v1/device", nil), 200)
-	if !strings.Contains(devW.Body.String(), "aztec-zktls") {
-		t.Fatalf("expected aztec-zktls in /v1/device capabilities, got %s", devW.Body.String())
+	hasAztec := strings.Contains(devW.Body.String(), "aztec-zktls")
+	wantAztec := desktopPlatform() == "macos"
+	if hasAztec != wantAztec {
+		t.Fatalf("aztec-zktls in /v1/device capabilities: got %v, want %v (body=%s)", hasAztec, wantAztec, devW.Body.String())
 	}
 
 	// ApprovalBindingV3 with aztec_zktls_fund + aztecZkTlsMetadata succeeds on preview network

@@ -315,7 +315,10 @@ fn resolve_verified_node_and_npm() -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let bin_dir = node.parent()?;
+    #[cfg(target_os = "macos")]
     let mut npm_candidates = vec![bin_dir.join("../lib/node_modules/npm/bin/npm-cli.js")];
+    #[cfg(not(target_os = "macos"))]
+    let npm_candidates = [bin_dir.join("../lib/node_modules/npm/bin/npm-cli.js")];
     #[cfg(target_os = "macos")]
     {
         if node.starts_with("/opt/homebrew/") {
@@ -974,7 +977,6 @@ pub(crate) async fn read(
     cmd.env("PATH", "/usr/bin:/bin");
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }

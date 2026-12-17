@@ -582,7 +582,7 @@ fn build_prover_command(
             let policy = cloak_core::LinuxSandboxPolicy::local_inference_worker(
                 bin_dir,
                 work_dir,
-                Some(work_dir),
+                Some(work_dir.to_path_buf()),
             );
             if caps.bwrap_path.is_some()
                 && caps.unprivileged_userns_allowed != Some(false)
