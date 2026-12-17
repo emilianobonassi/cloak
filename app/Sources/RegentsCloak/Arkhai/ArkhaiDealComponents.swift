@@ -473,12 +473,20 @@ struct ArkhaiEscrowSheet: View {
         return isLive ? "Locking USDC…" : "Locking…"
     }
 
+    private var matchingPreview: ArkhaiClearSignPreviewDTO? {
+        guard let preview = clearSignPreview,
+              preview.dealId == deal.dealId,
+              preview.actionKind == actionKind else { return nil }
+        return preview
+    }
+
     private var canConfirm: Bool {
         guard stepADone, !isBusy, !isLoadingClearSign, clearSignError == nil else { return false }
-        if onRetryClearSign != nil && clearSignPreview == nil { return false }
         if isLive && liveBlockReason != nil { return false }
-        if let preview = clearSignPreview, isLive && !preview.walletBound { return false }
-        return true
+        if let preview = matchingPreview {
+            return !(isLive && !preview.walletBound)
+        }
+        return onRetryClearSign == nil && clearSignPreview == nil
     }
 
     var body: some View {
@@ -570,7 +578,7 @@ struct ArkhaiEscrowSheet: View {
                     )
                     DisclosureGroup("Cryptographic Details", isExpanded: $showCryptoDetails) {
                         VStack(alignment: .leading, spacing: 8) {
-                            if let preview = clearSignPreview {
+                            if let preview = matchingPreview {
                                 digest("ERC-7730 Clear-Sign Digest", preview.clearSigningDigestHex)
                                 digest("ApprovalBindingV3 Digest", preview.approvalBindingSha256)
                                 digest(
@@ -636,7 +644,7 @@ struct ArkhaiEscrowSheet: View {
                         .buttonStyle(.cloakPush).controlSize(.small)
                 }
             }
-        } else if let preview = clearSignPreview {
+        } else if let preview = matchingPreview {
             VStack(alignment: .leading, spacing: 8) {
                 TMFlowLayout(spacing: 6) {
                     CalmStatusLabel("ApprovalBindingV3 Verified", .ready, symbol: "checkmark.seal.fill")

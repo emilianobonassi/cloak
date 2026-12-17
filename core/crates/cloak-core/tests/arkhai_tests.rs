@@ -1649,6 +1649,40 @@ async fn erc7730_clear_sign_approval_binding_v3_and_batch_reconcile() {
     ).unwrap_err();
     assert_eq!(digest_err.code(), "artifact_digest_mismatch");
 
+    // Partial clear-sign params (digest without binding, or binding without digest) MUST reject.
+    let partial_digest_err = dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_b",
+        json!({
+            "dealId": sim_deal.deal_id,
+            "expectedDigestB": sim_deal.terms.approval_digest_b,
+            "ownerAuthVerified": true,
+            "liveBroadcast": false,
+            "expectedClearSigningDigest": sim_preview.clear_signing_digest_hex,
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    ).unwrap_err();
+    assert_eq!(partial_digest_err.code(), "invalid_input");
+    let partial_binding_err = dispatch_arkhai_action(
+        dir.path(),
+        "approve_step_b",
+        json!({
+            "dealId": sim_deal.deal_id,
+            "expectedDigestB": sim_deal.terms.approval_digest_b,
+            "ownerAuthVerified": true,
+            "liveBroadcast": false,
+            "approvalBindingV3": sim_preview.approval_binding_v3,
+        }),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    ).unwrap_err();
+    assert_eq!(partial_binding_err.code(), "invalid_input");
+
     // Valid matching ApprovalBindingV3 succeeds and locks simulation escrow cleanly.
     let ok_lock = dispatch_arkhai_action(
         dir.path(),
@@ -1718,4 +1752,26 @@ async fn erc7730_clear_sign_approval_binding_v3_and_batch_reconcile() {
         now,
     ).await.unwrap_err();
     assert_eq!(blocked_batch.code(), "network_gate_blocked");
+
+    // Persisted PolicyEpochStore downgrade aborts batch reconcile loop before issuing any RPC.
+    let mut epoch_store = cloak_core::PolicyEpochStore::open(dir.path());
+    let _ = epoch_store.observe(
+        cloak_core::PolicyDimensions {
+            security_profile: SecurityProfile::LocalOnly,
+            offline_session_enforced: true,
+            ..Default::default()
+        },
+        now,
+    ).unwrap();
+    let aborted_batch = dispatch_arkhai_action_async(
+        dir.path(),
+        "reconcile_all_pending",
+        json!({}),
+        SecurityProfile::PrivateCloud,
+        false,
+        false,
+        now,
+    ).await.unwrap();
+    assert_eq!(aborted_batch["checked"], json!(0));
+    assert_eq!(aborted_batch["abortedForPostureChange"], json!(true));
 }

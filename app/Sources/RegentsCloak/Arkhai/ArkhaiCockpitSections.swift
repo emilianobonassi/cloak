@@ -115,6 +115,8 @@ struct ArkhaiAlkahestDealsSection: View {
                         }
                     } trailing: {
                         if inFlightCount > 0 {
+                            let postureAllowed = store.settings.effectiveSecurityProfile == .privateCloud
+                                && !store.settings.offlineSessionEnforced
                             Button { Task { await store.reconcileAllPending() } } label: {
                                 ArkhaiBusyLabel(
                                     title: "Check All Pending (\(ArkhaiDraft.grouped(inFlightCount)))",
@@ -124,7 +126,7 @@ struct ArkhaiAlkahestDealsSection: View {
                                 )
                             }
                             .buttonStyle(.cloakProminent).controlSize(.small)
-                            .disabled(store.isReconcilingAll)
+                            .disabled(store.isReconcilingAll || !postureAllowed)
                         }
                     }
                 }

@@ -1544,8 +1544,13 @@ function Planner({ state, storageKey, chatAvailable, isVisible = true, openChat,
           const isLive = Boolean(reviewDeal.liveBroadcast);
           const stepADone = isReclaim || Boolean(reviewDeal.stepAApprovedAtUtc);
           const blockHint = isLive ? livePreflightFor(reviewDeal, reviewModal.actionKind) : null;
-          const previewReady = Boolean(clearSignPreview && !clearSignLoading && !clearSignErr);
-          const walletReady = !isLive || Boolean(clearSignPreview?.walletBound);
+          const matchingPreview = clearSignPreview
+            && clearSignPreview.dealId === reviewDeal.dealId
+            && clearSignPreview.actionKind === reviewModal.actionKind
+            ? clearSignPreview
+            : null;
+          const previewReady = Boolean(matchingPreview && !clearSignLoading && !clearSignErr);
+          const walletReady = !isLive || Boolean(matchingPreview?.walletBound);
           const canSign = stepADone && previewReady && walletReady && !busy && !blockHint;
           return (
             <div className="space-y-3 text-[12.5px]">
@@ -1587,7 +1592,7 @@ function Planner({ state, storageKey, chatAvailable, isVisible = true, openChat,
                   <span className="font-semibold">
                     {isReclaim ? "1. ERC-7730 Clear-Sign Calldata" : "2. ERC-7730 Clear-Sign Calldata"}
                   </span>
-                  {clearSignPreview && <StatusPill tone="green">ApprovalBindingV3</StatusPill>}
+                  {matchingPreview && <StatusPill tone="green">ApprovalBindingV3</StatusPill>}
                 </div>
                 {clearSignLoading && (
                   <p className="inline-flex items-center gap-1.5 text-sec">
@@ -1610,10 +1615,13 @@ function Planner({ state, storageKey, chatAvailable, isVisible = true, openChat,
                     )}
                   />
                 )}
-                {clearSignPreview && (
+                {matchingPreview && (
                   <div className="space-y-2">
-                    {clearSignPreview.steps.map((step) => (
-                      <div key={`${step.stepLabel}:${step.selectorHex}`} className="space-y-1 rounded-[7px] border border-subtle bg-surface p-2.5">
+                    {matchingPreview.steps.map((step) => (
+                      <div
+                        key={`${step.stepLabel}:${step.selectorHex}`}
+                        className="space-y-1 rounded-[7px] border border-subtle bg-surface p-2.5"
+                      >
                         <div className={row}>
                           <span className="font-medium">{step.stepLabel}</span>
                           <code className="font-mono-cloak text-[11px] text-sec">{step.selectorHex}</code>
@@ -1632,14 +1640,14 @@ function Planner({ state, storageKey, chatAvailable, isVisible = true, openChat,
                         </div>
                       </div>
                     ))}
-                    {clearSignPreview.warnings.map((w) => (
+                    {matchingPreview.warnings.map((w) => (
                       <p key={w} className="text-[11.5px] text-amber-500">• {w}</p>
                     ))}
                     <details className="text-[11px] text-sec">
                       <summary className="cursor-pointer">Exact-effect digests</summary>
                       <div className="mt-1 space-y-0.5 font-mono-cloak" dir="ltr">
-                        <p>Clear-Sign: {clearSignPreview.clearSigningDigestHex}</p>
-                        <p>Binding V3: {clearSignPreview.approvalBindingSha256}</p>
+                        <p>Clear-Sign: {matchingPreview.clearSigningDigestHex}</p>
+                        <p>Binding V3: {matchingPreview.approvalBindingSha256}</p>
                       </div>
                     </details>
                   </div>
@@ -1654,10 +1662,10 @@ function Planner({ state, storageKey, chatAvailable, isVisible = true, openChat,
                   className="cloak-btn-primary inline-flex items-center gap-1.5"
                   disabled={!canSign}
                   onClick={() => {
-                    if (!clearSignPreview) return;
+                    if (!matchingPreview) return;
                     const bindParams = {
-                      expectedClearSigningDigest: clearSignPreview.clearSigningDigestHex,
-                      approvalBindingV3: clearSignPreview.approvalBindingV3,
+                      expectedClearSigningDigest: matchingPreview.clearSigningDigestHex,
+                      approvalBindingV3: matchingPreview.approvalBindingV3,
                     };
                     if (isReclaim) {
                       void runAction(

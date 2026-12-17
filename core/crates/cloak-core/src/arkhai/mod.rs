@@ -1673,9 +1673,16 @@ fn verify_optional_clear_sign(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let binding_val = params.get("approvalBindingV3").filter(|v| !v.is_null());
-    if expected_digest.is_none() && binding_val.is_none() {
-        return Ok(());
-    }
+    let (exp, raw_binding) = match (expected_digest, binding_val) {
+        (None, None) => return Ok(()),
+        (Some(d), Some(b)) => (d, b),
+        _ => {
+            return Err(ArkhaiError::coded(
+                "invalid_input",
+                "expectedClearSigningDigest and approvalBindingV3 must both be provided together.",
+            ));
+        }
+    };
     let live_policy = arkhai_live_policy_snapshot(
         data_dir,
         posture.security_profile,
@@ -1689,31 +1696,27 @@ fn verify_optional_clear_sign(
         &live_policy,
         now,
     )?;
-    if let Some(exp) = expected_digest {
-        ensure(
-            exp == live_preview.clear_signing_digest_hex,
-            "artifact_digest_mismatch",
-            "Escrow terms or calldata changed since preview. Review again before signing.",
-        )?;
-    }
-    if let Some(raw_binding) = binding_val {
-        let binding: ApprovalBindingV3 = serde_json::from_value(raw_binding.clone())
-            .map_err(|e| ArkhaiError::coded("invalid_input", format!("invalid approvalBindingV3: {e}")))?;
-        verify_approval_binding_for_execution(
-            &binding,
-            &ExecutionRevalidationInput {
-                live_policy: &live_policy,
-                expected_operation_kind: &live_preview.approval_binding_v3.operation_kind,
-                expected_stage: live_preview.approval_binding_v3.stage,
-                expected_destination: &live_preview.approval_binding_v3.destination,
-                live_artifact_or_args_sha256: &live_preview.clear_signing_digest_hex,
-                actual_cost_micro_usd: live_preview.max_cost_micro_usd,
-                expected_currency: "USDC",
-                now,
-            },
-        )
-        .map_err(|e| ArkhaiError::coded(e.code(), e.to_string()))?;
-    }
+    ensure(
+        exp == live_preview.clear_signing_digest_hex,
+        "artifact_digest_mismatch",
+        "Escrow terms or calldata changed since preview. Review again before signing.",
+    )?;
+    let binding: ApprovalBindingV3 = serde_json::from_value(raw_binding.clone())
+        .map_err(|e| ArkhaiError::coded("invalid_input", format!("invalid approvalBindingV3: {e}")))?;
+    verify_approval_binding_for_execution(
+        &binding,
+        &ExecutionRevalidationInput {
+            live_policy: &live_policy,
+            expected_operation_kind: &live_preview.approval_binding_v3.operation_kind,
+            expected_stage: live_preview.approval_binding_v3.stage,
+            expected_destination: &live_preview.approval_binding_v3.destination,
+            live_artifact_or_args_sha256: &live_preview.clear_signing_digest_hex,
+            actual_cost_micro_usd: live_preview.max_cost_micro_usd,
+            expected_currency: "USDC",
+            now,
+        },
+    )
+    .map_err(|e| ArkhaiError::coded(e.code(), e.to_string()))?;
     Ok(())
 }
 
@@ -1901,11 +1904,26 @@ pub async fn dispatch_arkhai_action_async(
             let mut reverted = 0usize;
             let mut still_pending = 0usize;
             let mut failed = 0usize;
+            let mut aborted_posture = false;
             let mut results = Vec::with_capacity(pending.len());
             if !pending.is_empty() {
                 evm::require_direct_https_posture(security_profile, offline_session_enforced)?;
-                let rpc = opt("rpcUrl").or(cfg.custom_rpc_url.as_deref());
+                let explicit_rpc = opt("rpcUrl");
                 for deal in pending {
+                    match PolicyEpochStore::open(data_dir).current(Utc::now()) {
+                        Ok(Some(pol))
+                            if pol.dimensions.security_profile != SecurityProfile::PrivateCloud
+                                || pol.dimensions.offline_session_enforced =>
+                        {
+                            aborted_posture = true;
+                            break;
+                        }
+                        Err(_) => {
+                            aborted_posture = true;
+                            break;
+                        }
+                        _ => {}
+                    }
                     let Some(tx_hash) = deal
                         .reclaim_tx_hash
                         .as_deref()
@@ -1914,6 +1932,10 @@ pub async fn dispatch_arkhai_action_async(
                     else {
                         continue;
                     };
+                    let scoped_cfg_rpc = (deal.network == cfg.network)
+                        .then_some(cfg.custom_rpc_url.as_deref())
+                        .flatten();
+                    let rpc = explicit_rpc.or(scoped_cfg_rpc);
                     match evm::reconcile_onchain_tx(
                         deal.network, rpc, tx_hash, security_profile, offline_session_enforced, false,
                     )
@@ -1951,6 +1973,7 @@ pub async fn dispatch_arkhai_action_async(
                 "reverted": reverted,
                 "stillPending": still_pending,
                 "failed": failed,
+                "abortedForPostureChange": aborted_posture,
                 "deadlineTransitioned": deadline_transitioned,
                 "results": results,
             })

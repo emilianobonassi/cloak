@@ -466,16 +466,37 @@ final class ArkhaiStore {
         }
     }
 
-    private func clearSignParams(for deal: AlkahestDealDTO, actionKind: String) -> [String: Any] {
+    private func requireClearSignParams(
+        for deal: AlkahestDealDTO,
+        actionKind: String
+    ) throws -> (params: [String: Any], bindingSha: String) {
         guard let preview = clearSignPreview,
               preview.dealId == deal.dealId,
-              preview.actionKind == actionKind else { return [:] }
-        var out: [String: Any] = ["expectedClearSigningDigest": preview.clearSigningDigestHex]
-        if let encoded = try? JSONEncoder().encode(preview.approvalBindingV3),
-           let obj = try? JSONSerialization.jsonObject(with: encoded) {
-            out["approvalBindingV3"] = obj
+              preview.actionKind == actionKind,
+              !preview.clearSigningDigestHex.isEmpty,
+              !preview.approvalBindingSha256.isEmpty else {
+            throw NSError(
+                domain: "Arkhai",
+                code: 6,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Clear-sign preview is missing or stale. Refresh the preview before signing.",
+                ]
+            )
         }
-        return out
+        let encoded = try JSONEncoder().encode(preview.approvalBindingV3)
+        let bindingObj = try JSONSerialization.jsonObject(with: encoded)
+        guard bindingObj is [String: Any] else {
+            throw NSError(
+                domain: "Arkhai",
+                code: 7,
+                userInfo: [NSLocalizedDescriptionKey: "Could not encode approval binding. Refresh the preview."]
+            )
+        }
+        let params: [String: Any] = [
+            "expectedClearSigningDigest": preview.clearSigningDigestHex,
+            "approvalBindingV3": bindingObj,
+        ]
+        return (params, preview.approvalBindingSha256)
     }
 
     func reconcileAllPending(silent: Bool = false) async {
@@ -905,16 +926,34 @@ final class ArkhaiStore {
         }
         let tok = epochs.beginToken(.snapshot)
         await runEscrowBusy {
+            let captured = try requireClearSignParams(for: deal, actionKind: "lock")
             let amount = ArkhaiDraft.usd(Int(clamping: deal.totalCents))
-            try await OwnerAuth.authenticateForSigning(reason: "Approve Arkhai simulated escrow cap \(amount) for \(deal.dealId)", bypassGrace: true)
+            try await OwnerAuth.authenticateForSigning(
+                reason: "Approve Arkhai simulated escrow cap \(amount) for \(deal.dealId)",
+                bypassGrace: true
+            )
+            guard epochs.isCurrent(tok, for: .snapshot),
+                  epochs.isCurrentEnv(tok.generation),
+                  clearSignPreview?.approvalBindingSha256 == captured.bindingSha else {
+                throw NSError(
+                    domain: "Arkhai",
+                    code: 8,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Settings or escrow terms changed during verification. Review again.",
+                    ]
+                )
+            }
             var extra: [String: Any] = [
-                "dealId": deal.dealId, "expectedDigestB": deal.approvalDigestB, "ownerAuthVerified": true,
-                "liveBroadcast": false, "includeSnapshot": true,
+                "dealId": deal.dealId,
+                "expectedDigestB": deal.approvalDigestB,
+                "ownerAuthVerified": true,
+                "liveBroadcast": false,
+                "includeSnapshot": true,
             ]
-            for (k, v) in clearSignParams(for: deal, actionKind: "lock") { extra[k] = v }
+            for (k, v) in captured.params { extra[k] = v }
             let env: ArkhaiSnapshotEnvelope<AlkahestDealDTO> = try await call("arkhai.approve_step_b", extra: extra)
-            closeSigningSheet()
             guard epochs.isCurrent(tok, for: .snapshot) else { return }
+            if signingDeal?.dealId == deal.dealId { closeSigningSheet() }
             snapshot = env.snapshot
             statusMessage = "Simulated escrow locked. No funds left your wallet."
         }
@@ -922,12 +961,15 @@ final class ArkhaiStore {
 
     private func runAuthenticatedLiveWalletOp<R: Decodable & Sendable>(
         op: String,
+        deal: AlkahestDealDTO,
+        actionKind: String,
         authReason: String,
-        extra: [String: Any],
+        baseExtra: [String: Any],
         onSuccess: (R) -> String?
     ) async {
         let tok = epochs.beginToken(.snapshot)
         await runEscrowBusy {
+            let captured = try requireClearSignParams(for: deal, actionKind: actionKind)
             if let termsBlock = ArkhaiWalletPolicy.liveSigningBlockReason(walletTermsAccepted: settings.walletTermsAccepted) {
                 walletFeedback = ArkhaiInlineFeedback(text: termsBlock, tone: .attention, offerWalletTerms: true)
                 throw NSError(domain: "Arkhai", code: 1, userInfo: [NSLocalizedDescriptionKey: termsBlock])
@@ -939,25 +981,39 @@ final class ArkhaiStore {
                 throw NSError(domain: "Arkhai", code: 3, userInfo: [NSLocalizedDescriptionKey: "Create a dedicated Arkhai Wallet in Network & Wallet before locking live escrow."])
             }
             try await OwnerAuth.authenticateForSigning(reason: authReason, bypassGrace: true)
+            guard epochs.isCurrent(tok, for: .snapshot),
+                  epochs.isCurrentEnv(tok.generation),
+                  clearSignPreview?.approvalBindingSha256 == captured.bindingSha else {
+                throw NSError(
+                    domain: "Arkhai",
+                    code: 8,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Settings or escrow terms changed during verification. Review again.",
+                    ]
+                )
+            }
             if let termsBlock = ArkhaiWalletPolicy.liveSigningBlockReason(walletTermsAccepted: settings.walletTermsAccepted) {
                 throw NSError(domain: "Arkhai", code: 1, userInfo: [NSLocalizedDescriptionKey: termsBlock])
             }
             guard settings.effectiveSecurityProfile == .privateCloud, !settings.offlineSessionEnforced else {
                 throw NSError(domain: "Arkhai", code: 4, userInfo: [NSLocalizedDescriptionKey: "Security profile changed during verification. Review again."])
             }
-            guard let freshWallet = await resolveSigningWallet(), freshWallet.address.caseInsensitiveCompare(wallet.address) == .orderedSame else {
+            guard let freshWallet = await resolveSigningWallet(),
+                  freshWallet.address.caseInsensitiveCompare(wallet.address) == .orderedSame else {
                 throw NSError(domain: "Arkhai", code: 5, userInfo: [NSLocalizedDescriptionKey: "Active EVM wallet changed during verification. Review again."])
             }
+            var mergedExtra = baseExtra
+            for (k, v) in captured.params { mergedExtra[k] = v }
             let dir = Launch.layout.support.path
             let profile = settings.effectiveSecurityProfile.rawValue
             let offline = settings.offlineSessionEnforced
             let addr = freshWallet.address
             let kind = freshWallet.kind
-            let baseExtra = try JSONSerialization.data(withJSONObject: extra)
+            let encodedExtra = try JSONSerialization.data(withJSONObject: mergedExtra)
             let outData: Data = try await Task.detached(priority: .userInitiated) {
                 var keyData = try kind.loadKey()
                 defer { Places.zeroize(&keyData) }
-                var params = (try JSONSerialization.jsonObject(with: baseExtra) as? [String: Any]) ?? [:]
+                var params = (try JSONSerialization.jsonObject(with: encodedExtra) as? [String: Any]) ?? [:]
                 params["dataDir"] = dir
                 params["securityProfile"] = profile
                 params["offlineSessionEnforced"] = offline
@@ -971,8 +1027,8 @@ final class ArkhaiStore {
                 return try CloakFFI.invokeRawJSONData(op, rawParamsJSON: raw)
             }.value
             let env = try JSONDecoder().decode(ArkhaiSnapshotEnvelope<R>.self, from: outData)
-            let msg = onSuccess(env.result)
             guard epochs.isCurrent(tok, for: .snapshot) else { return }
+            let msg = onSuccess(env.result)
             snapshot = env.snapshot
             statusMessage = (msg?.isEmpty == false) ? msg : nil
         }
@@ -985,14 +1041,14 @@ final class ArkhaiStore {
         }
         let amount = ArkhaiDraft.usd(Int(clamping: deal.totalCents))
         let netLabel = Self.networkTitle(deal.network)
-        var extra: [String: Any] = ["dealId": deal.dealId, "expectedDigestB": deal.approvalDigestB]
-        for (k, v) in clearSignParams(for: deal, actionKind: "lock") { extra[k] = v }
         await runAuthenticatedLiveWalletOp(
             op: "arkhai.live_lock_escrow",
+            deal: deal,
+            actionKind: "lock",
             authReason: "Lock \(amount) USDC in live Alkahest escrow on \(netLabel) for \(deal.dealId)",
-            extra: extra
+            baseExtra: ["dealId": deal.dealId, "expectedDigestB": deal.approvalDigestB]
         ) { (resp: LiveLockResp) -> String? in
-            closeSigningSheet()
+            if signingDeal?.dealId == deal.dealId { closeSigningSheet() }
             switch resp.broadcast.status {
             case "confirmed": return "Escrow locked on \(netLabel)."
             case "approvePending": return "USDC approval submitted on \(netLabel). Check status, then lock escrow once confirmed."
@@ -1014,14 +1070,14 @@ final class ArkhaiStore {
         }
         busyDealIds.insert(deal.dealId)
         defer { busyDealIds.remove(deal.dealId) }
-        var extra: [String: Any] = ["dealId": deal.dealId]
-        for (k, v) in clearSignParams(for: deal, actionKind: "reclaim") { extra[k] = v }
         await runAuthenticatedLiveWalletOp(
             op: "arkhai.live_reclaim_escrow",
+            deal: deal,
+            actionKind: "reclaim",
             authReason: "Reclaim expired Alkahest USDC escrow on \(Self.networkTitle(deal.network)) for \(deal.dealId)",
-            extra: extra
+            baseExtra: ["dealId": deal.dealId]
         ) { (resp: LiveReclaimResp) -> String? in
-            closeSigningSheet()
+            if signingDeal?.dealId == deal.dealId { closeSigningSheet() }
             if resp.broadcast.confirmed {
                 dealFeedbackById[deal.dealId] = ArkhaiInlineFeedback(text: "USDC reclaimed to your Arkhai Wallet.", tone: .ready)
                 return "USDC reclaimed to your Arkhai Wallet."
