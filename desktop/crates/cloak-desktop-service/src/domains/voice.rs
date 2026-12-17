@@ -2471,45 +2471,6 @@ impl DesktopService {
         };
     }
 
-    /// Applies a partial or final on-device transcript chunk fenced by `generation`, preserving
-    /// `initial_prefix` and any live user edits made while listening.
-    pub fn voice_apply_dictation_update(
-        &self,
-        generation: u64,
-        live_draft_now: &str,
-        chunk: &str,
-        is_final: bool,
-    ) -> Option<String> {
-        let mgr = self.voice_manager();
-        let merged = {
-            let mut dc = mgr.lock_dictation();
-            if dc.dictation_gen != generation
-                || !matches!(dc.state, DictationState::Listening { .. })
-            {
-                return None;
-            }
-            if live_draft_now != dc.last_emitted_draft {
-                dc.prefix_text = live_draft_now.to_owned();
-                dc.finalized_text.clear();
-            }
-            let combined = compose_dictated_draft(&dc.finalized_text, chunk);
-            if is_final {
-                dc.finalized_text = combined.clone();
-            }
-            let merged = compose_dictated_draft(&dc.prefix_text, &combined);
-            dc.last_emitted_draft = merged.clone();
-            dc.state = DictationState::Listening {
-                initial_prefix: dc.original_prefix.clone(),
-                live_transcript: combined,
-                composed_draft: merged.clone(),
-                generation,
-            };
-            merged
-        };
-        self.notify_workspace_updated(None);
-        Some(merged)
-    }
-
     /// Applies a streamed helper chunk under a single lock so concurrent `voice_sync_live_draft`
     /// manual edits can never be clobbered by a stale `last_emitted_draft` read.
     fn voice_apply_dictation_stream_chunk(

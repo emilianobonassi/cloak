@@ -1,8 +1,8 @@
 //! System Settings tabs (7–10): Status & Proofs, Advanced, Developer, Feedback.
 
 use super::schema::{
-    RUNTIME_PACK_CATALOG, RuntimePackGroup, SettingsGlobal, SettingsInputField,
-    effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
+    RuntimePackGroup, SettingsGlobal, SettingsInputField, effective_formal_spec_rows,
+    profile_wire_str, receipt_schema_version_label,
 };
 use super::tabs_primary::{
     door_gateway_short_status, settings_pane_squircle_header, settings_section,
@@ -13,8 +13,8 @@ use super::{
 };
 use crate::router::from_core_profile;
 use crate::runtime_packs::{
-    PackPolicy, RuntimePackGroup as SharedPackGroup, RuntimePackSpec as SharedPackSpec,
-    RuntimePackStatus, RuntimePacksGlobal, pack_action_view,
+    PackPolicy, RuntimePackGroup as SharedPackGroup, RuntimePackStatus, RuntimePacksGlobal,
+    pack_action_view,
 };
 use crate::workspace::WorkspaceWindow;
 use cloak_core::FirewallRewriteMode;
@@ -131,27 +131,6 @@ const fn map_pack_group(group: RuntimePackGroup) -> SharedPackGroup {
         RuntimePackGroup::PrivateMoney => SharedPackGroup::PrivateMoney,
     }
 }
-
-const fn map_pack_spec(s: super::schema::RuntimePackSpec) -> SharedPackSpec {
-    SharedPackSpec {
-        id: s.id,
-        title: s.title,
-        group: map_pack_group(s.group),
-        size_bytes: s.size_bytes,
-        requires_tor: s.requires_tor,
-        note: s.note,
-    }
-}
-
-const SHARED_RUNTIME_PACK_CATALOG: [SharedPackSpec; RUNTIME_PACK_CATALOG.len()] = {
-    let mut out = [map_pack_spec(RUNTIME_PACK_CATALOG[0]); RUNTIME_PACK_CATALOG.len()];
-    let mut i = 1;
-    while i < RUNTIME_PACK_CATALOG.len() {
-        out[i] = map_pack_spec(RUNTIME_PACK_CATALOG[i]);
-        i += 1;
-    }
-    out
-};
 
 const SUPPORT_LINKS: &[(&str, &str, &str, &str, &str)] = &[
     (
@@ -320,10 +299,6 @@ impl WorkspaceWindow {
             }
             ((), dirty)
         });
-    }
-
-    pub(crate) const fn runtime_pack_catalog() -> &'static [SharedPackSpec] {
-        &SHARED_RUNTIME_PACK_CATALOG
     }
 
     fn set_kv_cache_persist_from_settings(&mut self, persist: bool, cx: &mut Context<Self>) {

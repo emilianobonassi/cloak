@@ -7,7 +7,6 @@ use cap_std::fs::{Dir, Metadata, OpenOptions};
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -18,25 +17,8 @@ use uuid::Uuid;
 /// Maximum UTF-8 text file size accepted for scoped reading and atomic commits (1 MiB).
 pub const PROJECT_TEXT_LIMIT: u64 = 1 << 20;
 
-#[cfg(target_os = "macos")]
-const WORKER_SEATBELT_PROFILE: &str = r#"(version 1)
-(deny default)
-(import "system.sb")
-(deny network*)
-(allow process-exec (literal (param "WORKER")))
-(allow file-read* file-map-executable
-    (literal (param "WORKER"))
-    (subpath "/System/Library")
-    (subpath "/usr/lib")
-    (subpath "/private/var/db/dyld"))
-(allow sysctl-read)
-(allow file-read-metadata (literal "/") (literal "/private") (literal "/private/var"))
-(allow file-read* file-write* (subpath (param "TEMP")) (literal "/dev/null"))
-(allow file-read* (literal "/dev/random") (literal "/dev/urandom"))
-"#;
-
 pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
-    hex::encode(Sha256::digest(bytes))
+    cloak_core::trust_bundle::sha256_hex(bytes.as_ref())
 }
 
 /// Normalizes a path segment or filename to Unicode NFC lowercase for alias collision checks.
@@ -1293,154 +1275,4 @@ pub fn unread_named_files(
         }
     }
     named.into_iter().collect()
-}
-
-/// Specification for spawning a zero-network confined project worker across macOS, Linux, Windows.
-#[derive(Debug, Clone)]
-pub struct ConfinedWorkerSpec {
-    pub executable: PathBuf,
-    pub args: Vec<String>,
-}
-
-/// Running handle to a 3-OS zero-network confined worker process and its isolated scratch home.
-pub struct ConfinedWorkerChild {
-    #[cfg(not(windows))]
-    pub child: tokio::process::Child,
-    #[cfg(windows)]
-    pub child: cloak_win_sandbox::ConfinedWinChild,
-    #[cfg(windows)]
-    pub stdin: tokio::fs::File,
-    #[cfg(windows)]
-    pub stdout: tokio::fs::File,
-    _scratch_home: tempfile::TempDir,
-}
-
-impl ConfinedWorkerChild {
-    pub fn scratch_dir(&self) -> &Path {
-        self._scratch_home.path()
-    }
-}
-
-/// Spawns a zero-network confined worker process:
-/// - macOS: `/usr/bin/sandbox-exec` with `(deny network*)` Seatbelt profile
-/// - Linux: `cloak_core::linux_sandbox::wrap_command_with_bwrap` (`--unshare-net`)
-/// - Windows: `cloak_win_sandbox::spawn_in_appcontainer` (`NetworkCapabilityPolicy::ZeroNetwork`)
-pub async fn spawn_confined_worker(
-    spec: &ConfinedWorkerSpec,
-) -> Result<ConfinedWorkerChild, String> {
-    let home = tempfile::tempdir().map_err(|e| format!("Could not create worker scratch: {e}"))?;
-    let exe = spec
-        .executable
-        .canonicalize()
-        .map_err(|e| format!("Worker executable unavailable: {e}"))?;
-
-    #[cfg(not(windows))]
-    {
-        use std::process::Stdio;
-        use tokio::process::Command;
-
-        #[cfg(target_os = "macos")]
-        let mut command = {
-            let temp_canon = home
-                .path()
-                .canonicalize()
-                .map_err(|e| format!("Scratch dir unavailable: {e}"))?;
-            let mut c = Command::new("/usr/bin/sandbox-exec");
-            c.arg("-D")
-                .arg(format!("WORKER={}", exe.display()))
-                .arg("-D")
-                .arg(format!("TEMP={}", temp_canon.display()))
-                .arg("-p")
-                .arg(WORKER_SEATBELT_PROFILE)
-                .arg(&exe)
-                .args(&spec.args);
-            c
-        };
-        #[cfg(target_os = "linux")]
-        let mut command = {
-            use cloak_core::linux_sandbox::{LinuxSandboxPolicy, wrap_command_with_bwrap};
-            let temp_canon = home
-                .path()
-                .canonicalize()
-                .map_err(|e| format!("Scratch dir unavailable: {e}"))?;
-            let policy = LinuxSandboxPolicy::zero_egress_worker(&exe, Vec::new(), &temp_canon);
-            let std_cmd = wrap_command_with_bwrap(&policy, &exe, &spec.args)
-                .map_err(|e| format!("Linux zero-network worker sandbox unavailable: {e}"))?;
-            Command::from(std_cmd)
-        };
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let mut command = {
-            let mut c = Command::new(&exe);
-            c.args(&spec.args);
-            c
-        };
-
-        command
-            .env_clear()
-            .current_dir(home.path())
-            .env("HOME", home.path())
-            .env("TMPDIR", home.path())
-            .env("NANOCODE_HOME", home.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let child = command
-            .spawn()
-            .map_err(|e| format!("Could not spawn confined worker: {e}"))?;
-        Ok(ConfinedWorkerChild {
-            child,
-            _scratch_home: home,
-        })
-    }
-
-    #[cfg(windows)]
-    {
-        use cloak_win_sandbox::{
-            AppContainerProfileId, AppContainerSpawnSpec, NetworkCapabilityPolicy, StdioPolicy,
-            spawn_in_appcontainer,
-        };
-        let app_dir = exe
-            .parent()
-            .ok_or_else(|| "Missing worker program directory.".to_owned())?
-            .to_path_buf();
-        let scratch = home.path().to_path_buf();
-        let win_spec = AppContainerSpawnSpec {
-            profile: AppContainerProfileId::CloakAgentWorker,
-            network: NetworkCapabilityPolicy::ZeroNetwork,
-            stdio: StdioPolicy::PipedStdioNullStderr,
-            executable: exe,
-            args: spec.args.iter().map(Into::into).collect(),
-            working_dir: scratch.clone(),
-            env: ["USERPROFILE", "HOME", "NANOCODE_HOME"]
-                .into_iter()
-                .map(|key| (key.into(), scratch.as_os_str().to_owned()))
-                .collect(),
-            readonly_dirs: vec![app_dir],
-            readwrite_dirs: vec![scratch],
-            max_active_processes: Some(1),
-            max_job_memory_bytes: None,
-            allow_dynamic_code: false,
-        };
-        let mut child = tokio::task::spawn_blocking(move || spawn_in_appcontainer(&win_spec))
-            .await
-            .map_err(|e| format!("AppContainer spawn join failed: {e}"))?
-            .map_err(|e| format!("AppContainer zero-network spawn failed: {e}"))?;
-        let stdin = tokio::fs::File::from_std(
-            child
-                .take_stdin()
-                .ok_or_else(|| "Missing AppContainer worker stdin.".to_owned())?,
-        );
-        let stdout = tokio::fs::File::from_std(
-            child
-                .take_stdout()
-                .ok_or_else(|| "Missing AppContainer worker stdout.".to_owned())?,
-        );
-        Ok(ConfinedWorkerChild {
-            child,
-            stdin,
-            stdout,
-            _scratch_home: home,
-        })
-    }
 }

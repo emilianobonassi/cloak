@@ -1529,6 +1529,83 @@ impl WorkspaceWindow {
         val
     }
 
+    fn render_revealed_seed_row(
+        &self,
+        phrase: &str,
+        offline_or_local: bool,
+        is_zcash: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (id_prefix, heading, phrase_label) = if is_zcash {
+            (
+                "pf-seed-zcash",
+                "24-Word Zcash Orchard Seed (Volatile RAM Only)",
+                "24-word Zcash phrase",
+            )
+        } else {
+            (
+                "pf-seed-evm",
+                "12-Word EVM Shielded Seed (Volatile RAM Only)",
+                "12-word phrase",
+            )
+        };
+        selectable_row(
+            format!("{id_prefix}-revealed"),
+            heading,
+            phrase.to_owned(),
+            true,
+            btn_pair(
+                btn(
+                    format!("{id_prefix}-copy"),
+                    "Copy (Auto-Scrub)",
+                    Btn::Ghost,
+                    offline_or_local,
+                    cx.listener(move |this, _, _, cx| {
+                        let wid = this.window_id.clone();
+                        let maybe = with_window_state(cx, &wid, |s| {
+                            let src = if is_zcash {
+                                &s.zcash_seed_revealed
+                            } else {
+                                &s.seed_phrase_revealed
+                            };
+                            src.clone().map(ZeroizingText::new)
+                        });
+                        if let Some(secret) = maybe {
+                            copy_owned_secret_to_clipboard(cx, &wid, &this.service, &secret);
+                            this.pf_update(cx, |s| {
+                                s.seed_status_note = Some(format!(
+                                    "Copied {phrase_label} to Cloak-owned clipboard \
+                                     (auto-scrubs in 30s or on close/lock)."
+                                ));
+                            });
+                        }
+                    }),
+                ),
+                btn(
+                    format!("{id_prefix}-hide"),
+                    "Hide & Wipe",
+                    Btn::Danger,
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        let wid = this.window_id.clone();
+                        scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
+                        this.pf_update(cx, |s| {
+                            if is_zcash {
+                                wipe_opt_secret(&mut s.zcash_seed_revealed);
+                            } else {
+                                wipe_opt_secret(&mut s.seed_phrase_revealed);
+                            }
+                            s.seed_status_note = Some(format!(
+                                "Wiped {phrase_label} from RAM and owned clipboard."
+                            ));
+                        });
+                    }),
+                ),
+            ),
+            cx,
+        )
+    }
+
     fn render_seed_recovery_modal(
         &self,
         st: &PrivateFundsUiState,
@@ -1580,51 +1657,7 @@ impl WorkspaceWindow {
         };
 
         let evm_seed_row: AnyElement = if let Some(ref phrase) = st.seed_phrase_revealed {
-            selectable_row(
-                "pf-seed-evm-revealed",
-                "12-Word EVM Shielded Seed (Volatile RAM Only)",
-                phrase.clone(),
-                true,
-                btn_pair(
-                    btn(
-                        "pf-seed-evm-copy",
-                        "Copy (Auto-Scrub)",
-                        Btn::Ghost,
-                        offline_or_local,
-                        cx.listener(|this, _, _, cx| {
-                            let wid = this.window_id.clone();
-                            let maybe = with_window_state(cx, &wid, |s| {
-                                s.seed_phrase_revealed.clone().map(ZeroizingText::new)
-                            });
-                            if let Some(secret) = maybe {
-                                copy_owned_secret_to_clipboard(cx, &wid, &this.service, &secret);
-                                this.pf_update(cx, |s| {
-                                    s.seed_status_note = Some(
-                                        "Copied 12-word phrase to Cloak-owned clipboard (auto-scrubs in 30s or on close/lock)."
-                                            .into(),
-                                    );
-                                });
-                            }
-                        }),
-                    ),
-                    btn(
-                        "pf-seed-evm-hide",
-                        "Hide & Wipe",
-                        Btn::Danger,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            let wid = this.window_id.clone();
-                            scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
-                            this.pf_update(cx, |s| {
-                                wipe_opt_secret(&mut s.seed_phrase_revealed);
-                                s.seed_status_note =
-                                    Some("Wiped 12-word phrase from RAM and owned clipboard.".into());
-                            });
-                        }),
-                    ),
-                ),
-                cx,
-            )
+            self.render_revealed_seed_row(phrase, offline_or_local, false, cx)
         } else {
             pf_row(
                 "12-Word EVM Shielded Seed (cloak-wallet)",
@@ -1703,53 +1736,7 @@ impl WorkspaceWindow {
         };
 
         let zcash_seed_row: AnyElement = if let Some(ref phrase) = st.zcash_seed_revealed {
-            selectable_row(
-                "pf-seed-zcash-revealed",
-                "24-Word Zcash Orchard Seed (Volatile RAM Only)",
-                phrase.clone(),
-                true,
-                btn_pair(
-                    btn(
-                        "pf-seed-zcash-copy",
-                        "Copy (Auto-Scrub)",
-                        Btn::Ghost,
-                        offline_or_local,
-                        cx.listener(|this, _, _, cx| {
-                            let wid = this.window_id.clone();
-                            let maybe = with_window_state(cx, &wid, |s| {
-                                s.zcash_seed_revealed.clone().map(ZeroizingText::new)
-                            });
-                            if let Some(secret) = maybe {
-                                copy_owned_secret_to_clipboard(cx, &wid, &this.service, &secret);
-                                this.pf_update(cx, |s| {
-                                    s.seed_status_note = Some(
-                                        "Copied 24-word Zcash phrase to Cloak-owned clipboard (auto-scrubs in 30s or on close/lock)."
-                                            .into(),
-                                    );
-                                });
-                            }
-                        }),
-                    ),
-                    btn(
-                        "pf-seed-zcash-hide",
-                        "Hide & Wipe",
-                        Btn::Danger,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            let wid = this.window_id.clone();
-                            scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
-                            this.pf_update(cx, |s| {
-                                wipe_opt_secret(&mut s.zcash_seed_revealed);
-                                s.seed_status_note = Some(
-                                    "Wiped 24-word Zcash phrase from RAM and owned clipboard."
-                                        .into(),
-                                );
-                            });
-                        }),
-                    ),
-                ),
-                cx,
-            )
+            self.render_revealed_seed_row(phrase, offline_or_local, true, cx)
         } else {
             pf_row(
                 "24-Word Zcash Orchard Seed (cloak-zcash-wallet)",

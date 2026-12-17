@@ -491,78 +491,63 @@ fn build_prepared_entries(
     index_entries: &[SearchIndexEntry],
     bodies: &BTreeMap<String, String>,
 ) -> Vec<PreparedSearchEntry> {
-    if !index_entries.is_empty() {
-        let mut out: Vec<PreparedSearchEntry> = index_entries
-            .iter()
-            .map(|e| {
-                let md = bodies.get(&e.key).map(String::as_str).unwrap_or("");
-                PreparedSearchEntry {
-                    key: e.key.clone(),
-                    group: e.group.clone(),
-                    title: e.title.clone(),
-                    path: e.path.clone(),
-                    title_lower: e.title.to_lowercase(),
-                    aliases_lower: e.aliases.join(" ").to_lowercase(),
-                    headings_lower: e.headings.join(" ").to_lowercase(),
-                    excerpt_lower: e.body_excerpt.to_lowercase(),
-                    body_lower: md.to_lowercase(),
-                    sections: parse_prepared_sections(md),
-                }
-            })
-            .collect();
-        // Ensure any page present in manifest but missing from index is still searchable.
-        for p in pages {
-            if out.iter().any(|e| e.key == p.key) {
-                continue;
-            }
-            let md = bodies.get(&p.key).map(String::as_str).unwrap_or("");
-            let headings_joined = p
-                .headings
-                .iter()
-                .map(|h| h.title.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            out.push(PreparedSearchEntry {
-                key: p.key.clone(),
-                group: p.group.clone(),
-                title: p.title.clone(),
-                path: p.path.clone(),
-                title_lower: p.title.to_lowercase(),
-                aliases_lower: p.aliases.join(" ").to_lowercase(),
-                headings_lower: headings_joined.to_lowercase(),
-                excerpt_lower: p.description.to_lowercase(),
-                body_lower: md.to_lowercase(),
-                sections: parse_prepared_sections(md),
-            });
+    let make = |key: &str,
+                group: &str,
+                title: &str,
+                path: &str,
+                aliases: &[String],
+                headings: &str,
+                excerpt: &str| {
+        let md = bodies.get(key).map(String::as_str).unwrap_or("");
+        PreparedSearchEntry {
+            key: key.to_owned(),
+            group: group.to_owned(),
+            title: title.to_owned(),
+            path: path.to_owned(),
+            title_lower: title.to_lowercase(),
+            aliases_lower: aliases.join(" ").to_lowercase(),
+            headings_lower: headings.to_lowercase(),
+            excerpt_lower: excerpt.to_lowercase(),
+            body_lower: md.to_lowercase(),
+            sections: parse_prepared_sections(md),
         }
-        return out;
-    }
-
-    // Degraded-index fallback: pre-normalize directly from manifest metadata + bundled Markdown.
-    pages
+    };
+    let mut out: Vec<PreparedSearchEntry> = index_entries
         .iter()
-        .map(|p| {
-            let md = bodies.get(&p.key).map(String::as_str).unwrap_or("");
-            let headings_joined = p
-                .headings
-                .iter()
-                .map(|h| h.title.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            PreparedSearchEntry {
-                key: p.key.clone(),
-                group: p.group.clone(),
-                title: p.title.clone(),
-                path: p.path.clone(),
-                title_lower: p.title.to_lowercase(),
-                aliases_lower: p.aliases.join(" ").to_lowercase(),
-                headings_lower: headings_joined.to_lowercase(),
-                excerpt_lower: p.description.to_lowercase(),
-                body_lower: md.to_lowercase(),
-                sections: parse_prepared_sections(md),
-            }
+        .map(|e| {
+            make(
+                &e.key,
+                &e.group,
+                &e.title,
+                &e.path,
+                &e.aliases,
+                &e.headings.join(" "),
+                &e.body_excerpt,
+            )
         })
-        .collect()
+        .collect();
+    // Covers both pages missing from a partial index and degraded/empty-index fallback.
+    for p in pages {
+        if out.iter().any(|e| e.key == p.key) {
+            continue;
+        }
+        let headings = p
+            .headings
+            .iter()
+            .map(|h| h.title.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push(make(
+            &p.key,
+            &p.group,
+            &p.title,
+            &p.path,
+            &p.aliases,
+            &headings,
+            &p.description,
+        ));
+    }
+    out
 }
 
 /// Computes a GitHub / offline-manifest compatible heading slug shared with the Help reader.

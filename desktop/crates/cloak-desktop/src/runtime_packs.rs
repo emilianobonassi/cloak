@@ -19,8 +19,8 @@ use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::trust_bundle::sha256_file_hex;
 use cloak_desktop_service::ServiceSnapshot;
 use cloak_desktop_service::domains::workspace_agent::execution_guest::manifest::{
-    bundled_manifest_has_matching_linux_vm_pack, is_macos_arm64_pin, resolve_non_symlink_path,
-    target_matches,
+    bundled_manifest_has_matching_linux_vm_pack, is_macos_arm64_pin, is_valid_sha256_hex,
+    resolve_non_symlink_path, target_matches,
 };
 use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     HostIsolatedCheckAvailability, current_host_has_execution_backend,
@@ -103,8 +103,77 @@ impl PackPolicy {
     }
 }
 
+const fn pack(
+    id: &'static str,
+    title: &'static str,
+    group: RuntimePackGroup,
+    mb: u64,
+    requires_tor: bool,
+    note: &'static str,
+) -> RuntimePackSpec {
+    RuntimePackSpec {
+        id,
+        title,
+        group,
+        size_bytes: mb * 1024 * 1024,
+        requires_tor,
+        note,
+    }
+}
+
+const RUNTIME_PACK_CATALOG: &[RuntimePackSpec] = &[
+    pack(
+        "vmlx",
+        "Apple Silicon MLX Engine",
+        RuntimePackGroup::LocalAi,
+        184,
+        false,
+        "High-throughput local Metal inference on Apple Silicon.",
+    ),
+    pack(
+        "linux_vm",
+        "Execution-Only Linux Guest Pack",
+        RuntimePackGroup::PrivateCloudSandbox,
+        312,
+        false,
+        "Networkless kernel + initramfs for isolated project checks.",
+    ),
+    pack(
+        "orbio_incognito",
+        "Orbio Incognito Runtime",
+        RuntimePackGroup::PrivateCloudSandbox,
+        92,
+        false,
+        "Attested Orbio private enclave transport helper.",
+    ),
+    pack(
+        "anon_funds_ppv2",
+        "Privacy Pools v2 Prover",
+        RuntimePackGroup::PrivateMoney,
+        145,
+        true,
+        "On-demand Groth16 association-set prover downloaded over Tor.",
+    ),
+    pack(
+        "anon_funds_zcash",
+        "Zcash Orchard + Sapling Pack",
+        RuntimePackGroup::PrivateMoney,
+        210,
+        true,
+        "Isolated shielded ZEC wallet prover downloaded over Tor.",
+    ),
+    pack(
+        "anon_funds_aztec",
+        "Aztec Barretenberg Prover",
+        RuntimePackGroup::PrivateMoney,
+        268,
+        true,
+        "Opt-in zk.money preview prover downloaded over Tor.",
+    ),
+];
+
 pub(crate) const fn catalog() -> &'static [RuntimePackSpec] {
-    WorkspaceWindow::runtime_pack_catalog()
+    RUNTIME_PACK_CATALOG
 }
 
 pub(crate) fn find_spec(id: &str) -> Option<RuntimePackSpec> {
@@ -684,11 +753,6 @@ fn default_pack_parts(id: &str) -> &'static [(&'static str, &'static str)] {
         ],
         _ => &[],
     }
-}
-
-fn is_valid_sha256_hex(raw: &str) -> bool {
-    let t = raw.trim();
-    t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub(crate) fn is_safe_rel_path(rel: &str) -> bool {

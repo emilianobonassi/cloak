@@ -2184,11 +2184,7 @@ pub(crate) fn short_now() -> String {
     Utc::now().format("%H:%M:%S").to_string()
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(bytes);
-    hex::encode(h.finalize())
-}
+pub(crate) use cloak_core::trust_bundle::sha256_hex;
 
 pub(crate) fn compute_candidate_digest(edits: &[StagedFileEdit]) -> String {
     let mut h = Sha256::new();

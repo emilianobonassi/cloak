@@ -1925,49 +1925,6 @@ impl DesktopService {
         }
     }
 
-    /// Writes an encrypted KV blob through the single authoritative runtime owner.
-    pub fn kv_cache_put_blob(
-        &self,
-        model_sha: &str,
-        prefix_key: &[u8],
-        plaintext: &[u8],
-    ) -> Result<String, String> {
-        let slot = kv_slot_for_service(self);
-        let _op_guard = slot.kv_op_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let handle = {
-            let mut st = slot.kv.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(h) = st.cache.as_ref() {
-                Arc::clone(h)
-            } else {
-                let kv_dir = EncryptedKvCache::default_dir(&st.data_dir);
-                let mode = if st.requested_sealed_persist {
-                    match load_or_create_sealed_kv_key(&st.data_dir) {
-                        Ok(k) => {
-                            st.active_mode = KvCacheMode::Sealed;
-                            KvCacheKeyMode::Sealed(k)
-                        }
-                        Err(err) => {
-                            st.active_mode = KvCacheMode::Ephemeral;
-                            st.last_error = Some(err);
-                            KvCacheKeyMode::Ephemeral
-                        }
-                    }
-                } else {
-                    st.active_mode = KvCacheMode::Ephemeral;
-                    KvCacheKeyMode::Ephemeral
-                };
-                let opened = EncryptedKvCache::open(&kv_dir, DEFAULT_KV_CACHE_MAX_BYTES, mode)
-                    .map_err(|e| format!("Could not open KV cache: {e}"))?;
-                let arc = Arc::new(opened);
-                st.cache = Some(Arc::clone(&arc));
-                arc
-            }
-        };
-        handle
-            .put(model_sha, prefix_key, plaintext)
-            .map_err(|e| e.to_string())
-    }
-
     /// Shreds all encrypted KV cache blobs through the single runtime owner (never a throwaway
     /// `Ephemeral` handle), records honest partial failures, rotates the live session key, and
     /// re-reads real remaining disk entries/bytes.
@@ -2085,25 +2042,6 @@ impl DesktopService {
         let loaded = load_inference_policy_readonly(&self.data_dir());
         *guard = Some(loaded.clone());
         loaded
-    }
-
-    /// Updates and atomically persists (`0600`) the single `LocalInferencePolicy`.
-    pub fn set_local_inference_policy(
-        &self,
-        policy: LocalInferencePolicy,
-    ) -> Result<LocalInferencePolicy, String> {
-        let slot = kv_slot_for_service(self);
-        let _lock = slot
-            .inference_policy_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        save_inference_policy(&self.data_dir(), &policy)?;
-        let mut guard = slot
-            .inference_policy
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *guard = Some(policy.clone());
-        Ok(policy)
     }
 
     /// Serialized, field-scoped update of `LocalInferencePolicy` (Invariant #3: concurrent

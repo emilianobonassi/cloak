@@ -579,48 +579,6 @@ impl CloakDestination {
         }
     }
 
-    /// Formats a canonical, redacted `cloak://` URL (never emits query parameters or secrets).
-    pub fn to_cloak_url(&self) -> String {
-        match self {
-            Self::Chat { item_id: Some(t) } => format!("cloak://chat/{t}"),
-            Self::Chat { item_id: None } => "cloak://chat".into(),
-            Self::Local { sub } => format!("cloak://local/{}", sub.canonical_slug()),
-            Self::Cloud { sub } => format!("cloak://cloud/{}", sub.canonical_slug()),
-            Self::Apps { sub } => format!("cloak://apps/{}", sub.canonical_slug()),
-            Self::PrivateFunds { sub } => {
-                format!("cloak://private-funds/{}", sub.canonical_slug())
-            }
-            Self::Work {
-                sub,
-                item_id: Some(id),
-            } => {
-                format!("cloak://work/{}/{}", sub.canonical_slug(), id)
-            }
-            Self::Work { sub, item_id: None } => format!("cloak://work/{}", sub.canonical_slug()),
-            Self::Regents {
-                sub,
-                item_id: Some(id),
-            } => format!("cloak://regents/{}/{}", sub.canonical_slug(), id),
-            Self::Regents { sub, item_id: None } => {
-                format!("cloak://regents/{}", sub.canonical_slug())
-            }
-            Self::Settings { sub } => format!("cloak://settings/{}", sub.canonical_slug()),
-            Self::Help { page_key, anchor } => {
-                let base = match page_key {
-                    Some(k) => format!("cloak://help/{k}"),
-                    None => "cloak://help".into(),
-                };
-                match anchor {
-                    Some(a) => format!("{base}#{a}"),
-                    None => base,
-                }
-            }
-            Self::OAuthCallbackRedacted { provider } => {
-                format!("cloak://oauth/{provider}/callback")
-            }
-        }
-    }
-
     /// Parses a `cloak://` or `cloak-dev://` URL into a lossless typed destination without
     /// echoing query secrets.
     pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {

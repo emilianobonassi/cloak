@@ -4111,6 +4111,40 @@ impl WorkspaceWindow {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             let base_url = format!("http://127.0.0.1:{port}");
             let deadline = Instant::now() + MLX_START_TIMEOUT;
+            let poll_child = move |cs: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+                                   cn: Arc<AtomicBool>,
+                                   check_health: bool| {
+                let mut guard = cs.lock().unwrap_or_else(|e| e.into_inner());
+                let exited = guard
+                    .as_mut()
+                    .and_then(|c| c.try_wait().ok().flatten())
+                    .map(|st| st.to_string());
+                if exited.is_some() {
+                    *guard = None;
+                }
+                drop(guard);
+                let health = if exited.is_none() && check_health {
+                    Some(probe_server_health(
+                        addr,
+                        &cn,
+                        Instant::now() + PROBE_IO_TIMEOUT,
+                    ))
+                } else {
+                    None
+                };
+                (exited, health)
+            };
+            let fail_mlx = |msg: String, cx: &mut AsyncApp| {
+                let _ = weak_ent.update(cx, |s, cx| {
+                    if s.engines.mlx_runtime_gen == captured_gen {
+                        s.engines.mlx_handle = None;
+                        s.engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
+                        s.engines.mlx_error = Some(msg);
+                        cx.notify();
+                    }
+                });
+                let _ = weak_self.update(cx, |_, cx| cx.notify());
+            };
             let mut ready = false;
             while Instant::now() < deadline {
                 if cancel.load(Ordering::Acquire) {
@@ -4120,38 +4154,17 @@ impl WorkspaceWindow {
                 let cn = Arc::clone(&cancel);
                 let (exited, health) = cx
                     .background_executor()
-                    .spawn(async move {
-                        let mut guard = cs.lock().unwrap_or_else(|e| e.into_inner());
-                        let exited = guard
-                            .as_mut()
-                            .and_then(|c| c.try_wait().ok().flatten())
-                            .map(|st| st.to_string());
-                        if exited.is_some() {
-                            *guard = None;
-                        }
-                        drop(guard);
-                        let health = if exited.is_some() {
-                            HealthProbeInfo::default()
-                        } else {
-                            probe_server_health(addr, &cn, Instant::now() + PROBE_IO_TIMEOUT)
-                        };
-                        (exited, health)
-                    })
+                    .spawn(async move { poll_child(cs, cn, true) })
                     .await;
+                let health = health.unwrap_or_default();
                 if cancel.load(Ordering::Acquire) {
                     return;
                 }
                 if let Some(code) = exited {
-                    let msg = format!("{} exited before becoming ready ({code}).", kind.label());
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.mlx_runtime_gen == captured_gen {
-                            s.engines.mlx_handle = None;
-                            s.engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
-                            s.engines.mlx_error = Some(msg);
-                            cx.notify();
-                        }
-                    });
-                    let _ = weak_self.update(cx, |_, cx| cx.notify());
+                    fail_mlx(
+                        format!("{} exited before becoming ready ({code}).", kind.label()),
+                        cx,
+                    );
                     return;
                 }
                 match health.status.as_deref() {
@@ -4241,39 +4254,13 @@ impl WorkspaceWindow {
                 let cn = Arc::clone(&cancel);
                 let (exited, health) = cx
                     .background_executor()
-                    .spawn(async move {
-                        let mut guard = cs.lock().unwrap_or_else(|e| e.into_inner());
-                        let exited = guard
-                            .as_mut()
-                            .and_then(|c| c.try_wait().ok().flatten())
-                            .map(|st| st.to_string());
-                        if exited.is_some() {
-                            *guard = None;
-                        }
-                        drop(guard);
-                        let h = if exited.is_none() && visible {
-                            Some(probe_server_health(
-                                addr,
-                                &cn,
-                                Instant::now() + PROBE_IO_TIMEOUT,
-                            ))
-                        } else {
-                            None
-                        };
-                        (exited, h)
-                    })
+                    .spawn(async move { poll_child(cs, cn, visible) })
                     .await;
                 if let Some(code) = exited {
-                    let msg = format!("{} exited unexpectedly ({code}).", kind.label());
-                    let _ = weak_ent.update(cx, |s, cx| {
-                        if s.engines.mlx_runtime_gen == captured_gen {
-                            s.engines.mlx_handle = None;
-                            s.engines.mlx_phase = ManagedMlxPhase::Failed(msg.clone());
-                            s.engines.mlx_error = Some(msg);
-                            cx.notify();
-                        }
-                    });
-                    let _ = weak_self.update(cx, |_, cx| cx.notify());
+                    fail_mlx(
+                        format!("{} exited unexpectedly ({code}).", kind.label()),
+                        cx,
+                    );
                     return;
                 }
                 if let Some(h) = health {
