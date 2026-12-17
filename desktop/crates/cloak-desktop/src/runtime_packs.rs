@@ -1,7 +1,7 @@
 //! Unified runtime-pack engine shared by `Settings -> Advanced -> Runtime Packs` and
 //! `Local -> Offline Packs`.
 
-use crate::state::AppSession;
+use crate::state::{AppSession, MissingPack, Readiness, ReadinessChecks, readiness};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::TorSocksResolver;
 use cloak_core::app_platform::{DEFAULT_JOURNAL_MAX_BYTES, read_bounded_json};
@@ -26,8 +26,8 @@ use cloak_desktop_service::domains::workspace_agent::execution_guest::{
 };
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, banner, btn, ensure_global_window_eviction, format_bytes,
-    middle_truncate, window_mount_hook,
+    BreakUiMode, Btn, NoticeTone, act_btn, banner, break_ui_mode_for, btn,
+    ensure_global_window_eviction, format_bytes, middle_truncate, window_mount_hook,
 };
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
@@ -68,6 +68,8 @@ pub(crate) struct RuntimePackSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PackPolicy {
+    service_generation: u64,
+    policy_epoch: u64,
     pub profile: SecurityProfile,
     pub offline: bool,
     pub tor_available: bool,
@@ -77,6 +79,8 @@ pub(crate) struct PackPolicy {
 impl PackPolicy {
     pub(crate) fn from_session(s: &AppSession) -> Self {
         Self {
+            service_generation: s.service_generation,
+            policy_epoch: s.policy_epoch,
             profile: s.security_profile,
             offline: s.offline_session_enforced,
             tor_available: s.tor_available,
@@ -86,6 +90,8 @@ impl PackPolicy {
 
     fn from_snapshot(s: &ServiceSnapshot) -> Self {
         Self {
+            service_generation: s.service_generation,
+            policy_epoch: s.policy_epoch,
             profile: s.security_profile,
             offline: s.offline_session_enforced,
             tor_available: s.tor_available,
@@ -232,6 +238,8 @@ struct RawDatasetScanFile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RuntimePackStatus {
+    Refreshing(BreakUiMode),
+    Unpublished,
     NotInstalled,
     InstalledUnverified {
         bytes_on_disk: u64,
@@ -284,6 +292,8 @@ impl RuntimePackStatus {
 
     pub(crate) fn status_label(&self) -> String {
         match self {
+            Self::Refreshing(_) => "Checking…".into(),
+            Self::Unpublished => "Unavailable for this build".into(),
             Self::NotInstalled => "Not Installed".into(),
             Self::InstalledUnverified { bytes_on_disk } => {
                 format!("Installed (Unverified · {})", format_bytes(*bytes_on_disk))
@@ -339,6 +349,7 @@ pub(crate) struct RuntimePacksSnapshot {
 }
 
 pub(crate) struct RuntimePackActionView {
+    unpublished: bool,
     pub needs_reinstall: bool,
     pub is_busy: bool,
     removing: bool,
@@ -373,18 +384,43 @@ pub(crate) fn pack_action_view_for_availability(
 ) -> RuntimePackActionView {
     let (on_disk, needs_reinstall) = (st.is_on_disk(), st.needs_reinstall());
     let has_disk_files = on_disk || needs_reinstall;
-    let can_remove = !policy.locked && !st.is_busy() && has_disk_files;
-    let (downloads_allowed, needs_tor_now) =
-        (policy.downloads_allowed(), policy.requires_tor_for(pack));
+    let needs_tor_now = policy.requires_tor_for(pack);
     let blocked_avail = linux_vm_availability.filter(|a| !a.can_download_pack());
-    let can_act = if blocked_avail.is_some() {
-        !policy.locked && on_disk
-    } else {
-        !policy.locked
-            && (on_disk || (downloads_allowed && (!needs_tor_now || policy.tor_available)))
+    let unpublished = !on_disk
+        && (matches!(st, RuntimePackStatus::Unpublished)
+            || matches!(
+                blocked_avail,
+                Some(HostIsolatedCheckAvailability::PackNotPublishedYet(_))
+            ));
+    let mode = match st {
+        RuntimePackStatus::Refreshing(mode) => *mode,
+        _ => BreakUiMode::Normal,
     };
+    let checking =
+        matches!(st, RuntimePackStatus::Refreshing(BreakUiMode::Normal)) && !policy.locked;
+    let needs_download = !on_disk && !st.is_busy() && !checking;
+    let state = readiness(ReadinessChecks {
+        locked: policy.locked,
+        mode,
+        offline_forbidden: needs_download && policy.offline,
+        local_only_forbidden: needs_download && policy.profile == SecurityProfile::LocalOnly,
+        missing_pack: needs_download.then_some(if unpublished {
+            MissingPack::Unpublished
+        } else {
+            MissingPack::Installable
+        }),
+        ..Default::default()
+    });
+    let idle = !policy.locked && mode == BreakUiMode::Normal && !checking && !st.is_busy();
+    let can_remove = idle && has_disk_files;
+    let can_act = idle
+        && (on_disk
+            || (!unpublished
+                && blocked_avail.is_none()
+                && policy.downloads_allowed()
+                && (!needs_tor_now || policy.tor_available)));
     let blocked_tag = blocked_avail.map(|avail| match avail {
-        HostIsolatedCheckAvailability::PackNotPublishedYet(_) => "Not yet published",
+        HostIsolatedCheckAvailability::PackNotPublishedYet(_) => "Unavailable for this build",
         HostIsolatedCheckAvailability::SupportedNeedsHostPrereq(_) => "Prerequisite needed",
         HostIsolatedCheckAvailability::UnsupportedHost(reason)
             if reason.contains("Apple Silicon") =>
@@ -393,16 +429,15 @@ pub(crate) fn pack_action_view_for_availability(
         }
         _ => "Unsupported host",
     });
-    let status_label = if let Some(tag) = blocked_tag
-        && !has_disk_files
-        && !st.is_busy()
-        && !matches!(st, RuntimePackStatus::Error(_))
+    let status_label = if let Readiness::Blocked(reason, _) = state
+        && (!idle || !has_disk_files && !matches!(st, RuntimePackStatus::Error(_)))
     {
-        tag.to_owned()
+        reason.to_owned()
     } else {
         st.status_label()
     };
     let summary_note = match st {
+        _ if policy.locked || mode != BreakUiMode::Normal => pack.note.to_owned(),
         RuntimePackStatus::Error(err) => middle_truncate(err, 88),
         RuntimePackStatus::InstalledNeedsReinstall { .. } if blocked_avail.is_some() => {
             "Existing guest files do not match this host or build; use Remove to free space.".into()
@@ -419,14 +454,17 @@ pub(crate) fn pack_action_view_for_availability(
         _ => format!("~{} · {}", format_bytes(pack.size_bytes), pack.note),
     };
     let detail = format!("{status_label} · {summary_note}");
-    let button_label = if on_disk {
+    let button_label = if checking {
+        "Checking…"
+    } else if !can_act
+        && let Readiness::Blocked(_, Some(action)) = state
+        && (!idle || !policy.downloads_allowed())
+    {
+        action
+    } else if on_disk {
         "Verify Disk"
     } else if let Some(tag) = blocked_tag {
         tag
-    } else if policy.offline {
-        "Paused (Offline)"
-    } else if !downloads_allowed {
-        "Local only"
     } else if needs_tor_now && !policy.tor_available {
         "Requires Tor"
     } else if needs_reinstall {
@@ -437,6 +475,7 @@ pub(crate) fn pack_action_view_for_availability(
         "Verify / Install"
     };
     RuntimePackActionView {
+        unpublished,
         needs_reinstall,
         is_busy: st.is_busy(),
         removing: matches!(st, RuntimePackStatus::Removing),
@@ -449,30 +488,8 @@ pub(crate) fn pack_action_view_for_availability(
     }
 }
 
-fn job_allowed_under_policy(
-    is_network_download: bool,
-    requires_tor: bool,
-    via_tor: bool,
-    policy: PackPolicy,
-) -> bool {
-    if policy.locked {
-        return false;
-    }
-    if !is_network_download {
-        return true;
-    }
-    if !policy.downloads_allowed() || (via_tor && !policy.tor_available) {
-        return false;
-    }
-    let live_needs_tor = requires_tor || policy.profile == SecurityProfile::AnonCloud;
-    !live_needs_tor || (via_tor && policy.tor_available)
-}
-
 struct ActivePackJob {
     pack_gen: u64,
-    is_network_download: bool,
-    requires_tor: bool,
-    via_tor: bool,
     cancel: Arc<AtomicBool>,
     abort: Option<Box<dyn FnOnce() + Send>>,
 }
@@ -490,7 +507,8 @@ impl Drop for ActivePackJob {
 struct WindowRuntimePacksState {
     policy_gen: u64,
     next_pack_gen: u64,
-    last_locked: bool,
+    last_scope: Option<(PackPolicy, BreakUiMode)>,
+    scan: Option<Task<()>>,
     scanned_dir: Option<PathBuf>,
     statuses: BTreeMap<&'static str, RuntimePackStatus>,
     card_meta: BTreeMap<&'static str, PackCardMeta>,
@@ -500,6 +518,18 @@ struct WindowRuntimePacksState {
 }
 
 cloak_ui_kit::impl_window_store_global!(pub(crate) RuntimePacksGlobal, WindowRuntimePacksState);
+
+impl WindowRuntimePacksState {
+    fn apply_scan(&mut self, fresh: PackDiskCatalogScan) {
+        self.dataset_installed = fresh.dataset_installed;
+        self.card_meta = fresh.card_meta;
+        for (id, status) in fresh.statuses {
+            if !self.active_jobs.contains_key(id) {
+                self.statuses.insert(id, status);
+            }
+        }
+    }
+}
 
 impl RuntimePacksGlobal {
     fn pack_in_use(data_dir: &Path, pack_id: &str, cx: &App) -> bool {
@@ -534,66 +564,56 @@ impl RuntimePacksGlobal {
         policy: PackPolicy,
         cx: &mut App,
     ) -> RuntimePacksSnapshot {
-        Self::update_win(cx, window_id, |st| {
-            let mut cancelled_any = false;
-            if st.scanned_dir.as_deref() != Some(data_dir) {
-                cancelled_any |= !st.active_jobs.is_empty();
-                st.policy_gen = st.policy_gen.saturating_add(1);
-                st.active_jobs.clear();
-                let fresh = scan_all_packs_and_datasets_readonly(data_dir);
-                st.statuses = fresh.statuses;
-                st.card_meta = fresh.card_meta;
-                st.dataset_installed = fresh.dataset_installed;
-                st.scanned_dir = Some(data_dir.to_path_buf());
-            }
-            if policy.locked && !st.last_locked {
-                st.last_notice = None;
-            }
-            let to_cancel: Vec<&'static str> = st
-                .active_jobs
+        let mode = break_ui_mode_for(window_id, cx);
+        let scope = (policy, mode);
+        let st = cx.default_global::<Self>().inner.entry_mut(window_id);
+        let mut cancelled_any = false;
+        if st.last_scope != Some(scope) || st.scanned_dir.as_deref() != Some(data_dir) {
+            cancelled_any = !st.active_jobs.is_empty();
+            st.active_jobs.clear();
+            st.scan = None;
+            st.policy_gen = st.policy_gen.saturating_add(1);
+            st.last_scope = Some(scope);
+            st.scanned_dir = Some(data_dir.to_owned());
+            st.last_notice = (cancelled_any && !policy.locked && mode == BreakUiMode::Normal)
+                .then(|| "Workspace settings changed. The pack operation stopped.".to_owned());
+            st.card_meta.clear();
+            st.dataset_installed.clear();
+            st.statuses = catalog()
                 .iter()
-                .filter(|(_, job)| {
-                    !job_allowed_under_policy(
-                        job.is_network_download,
-                        job.requires_tor,
-                        job.via_tor,
-                        policy,
-                    )
-                })
-                .map(|(&id, _)| id)
+                .map(|p| (p.id, RuntimePackStatus::Refreshing(mode)))
                 .collect();
-            if !to_cancel.is_empty() {
-                cancelled_any = true;
-                let fresh = scan_all_packs_and_datasets_readonly(data_dir);
-                for id in to_cancel {
-                    st.active_jobs.remove(id);
-                    st.statuses.insert(
-                        id,
-                        fresh
-                            .statuses
-                            .get(id)
-                            .cloned()
-                            .unwrap_or(RuntimePackStatus::NotInstalled),
-                    );
-                    if let Some(m) = fresh.card_meta.get(id) {
-                        st.card_meta.insert(id, m.clone());
-                    }
-                }
-                if !policy.locked {
-                    st.last_notice = Some(
-                        "Cancelled active runtime pack operation due to security policy change."
-                            .into(),
-                    );
-                }
+            if !policy.locked && mode == BreakUiMode::Normal {
+                let id = window_id.to_owned();
+                let dir = data_dir.to_owned();
+                let generation = st.policy_gen;
+                let task = cx.spawn(async move |cx| {
+                    let fresh = cx
+                        .background_executor()
+                        .spawn(async move { scan_all_packs_and_datasets_readonly(&dir) })
+                        .await;
+                    cx.update(|cx| {
+                        let Some(st) = cx.default_global::<Self>().inner.windows.get_mut(&id)
+                        else {
+                            return;
+                        };
+                        if st.policy_gen != generation {
+                            return;
+                        }
+                        st.apply_scan(fresh);
+                        cx.refresh_windows();
+                    });
+                });
+                Self::update_win(cx, window_id, |st| st.scan = Some(task));
             }
-            st.last_locked = policy.locked;
-            RuntimePacksSnapshot {
-                statuses: st.statuses.clone(),
-                card_meta: st.card_meta.clone(),
-                dataset_installed: st.dataset_installed.clone(),
-                cancelled_any,
-            }
-        })
+        }
+        let st = cx.default_global::<Self>().inner.entry_mut(window_id);
+        RuntimePacksSnapshot {
+            statuses: st.statuses.clone(),
+            card_meta: st.card_meta.clone(),
+            dataset_installed: st.dataset_installed.clone(),
+            cancelled_any,
+        }
     }
 
     pub(crate) fn bind_window_lifecycle(
@@ -618,7 +638,21 @@ impl RuntimePacksGlobal {
                 cx.notify();
             }
         });
-        cx.update_global::<Self, _>(|g, _| g.inner.add_subscription(window_id, session_sub));
+        let preview_sub = cx.observe_self(|this, cx| {
+            let mode = this.break_ui_mode(cx);
+            if Self::get_win(cx, &this.window_id)
+                .and_then(|st| st.last_scope)
+                .is_some_and(|(_, m)| m != mode)
+            {
+                let policy = PackPolicy::from_session(this.session.read(cx));
+                Self::sync_and_snapshot(&this.window_id, &this.service.data_dir(), policy, cx);
+                cx.notify();
+            }
+        });
+        cx.update_global::<Self, _>(|g, _| {
+            g.inner
+                .extend_subscriptions(window_id, [session_sub, preview_sub])
+        });
     }
 
     pub(crate) fn notice(window_id: &str, cx: &App) -> Option<String> {
@@ -638,16 +672,9 @@ impl RuntimePacksGlobal {
     fn rescan_idle_packs(window_id: &str, data_dir: &Path, cx: &mut App) {
         let fresh = scan_all_packs_and_datasets_readonly(data_dir);
         Self::update_win(cx, window_id, |st| {
+            st.scan = None;
             st.scanned_dir = Some(data_dir.to_path_buf());
-            st.dataset_installed = fresh.dataset_installed;
-            for (id, disk_st) in fresh.statuses {
-                if !st.active_jobs.contains_key(id) {
-                    st.statuses.insert(id, disk_st);
-                }
-            }
-            for (id, meta) in fresh.card_meta {
-                st.card_meta.insert(id, meta);
-            }
+            st.apply_scan(fresh);
         });
     }
 
@@ -1010,11 +1037,19 @@ fn scan_pack_disk_parts(
     }
 }
 
-fn status_from_scan(scan: &PackDiskScan) -> RuntimePackStatus {
+fn status_from_scan(
+    id: &str,
+    scan: &PackDiskScan,
+    manifest: Option<&(PathBuf, RuntimeManifestDoc)>,
+) -> RuntimePackStatus {
     if scan.total_parts > 0 && scan.present_files.len() == scan.total_parts {
         RuntimePackStatus::InstalledUnverified {
             bytes_on_disk: scan.total_bytes,
         }
+    } else if find_spec(id)
+        .is_some_and(|pack| published_archive(pack, manifest.map(|(_, doc)| doc)).is_err())
+    {
+        RuntimePackStatus::Unpublished
     } else {
         RuntimePackStatus::NotInstalled
     }
@@ -1050,7 +1085,7 @@ fn inspect_single_pack_and_meta_readonly(
     let manifest_pair = load_runtime_manifest_readonly(data_dir);
     let scan = scan_pack_disk_parts(data_dir, pack_id, manifest_pair.as_ref());
     (
-        status_from_scan(&scan),
+        status_from_scan(pack_id, &scan, manifest_pair.as_ref()),
         card_meta_from_scan(pack_id, &scan, manifest_pair.as_ref()),
     )
 }
@@ -1091,7 +1126,10 @@ pub(crate) fn scan_all_packs_and_datasets_readonly(data_dir: &Path) -> PackDiskC
     let (mut statuses, mut card_meta) = (BTreeMap::new(), BTreeMap::new());
     for spec in catalog() {
         let scan = scan_pack_disk_parts(data_dir, spec.id, manifest_pair.as_ref());
-        statuses.insert(spec.id, status_from_scan(&scan));
+        statuses.insert(
+            spec.id,
+            status_from_scan(spec.id, &scan, manifest_pair.as_ref()),
+        );
         card_meta.insert(
             spec.id,
             card_meta_from_scan(spec.id, &scan, manifest_pair.as_ref()),
@@ -1586,7 +1624,7 @@ async fn run_pack_verify_or_install(
     data_dir: PathBuf,
     service: Weak<DesktopService>,
     force_reinstall: bool,
-    allow_download: bool,
+    download_policy: Option<PackPolicy>,
     cancel: Arc<AtomicBool>,
     tx: smol::channel::Sender<PackWorkerEvent>,
 ) -> (RuntimePackStatus, String) {
@@ -1597,17 +1635,18 @@ async fn run_pack_verify_or_install(
             return verify_installed_parts_offline(pack, scan, cancel).await;
         }
     }
-    if !allow_download {
+    let Some(policy) = download_policy else {
         return (
             RuntimePackStatus::NotInstalled,
             format!("'{}' is not installed on disk.", pack.title),
         );
-    }
+    };
     match download_and_install_pack(
         pack,
         data_dir,
         service,
         manifest_pair.as_ref().map(|(_, m)| m),
+        policy,
         cancel,
         tx,
     )
@@ -1619,14 +1658,10 @@ async fn run_pack_verify_or_install(
     }
 }
 
-async fn download_and_install_pack(
+fn published_archive(
     pack: RuntimePackSpec,
-    data_dir: PathBuf,
-    service: Weak<DesktopService>,
     manifest: Option<&RuntimeManifestDoc>,
-    cancel: Arc<AtomicBool>,
-    tx: smol::channel::Sender<PackWorkerEvent>,
-) -> Result<(RuntimePackStatus, String), PackOpOutcome> {
+) -> Result<(&RuntimeManifestPack, Vec<RuntimeManifestPin>), PackOpOutcome> {
     let title = pack.title;
     let doc = manifest.ok_or_else(|| {
         format!("No signed runtime manifest (`manifest.json`) is configured in this build to download '{title}'.")
@@ -1694,6 +1729,22 @@ async fn download_and_install_pack(
         .into());
     }
 
+    Ok((mpack, required_pins))
+}
+
+async fn download_and_install_pack(
+    pack: RuntimePackSpec,
+    data_dir: PathBuf,
+    service: Weak<DesktopService>,
+    manifest: Option<&RuntimeManifestDoc>,
+    policy: PackPolicy,
+    cancel: Arc<AtomicBool>,
+    tx: smol::channel::Sender<PackWorkerEvent>,
+) -> Result<(RuntimePackStatus, String), PackOpOutcome> {
+    let title = pack.title;
+    let (mpack, required_pins) = published_archive(pack, manifest)?;
+    let archive_url = mpack.archive_url.trim();
+    let expected_archive_sha = mpack.archive_sha256.trim().to_ascii_lowercase();
     let runtimes_dir = data_dir.join("runtimes");
     reject_symlink_path(&runtimes_dir).map_err(|e| e.to_string())?;
     if is_directory_pack(pack.id) {
@@ -1710,7 +1761,7 @@ async fn download_and_install_pack(
         Uuid::new_v4().simple()
     ));
     // The window owns the service. Read and drop the short-lived handle off the Tokio runtime.
-    let policy = run_blocking_io(move || {
+    run_blocking_io(move || {
         let service = service
             .upgrade()
             .ok_or("The workspace closed before the download.")?;
@@ -1720,7 +1771,10 @@ async fn download_and_install_pack(
         if snap.locked || service.has_external_readonly_host() {
             return Err("Downloads are unavailable in a locked or read-only workspace.");
         }
-        Ok(PackPolicy::from_snapshot(&snap))
+        if policy != PackPolicy::from_snapshot(&snap) {
+            return Err("Workspace settings changed before the download.");
+        }
+        Ok(())
     })
     .await?
     .map_err(str::to_owned)?;
@@ -2082,32 +2136,29 @@ impl WorkspaceWindow {
             .into_any_element()
         } else {
             let reinstall = view.needs_reinstall;
-            let primary_btn = btn(
-                format!("{idle_id_prefix}-{}", pack.id),
-                view.button_label,
-                idle_style,
-                !view.can_act,
-                cx.listener(move |this, _, window, cx| {
-                    this.start_runtime_pack_check_or_install(pack, reinstall, window, cx);
-                }),
-            );
-            if view.can_remove {
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(primary_btn)
-                    .child(act_btn(
-                        format!("{idle_id_prefix}-remove-{}", pack.id),
-                        "Remove",
-                        Btn::Ghost,
-                        cx.listener(move |this, _, _, cx| {
-                            this.remove_runtime_pack_from_disk(pack, cx);
-                        }),
-                    ))
-                    .into_any_element()
-            } else {
-                primary_btn.into_any_element()
+            let mut buttons = h_flex().gap_1().items_center();
+            if !view.unpublished {
+                buttons = buttons.child(btn(
+                    format!("{idle_id_prefix}-{}", pack.id),
+                    view.button_label,
+                    idle_style,
+                    !view.can_act,
+                    cx.listener(move |this, _, window, cx| {
+                        this.start_runtime_pack_check_or_install(pack, reinstall, window, cx);
+                    }),
+                ));
             }
+            if view.can_remove {
+                buttons = buttons.child(act_btn(
+                    format!("{idle_id_prefix}-remove-{}", pack.id),
+                    "Remove",
+                    Btn::Ghost,
+                    cx.listener(move |this, _, _, cx| {
+                        this.remove_runtime_pack_from_disk(pack, cx);
+                    }),
+                ));
+            }
+            buttons.into_any_element()
         }
     }
 
@@ -2199,6 +2250,9 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn rescan_runtime_packs_on_disk(&mut self, cx: &mut Context<Self>) {
+        if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
+            return;
+        }
         let d = self.service.data_dir();
         RuntimePacksGlobal::rescan_idle_packs(&self.window_id, &d, cx);
         let _ = self.service.workspace_refresh_execution_guest();
@@ -2244,6 +2298,15 @@ impl WorkspaceWindow {
                 cx,
             );
         };
+        let policy = PackPolicy::from_snapshot(&snap);
+        if self.is_any_break_ui_active(cx)
+            || policy != PackPolicy::from_session(self.session.read(cx))
+        {
+            return self.emit_runtime_pack_notice(
+                Some("Check the current workspace before changing packs.".into()),
+                cx,
+            );
+        }
         if snap.locked {
             return self.emit_runtime_pack_notice(
                 Some("Unlock Cloak to manage runtime packs.".into()),
@@ -2261,26 +2324,17 @@ impl WorkspaceWindow {
                 cx,
             );
         }
-        let policy = PackPolicy::from_snapshot(&snap);
         let (removing, force_reinstall) = match request {
             PackRequest::Remove => (true, false),
             PackRequest::CheckOrInstall { force_reinstall } => (false, force_reinstall),
         };
         let is_network_download = !removing
             && (force_reinstall || !inspect_single_pack_readonly(&data_dir, pack.id).is_on_disk());
-        if removing || is_network_download {
-            if self.is_any_break_ui_active(cx) {
-                return self.emit_runtime_pack_notice(
-                    Some("Leave preview mode to change runtime packs.".into()),
-                    cx,
-                );
-            }
-            if self.service.has_external_readonly_host() {
-                return self.emit_runtime_pack_notice(
-                    Some("Runtime packs are read-only in this workspace.".into()),
-                    cx,
-                );
-            }
+        if (removing || is_network_download) && self.service.has_external_readonly_host() {
+            return self.emit_runtime_pack_notice(
+                Some("Runtime packs are read-only in this workspace.".into()),
+                cx,
+            );
         }
         if is_network_download && pack.id == "linux_vm" {
             let live_avail = host_isolated_check_availability(&data_dir);
@@ -2303,7 +2357,6 @@ impl WorkspaceWindow {
                 );
             }
         }
-        let must_use_tor = policy.requires_tor_for(pack);
         if is_network_download
             && let Err((msg, record_error)) = check_pack_download_policy(pack, &data_dir, policy)
         {
@@ -2319,8 +2372,6 @@ impl WorkspaceWindow {
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = smol::channel::bounded::<PackWorkerEvent>(16);
         let (cancel_worker, tx_finish) = (Arc::clone(&cancel), tx.clone());
-        let service_gen = snap.service_generation;
-        let policy_epoch = snap.policy_epoch;
         let service = Arc::new(self.service.clone());
         let worker_service = Arc::downgrade(&service);
         let join = self.service.runtime_bridge().spawn(async move {
@@ -2329,11 +2380,9 @@ impl WorkspaceWindow {
                 let notice = run_blocking_io(move || {
                     let current = worker_service.upgrade().is_some_and(|svc| {
                         !svc.has_external_readonly_host()
-                            && svc.snapshot().is_ok_and(|live| {
-                                !live.locked
-                                    && live.service_generation == service_gen
-                                    && live.policy_epoch == policy_epoch
-                            })
+                            && svc
+                                .snapshot()
+                                .is_ok_and(|live| policy == PackPolicy::from_snapshot(&live))
                     });
                     if current && !cancel_worker.load(Ordering::SeqCst) {
                         Self::remove_runtime_pack_files(&data_dir_worker, pack)
@@ -2350,7 +2399,7 @@ impl WorkspaceWindow {
                     data_dir_worker,
                     worker_service,
                     force_reinstall,
-                    is_network_download,
+                    is_network_download.then_some(policy),
                     cancel_worker,
                     tx,
                 )
@@ -2368,11 +2417,9 @@ impl WorkspaceWindow {
                 .await;
         });
 
-        let job_via_tor = is_network_download && must_use_tor;
         let (policy_gen, pack_gen) = RuntimePacksGlobal::update_win(cx, &win_id, |st| {
             st.next_pack_gen = st.next_pack_gen.saturating_add(1);
             let pgen = st.next_pack_gen;
-            st.last_locked = policy.locked;
             st.last_notice = None;
             st.statuses.insert(
                 pack.id,
@@ -2386,9 +2433,6 @@ impl WorkspaceWindow {
                 pack.id,
                 ActivePackJob {
                     pack_gen: pgen,
-                    is_network_download,
-                    requires_tor: must_use_tor,
-                    via_tor: job_via_tor,
                     cancel,
                     abort: Some(Box::new(move || join.abort())),
                 },
@@ -2412,17 +2456,10 @@ impl WorkspaceWindow {
                         return;
                     }
                     let live_ok = service.snapshot().is_ok_and(|live| {
-                        live.service_generation == service_gen
+                        policy == PackPolicy::from_snapshot(&live)
+                            && !this.is_any_break_ui_active(cx)
                             && (!(removing || is_network_download)
-                                || (!this.is_any_break_ui_active(cx)
-                                    && !service.has_external_readonly_host()))
-                            && (!removing || live.policy_epoch == policy_epoch)
-                            && job_allowed_under_policy(
-                                is_network_download,
-                                must_use_tor,
-                                job_via_tor,
-                                PackPolicy::from_snapshot(&live),
-                            )
+                                || !service.has_external_readonly_host())
                     });
                     if !live_ok {
                         let d = this.service.data_dir();

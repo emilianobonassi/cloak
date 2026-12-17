@@ -10,6 +10,7 @@ use cloak_preferences::{
     PreferencesDocument, PreferencesPreview, RemovePlanPreview, ShareApplyResult, ShareCheckReport,
     SharePlanPreview,
 };
+use cloak_ui_kit::BreakUiMode;
 use gpui_kit::{App, Context};
 use std::collections::BTreeSet;
 use wallet_clear_sign_core::{
@@ -411,6 +412,66 @@ impl ReviewSession {
 
     pub fn update_checked_amount_input(&mut self, text: &str, decimals: u8) {
         self.amount_check_result = parse_checked_decimal(text, decimals);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingPack {
+    Installable,
+    Unpublished,
+}
+
+#[derive(Default)]
+pub(crate) struct ReadinessChecks {
+    pub locked: bool,
+    pub mode: BreakUiMode,
+    pub offline_forbidden: bool,
+    pub local_only_forbidden: bool,
+    pub anon_cloud_forbidden: bool,
+    pub missing_pack: Option<MissingPack>,
+    pub invalid_local_endpoint: bool,
+    pub key_access_denied: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    Ready,
+    Blocked(&'static str, Option<&'static str>),
+}
+
+/// First applicable reason wins. Callers classify the requested operation, so local
+/// loopback checks remain separate from cloud traffic and zkAPI still needs its own checks.
+pub(crate) fn readiness(c: ReadinessChecks) -> Readiness {
+    use Readiness::{Blocked, Ready};
+    if c.locked {
+        Blocked("Cloak is locked", Some("Unlock"))
+    } else if c.mode != BreakUiMode::Normal {
+        Blocked("Preview only", Some("Exit preview"))
+    } else if c.offline_forbidden {
+        Blocked(
+            "External connections are off",
+            Some("Choose installed model"),
+        )
+    } else if c.local_only_forbidden {
+        Blocked("Cloud is off", Some("Choose local model"))
+    } else if c.anon_cloud_forbidden {
+        Blocked(
+            "Only local models and zkAPI are allowed",
+            Some("Choose model"),
+        )
+    } else if let Some(pack) = c.missing_pack {
+        match pack {
+            MissingPack::Unpublished => Blocked("Unavailable for this build", None),
+            MissingPack::Installable => {
+                Blocked("Required pack missing", Some("Install if permitted"))
+            }
+        }
+    } else if c.invalid_local_endpoint {
+        Blocked("Use a server on this device", Some("Edit address"))
+    } else if c.key_access_denied {
+        Blocked("Saved keys unavailable", Some("Retry access"))
+    } else {
+        Ready
     }
 }
 

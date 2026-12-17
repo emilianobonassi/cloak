@@ -3,15 +3,15 @@
 
 use super::pick;
 use super::schema::{
-    ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS,
-    WorkTabId, arkhai_evidence_label, arkhai_stage_label, is_arkhai_deal_in_flight,
-    parse_canonical_arkhai_quote_line,
+    ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, VisaDraft,
+    WORK_TAB_SPECS, WorkTabId, arkhai_evidence_label, arkhai_stage_label, is_arkhai_deal_in_flight,
+    parse_canonical_arkhai_quote_line, visa_local_action,
 };
 use super::state::{
     AntseedOfferSort, AntseedProjectNav, AntseedSubTab, ArkhaiDealStageParams, Cx,
     TaskDetailIntent, WorkWorkbenchView,
 };
-use crate::state::AppSession;
+use crate::state::{AbortSlot, AppSession, GuardToken, spawn_guarded};
 use cloak_core::antseed_mcp::{ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS};
 use cloak_core::arkhai::{
     AlkahestStage, ArkhaiGpu, ArkhaiNetwork, ArkhaiProposalStatus, ArkhaiSnapshot,
@@ -29,12 +29,16 @@ use cloak_core::science::{
     COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
 };
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
+use cloak_core::visa::Command;
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, choice_strip, col, end_truncate,
-    format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows, notice_banner,
-    quiet_value, row_sub, row_wrap, section_header, toggle_btn, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, choice_strip, col,
+    end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows,
+    notice_banner, quiet_value, row_sub, row_wrap, section_header, toggle_btn, wrap_bar,
 };
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{
+    h_flex,
+    input::{InputEvent, Textarea, TextareaState},
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -1941,43 +1945,180 @@ impl WorkWorkbenchView {
     }
 
     fn render_visa_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let (online, n) = (
-            self.is_network_allowed(s),
-            self.visa_active_tempo_tasks.len(),
+        let scope = "Drafts stay on this device. Submissions and purchases are unavailable.";
+        let panel = col().child(section_header("Visa drafts", Some(scope.into()), cx));
+        if s.locked || self.break_ui_mode(cx) != BreakUiMode::Normal {
+            let reason = pick(s.locked, "Unlock to see drafts.", "Exit preview to edit.");
+            return panel.child(notice_banner(NoticeTone::Neutral, reason, None, cx));
+        }
+        panel.child(VisaDraftRows(cx.entity()))
+    }
+
+    fn run_visa_local(&mut self, editor: &Entity<VisaEditor>, command: Command, cx: &mut Cx) {
+        if self.refresh_busy {
+            return;
+        }
+        let (text, draft, slot) = editor.update(cx, |e, cx| {
+            e.note = None;
+            let text = e.input.read(cx).value().to_string();
+            (text, e.saved.clone(), e.slot.clone())
+        });
+        let editor = editor.downgrade();
+        let service = self.service.clone();
+        let generation = self.session.read(cx).service_generation;
+        let started = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&slot, None),
+            |this, cx| {
+                if !this.is_visible
+                    || this.active_tab != WorkTabId::Visa
+                    || this.break_ui_mode(cx) != BreakUiMode::Normal
+                {
+                    return None;
+                }
+                let generation = this.fetch_token.generation;
+                GuardToken::from_session(this.session.read(cx), generation, Some("visa"), false)
+            },
+            async move { visa_local_action(&service, generation, command, draft, text).await },
+            move |this, result, cx| {
+                this.refresh_busy = false;
+                let mut result = match result {
+                    Ok(result) => result,
+                    Err(e) => return this.fail(e, cx),
+                };
+                this.visa_active_tempo_tasks = result.active;
+                let _ = editor.update(cx, |e, cx| {
+                    if command == Command::State {
+                        e.choices = result.drafts.into_values().collect();
+                    } else {
+                        e.saved = result.drafts.pop_first().map(|(_, d)| d);
+                        e.choices.clear();
+                    }
+                    e.note = Some(result.message);
+                    cx.notify();
+                });
+                cx.notify();
+            },
         );
-        let rt_s = "@visa/cli@5.0.1 stdio MCP · Chain 4217 wallet lock · O_NOFOLLOW visa/work.seal";
-        let g_s = format!(
-            "{} active on Tempo 4217.",
-            human_plural(n, "Visa submission", "Visa submissions")
-        );
-        let g_l = pick(n == 0, "No Active Guard", "Active Guard Info");
-        let cb = cx.listener(|t, _, _, cx| {
-            if !t.session.read(cx).locked {
-                t.fail(
-                    "Reconcile active Tempo (4217) Visa submissions before clearing this guard.",
-                    cx,
-                );
+        self.refresh_busy = started;
+        self.error_notice = None;
+        cx.notify();
+    }
+}
+
+struct VisaEditor {
+    input: Entity<TextareaState>,
+    saved: Option<VisaDraft>,
+    choices: Vec<VisaDraft>,
+    note: Option<String>,
+    slot: AbortSlot,
+}
+
+// Window-owned inputs disappear with the panel on lock, preview, or navigation.
+#[derive(IntoElement)]
+struct VisaDraftRows(Entity<WorkWorkbenchView>);
+
+impl RenderOnce for VisaDraftRows {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let work = self.0.read(cx);
+        let busy = work.refresh_busy;
+        let key = format!("visa-draft-{}", work.session.read(cx).service_generation);
+        let count = work.visa_active_tempo_tasks.len();
+        let read_only = work.service.has_external_readonly_host();
+        let editor = window.use_keyed_state(key, cx, |w, cx: &mut Context<VisaEditor>| {
+            let input = cx.new(|cx| {
+                TextareaState::new(w, cx)
+                    .rows(4)
+                    .soft_wrap(true)
+                    .placeholder("Write a local draft…")
+            });
+            cx.subscribe(&input, |e, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    e.note = None;
+                    cx.notify();
+                }
+            })
+            .detach();
+            VisaEditor {
+                input,
+                saved: None,
+                choices: vec![],
+                note: None,
+                slot: AbortSlot::default(),
             }
         });
-        let r0 = kv_sub(
-            "Verified Runtime Inspector",
-            rt_s,
-            pick(online, "Online allowed", "Local Sealed Only"),
-            cx,
-        );
-        let gb = (
-            "visa-clear-tempo-guard",
-            g_l,
-            Btn::Ghost,
-            s.locked || n == 0,
-        );
-        let r1 = action_row("Taskmarket Tempo (4217) Collision Guard", g_s, gb, cb, cx);
-        let ht = "Visa CLI Work · Verified Stdio MCP Runtime & Tempo Collision Guard";
-        let hs = Some("Zero-fee (0.000000 OUSD) submissions bound with ApprovalBindingV3.".into());
-        col().child(section_header(ht, hs, cx)).child(grouped_rows(
-            "visa-runtime-group",
-            [r0, r1],
-            cx,
-        ))
+        let e = editor.read(cx);
+        let text = e.input.read(cx).value();
+        let saved = e.saved.as_ref();
+        let dirty = saved.map_or(!text.is_empty(), |d| d.text.as_str() != &*text);
+        let files = saved.map_or(&[][..], |d| d.files.as_slice());
+        let mut rows = Vec::new();
+        if count > 0 {
+            let tempo = human_plural(count, "reserved task", "reserved tasks");
+            rows.push(kv_sub("Tempo", "Existing Visa submissions", tempo, cx));
+        }
+        if files.is_empty() {
+            rows.push(
+                Textarea::new(&e.input)
+                    .h(px(112.))
+                    .disabled(busy || read_only)
+                    .into_any_element(),
+            );
+        }
+        for file in files {
+            let name = file["name"].as_str().unwrap_or("Saved file").to_owned();
+            rows.push(kv_sub(name, "Saved attachment", "Read only", cx));
+        }
+        let no_save = read_only || !dirty || text.trim().is_empty() || !files.is_empty();
+        let no_review = dirty || saved.is_none();
+        let actions = [
+            ("visa-save", "Save draft", Command::Save, no_save),
+            ("visa-review", "Review", Command::Review, no_review),
+            ("visa-reopen", "Saved drafts", Command::State, dirty),
+        ];
+        let buttons = row_wrap().children(actions.map(|(id, label, command, disabled)| {
+            let (work, editor) = (self.0.clone(), editor.clone());
+            let style = pick(command == Command::Save, Btn::Primary, Btn::Ghost);
+            btn(id, label, style, busy || disabled, move |_, _, cx| {
+                work.update(cx, |w, cx| w.run_visa_local(&editor, command, cx))
+            })
+        }));
+        let name = saved.map_or("New draft".to_owned(), |d| {
+            format!("{} · Version {}", d.task.title, d.revision)
+        });
+        let idle = pick(read_only, "Read-only workspace", "Nothing is sent to Visa.");
+        let note = e.note.as_deref().unwrap_or(pick(busy, "Checking…", idle));
+        let open = |draft: Option<VisaDraft>| {
+            let editor = editor.clone();
+            move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
+                editor.update(cx, |e, cx| {
+                    if !dirty {
+                        let text = draft.as_ref().map(|d| d.text.clone()).unwrap_or_default();
+                        e.input.update(cx, |input, cx| input.set_value(text, w, cx));
+                    }
+                    e.saved = draft.clone();
+                    e.choices.clear();
+                    e.note = None;
+                    cx.notify();
+                })
+            }
+        };
+        let buttons = buttons.when(saved.is_some() && !read_only, |buttons| {
+            let label = pick(dirty, "Edit as copy", "New draft");
+            buttons.child(btn("visa-new", label, Btn::Ghost, busy, open(None)))
+        });
+        rows.push(row_sub(name, note.to_owned(), buttons, cx));
+        for (i, draft) in e.choices.iter().enumerate() {
+            rows.push(action_row(
+                end_truncate(&draft.task.title, 60),
+                format!("Version {}", draft.revision),
+                (("visa-open", i), "Reopen", Btn::Ghost, busy || dirty),
+                open(Some(draft.clone())),
+                cx,
+            ));
+        }
+        grouped_rows("visa-runtime-group", rows, cx)
     }
 }

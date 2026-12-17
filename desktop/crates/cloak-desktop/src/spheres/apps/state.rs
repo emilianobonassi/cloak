@@ -427,6 +427,8 @@ pub struct AppsUiState {
     pub activity_category_filter: &'static str,
     pub activity_search_query: String,
     pub activity_search_input: Option<Entity<InputState>>,
+    pub pending_inspect_request_id: Option<Uuid>,
+    pub inspected_request: Option<LiveActivityRow>,
     pub cached_audit_seq: Option<u64>,
     pub cached_audit_rows: Vec<LiveActivityRow>,
     pub perm_grants: Vec<PermissionGrantUiRow>,
@@ -509,6 +511,8 @@ impl Default for AppsUiState {
             activity_category_filter: "All",
             activity_search_query: String::new(),
             activity_search_input: None,
+            pending_inspect_request_id: None,
+            inspected_request: None,
             cached_audit_seq: None,
             cached_audit_rows: Vec::new(),
             perm_grants: Vec::new(),
@@ -617,6 +621,11 @@ impl AppsUiState {
         self.one_time_lease_copied = false;
         self.hermes_cloud_audit = None;
         self.draft_preview = None;
+        self.clear_request_inspection();
+        self.cached_audit_seq = None;
+        self.cached_audit_rows.clear();
+        self.activity_search_input = None;
+        self.activity_search_query.clear();
         self.scan_in_flight = false;
         self.wire_in_flight = None;
         self.agent_home_busy = None;
@@ -639,6 +648,13 @@ impl AppsUiState {
         banner
     }
 
+    pub fn clear_request_inspection(&mut self) {
+        if self.pending_inspect_request_id.take().is_some() {
+            self.selected_item_id = None;
+        }
+        self.inspected_request = None;
+    }
+
     pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {
         let target = match sub.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             Some(
@@ -654,8 +670,12 @@ impl AppsUiState {
             _ => self.active_tab,
         };
         let tab_changed = self.active_tab != target;
+        self.clear_request_inspection();
         self.active_tab = target;
-        if let Some(id) = item_id.filter(|s| !s.is_empty()) {
+        if target == AppsSubTab::LiveActivity {
+            self.pending_inspect_request_id = item_id.and_then(|id| Uuid::parse_str(id).ok());
+            self.selected_item_id = None;
+        } else if let Some(id) = item_id.filter(|s| !s.is_empty()) {
             self.selected_item_id = Some(id.to_owned());
         } else if tab_changed {
             self.selected_item_id = None;

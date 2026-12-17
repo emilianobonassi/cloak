@@ -14,6 +14,8 @@ use cloak_core::app_platform::{
 use cloak_core::permissions::{
     ContextPermissionScope, PermissionCenter, PermissionDuration, PermissionGrant,
 };
+use cloak_core::state::ActivityEntryDto;
+use cloak_platform::chrome::{AppsSubRoute, CloakDestination};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, banner, btn_pair,
     choice_strip, end_truncate, grouped_rows, header_bar, human_plural, kv_sub, list_or_notice,
@@ -205,24 +207,121 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    /// Resolve against the caller's current Door snapshot. Ledger proposal IDs are unrelated.
+    pub fn inspect_door_request(
+        &mut self,
+        id: Uuid,
+        recent: &[ActivityEntryDto],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_review.is_some() {
+            self.close_review(window, cx);
+        }
+        self.navigate_destination(
+            CloakDestination::Apps {
+                sub: AppsSubRoute::LiveActivity,
+            },
+            window,
+            cx,
+        );
+        let session = self.session.read(cx);
+        if session.locked || self.is_any_break_ui_active(cx) {
+            return;
+        }
+        let current = self
+            .service
+            .snapshot()
+            .is_ok_and(|s| !s.locked && s.service_generation == session.service_generation);
+        let request = recent.iter().find(|r| current && r.id == id);
+        self.update_apps_ui(cx, |st| {
+            st.pending_inspect_request_id = Some(id);
+            st.inspected_request = request.map(|r| LiveActivityRow {
+                request_id: Some(r.id),
+                seq: 0,
+                category: "Firewall",
+                source: r.app_name.clone(),
+                title: r.stage.clone(),
+                detail: format!("HTTP {} · {} ms", r.status_code, r.duration_ms),
+                outcome: "Logged",
+                timestamp_label: r.timestamp.to_rfc3339(),
+            });
+            st.selected_item_id = st.inspected_request.as_ref().map(|_| id.to_string());
+        });
+    }
+
     pub(super) fn render_live_activity_tab(
         &self,
         ui: &AppsUiState,
         door_port: u16,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
+        if self.session.read(cx).locked {
+            return banner(
+                NoticeTone::Neutral,
+                "Cloak is locked",
+                "Unlock to view activity.",
+                cx,
+            )
+            .into_any_element();
+        }
+        let break_mode = self.break_ui_mode(cx);
         let cursor_seq = self.session.read(cx).cursor_seq;
-        let live_audit_rows = if ui.cached_audit_seq == Some(cursor_seq) {
+        if let Some(id) = ui.pending_inspect_request_id {
+            let row = ui
+                .inspected_request
+                .as_ref()
+                .filter(|r| break_mode == BreakUiMode::Normal && r.request_id == Some(id));
+            let detail = match row {
+                Some(r) => grouped_rows(
+                    "apps-inspected-request",
+                    [
+                        kv_sub(r.source.clone(), r.title.clone(), r.detail.clone(), cx),
+                        kv_sub("Request", id.to_string(), r.timestamp_label.clone(), cx),
+                    ],
+                    cx,
+                )
+                .into_any_element(),
+                None => banner(
+                    NoticeTone::SecurityOrange,
+                    "Request unavailable",
+                    "This request may have expired or left Live Activity.",
+                    cx,
+                )
+                .into_any_element(),
+            };
+            return v_flex()
+                .gap_3()
+                .child(detail)
+                .child(act_btn(
+                    "apps-show-all-activity",
+                    "Back to Live Activity",
+                    Btn::Ghost,
+                    cx.listener(|this, _, _, cx| {
+                        this.update_apps_ui(cx, AppsUiState::clear_request_inspection)
+                    }),
+                ))
+                .into_any_element();
+        }
+        let live_audit_rows = if break_mode != BreakUiMode::Normal {
+            Vec::new()
+        } else if ui.cached_audit_seq == Some(cursor_seq) {
             ui.cached_audit_rows.clone()
         } else {
             let fresh: Vec<LiveActivityRow> = self
                 .service
                 .snapshot()
+                .ok()
+                .filter(|snap| {
+                    !snap.locked
+                        && snap.service_generation == self.session.read(cx).service_generation
+                })
                 .map(|snap| {
                     snap.recent_audit
                         .into_iter()
                         .rev()
                         .map(|ev| LiveActivityRow {
+                            request_id: None,
                             seq: ev.sequence,
                             category: if ev.event_kind.contains("proposal")
                                 || ev.event_kind.contains("owner")
@@ -250,11 +349,7 @@ impl WorkspaceWindow {
             fresh
         };
 
-        let break_mode = self.break_ui_mode(cx);
-        let mut combined: Vec<LiveActivityRow> = Vec::new();
-        if !matches!(break_mode, BreakUiMode::Empty | BreakUiMode::One) {
-            combined.extend(live_audit_rows);
-        }
+        let mut combined = live_audit_rows;
         let max_seq = combined.iter().map(|r| r.seq).max().unwrap_or(0);
         combined.extend(build_extra_activity_rows(break_mode, max_seq));
 
@@ -357,11 +452,8 @@ impl WorkspaceWindow {
             .child(header_bar(
                 format!("Live Activity ({})", human_plural(count, "event", "events")),
                 Some(
-                    format!(
-                        "SQLite WAL redacted audit + localhost:{door_port} events · virtualized \
-                         (0 pagination footers)."
-                    )
-                    .into(),
+                    format!("Recorded activity on this device · Cloak Door port {door_port}")
+                        .into(),
                 ),
                 Some(filters),
                 cx,
@@ -420,6 +512,7 @@ impl WorkspaceWindow {
                     )
                 },
             ))
+            .into_any_element()
     }
 
     pub(super) fn render_permissions_tab(

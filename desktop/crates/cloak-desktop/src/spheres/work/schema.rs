@@ -19,6 +19,8 @@ use cloak_core::spend_guard::parse_usd_to_micro;
 use cloak_core::taskmarket::{
     RichTaskDetail, RichTaskSummary, network_spec_for_chain, task_link_target,
 };
+use cloak_core::visa::{self, Brief, Command, VisaProposal};
+use cloak_desktop_service::DesktopService;
 use cloak_platform::PlatformCapabilities;
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, WORST_CJK_RTL, WORST_EMAIL, WORST_MARKUP, WORST_MULTILINE, WORST_NAME,
@@ -26,7 +28,8 @@ use cloak_ui_kit::{
     format_bytes, format_usd_micros, human_plural, pick,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const fn arkhai_evidence_label(state: ArkhaiEvidenceState) -> &'static str {
     match state {
@@ -404,8 +407,8 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
         WorkTabId::Visa,
         "visa",
         "Visa CLI Work",
-        "Workspace inspector, zero-fee ApprovalBindingV3, Tempo guard.",
-        (Mkt, AllOs, 1),
+        "Save and review drafts on this device, even offline.",
+        (Mkt, AllOs, 0),
         (
             "visa",
             "cloak_visa_status, cloak_visa_list_tasks, cloak_visa_draft_save, cloak_visa_review_draft, cloak_visa_propose_submission",
@@ -1469,6 +1472,238 @@ impl ArkhaiSubTab {
         (Self::Sell, "Sell"),
         (Self::Agents, "Agents"),
     ];
+}
+
+#[derive(Clone, Deserialize)]
+pub(super) struct VisaDraft {
+    pub task: Brief,
+    pub text: String,
+    pub revision: u64,
+    pub files: Vec<Value>,
+}
+
+pub(super) struct VisaLocalResult {
+    pub drafts: BTreeMap<String, VisaDraft>,
+    pub active: BTreeSet<String>,
+    pub message: String,
+}
+
+/// Only the local commands are reachable here. The core owns sealing and revision checks.
+pub(super) async fn visa_local_action(
+    service: &DesktopService,
+    generation: u64,
+    command: Command,
+    mut draft: Option<VisaDraft>,
+    text: String,
+) -> Result<VisaLocalResult, String> {
+    let live = service.snapshot().map_err(|e| e.to_string())?;
+    if live.locked || live.service_generation != generation {
+        return Err("Reopen Visa to continue.".into());
+    }
+    match command {
+        Command::State => draft = None,
+        Command::Save => {
+            if service.has_external_readonly_host() {
+                return Err("This workspace is read-only.".into());
+            }
+            if text.trim().is_empty() || text.len() > 64 * 1024 {
+                return Err("Enter draft text up to 64 KB.".into());
+            }
+            let saved = draft.get_or_insert_with(|| VisaDraft {
+                task: Brief {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    title: end_truncate(text.trim().lines().next().unwrap_or_default(), 56),
+                    description: String::new(),
+                    flagged: false,
+                    reward: None,
+                    source: None,
+                    due: None,
+                    review_seconds: None,
+                },
+                revision: 0,
+                text: String::new(),
+                files: Vec::new(),
+            });
+            saved.text = text;
+        }
+        Command::Review if draft.as_ref().is_some_and(|d| d.text == text) => {}
+        _ => return Err("Save this version before reviewing it.".into()),
+    }
+    let request = serde_json::from_value(json!({
+        "profile": live.security_profile, "offline": live.offline_session_enforced,
+        "terms": false, "command": command,
+        "task": draft.as_ref().map(|d| &d.task),
+        "text": draft.as_ref().map(|d| &d.text),
+        "revision": draft.as_ref().map(|d| d.revision),
+    }))
+    .map_err(|e| e.to_string())?;
+    let reply = visa::run_in(&service.data_dir(), request, || false)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut snapshot = serde_json::to_value(reply).map_err(|e| e.to_string())?;
+    let mut drafts: BTreeMap<String, VisaDraft> =
+        serde_json::from_value(snapshot["workspace"]["drafts"].take())
+            .map_err(|e| e.to_string())?;
+    let active: BTreeSet<_> = snapshot["submissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["outcome"] != "declined")
+        .filter_map(|entry| entry["task"].as_str().map(str::to_owned))
+        .collect();
+    let mut message = if drafts.is_empty() {
+        "No saved drafts yet."
+    } else {
+        "Choose a saved draft."
+    };
+    if let Some(draft) = draft {
+        drafts.retain(|id, _| id == &draft.task.id);
+        let saved = drafts
+            .get(&draft.task.id)
+            .ok_or("Reopen the saved draft.")?;
+        let expected_revision = draft
+            .revision
+            .saturating_add(u64::from(command == Command::Save));
+        if saved.revision != expected_revision
+            || saved.text != draft.text
+            || saved.task != draft.task
+            || saved.files != draft.files
+        {
+            return Err("This draft changed. Reopen it before continuing.".into());
+        }
+        message = "Draft saved on this device.";
+        if command == Command::Review {
+            if snapshot["reviewClean"] != true {
+                return Err(
+                    "Check the draft for sensitive information or untrusted instructions.".into(),
+                );
+            }
+            message = "Local review complete. Check the contents before sharing.";
+            if service.is_fixture_mode()
+                && !live.offline_session_enforced
+                && live.security_profile == SecurityProfile::PrivateCloud
+                && super::darkbloom::is_apple_silicon_host(service.platform_capabilities())
+                && let Some(proposals) = snapshot["proposals"].as_array()
+            {
+                let mut pending = proposals
+                    .iter()
+                    .filter(|p| p["taskId"] == saved.task.id && p["status"] == "pending");
+                if let Some(proposal) = pending.next() {
+                    if pending.next().is_some() || active.contains(&saved.task.id) {
+                        return Err("Resolve the existing Visa records for this task first.".into());
+                    }
+                    let proposal =
+                        serde_json::from_value(proposal.clone()).map_err(|e| e.to_string())?;
+                    revalidate_visa_free_fixture(service, saved, &snapshot, proposal)?;
+                    message = "Free test proposal verified. Nothing was sent.";
+                }
+            }
+        }
+    }
+    Ok(VisaLocalResult {
+        drafts,
+        active,
+        message: message.into(),
+    })
+}
+
+fn revalidate_visa_free_fixture(
+    service: &DesktopService,
+    draft: &VisaDraft,
+    snapshot: &Value,
+    proposal: VisaProposal,
+) -> Result<(), String> {
+    use cloak_core::agent_home::PolicyEpochStore;
+    use cloak_core::approval_contract::{
+        ApprovalStage, ExecutionRevalidationInput, verify_approval_binding_for_execution,
+    };
+    use cloak_core::jcs::sha256_prefixed_jcs;
+    if !visa::inspect().ready {
+        return Err(
+            "Local review complete. Verify the Visa CLI to check the test proposal.".into(),
+        );
+    }
+    let now = chrono::Utc::now();
+    let live = service.snapshot().map_err(|e| e.to_string())?;
+    let policy = PolicyEpochStore::open(&service.data_dir())
+        .current(now)
+        .map_err(|e| e.to_string())?
+        .ok_or("Refresh the current policy before checking this proposal.")?;
+    let id = &draft.task.id;
+    let changed = "The draft, terms, or fee changed. Only free submissions can be checked.";
+    let listing = snapshot["workspace"]["results"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["task"]["id"].as_str() == Some(id.as_str()))
+        })
+        .ok_or(changed)?;
+    let binding = &proposal.approval_binding_v3;
+    if live.locked
+        || live.offline_session_enforced
+        || live.security_profile != SecurityProfile::PrivateCloud
+        || live.policy_epoch != policy.policy_epoch
+        || policy.dimensions.security_profile != live.security_profile
+        || policy.dimensions.offline_session_enforced != live.offline_session_enforced
+        || policy.dimensions.tor_running != live.tor_available
+        || policy.dimensions.apps_paused != live.apps_paused
+        || snapshot["policyEpoch"] != policy.policy_epoch
+        || snapshot["postureHash"] != policy.posture_hash
+        || proposal.project != "personal"
+        || proposal.id != binding.approval_id.to_string()
+        || proposal.policy_epoch != policy.policy_epoch
+        || proposal.posture_hash != policy.posture_hash
+        || proposal.expires_at != binding.expires_at_rfc3339
+        || draft.task.flagged
+        || draft.task.due.is_none_or(|due| due <= now.timestamp())
+        || listing["verifiedWorker"] != true
+        || listing["task"] != json!(draft.task)
+        || listing["eligible"] != true
+        || listing["deposit"] != 0
+        || listing["feeCap"] != 0
+        || listing["terms"] != proposal.terms_sha256
+        || draft.task.source.as_ref() != Some(&proposal.terms_sha256)
+        || draft.revision != proposal.draft_revision
+        || proposal.max_cost_micro_usd != 0
+        || binding.max_cost_micro_usd != 0
+    {
+        return Err(changed.into());
+    }
+    // Match the core's canonical draft digest using only redacted attachment metadata.
+    let files: Vec<_> = draft
+        .files
+        .iter()
+        .map(|f| {
+            json!({
+                "name": f["name"], "mime": f["mime"], "digest": f["digest"], "size": f["size"],
+            })
+        })
+        .collect();
+    let digest = sha256_prefixed_jcs(&json!({
+        "taskId": id, "revision": draft.revision, "text": draft.text, "files": files,
+    }))
+    .map_err(|e| e.to_string())?;
+    if digest != proposal.draft_sha256 {
+        return Err(changed.into());
+    }
+    let artifact = sha256_prefixed_jcs(&json!({
+        "schema": "cloak.visa.free-submit.v1", "taskId": id, "draftRevision": draft.revision,
+        "draftSha256": digest, "termsSha256": proposal.terms_sha256, "maxCostMicroUsd": 0, "currency": "OUSD",
+    })).map_err(|e| e.to_string())?;
+    verify_approval_binding_for_execution(
+        binding,
+        &ExecutionRevalidationInput {
+            live_policy: &policy,
+            expected_operation_kind: "cloak_visa_propose_submission",
+            expected_stage: ApprovalStage::FinalPublish,
+            expected_destination: &format!("visa:taskmarket:submit:{id}"),
+            live_artifact_or_args_sha256: &artifact,
+            actual_cost_micro_usd: 0,
+            expected_currency: "OUSD",
+            now,
+        },
+    )
+    .map_err(|_| changed.to_owned())
 }
 
 pub fn check_visa_tempo_collision(

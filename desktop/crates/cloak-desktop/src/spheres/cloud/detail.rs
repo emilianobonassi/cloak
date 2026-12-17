@@ -15,11 +15,16 @@ use super::state::{
     ProviderHealthReport, ProviderVaultSnapshot, StampedNote, VeniceLiveRateRow,
     VeniceLiveSnapshot, discover_live_tor_proxy_in, mask_secret_hint,
 };
-use crate::state::{AbortSlot, CloakSphere, GuardToken, spawn_guarded};
+use crate::runtime_packs::{RuntimePackStatus, inspect_single_pack_readonly};
+use crate::state::{
+    AbortSlot, CloakSphere, GuardToken, MissingPack, Readiness, ReadinessChecks, readiness,
+    spawn_guarded,
+};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::cloud_usage::VeniceAccountStatus;
 use cloak_core::credentials::{EncryptedCredentialStore, WalletSigningKey as SecretBuf};
 use cloak_core::diagnostics::redact_diagnostic_text;
+use cloak_core::hyperv_guest::zkapi_supported_on_platform;
 use cloak_core::opengradient::registry::fetch_active_tees;
 use cloak_core::opengradient::x402::fetch_opg_wallet_status;
 use cloak_core::opengradient::{
@@ -30,9 +35,10 @@ use cloak_core::orbio::oauth::OrbioOAuthManager;
 use cloak_core::orbio::{ORBIO_API_V1_BASE, ORBIO_MAC_REDIRECT_URI, OrbioConnectionState};
 use cloak_core::pearl::{PearlResidency, StorePromptsPosture, validate_custom_base_url};
 use cloak_core::provider_registry::{
-    EvaluatedPrivacyTaxonomy, PaymentVisibility, ProviderAuthType, ProviderDefinition,
+    EvaluatedPrivacyTaxonomy, ExecutionLocation, PaymentVisibility, ProviderAuthType,
+    ProviderDefinition, ProviderRegistry,
 };
-use cloak_core::security_profile::SecurityProfile;
+use cloak_core::security_profile::{PlatformKind, SecurityProfile};
 use cloak_core::state::constant_time_eq;
 use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_core::vault::WalletKind;
@@ -69,6 +75,7 @@ impl Global for CloudLinkTimer {}
 #[derive(Default)]
 struct CloudJobs {
     scope: Option<GuardToken>,
+    missing_pack: Option<MissingPack>,
     scan: AbortSlot,
     key: AbortSlot,
 }
@@ -1084,6 +1091,21 @@ fn static_provider_rows(
     })
 }
 
+impl CloudUiState {
+    fn clear_provider_checks(&mut self) {
+        self.provider_health.clear();
+        self.near_proof_verified_stamp = None;
+        self.blackthorn_policy_verified_stamp = None;
+        self.pearl_residency_verified_stamp = None;
+        self.pearl_residency_verified_host = None;
+        self.venice_live = None;
+    }
+
+    fn checking_keys(&self) -> bool {
+        self.vault_scan_busy || self.provider_key_busy || !self.vault_snapshot.loaded
+    }
+}
+
 impl WorkspaceWindow {
     fn cloud_state<'a>(&self, cx: &'a App) -> Option<&'a CloudUiState> {
         cx.try_global::<CloudSphereGlobal>()?
@@ -1127,6 +1149,7 @@ impl WorkspaceWindow {
             return;
         }
         jobs.scope = scope;
+        jobs.missing_pack = None;
         jobs.scan.cancel();
         jobs.key.cancel();
         let Some(st) = cx
@@ -1143,9 +1166,9 @@ impl WorkspaceWindow {
         st.provider_key_gen = st.provider_key_gen.saturating_add(1);
         st.provider_health_busy = None;
         st.vault_scan_busy = false;
-        if st.provider_key_busy {
-            st.vault_snapshot.loaded = false;
-        }
+        st.vault_snapshot = ProviderVaultSnapshot::default();
+        st.clear_provider_checks();
+        st.status_notice = None;
         st.provider_key_busy = false;
         cx.notify();
     }
@@ -1429,9 +1452,11 @@ impl WorkspaceWindow {
         let st = cx
             .default_global::<CloudSphereGlobal>()
             .entry_mut(&self.window_id);
-        if !force && st.vault_scan_busy {
+        if st.provider_key_busy || (!force && st.vault_scan_busy) {
             return;
         }
+        let incognito = st.active_tab == CloudTab::Provider(CloudProviderKey::Orbio)
+            && st.orbio_mode == OrbioModeTab::Incognito;
         st.vault_scan_gen = st.vault_scan_gen.saturating_add(1);
         let slot = cx.global::<CloudJobStore>().0[&self.window_id].scan.clone();
         let data_dir = self.service.data_dir();
@@ -1444,20 +1469,46 @@ impl WorkspaceWindow {
             move |this, cx| this.cloud_guard(cx, start, |st| st.vault_scan_gen),
             async move {
                 bg.spawn(async move {
-                    inspect_credentials_vault_readonly(&data_dir, start.effective_profile)
+                    let missing = if incognito {
+                        match inspect_single_pack_readonly(&data_dir, "orbio_incognito") {
+                            RuntimePackStatus::Unpublished => Some(MissingPack::Unpublished),
+                            status if status.is_on_disk() => None,
+                            _ => Some(MissingPack::Installable),
+                        }
+                    } else {
+                        None
+                    };
+                    (
+                        inspect_credentials_vault_readonly(&data_dir, start.effective_profile),
+                        missing,
+                    )
                 })
                 .await
             },
-            |this, snap, cx| {
+            |this, (snap, missing), cx| {
+                cx.default_global::<CloudJobStore>()
+                    .0
+                    .entry(this.window_id.clone())
+                    .or_default()
+                    .missing_pack = missing;
                 this.update_cloud_ui(cx, |st| {
                     st.vault_scan_busy = false;
+                    if snap.vault_error.is_some()
+                        || snap.configured_keys != st.vault_snapshot.configured_keys
+                    {
+                        st.clear_provider_checks();
+                    }
                     st.vault_snapshot = snap;
                 });
             },
         );
-        cx.default_global::<CloudSphereGlobal>()
-            .entry_mut(&self.window_id)
-            .vault_scan_busy = started;
+        let st = cx
+            .default_global::<CloudSphereGlobal>()
+            .entry_mut(&self.window_id);
+        st.vault_scan_busy = started;
+        if started {
+            cx.notify();
+        }
     }
 
     fn change_provider_key_action(
@@ -1476,6 +1527,10 @@ impl WorkspaceWindow {
         let st = cx
             .default_global::<CloudSphereGlobal>()
             .entry_mut(&self.window_id);
+        if st.checking_keys() || st.vault_snapshot.vault_error.is_some() {
+            return;
+        }
+        st.clear_provider_checks();
         st.provider_key_gen = st.provider_key_gen.saturating_add(1);
         let jobs = &cx.global::<CloudJobStore>().0[&self.window_id];
         let slot = jobs.key.clone();
@@ -1553,6 +1608,67 @@ impl WorkspaceWindow {
         self.update_cloud_ui(cx, |st| st.provider_key_busy = started);
     }
 
+    fn provider_readiness(
+        &self,
+        key: CloudProviderKey,
+        ui: &CloudUiState,
+        stamp: CloudPostureStamp,
+        cx: &App,
+    ) -> Readiness {
+        let route = key.active_route_id(ui.orbio_mode, ui.og_mode);
+        let def = ProviderRegistry::bundled()
+            .get(route)
+            .filter(|d| d.id == route);
+        let loopback = def.is_some_and(|d| {
+            d.privacy_matrix.execution_location == ExecutionLocation::ExternalLoopback
+        });
+        let invalid_local_endpoint = (loopback
+            && def.is_some_and(|d| {
+                !cloak_core::local_models_studio::is_strict_loopback_endpoint(&d.base_url)
+            }))
+            || (key == CloudProviderKey::Blackthorn && ui.blackthorn_loopback_port == 0);
+        let missing_pack = cx
+            .try_global::<CloudJobStore>()
+            .and_then(|jobs| jobs.0.get(&self.window_id))
+            .and_then(|jobs| jobs.missing_pack);
+        let session = self.session.read(cx);
+        let state = readiness(ReadinessChecks {
+            locked: session.locked,
+            mode: self.break_ui_mode(cx),
+            offline_forbidden: stamp.offline && !loopback,
+            local_only_forbidden: session.security_profile == SecurityProfile::LocalOnly,
+            anon_cloud_forbidden: stamp.effective_profile == SecurityProfile::AnonCloud
+                && key != CloudProviderKey::Zkapi,
+            missing_pack,
+            invalid_local_endpoint,
+            key_access_denied: ui.vault_snapshot.vault_error.is_some(),
+        });
+        if state != Readiness::Ready {
+            return state;
+        }
+        if ui.checking_keys() {
+            return Readiness::Blocked("Checking…", None);
+        }
+        let platform = PlatformKind::current();
+        if !def.is_some_and(|d| d.supported_platforms.supports(platform))
+            || (key == CloudProviderKey::Zkapi && !zkapi_supported_on_platform(platform))
+        {
+            return Readiness::Blocked("Unavailable for this build", None);
+        }
+        if key == CloudProviderKey::Chutes && ui.chutes_e2ee_enabled {
+            return Readiness::Blocked("Encrypted Chutes requests are unavailable", None);
+        }
+        if ui.provider_uses_tor(key, stamp.effective_profile) && !stamp.tor_available {
+            return Readiness::Blocked("Tor is off", Some("Start Tor"));
+        }
+        if key == CloudProviderKey::Zkapi
+            && !self.service.door_gateway_snapshot().paranoid.zkapi_ready
+        {
+            return Readiness::Blocked("zkAPI is unavailable on this device", None);
+        }
+        Readiness::Ready
+    }
+
     fn trigger_provider_health_probe(
         &self,
         key: CloudProviderKey,
@@ -1561,28 +1677,15 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.ensure_cloud_session_observer(cx);
+        self.sync_cloud_jobs(cx);
         let Some((snap_ui, live)) = self.live_cloud_ctx(cx) else {
             return;
         };
-        if live.offline || live.effective_profile == SecurityProfile::LocalOnly {
-            return self.update_cloud_ui(cx, |st| {
-                st.set_notice(
-                    "Blocked by Local only or Offline Session (0 bytes sent).",
-                    live,
-                );
-            });
+        if snap_ui.active_tab != CloudTab::Provider(key) || snap_ui.provider_health_busy.is_some() {
+            return;
         }
-        if !is_cloud_tab_allowed(
-            CloudTab::Provider(key),
-            live.effective_profile,
-            live.offline,
-        ) {
-            return self.update_cloud_ui(cx, |st| {
-                st.set_notice(
-                    "This provider is not allowed under the active Security Profile.",
-                    live,
-                );
-            });
+        if let Readiness::Blocked(reason, _) = self.provider_readiness(key, &snap_ui, live, cx) {
+            return self.update_cloud_ui(cx, |st| st.set_notice(reason, live));
         }
         let route_id = provider_vault_route_id(key, &snap_ui);
         let data_dir = self.service.data_dir();
@@ -2144,8 +2247,11 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let sess_locked = self.session.read(cx).locked;
-        let live_disabled = sess_locked || self.is_any_break_ui_active(cx);
         let key = schema.key;
+        let state = self.provider_readiness(key, ui, stamp, cx);
+        let checking = !sess_locked && !self.is_any_break_ui_active(cx) && ui.checking_keys();
+        let denied = ui.vault_snapshot.vault_error.is_some();
+        let live_disabled = sess_locked || self.is_any_break_ui_active(cx) || checking || denied;
         let route_id = provider_vault_route_id(key, ui);
         let accepts_key = provider_accepts_api_key(key, def_opt);
         let saved_mask = ui.vault_snapshot.configured_keys.get(route_id).cloned();
@@ -2154,7 +2260,9 @@ impl WorkspaceWindow {
         let health = ui
             .provider_health
             .get(&key)
-            .filter(|r| r.stamp == stamp)
+            .filter(|r| {
+                r.stamp == stamp && state == Readiness::Ready && ui.provider_health_busy.is_none()
+            })
             .cloned();
         let probe_busy = ui.provider_health_busy == Some(key);
         let any_probe_busy = ui.provider_health_busy.is_some();
@@ -2169,19 +2277,14 @@ impl WorkspaceWindow {
                 None,
             )
         };
-        let can_probe = !live_disabled
-            && !stamp.offline
-            && stamp.effective_profile != SecurityProfile::LocalOnly
-            && pearl_endpoint_err.is_none()
-            && is_cloud_tab_allowed(
-                CloudTab::Provider(key),
-                stamp.effective_profile,
-                stamp.offline,
-            )
-            && !(ui.provider_uses_tor(key, stamp.effective_profile) && !stamp.tor_available);
+        let can_probe = state == Readiness::Ready && pearl_endpoint_err.is_none();
 
-        let vault_sub = if let Some(ref err) = ui.vault_snapshot.vault_error {
-            format!("Vault read error: {err}")
+        let vault_sub = if checking {
+            "Checking…".to_owned()
+        } else if sess_locked || self.is_any_break_ui_active(cx) {
+            "Saved keys are hidden.".to_owned()
+        } else if denied {
+            "Saved keys unavailable. Your keys are unchanged.".to_owned()
         } else if key == CloudProviderKey::Orbio {
             let oauth_lbl = ui
                 .vault_snapshot
@@ -2238,9 +2341,16 @@ impl WorkspaceWindow {
             vault_sub,
             (
                 format!("cloud-vault-refresh-{}", key.id()),
-                "Refresh Vault",
+                pick(
+                    checking,
+                    "Checking…",
+                    pick(denied, "Retry access", "Refresh Vault"),
+                ),
                 Btn::Ghost,
-                live_disabled || ui.provider_key_busy || ui.vault_scan_busy,
+                sess_locked
+                    || self.is_any_break_ui_active(cx)
+                    || ui.provider_key_busy
+                    || ui.vault_scan_busy,
             ),
             cx.listener(|this, _, _, cx| this.trigger_cloud_vault_scan(true, cx)),
             cx,
@@ -2371,26 +2481,18 @@ impl WorkspaceWindow {
             }
         }
 
-        let probe_sub = match &health {
-            Some(r) => match &r.detail {
-                Some(d) => format!("{} · {}", r.summary, end_truncate(d, 92)),
-                None => r.summary.clone(),
-            },
-            None => {
-                if let Some(ref err) = pearl_endpoint_err {
-                    err.clone()
-                } else {
-                    let via = pick(
-                        ui.provider_uses_tor(key, stamp.effective_profile),
-                        "Tor circuit",
-                        "direct HTTPS",
-                    );
-                    format!(
-                        "Run a live off-UI-thread balance & endpoint check ({via}; blocked in \
-                         Local only / Offline)."
-                    )
-                }
-            }
+        let probe_sub = match state {
+            Readiness::Blocked(reason, Some(action)) => format!("{reason} · {action}"),
+            Readiness::Blocked(reason, None) => reason.to_owned(),
+            Readiness::Ready if probe_busy => "Checking…".to_owned(),
+            Readiness::Ready => pearl_endpoint_err.unwrap_or_else(|| {
+                let via = pick(
+                    ui.provider_uses_tor(key, stamp.effective_profile),
+                    "Tor",
+                    "the selected route",
+                );
+                format!("Check this provider’s connection and balance over {via}.")
+            }),
         };
         let base_for_probe = base_url.clone();
         let near_hint = (key == CloudProviderKey::Near)
@@ -2400,7 +2502,11 @@ impl WorkspaceWindow {
             .gap_1()
             .child(btn(
                 format!("cloud-health-probe-{}", key.id()),
-                pick(probe_busy, "Checking…", "Check Health & Balance"),
+                pick(
+                    checking || probe_busy,
+                    "Checking…",
+                    "Check Health & Balance",
+                ),
                 Btn::Primary,
                 !can_probe || any_probe_busy,
                 cx.listener(move |this, _, _, cx| {
@@ -2456,19 +2562,23 @@ impl WorkspaceWindow {
     pub(super) fn render_provider_detail(
         &self,
         schema: &CloudProviderSchema,
-        ui: &CloudUiState,
+        _ui: &CloudUiState,
         taxonomy: &EvaluatedPrivacyTaxonomy,
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.ensure_cloud_session_observer(cx);
+        self.sync_cloud_jobs(cx);
         if !self.session.read(cx).locked
             && !self.is_any_break_ui_active(cx)
-            && !ui.vault_snapshot.loaded
-            && !ui.vault_scan_busy
+            && self
+                .cloud_state(cx)
+                .is_some_and(|st| !st.vault_snapshot.loaded && !st.vault_scan_busy)
         {
             self.trigger_cloud_vault_scan(false, cx);
         }
+        // The caller's snapshot can predate a route or policy change in this render.
+        let ui = &cx.global::<CloudSphereGlobal>().read_for(&self.window_id);
         let dark = cx.theme().is_dark();
         let active_id = schema.key.active_route_id(ui.orbio_mode, ui.og_mode);
         let def_opt = schema.route_def_by_id(active_id);
@@ -2512,6 +2622,11 @@ impl WorkspaceWindow {
                 )
             })
             .when_some(schema.platform_note.clone(), |el, note| {
+                let note = if schema.key == CloudProviderKey::Zkapi && schema.platform_supported {
+                    "zkAPI requires a connected client and Tor on this device.".to_owned()
+                } else {
+                    note
+                };
                 let tone = if schema.platform_supported {
                     NoticeTone::Neutral
                 } else {
@@ -2529,7 +2644,9 @@ impl WorkspaceWindow {
             })
             .child(self.render_provider_modes_group(schema, taxonomy, dark, cx))
             .child(self.render_provider_vault_and_health_group(schema, def_opt, ui, stamp, cx))
-            .child(self.render_provider_specific_panel(schema, def_opt, ui, stamp, cx))
+            .when(!self.session.read(cx).locked, |el| {
+                el.child(self.render_provider_specific_panel(schema, def_opt, ui, stamp, cx))
+            })
             .when_some(def_opt, |el, def| {
                 let (pm, cap) = (&def.privacy_matrix, &def.capabilities);
                 let payment = match &pm.payment_visibility {
@@ -2772,10 +2889,11 @@ impl WorkspaceWindow {
         }
         let (group_id, rows): (&'static str, Vec<AnyElement>) = match schema.key {
             K::Orbio => {
-                let live_disabled = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
-                let orbio_can = !live_disabled
-                    && !stamp.offline
-                    && stamp.effective_profile == SecurityProfile::PrivateCloud;
+                let live_disabled = self.session.read(cx).locked
+                    || self.is_any_break_ui_active(cx)
+                    || ui.checking_keys()
+                    || ui.vault_snapshot.vault_error.is_some();
+                let orbio_can = self.provider_readiness(K::Orbio, ui, stamp, cx) == Readiness::Ready;
                 let orbio_sub = ui
                     .orbio_pkce_status
                     .as_ref()
@@ -2933,10 +3051,7 @@ impl WorkspaceWindow {
                 ],
             ),
             K::OpenRouter => {
-                let live_disabled = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
-                let or_can = !live_disabled
-                    && !stamp.offline
-                    && stamp.effective_profile == SecurityProfile::PrivateCloud;
+                let or_can = self.provider_readiness(K::OpenRouter, ui, stamp, cx) == Readiness::Ready;
                 let or_sub = ui
                     .openrouter_pkce_status
                     .as_ref()
@@ -3026,13 +3141,10 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sess_locked = self.session.read(cx).locked;
         let tor_blocked = ui.near_via_tor && !stamp.tor_available;
         let verified = !tor_blocked && ui.near_proof_verified_stamp == Some(stamp);
         let busy = ui.provider_health_busy == Some(CloudProviderKey::Near);
-        let base_url = def_opt
-            .map(|d| d.base_url.clone())
-            .unwrap_or_else(|| "https://cloud-api.near.ai/v1".into());
+        let base_url = def_opt.map(|d| d.base_url.clone()).unwrap_or_default();
         let near_model = schema.models.first().map(|m| m.upstream_model_id.clone());
         let traces = preview_near_traces(self.break_ui_mode(cx));
         let trace = traces
@@ -3052,8 +3164,8 @@ impl WorkspaceWindow {
                             pick(verified, "Re-fetch Report", "Fetch Enclave Report"),
                         ),
                         Btn::Primary,
-                        sess_locked
-                            || self.is_any_break_ui_active(cx)
+                        self.provider_readiness(CloudProviderKey::Near, ui, stamp, cx)
+                            != Readiness::Ready
                             || tor_blocked
                             || ui.provider_health_busy.is_some(),
                         cx.listener(move |this, _, _, cx| {
@@ -3423,7 +3535,8 @@ impl WorkspaceWindow {
                             "Verify Residency",
                         ),
                         Btn::Primary,
-                        sess_locked || self.is_any_break_ui_active(cx) || tor_blocked || ui.provider_health_busy.is_some(),
+                        self.provider_readiness(CloudProviderKey::Pearl, ui, stamp, cx) != Readiness::Ready
+                            || tor_blocked || ui.provider_health_busy.is_some(),
                         cx.listener(move |this, _, _, cx| {
                             let Some((snap, live)) = this.live_cloud_ctx(cx) else { return };
                             let d = pearl_draft_text(&snap, cx);
@@ -3877,7 +3990,6 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let sess_locked = self.session.read(cx).locked;
         let policy_sha = compute_blackthorn_policy_sha256(BLACKTHORN_LIVE_POLICY.as_bytes());
         let sha_matches = policy_sha == BLACKTHORN_EXPECTED_POLICY_SHA256;
         let tor_blocked = ui.blackthorn_via_tor && !stamp.tor_available;
@@ -3899,8 +4011,8 @@ impl WorkspaceWindow {
                             pick(verified, "Re-verify Policy", "Verify Policy & Bridge"),
                         ),
                         Btn::Primary,
-                        sess_locked
-                            || self.is_any_break_ui_active(cx)
+                        self.provider_readiness(CloudProviderKey::Blackthorn, ui, stamp, cx)
+                            != Readiness::Ready
                             || tor_blocked
                             || !sha_matches
                             || ui.provider_health_busy.is_some(),

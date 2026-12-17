@@ -10,6 +10,7 @@ use cloak_ui_kit::{
     WORST_SHORT_NAME, WORST_SUFFIX_NAME, WORST_VIETNAMESE, WORST_ZWJ_EMOJI, pick, pipe_parse,
 };
 use std::collections::BTreeSet;
+use uuid::Uuid;
 
 /// All 19 canonical Agent Home MCP domains (17 core + Zama + Arcium Blackthorn).
 pub const ALL_MCP_DOMAINS: &[(&str, &str)] = &[
@@ -83,6 +84,7 @@ pub struct JobJournalUiRow {
 
 #[derive(Debug, Clone)]
 pub struct LiveActivityRow {
+    pub request_id: Option<Uuid>,
     pub seq: u64,
     pub category: &'static str,
     pub source: String,
@@ -334,6 +336,7 @@ pub fn build_job_journal_rows(mode: BreakUiMode) -> Vec<JobJournalUiRow> {
 pub fn build_extra_activity_rows(mode: BreakUiMode, base_seq: u64) -> Vec<LiveActivityRow> {
     let mk = |seq, category, source: String, title: String, detail: String, outcome, ts: String| {
         LiveActivityRow {
+            request_id: None,
             seq,
             category,
             source,
