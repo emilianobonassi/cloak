@@ -818,6 +818,25 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
         let explicit_keychain_path =
             std::env::var_os("CLOAK_MACOS_KEYCHAIN_PATH").filter(|v| !v.is_empty());
 
+        let resolve = |key: Option<[u8; 32]>, source: &str| match key {
+            Some(key) => ResolvedMacOsKey::Key(key),
+            None => ResolvedMacOsKey::MissingOrLocked(
+                format!(
+                    "{source} item '{service}' returned an unexpected key length (expected 32 bytes)."
+                ),
+                "Verify the original 'sh.regents.cloak.conversations' Keychain item \
+                 from Cloak 0.11.5; source files were left untouched."
+                    .into(),
+            ),
+        };
+        let cancelled = || {
+            ResolvedMacOsKey::MissingOrLocked(
+                "macOS Keychain access was cancelled.".into(),
+                "Retry import and allow read-only Keychain access to decrypt legacy conversations."
+                    .into(),
+            )
+        };
+
         // Signed production 0.11.5 macOS installs store `sh.regents.cloak.conversations` in the
         // Data Protection Keychain (`367G3Z7G3J.sh.regents.cloak`), which `/usr/bin/security`
         // cannot read. Try read-only, non-interactive `SecItemCopyMatching` first before falling
@@ -831,19 +850,9 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                 Some(MACOS_KEYCHAIN_ACCESS_GROUP),
             ) {
                 Ok(raw_bytes) => {
-                    if let Some(key) = decode_raw_keychain_key_bytes(&raw_bytes) {
-                        return ResolvedMacOsKey::Key(key);
-                    }
-                    return ResolvedMacOsKey::MissingOrLocked(
-                        format!(
-                            "Data Protection Keychain item '{service}' returned an unexpected key \
-                             length (expected 32 bytes)."
-                        ),
-                        concat!(
-                            "Verify the original 'sh.regents.cloak.conversations' Keychain item ",
-                            "from Cloak 0.11.5; source files were left untouched."
-                        )
-                        .into(),
+                    return resolve(
+                        decode_raw_keychain_key_bytes(&raw_bytes),
+                        "Data Protection Keychain",
                     );
                 }
                 Err(DataProtectionKeychainError::NotFound) => {}
@@ -864,16 +873,7 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                         .into(),
                     );
                 }
-                Err(DataProtectionKeychainError::AuthCanceled { .. }) => {
-                    return ResolvedMacOsKey::MissingOrLocked(
-                        "macOS Keychain access was cancelled.".into(),
-                        concat!(
-                            "Retry import and allow read-only Keychain access to decrypt ",
-                            "legacy conversations."
-                        )
-                        .into(),
-                    );
-                }
+                Err(DataProtectionKeychainError::AuthCanceled { .. }) => return cancelled(),
                 Err(DataProtectionKeychainError::OsStatus { status }) => {
                     return ResolvedMacOsKey::MissingOrLocked(
                         format!("macOS Data Protection Keychain read failed (OSStatus {status})."),
@@ -913,24 +913,9 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
         if let Some(kc_path) = explicit_keychain_path {
             cmd.arg(kc_path);
         }
-        let out = cmd.output();
-        match out {
+        match cmd.output() {
             Ok(res) if res.status.success() => {
-                if let Some(key) = decode_macos_keychain_key_bytes(&res.stdout) {
-                    ResolvedMacOsKey::Key(key)
-                } else {
-                    ResolvedMacOsKey::MissingOrLocked(
-                        format!(
-                            "Keychain item '{service}' returned an unexpected key length \
-                             (expected 32 bytes)."
-                        ),
-                        concat!(
-                            "Verify the original 'sh.regents.cloak.conversations' Keychain item ",
-                            "from Cloak 0.11.5; source files were left untouched."
-                        )
-                        .into(),
-                    )
-                }
+                resolve(decode_macos_keychain_key_bytes(&res.stdout), "Keychain")
             }
             Ok(res) => {
                 let stderr = String::from_utf8_lossy(&res.stderr);
@@ -964,14 +949,7 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
                         guidance,
                     )
                 } else if stderr.contains("User canceled") || code == Some(128) {
-                    ResolvedMacOsKey::MissingOrLocked(
-                        "macOS Keychain access was cancelled.".into(),
-                        concat!(
-                            "Retry import and allow read-only Keychain access to decrypt ",
-                            "legacy conversations."
-                        )
-                        .into(),
-                    )
+                    cancelled()
                 } else if stderr.contains("interaction is not allowed") || code == Some(36) {
                     ResolvedMacOsKey::MissingOrLocked(
                         "macOS Keychain is locked and cannot prompt interactively.".into(),
@@ -1016,15 +994,9 @@ fn read_macos_keychain_conversation_key_readonly(dev_namespace: bool) -> Resolve
 fn decode_hex_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
     let text = std::str::from_utf8(raw).ok()?.trim();
     let hex_str = text.strip_prefix("0x").unwrap_or(text);
-    if hex_str.len() == 64 && hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let decoded = hex::decode(hex_str).ok()?;
-        if decoded.len() == 32 {
-            let mut out = [0u8; 32];
-            out.copy_from_slice(&decoded);
-            return Some(out);
-        }
-    }
-    None
+    let mut key = [0; 32];
+    hex::decode_to_slice(hex_str, &mut key).ok()?;
+    Some(key)
 }
 
 /// Decodes raw `CFData` bytes returned directly by `SecItemCopyMatching` (never strips trailing
@@ -1032,12 +1004,7 @@ fn decode_hex_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
 /// ending in `0x0a`/`0x0d` are preserved intact).
 #[cfg(target_os = "macos")]
 fn decode_raw_keychain_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
-    if raw.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(raw);
-        return Some(out);
-    }
-    decode_hex_key_bytes(raw)
+    raw.try_into().ok().or_else(|| decode_hex_key_bytes(raw))
 }
 
 /// Decodes stdout from `/usr/bin/security find-generic-password -w` (which appends a single `\n`
@@ -1045,21 +1012,11 @@ fn decode_raw_keychain_key_bytes(raw: &[u8]) -> Option<[u8; 32]> {
 /// stripping `\r` so a valid 32-byte key ending in `0x0d` is never truncated to 31 bytes.
 #[cfg(target_os = "macos")]
 fn decode_macos_keychain_key_bytes(stdout: &[u8]) -> Option<[u8; 32]> {
-    let mut trimmed = stdout.strip_suffix(b"\n").unwrap_or(stdout);
-    if trimmed.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(trimmed);
-        return Some(out);
+    let trimmed = stdout.strip_suffix(b"\n").unwrap_or(stdout);
+    if let Ok(key) = trimmed.try_into() {
+        return Some(key);
     }
-    if let Some(stripped) = trimmed.strip_suffix(b"\r") {
-        trimmed = stripped;
-    }
-    if trimmed.len() == 32 {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(trimmed);
-        return Some(out);
-    }
-    decode_hex_key_bytes(trimmed)
+    decode_raw_keychain_key_bytes(trimmed.strip_suffix(b"\r").unwrap_or(trimmed))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1360,86 +1317,66 @@ fn read_macos_conversations_readonly(
         let byte_len = raw.len() as u64;
         batch.bytes_preserved = batch.bytes_preserved.saturating_add(byte_len);
 
+        let skip = |id, reason: String, guidance: &str| {
+            batch
+                .unreadable_entries
+                .push(unreadable(kind, path, id, byte_len, reason, guidance));
+        };
         let Ok(file_uuid) = Uuid::parse_str(&stem) else {
-            batch.unreadable_entries.push(unreadable(
-                kind,
-                path,
+            skip(
                 stem,
-                byte_len,
-                "Filename is not a valid legacy conversation UUID.",
-                concat!(
-                    "Restore the original <UUID>.conversation filename before retrying; ",
-                    "source file was left untouched."
-                ),
-            ));
+                "Filename is not a valid legacy conversation UUID.".into(),
+                "Restore the original <UUID>.conversation filename before retrying; \
+                 source file was left untouched.",
+            );
             continue;
         };
 
         let aad_str = file_uuid.hyphenated().to_string().to_ascii_uppercase();
         if raw.len() < 28 {
-            batch.unreadable_entries.push(unreadable(
-                kind,
-                path,
+            skip(
                 aad_str,
-                byte_len,
-                "Sealed .conversation file is truncated (< 28-byte AEAD header + tag).",
-                concat!(
-                    "Restore this conversation from a Time Machine or .cloaklibrary backup; ",
-                    "the damaged file was preserved untouched."
-                ),
-            ));
+                "Sealed .conversation file is truncated (< 28-byte AEAD header + tag).".into(),
+                "Restore this conversation from a Time Machine or .cloaklibrary backup; \
+                 the damaged file was preserved untouched.",
+            );
             continue;
         }
 
         let nonce = Nonce::from_slice(&raw[..12]);
-        let plaintext = match cipher.decrypt(
-            nonce,
-            Payload {
-                msg: &raw[12..],
-                aad: aad_str.as_bytes(),
-            },
-        ) {
-            Ok(p) => p,
-            Err(_) => {
-                batch.unreadable_entries.push(unreadable(
-                    kind,
-                    path,
-                    aad_str,
-                    byte_len,
-                    "ChaCha20-Poly1305 authentication failed (wrong Keychain key or corrupted data).",
-                    concat!(
-                        "Verify the original macOS Keychain key 'sh.regents.cloak.conversations' ",
-                        "and retry. File was kept untouched without generating a replacement key."
-                    ),
-                ));
-                continue;
-            }
+        let payload = Payload {
+            msg: &raw[12..],
+            aad: aad_str.as_bytes(),
+        };
+        let Ok(plaintext) = cipher.decrypt(nonce, payload) else {
+            skip(
+                aad_str,
+                "ChaCha20-Poly1305 authentication failed (wrong Keychain key or corrupted data)."
+                    .into(),
+                "Verify the original macOS Keychain key 'sh.regents.cloak.conversations' \
+                 and retry. File was kept untouched without generating a replacement key.",
+            );
+            continue;
         };
 
         let conv: SwiftConversation = match serde_json::from_slice(&plaintext) {
             Ok(c) => c,
             Err(e) => {
-                batch.unreadable_entries.push(unreadable(
-                    kind,
-                    path,
+                skip(
                     aad_str,
-                    byte_len,
                     format!("Decrypted conversation JSON could not be parsed: {e}"),
                     "Source file was preserved untouched. Restore from backup before retrying.",
-                ));
+                );
                 continue;
             }
         };
 
         if conv.id != file_uuid {
-            batch.unreadable_entries.push(unreadable(
-                kind,
-                path,
+            skip(
                 aad_str,
-                byte_len,
-                "Conversation UUID inside payload does not match filename UUID.",
+                "Conversation UUID inside payload does not match filename UUID.".into(),
                 "Source file was preserved untouched to prevent cross-thread substitution.",
-            ));
+            );
             continue;
         }
 
@@ -1458,88 +1395,138 @@ fn file_stem_lossy(path: &Path) -> String {
         .to_owned()
 }
 
-fn convert_swift_conversation(
-    original_profile: &str,
-    conv: SwiftConversation,
-) -> Option<ImportedThreadSnapshot> {
-    let legacy_id = conv.id.hyphenated().to_string().to_ascii_uppercase();
-    let thread_id = deterministic_legacy_thread_id(original_profile, &legacy_id);
-    let created_rfc3339 = conv.created.to_rfc3339();
-    let mode = if conv.turns.first().is_some_and(|t| t.steps.is_some()) {
-        ChatMode::Agent
-    } else {
-        ChatMode::Ask
-    };
+impl ImportedThreadSnapshot {
+    fn for_import(
+        profile: &str,
+        legacy_id: String,
+        created_at: String,
+        continued_from: Option<LegacyContinuedFrom>,
+    ) -> Self {
+        Self {
+            id: deterministic_legacy_thread_id(profile, &legacy_id),
+            title: String::new(),
+            mode: ChatMode::Ask,
+            pinned: false,
+            parent_thread_id: continued_from
+                .as_ref()
+                .map(|link| link.deterministic_thread_id.clone()),
+            selected_route_id: "local".into(),
+            selected_model_id: None,
+            selected_model: String::new(),
+            locked_route: None,
+            exclude_personal_context: false,
+            return_destination: None,
+            work_task_id: None,
+            work_source_context: continued_from
+                .as_ref()
+                .map(|link| format!("Continued from local chat: {}", link.title)),
+            updated_at: created_at.clone(),
+            messages: Vec::new(),
+            compacted_summary: None,
+            turn_receipts: Vec::new(),
+            estimated_cost_micros: 0,
+            draft: None,
+            continued_from,
+            attachments: Vec::new(),
+            legacy_profile: Some(profile.to_owned()),
+            legacy_conversation_id: Some(legacy_id),
+            legacy_created_at: Some(created_at),
+        }
+    }
 
-    let (route_id, model_name, is_cloud, privacy_label) = if conv.near == Some(true) {
-        (
-            "near".to_owned(),
-            conv.near_model
-                .clone()
-                .unwrap_or_else(|| "NEAR Private AI".into()),
-            true,
-            "Anonymous cloud (NEAR TEE)".to_owned(),
-        )
-    } else if conv.token == Some(true) {
-        let prov = conv
-            .token_provider
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if conv.surplus.is_some() {
-                    "surplus".into()
-                } else if conv.venice.is_some() {
-                    "venice".into()
-                } else {
-                    "boundless".into()
-                }
+    fn push_message(&mut self, role: &str, content: &str, citations: Vec<String>) {
+        self.messages.push(WorkspaceMessage {
+            id: self.messages.len() as u64 + 1,
+            role: role.into(),
+            content: content.into(),
+            mode: self.mode,
+            citations,
+            streaming: false,
+            created_at: self.updated_at.clone(),
+            completion_status: None,
+        });
+    }
+
+    fn finish(mut self, privacy_label: &str, is_cloud: bool) -> Option<Self> {
+        if !self.messages.is_empty() {
+            self.locked_route = Some(RouteLock {
+                route_id: self.selected_route_id.clone(),
+                model_id: None,
+                model_name: self.selected_model.clone(),
+                privacy_label: privacy_label.into(),
+                is_cloud,
             });
+        } else if self.draft.is_none()
+            && self.continued_from.is_none()
+            && self.compacted_summary.is_none()
+            && self.attachments.is_empty()
+        {
+            return None;
+        }
+        Some(self)
+    }
+}
+
+fn swift_route(conv: &SwiftConversation) -> (&str, &str, bool, &'static str) {
+    if conv.near == Some(true) {
+        let model = conv.near_model.as_deref().unwrap_or("NEAR Private AI");
+        ("near", model, true, "Anonymous cloud (NEAR TEE)")
+    } else if conv.token == Some(true) {
+        let provider = match conv.token_provider.as_deref() {
+            Some(name) if !name.is_empty() => name,
+            _ if conv.surplus.is_some() => "surplus",
+            _ if conv.venice.is_some() => "venice",
+            _ => "boundless",
+        };
         let model = conv
             .turns
             .iter()
             .rev()
-            .find_map(|t| t.handoff_model.clone())
-            .unwrap_or_else(|| prov.clone());
-        (prov, model, true, "Private cloud".to_owned())
+            .find_map(|t| t.handoff_model.as_deref())
+            .unwrap_or(provider);
+        (provider, model, true, "Private cloud")
     } else if conv.llama == Some(true) {
-        (
-            "local".to_owned(),
-            "Local model".to_owned(),
-            false,
-            "Local only".to_owned(),
-        )
+        ("local", "Local model", false, "Local only")
     } else {
-        (
-            "zkapi".to_owned(),
-            "zkAPI".to_owned(),
-            true,
-            "Anonymous cloud".to_owned(),
-        )
-    };
+        ("zkapi", "zkAPI", true, "Anonymous cloud")
+    }
+}
 
-    let mut messages = Vec::new();
-    let mut attachments = Vec::new();
-    let mut receipts = Vec::new();
-    let mut last_ts = created_rfc3339.clone();
-    let mut add_message = |role: &str, content: &str, created_at: &str| {
-        messages.push(WorkspaceMessage {
-            id: messages.len() as u64 + 1,
-            role: role.into(),
-            content: content.into(),
-            mode,
-            citations: Vec::new(),
-            streaming: false,
-            created_at: created_at.into(),
-            completion_status: None,
-        });
-    };
+fn convert_swift_conversation(
+    original_profile: &str,
+    conv: SwiftConversation,
+) -> Option<ImportedThreadSnapshot> {
+    let continued_from = conv.continued_from_local_id.map(|id| {
+        let legacy_id = id.hyphenated().to_string().to_ascii_uppercase();
+        LegacyContinuedFrom {
+            deterministic_thread_id: deterministic_legacy_thread_id(original_profile, &legacy_id),
+            legacy_id,
+            title: conv
+                .continued_from_title
+                .clone()
+                .unwrap_or_else(|| "Continued local chat".into()),
+        }
+    });
+    let mut snap = ImportedThreadSnapshot::for_import(
+        original_profile,
+        conv.id.hyphenated().to_string().to_ascii_uppercase(),
+        conv.created.to_rfc3339(),
+        continued_from,
+    );
+    if conv.turns.first().is_some_and(|t| t.steps.is_some()) {
+        snap.mode = ChatMode::Agent;
+    }
+    let (route, model, is_cloud, privacy) = swift_route(&conv);
+    snap.selected_route_id = route.into();
+    snap.selected_model = model.into();
+    snap.exclude_personal_context =
+        conv.omit_local_context == Some(true) || conv.taskmarket_title.is_some();
 
     for turn in &conv.turns {
         let turn_ts = turn
             .answered_at
             .map(|d| d.to_rfc3339())
-            .unwrap_or_else(|| last_ts.clone());
+            .unwrap_or_else(|| snap.updated_at.clone());
         if turn.handoff_assistant_only != Some(true) {
             let prompt = if turn.original.is_empty() {
                 turn.reworded.as_deref().unwrap_or_default()
@@ -1547,37 +1534,32 @@ fn convert_swift_conversation(
                 turn.original.as_str()
             };
             if !prompt.is_empty() {
-                add_message("user", prompt, &last_ts);
+                snap.push_message("user", prompt, Vec::new());
             }
         }
         if let Some(answer) = &turn.answer {
-            add_message("assistant", answer, &turn_ts);
-            last_ts = turn_ts.clone();
+            snap.updated_at.clone_from(&turn_ts);
+            snap.push_message("assistant", answer, Vec::new());
         }
-        if let Some(ref atts) = turn.attachments {
-            for att in atts {
-                attachments.push(LegacyAttachmentMeta {
-                    id: att.id.hyphenated().to_string().to_ascii_uppercase(),
-                    name: att.name.clone(),
-                    kind: att.kind.clone(),
-                    truncated: att.truncated,
-                    detail: att.detail.clone(),
-                });
-            }
+        for att in turn.attachments.iter().flatten() {
+            snap.attachments.push(LegacyAttachmentMeta {
+                id: att.id.hyphenated().to_string().to_ascii_uppercase(),
+                name: att.name.clone(),
+                kind: att.kind.clone(),
+                truncated: att.truncated,
+                detail: att.detail.clone(),
+            });
         }
-        if let Some(ref tok) = turn.tokens {
-            receipts.push(TurnReceipt {
+        if let Some(tok) = &turn.tokens {
+            snap.turn_receipts.push(TurnReceipt {
                 turn_id: turn.id.hyphenated().to_string().to_ascii_uppercase(),
                 timestamp: turn_ts,
-                route_id: route_id.clone(),
-                answering_model: turn
-                    .handoff_model
-                    .clone()
-                    .unwrap_or_else(|| model_name.clone()),
+                route_id: route.into(),
+                answering_model: turn.handoff_model.as_deref().unwrap_or(model).into(),
                 requested_model: None,
                 observed_model: turn.handoff_model.clone(),
                 served_host: None,
-                privacy_label: privacy_label.clone(),
+                privacy_label: privacy.into(),
                 usage_kind: UsageKind::Observed,
                 input_tokens: Some(tok.input),
                 output_tokens: Some(tok.output),
@@ -1587,82 +1569,19 @@ fn convert_swift_conversation(
         }
     }
 
-    let compacted_summary = conv
+    snap.compacted_summary = conv
         .compacted_summary
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let draft = conv
+    snap.draft = conv
         .draft
-        .as_deref()
-        .filter(|d| !d.trim().is_empty())
-        .map(str::to_owned);
-    let continued_from = conv.continued_from_local_id.map(|parent_uuid| {
-        let parent_legacy_id = parent_uuid.hyphenated().to_string().to_ascii_uppercase();
-        LegacyContinuedFrom {
-            deterministic_thread_id: deterministic_legacy_thread_id(
-                original_profile,
-                &parent_legacy_id,
-            ),
-            legacy_id: parent_legacy_id,
-            title: conv
-                .continued_from_title
-                .clone()
-                .unwrap_or_else(|| "Continued local chat".into()),
-        }
-    });
-
-    if messages.is_empty()
-        && draft.is_none()
-        && continued_from.is_none()
-        && compacted_summary.is_none()
-        && attachments.is_empty()
-    {
-        return None;
-    }
-
-    let title = derive_swift_title(&conv, draft.as_deref(), attachments.first());
-    let locked_route = (!messages.is_empty()).then(|| RouteLock {
-        route_id: route_id.clone(),
-        model_id: None,
-        model_name: model_name.clone(),
-        privacy_label: privacy_label.clone(),
-        is_cloud,
-    });
-    let work_source_context = continued_from
         .as_ref()
-        .map(|link| format!("Continued from local chat: {}", link.title));
-
-    Some(ImportedThreadSnapshot {
-        id: thread_id,
-        title,
-        mode,
-        pinned: false,
-        parent_thread_id: continued_from
-            .as_ref()
-            .map(|c| c.deterministic_thread_id.clone()),
-        selected_route_id: route_id,
-        selected_model_id: None,
-        selected_model: model_name,
-        locked_route,
-        exclude_personal_context: conv.omit_local_context == Some(true)
-            || conv.taskmarket_title.is_some(),
-        return_destination: None,
-        work_task_id: None,
-        work_source_context,
-        updated_at: last_ts,
-        messages,
-        compacted_summary,
-        turn_receipts: receipts,
-        estimated_cost_micros: 0,
-        draft,
-        continued_from,
-        attachments,
-        legacy_profile: Some(original_profile.to_owned()),
-        legacy_conversation_id: Some(legacy_id),
-        legacy_created_at: Some(created_rfc3339),
-    })
+        .filter(|d| !d.trim().is_empty())
+        .cloned();
+    snap.title = derive_swift_title(&conv, snap.draft.as_deref(), snap.attachments.first());
+    snap.finish(privacy, is_cloud)
 }
 
 fn derive_swift_title(
@@ -2052,6 +1971,11 @@ fn read_winlinux_sqlite_readonly(
     Ok(batch)
 }
 
+// A present but malformed field still takes precedence over its legacy aliases.
+fn first_field<'a>(row: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|&key| row.get(key))
+}
+
 fn convert_winlinux_chat(
     original_profile: &str,
     chat_id: &str,
@@ -2060,128 +1984,96 @@ fn convert_winlinux_chat(
     raw_messages: Vec<Value>,
 ) -> Option<ImportedThreadSnapshot> {
     let created_rfc3339 = unix_i64_to_utc(created_raw).to_rfc3339();
-    let thread_id = deterministic_legacy_thread_id(original_profile, chat_id);
-
-    let mut messages = Vec::with_capacity(raw_messages.len());
-    let mut attachments = Vec::new();
-    let mut receipts = Vec::new();
-    let mut draft: Option<String> = None;
-    let mut mode = ChatMode::Ask;
-    let mut route_id = "local".to_owned();
-    let mut model_name = String::new();
-    let mut exclude_personal = false;
-    let mut total_cost_micros = 0u64;
-    let mut last_ts = created_rfc3339.clone();
+    let mut snap = ImportedThreadSnapshot::for_import(
+        original_profile,
+        chat_id.to_owned(),
+        created_rfc3339.clone(),
+        continued_from,
+    );
+    snap.messages.reserve(raw_messages.len());
 
     for (ix, v) in raw_messages.iter().enumerate() {
-        if v.get("agent").and_then(Value::as_bool) == Some(true)
-            || v.get("steps")
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty())
+        if v["agent"].as_bool() == Some(true)
+            || v["steps"].as_array().is_some_and(|steps| !steps.is_empty())
         {
-            mode = ChatMode::Agent;
+            snap.mode = ChatMode::Agent;
         }
-        let nonblank = |key: &str| {
-            v.get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-        };
+        let nonblank = |key: &str| v[key].as_str().filter(|s| !s.trim().is_empty());
         if let Some(route) = nonblank("route") {
-            route_id = route.trim().to_owned();
+            route.trim().clone_into(&mut snap.selected_route_id);
         }
         if let Some(model) = nonblank("model") {
-            model_name = model.trim().to_owned();
+            model.trim().clone_into(&mut snap.selected_model);
         }
-        if v.get("source").and_then(Value::as_str) == Some("taskmarket") {
-            exclude_personal = true;
+        if v["source"].as_str() == Some("taskmarket") {
+            snap.exclude_personal_context = true;
         }
         if let Some(value) = nonblank("draft") {
-            draft = Some(value.to_owned());
+            snap.draft = Some(value.to_owned());
         }
 
-        let role = nonblank("role").unwrap_or("user").to_owned();
-        let text = v
-            .get("text")
-            .or_else(|| v.get("content"))
+        let role = nonblank("role").unwrap_or("user");
+        let text = first_field(v, &["text", "content"])
             .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        let msg_ts = v
-            .get("createdAt")
-            .or_else(|| v.get("created_at"))
-            .or_else(|| v.get("timestamp"))
-            .or_else(|| v.get("created"))
+            .unwrap_or("");
+        snap.updated_at = first_field(v, &["createdAt", "created_at", "timestamp", "created"])
             .and_then(|ts| parse_timestamp(ts, false))
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_else(|| created_rfc3339.clone());
-        last_ts = msg_ts.clone();
 
-        if let Some(atts) = v.get("attachments").and_then(Value::as_array) {
-            for att in atts {
-                let field = |key: &str, default: &str| {
-                    att.get(key)
-                        .and_then(Value::as_str)
-                        .unwrap_or(default)
-                        .to_owned()
-                };
-                attachments.push(LegacyAttachmentMeta {
-                    id: field("id", "att"),
-                    name: field("name", "attachment"),
-                    kind: field("kind", "file"),
-                    truncated: att.get("truncated").and_then(Value::as_bool) == Some(true),
-                    detail: att.get("detail").and_then(Value::as_str).map(str::to_owned),
-                });
-            }
+        for att in v["attachments"].as_array().into_iter().flatten() {
+            let field = |key: &str, default: &str| att[key].as_str().unwrap_or(default).to_owned();
+            snap.attachments.push(LegacyAttachmentMeta {
+                id: field("id", "att"),
+                name: field("name", "attachment"),
+                kind: field("kind", "file"),
+                truncated: att["truncated"].as_bool() == Some(true),
+                detail: att["detail"].as_str().map(str::to_owned),
+            });
         }
 
         if role.eq_ignore_ascii_case("draft") {
             if !text.trim().is_empty() {
-                draft = Some(text);
+                snap.draft = Some(text.to_owned());
             }
             continue;
         }
 
-        let citations = v
-            .get("citations")
-            .and_then(Value::as_array)
+        let citations = v["citations"]
+            .as_array()
             .into_iter()
             .flatten()
             .filter_map(|c| {
-                c.as_str().or_else(|| {
-                    c.get("citation")
-                        .or_else(|| c.get("path"))
-                        .or_else(|| c.get("label"))
-                        .and_then(Value::as_str)
-                })
+                c.as_str()
+                    .or_else(|| first_field(c, &["citation", "path", "label"])?.as_str())
             })
             .map(str::to_owned)
             .collect();
 
         let in_tok = v.pointer("/tokens/input").and_then(Value::as_u64);
         let out_tok = v.pointer("/tokens/output").and_then(Value::as_u64);
-        let cost = v.get("costMicroUsd").and_then(Value::as_u64);
+        let cost = v["costMicroUsd"].as_u64();
         if let Some(c) = cost {
-            total_cost_micros = total_cost_micros.saturating_add(c);
+            snap.estimated_cost_micros = snap.estimated_cost_micros.saturating_add(c);
         }
         if role == "assistant" && (in_tok.is_some() || out_tok.is_some() || cost.is_some()) {
-            let turn_id = v
-                .get("id")
-                .and_then(Value::as_str)
+            let turn_id = v["id"]
+                .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("turn-{}", ix + 1));
-            receipts.push(TurnReceipt {
+            snap.turn_receipts.push(TurnReceipt {
                 turn_id,
-                timestamp: msg_ts.clone(),
-                route_id: route_id.clone(),
-                answering_model: if model_name.is_empty() {
-                    route_id.clone()
+                timestamp: snap.updated_at.clone(),
+                route_id: snap.selected_route_id.clone(),
+                answering_model: if snap.selected_model.is_empty() {
+                    snap.selected_route_id.clone()
                 } else {
-                    model_name.clone()
+                    snap.selected_model.clone()
                 },
                 requested_model: None,
                 observed_model: None,
                 served_host: None,
-                privacy_label: winlinux_route_privacy_label(&route_id).into(),
+                privacy_label: winlinux_route_privacy_label(&snap.selected_route_id).into(),
                 usage_kind: UsageKind::Observed,
                 input_tokens: in_tok,
                 output_tokens: out_tok,
@@ -2190,76 +2082,22 @@ fn convert_winlinux_chat(
             });
         }
 
-        messages.push(WorkspaceMessage {
-            id: messages.len() as u64 + 1,
-            role,
-            content: text,
-            mode,
-            citations,
-            streaming: false,
-            created_at: msg_ts,
-            completion_status: None,
-        });
+        snap.push_message(role, text, citations);
     }
 
-    if messages.is_empty() && draft.is_none() && continued_from.is_none() && attachments.is_empty()
-    {
-        return None;
-    }
-
-    let title = imported_title(
-        messages.first().map(|m| m.content.as_str()),
-        draft.as_deref(),
-        continued_from.as_ref(),
-        attachments.first(),
+    snap.title = imported_title(
+        snap.messages.first().map(|m| m.content.as_str()),
+        snap.draft.as_deref(),
+        snap.continued_from.as_ref(),
+        snap.attachments.first(),
         "Imported SQLite chat",
     );
-    let is_cloud = route_id != "local";
-    let privacy_label = winlinux_route_privacy_label(&route_id).to_owned();
-    let effective_model = if model_name.is_empty() {
-        "Local model".to_owned()
-    } else {
-        model_name
-    };
-    let locked_route = (!messages.is_empty()).then(|| RouteLock {
-        route_id: route_id.clone(),
-        model_id: None,
-        model_name: effective_model.clone(),
-        privacy_label: privacy_label.clone(),
-        is_cloud,
-    });
-    let work_source_context = continued_from
-        .as_ref()
-        .map(|link| format!("Continued from local chat: {}", link.title));
-
-    Some(ImportedThreadSnapshot {
-        id: thread_id,
-        title,
-        mode,
-        pinned: false,
-        parent_thread_id: continued_from
-            .as_ref()
-            .map(|c| c.deterministic_thread_id.clone()),
-        selected_route_id: route_id,
-        selected_model_id: None,
-        selected_model: effective_model,
-        locked_route,
-        exclude_personal_context: exclude_personal,
-        return_destination: None,
-        work_task_id: None,
-        work_source_context,
-        updated_at: last_ts,
-        messages,
-        compacted_summary: None,
-        turn_receipts: receipts,
-        estimated_cost_micros: total_cost_micros,
-        draft,
-        continued_from,
-        attachments,
-        legacy_profile: Some(original_profile.to_owned()),
-        legacy_conversation_id: Some(chat_id.to_owned()),
-        legacy_created_at: Some(created_rfc3339),
-    })
+    if snap.selected_model.is_empty() {
+        snap.selected_model = "Local model".into();
+    }
+    let is_cloud = snap.selected_route_id != "local";
+    let privacy = winlinux_route_privacy_label(&snap.selected_route_id);
+    snap.finish(privacy, is_cloud)
 }
 
 fn winlinux_route_privacy_label(route_id: &str) -> &'static str {

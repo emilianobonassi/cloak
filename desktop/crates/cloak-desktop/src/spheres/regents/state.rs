@@ -52,6 +52,17 @@ pub(crate) type RegentsAbortSlot = crate::state::AbortSlot;
 
 use cloak_desktop_service::discover_managed_tor_endpoint_in as discover_regents_tor_proxy;
 
+fn advance_generation(generation: &mut u64) -> u64 {
+    *generation = generation.saturating_add(1);
+    *generation
+}
+
+fn request_allowed(snap: &ServiceSnapshot, require_online: bool) -> bool {
+    !snap.locked
+        && (!require_online
+            || regents_online_allowed(snap.security_profile, snap.offline_session_enforced))
+}
+
 fn account_manager(dir: &Path) -> Result<RegentsAccountManager, String> {
     RegentsAccountManager::new(dir, SecretStore::new(dir))
         .map_err(|e| redact_diagnostic_text(&e.to_string()))
@@ -262,7 +273,7 @@ impl CompanionUiState {
     }
 
     fn pause(&mut self) {
-        self.gen_id = self.gen_id.saturating_add(1);
+        advance_generation(&mut self.gen_id);
         self.task = None;
         self.poll_task = None;
         self.busy = None;
@@ -562,36 +573,34 @@ impl RegentsWorkbenchView {
         cx.notify();
     }
 
+    fn live_snapshot(&mut self, cx: &mut Context<Self>) -> Option<ServiceSnapshot> {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
+            self.fail("Exit preview mode first.", cx);
+            return None;
+        }
+        self.service.snapshot().ok()
+    }
+
     fn require_online_unlocked(
         &mut self,
         locked_msg: &str,
         offline_msg: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.break_ui_mode(cx) != BreakUiMode::Normal {
-            self.fail("Exit preview mode first.", cx);
-            return false;
-        }
-        let Ok(snap) = self.service.snapshot() else {
+        let Some(snap) = self.live_snapshot(cx) else {
             return false;
         };
-        if snap.locked {
-            self.fail(locked_msg, cx);
-            return false;
+        let allowed = request_allowed(&snap, true);
+        if !allowed {
+            self.fail(pick(snap.locked, locked_msg, offline_msg), cx);
         }
-        if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced) {
-            self.fail(offline_msg, cx);
-            return false;
-        }
-        true
+        allowed
     }
 
     fn session_allows_request(&self, require_online: bool) -> bool {
-        self.service.snapshot().is_ok_and(|snap| {
-            !snap.locked
-                && (!require_online
-                    || regents_online_allowed(snap.security_profile, snap.offline_session_enforced))
-        })
+        self.service
+            .snapshot()
+            .is_ok_and(|snap| request_allowed(&snap, require_online))
     }
 
     fn spawn_companion_op<T: Send + 'static>(
@@ -602,8 +611,7 @@ impl RegentsWorkbenchView {
         on_done: impl FnOnce(&mut Self, u64, T, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.companion.gen_id = self.companion.gen_id.saturating_add(1);
-        let op_gen = self.companion.gen_id;
+        let op_gen = advance_generation(&mut self.companion.gen_id);
         self.companion.busy = Some(busy_label);
         self.companion.error = None;
         let bridge = Arc::clone(&self.companion.bridge);
@@ -697,9 +705,7 @@ impl RegentsWorkbenchView {
         let Ok(snap) = self.service.snapshot() else {
             return;
         };
-        if snap.locked
-            || !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
-        {
+        if !request_allowed(&snap, true) {
             self.companion.teardown();
             self.companion.error = Some(if snap.locked {
                 "Unlock Cloak to inspect Phone Companion.".into()
@@ -816,12 +822,7 @@ impl RegentsWorkbenchView {
                         return None;
                     }
                     let snap = this.service.snapshot().ok()?;
-                    (!snap.locked
-                        && regents_online_allowed(
-                            snap.security_profile,
-                            snap.offline_session_enforced,
-                        ))
-                    .then_some(snap.policy_epoch)
+                    request_allowed(&snap, true).then_some(snap.policy_epoch)
                 }) else {
                     break;
                 };
@@ -891,7 +892,7 @@ impl RegentsWorkbenchView {
         self.companion.invite = None;
         self.companion.error = None;
         if !self.companion.bridge.is_running() {
-            self.companion.gen_id = self.companion.gen_id.saturating_add(1);
+            advance_generation(&mut self.companion.gen_id);
             self.companion.bridge.shutdown_async();
             return self.ok_note("Cancelled pairing QR.", cx);
         }
@@ -1144,9 +1145,9 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn invalidate_in_flight(&mut self) -> RegentsAsyncToken {
-        self.token.generation = self.token.generation.saturating_add(1);
+        advance_generation(&mut self.token.generation);
         self.token.revision = self.token.revision.saturating_add(1);
-        self.defend_picker_gen = self.defend_picker_gen.saturating_add(1);
+        advance_generation(&mut self.defend_picker_gen);
         if let Some(req_id) = self.active_lookup_request_id.take() {
             regents_work::cancel_request(&req_id);
         }
@@ -1159,17 +1160,21 @@ impl RegentsWorkbenchView {
         self.invalidate_in_flight();
         self.abort_account_and_orders();
         self.siwa_abort.abort_now();
-        self.siwa_gen = self.siwa_gen.saturating_add(1);
-        self.defend_picker_gen = self.defend_picker_gen.saturating_add(1);
+        advance_generation(&mut self.siwa_gen);
+        advance_generation(&mut self.defend_picker_gen);
         self.siwa_busy = false;
     }
 
-    fn abort_account_and_orders(&mut self) {
+    fn invalidate_account_requests(&mut self) {
         self.account_abort.abort_now();
         self.orders_abort.abort_now();
         self.account_poll_task = None;
-        self.account_gen = self.account_gen.saturating_add(1);
-        self.orders_gen = self.orders_gen.saturating_add(1);
+        advance_generation(&mut self.account_gen);
+        advance_generation(&mut self.orders_gen);
+    }
+
+    fn abort_account_and_orders(&mut self) {
+        self.invalidate_account_requests();
         self.account_busy = false;
         self.account_loading = false;
         self.orders_busy = false;
@@ -1180,9 +1185,13 @@ impl RegentsWorkbenchView {
         self.clear_pending_link();
     }
 
-    fn clear_pending_link(&mut self) {
+    fn clear_link_challenge(&mut self) {
         self.pending_device_link = None;
         self.pkce_qr_matrix = None;
+    }
+
+    fn clear_pending_link(&mut self) {
+        self.clear_link_challenge();
         if matches!(self.account_state, PkceDeviceLinkState::Pending { .. }) {
             self.account_state = PkceDeviceLinkState::Disconnected;
         }
@@ -1193,8 +1202,7 @@ impl RegentsWorkbenchView {
         if sess.locked || (!force && (self.account_loaded || self.account_loading)) {
             return;
         }
-        self.account_gen = self.account_gen.saturating_add(1);
-        let op_gen = self.account_gen;
+        let op_gen = advance_generation(&mut self.account_gen);
         self.account_loading = true;
         let data_dir = self.service.data_dir();
         let profile = sess.security_profile;
@@ -1498,7 +1506,7 @@ impl RegentsWorkbenchView {
             );
         }
 
-        let (op_wire, input_wire): (String, String) = if op_label == "Inspect details" {
+        let wire = if op_label == "Inspect details" {
             let Some(sel) = self.selected_result() else {
                 return self.fail("Select a result first before inspecting details.", cx);
             };
@@ -1518,16 +1526,15 @@ impl RegentsWorkbenchView {
             }
             (op, inp)
         } else {
-            let browse = |op: &str| (op.to_owned(), String::new());
-            match slug {
-                RegentsSlug::Techtree if op_label == "Browse publications" => {
-                    browse("publications")
+            let op = match spec.alt_op {
+                Some((alt, label)) if op_label == label => alt,
+                _ => spec.primary_op,
+            };
+            let input = match (slug, op) {
+                (RegentsSlug::Techtree, "experiments") => {
+                    techtree_lane_wire(self.techtree_lane).into()
                 }
-                RegentsSlug::Techtree => (
-                    "experiments".into(),
-                    techtree_lane_wire(self.techtree_lane).into(),
-                ),
-                RegentsSlug::Keyfleet if op_label == "Read activity" => {
+                (RegentsSlug::Keyfleet, "pulse") => {
                     let is_fleet = |r: &RegentsResultItem| r.drill_op.as_deref() == Some("pulse");
                     let id = self
                         .selected_result()
@@ -1543,47 +1550,36 @@ impl RegentsWorkbenchView {
                             cx,
                         );
                     };
-                    ("pulse".into(), id)
+                    id
                 }
-                RegentsSlug::Keyfleet => browse("fleets"),
-                RegentsSlug::Patchbay => {
-                    let q = self.filter_query.trim().to_owned();
-                    if q.is_empty() {
+                (RegentsSlug::Patchbay, _) => {
+                    let query = self.filter_query.trim();
+                    if query.is_empty() {
                         return self.fail(
                             "Type a search query (1–120 chars) in the filter input below before searching Patchbay.",
                             cx,
                         );
                     }
-                    let op = pick(op_label == "Search threads", "threads", "fixes");
-                    (op.into(), q)
+                    query.to_owned()
                 }
-                RegentsSlug::Autolaunch if op_label == "Browse stocks" => browse("stocks"),
-                RegentsSlug::Autolaunch => browse("auctions"),
-                RegentsSlug::Chainagent => browse("chains"),
-                RegentsSlug::Protocol => browse("staking"),
-                RegentsSlug::Siwa => browse("identities"),
-                RegentsSlug::Defend => {
-                    let draft_body = self
-                        .drafts
-                        .get(&RegentsSlug::Defend)
-                        .map(|d| d.body.trim().to_owned())
-                        .filter(|s| !s.is_empty());
-                    if let Some(body) = draft_body {
-                        ("defend".into(), body)
-                    } else {
+                (RegentsSlug::Defend, _) => {
+                    let Some(body) =
+                        nonblank(self.drafts.get(&slug).map(|draft| draft.body.as_str()))
+                    else {
                         return self.pick_and_validate_defend_record(op_label, cx);
-                    }
+                    };
+                    body.to_owned()
                 }
-                RegentsSlug::Gallery | RegentsSlug::Mobile => unreachable!(),
-            }
+                _ => String::new(),
+            };
+            (op.into(), input)
         };
 
-        self.dispatch_regents_lookup(slug, op_label, (op_wire, input_wire), &snap, cx);
+        self.dispatch_regents_lookup(slug, op_label, wire, &snap, cx);
     }
 
     fn pick_and_validate_defend_record(&mut self, op_label: &'static str, cx: &mut Context<Self>) {
-        self.defend_picker_gen = self.defend_picker_gen.saturating_add(1);
-        let picker_gen = self.defend_picker_gen;
+        let picker_gen = advance_generation(&mut self.defend_picker_gen);
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1656,7 +1652,7 @@ impl RegentsWorkbenchView {
     ) {
         let (op_wire, input_wire) = wire;
         let (profile, offline) = (snap.security_profile, snap.offline_session_enforced);
-        let spec = slug.spec();
+        let title = slug.spec().display_title;
         let is_local_op = matches!(op_wire.as_str(), "identities" | "defend");
         let data_dir = self.service.data_dir();
         let via_tor = !is_local_op && self.regents_via_tor;
@@ -1716,41 +1712,26 @@ impl RegentsWorkbenchView {
                 if !this.session_allows_request(!is_local_op) {
                     return cx.notify();
                 }
-                match res {
-                    Ok((items, ts)) => {
-                        let count = items.len();
-                        if slug == RegentsSlug::Siwa
-                            && this.break_ui_mode(cx) == BreakUiMode::Normal
-                        {
-                            this.siwa_agents = load_readonly_siwa_agents(&this.service);
-                            this.selected_siwa_id =
-                                this.siwa_agents.first().map(|a| a.agent_id.clone());
-                        }
-                        if op_label == "Inspect details" && !items.is_empty() {
-                            this.selected_result_id = Some(items[0].id.clone());
-                        }
-                        this.results_by_slug.insert(slug, items);
-                        this.reset_scroll();
-                        this.ok_note(
-                            format!(
-                                "{}: loaded {} ({op_label} · {ts}).",
-                                spec.display_title,
-                                human_plural(count, "record", "records"),
-                            ),
-                            cx,
-                        );
-                    }
+                let (items, ts) = match res {
+                    Ok(result) => result,
                     Err(err) => {
-                        this.fail(
-                            format!(
-                                "{} lookup stopped: {}",
-                                spec.display_title,
-                                redact_diagnostic_text(&err)
-                            ),
-                            cx,
-                        );
+                        let detail = redact_diagnostic_text(&err);
+                        return this.fail(format!("{title} lookup stopped: {detail}"), cx);
                     }
+                };
+                if slug == RegentsSlug::Siwa && this.break_ui_mode(cx) == BreakUiMode::Normal {
+                    this.siwa_agents = load_readonly_siwa_agents(&this.service);
+                    this.selected_siwa_id = this.siwa_agents.first().map(|a| a.agent_id.clone());
                 }
+                if op_label == "Inspect details"
+                    && let Some(first) = items.first()
+                {
+                    this.selected_result_id = Some(first.id.clone());
+                }
+                let count = human_plural(items.len(), "record", "records");
+                this.results_by_slug.insert(slug, items);
+                this.reset_scroll();
+                this.ok_note(format!("{title}: loaded {count} ({op_label} · {ts})."), cx);
             });
         })
         .detach();
@@ -1784,8 +1765,7 @@ impl RegentsWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.orders_abort.abort_now();
-        self.orders_gen = self.orders_gen.saturating_add(1);
-        let op_gen = self.orders_gen;
+        let op_gen = advance_generation(&mut self.orders_gen);
         self.orders_busy = true;
         self.spawn_request(
             &self.orders_abort,
@@ -1830,8 +1810,7 @@ impl RegentsWorkbenchView {
         self.account_abort.abort_now();
         self.account_poll_task = None;
         self.pending_device_link = None;
-        self.account_gen = self.account_gen.saturating_add(1);
-        let op_gen = self.account_gen;
+        let op_gen = advance_generation(&mut self.account_gen);
         self.account_busy = true;
         self.error_notice = None;
         let data_dir = self.service.data_dir();
@@ -1891,8 +1870,7 @@ impl RegentsWorkbenchView {
     }
 
     fn fail_device_link(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
-        self.pending_device_link = None;
-        self.pkce_qr_matrix = None;
+        self.clear_link_challenge();
         self.account_state = PkceDeviceLinkState::Disconnected;
         self.fail(msg, cx);
     }
@@ -1993,8 +1971,7 @@ impl RegentsWorkbenchView {
                                 let expires = exp.unwrap_or_else(|| {
                                     chrono::Utc::now().timestamp() + 30 * 86_400
                                 });
-                                this.pending_device_link = None;
-                                this.pkce_qr_matrix = None;
+                                this.clear_link_challenge();
                                 this.account_state =
                                     connected_account(device_id, &account, label.clone(), expires);
                                 this.account_loaded = true;
@@ -2036,11 +2013,10 @@ impl RegentsWorkbenchView {
     pub(crate) fn cancel_pkce_device_link(&mut self, cx: &mut Context<Self>) {
         self.account_abort.abort_now();
         self.account_poll_task = None;
-        self.account_gen = self.account_gen.saturating_add(1);
+        advance_generation(&mut self.account_gen);
         self.account_busy = false;
-        self.pending_device_link = None;
+        self.clear_link_challenge();
         self.account_state = PkceDeviceLinkState::Disconnected;
-        self.pkce_qr_matrix = None;
         self.ok_note("Cancelled pending PKCE device link.", cx);
     }
 
@@ -2054,15 +2030,10 @@ impl RegentsWorkbenchView {
                 cx,
             );
         }
-        self.account_abort.abort_now();
-        self.orders_abort.abort_now();
-        self.account_poll_task = None;
-        self.account_gen = self.account_gen.saturating_add(1);
-        self.orders_gen = self.orders_gen.saturating_add(1);
+        self.invalidate_account_requests();
         let op_gen = self.account_gen;
         self.account_busy = true;
-        self.pending_device_link = None;
-        self.pkce_qr_matrix = None;
+        self.clear_link_challenge();
         let data_dir = self.service.data_dir();
         let profile = if snap.offline_session_enforced || self.regents_via_tor {
             SecurityProfile::LocalOnly
@@ -2143,16 +2114,10 @@ impl RegentsWorkbenchView {
             },
             "Could not fetch Techtree orders",
             |this, orders, cx| {
-                let count = orders.len();
+                let count = human_plural(orders.len(), "order", "orders");
                 this.techtree_orders = orders;
                 this.orders_auto_synced = true;
-                this.ok_note(
-                    format!(
-                        "Synced {} from Regents Techtree.",
-                        human_plural(count, "order", "orders")
-                    ),
-                    cx,
-                );
+                this.ok_note(format!("Synced {count} from Regents Techtree."), cx);
             },
             cx,
         );
@@ -2294,9 +2259,7 @@ impl RegentsWorkbenchView {
         let Ok(snap) = self.service.snapshot() else {
             return;
         };
-        if snap.locked
-            || !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
-        {
+        if !request_allowed(&snap, true) {
             self.clear_secret_inputs(window, cx);
             return self.fail(
                 if snap.locked {
@@ -2398,8 +2361,7 @@ impl RegentsWorkbenchView {
             );
         }
         self.siwa_abort.abort_now();
-        self.siwa_gen = self.siwa_gen.saturating_add(1);
-        let op_gen = self.siwa_gen;
+        let op_gen = advance_generation(&mut self.siwa_gen);
         self.siwa_busy = true;
         self.spawn_request(
             &self.siwa_abort,
@@ -2498,11 +2460,7 @@ impl RegentsWorkbenchView {
     }
 
     fn require_aztec_net(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
-        if self.break_ui_mode(cx) != BreakUiMode::Normal {
-            self.fail("Exit preview mode first.", cx);
-            return false;
-        }
-        let Ok(snap) = self.service.snapshot() else {
+        let Some(snap) = self.live_snapshot(cx) else {
             return false;
         };
         let error = if snap.locked {

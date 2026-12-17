@@ -451,78 +451,43 @@ impl CloakDestination {
     /// Use [`ShellCommand::from_wheel_action`] to parse every Command Wheel action cleanly.
     pub fn from_wheel_action(action_id: &str) -> Option<Self> {
         let norm = action_id.trim().to_ascii_lowercase();
+        let local = |sub| Some(Self::Local { sub });
+        let cloud = |sub| Some(Self::Cloud { sub });
+        let apps = |sub| Some(Self::Apps { sub });
+        let settings = |sub| Some(Self::Settings { sub });
+        let private = |sub| Some(Self::PrivateFunds { sub });
         match norm.as_str() {
             "openchat" | "open_chat" | "open-chat" | "chat" => Some(Self::Chat { item_id: None }),
             "voice_note" | "voicenote" | "local_voice_notes" | "localvoicenotes"
-            | "local_translate" | "localtranslate" => Some(Self::Local {
-                sub: LocalSubRoute::Voice,
-            }),
-            "local_models" | "localmodels" => Some(Self::Local {
-                sub: LocalSubRoute::Models,
-            }),
-            "local_files" | "localfiles" | "local_library" | "locallibrary" => Some(Self::Local {
-                sub: LocalSubRoute::Files,
-            }),
-            "local_notebooks" | "localnotebooks" => Some(Self::Local {
-                sub: LocalSubRoute::Notebooks,
-            }),
-            "local_memory" | "localmemory" => Some(Self::Local {
-                sub: LocalSubRoute::MemoryProjects,
-            }),
-            "local_swarm" | "localswarm" => Some(Self::Local {
-                sub: LocalSubRoute::Swarm,
-            }),
+            | "local_translate" | "localtranslate" => local(LocalSubRoute::Voice),
+            "local_models" | "localmodels" => local(LocalSubRoute::Models),
+            "local_files" | "localfiles" | "local_library" | "locallibrary" => {
+                local(LocalSubRoute::Files)
+            }
+            "local_notebooks" | "localnotebooks" => local(LocalSubRoute::Notebooks),
+            "local_memory" | "localmemory" => local(LocalSubRoute::MemoryProjects),
+            "local_swarm" | "localswarm" => local(LocalSubRoute::Swarm),
             "local_profile" | "localprofile" | "local_ai_profile" | "localaiprofile"
-            | "local-ai-profile" => Some(Self::Local {
-                sub: LocalSubRoute::AiProfile,
-            }),
-            "local_secrets" | "localsecrets" => Some(Self::Local {
-                sub: LocalSubRoute::SecretsBroker,
-            }),
+            | "local-ai-profile" => local(LocalSubRoute::AiProfile),
+            "local_secrets" | "localsecrets" => local(LocalSubRoute::SecretsBroker),
             "cloud_overview" | "cloudoverview" | "cloud_providers" | "cloudproviders"
-            | "cloud_ai" | "cloudai" => Some(Self::Cloud {
-                sub: CloudSubRoute::Overview,
-            }),
-            "cloud_zkapi" | "cloudzkapi" => Some(Self::Cloud {
-                sub: CloudSubRoute::ZkApi,
-            }),
-            "cloud_near" | "cloudnear" => Some(Self::Cloud {
-                sub: CloudSubRoute::Near,
-            }),
-            "cloud_venice" | "cloudvenice" => Some(Self::Cloud {
-                sub: CloudSubRoute::Venice,
-            }),
+            | "cloud_ai" | "cloudai" => cloud(CloudSubRoute::Overview),
+            "cloud_zkapi" | "cloudzkapi" => cloud(CloudSubRoute::ZkApi),
+            "cloud_near" | "cloudnear" => cloud(CloudSubRoute::Near),
+            "cloud_venice" | "cloudvenice" => cloud(CloudSubRoute::Venice),
             "connectedapps" | "connected_apps" | "externalapps" | "external_apps" => {
-                Some(Self::Apps {
-                    sub: AppsSubRoute::AppsAndRules,
-                })
+                apps(AppsSubRoute::AppsAndRules)
             }
-            "agenthome" | "agent_home" => Some(Self::Apps {
-                sub: AppsSubRoute::AgentHome,
-            }),
-            "liveactivity" | "live_activity" => Some(Self::Apps {
-                sub: AppsSubRoute::LiveActivity,
-            }),
+            "agenthome" | "agent_home" => apps(AppsSubRoute::AgentHome),
+            "liveactivity" | "live_activity" => apps(AppsSubRoute::LiveActivity),
             "trustproofs" | "trust_proofs" | "statusproofs" | "status_proofs" => {
-                Some(Self::Settings {
-                    sub: SettingsSubRoute::StatusAndProofs,
-                })
+                settings(SettingsSubRoute::StatusAndProofs)
             }
-            "settings" => Some(Self::Settings {
-                sub: SettingsSubRoute::General,
-            }),
-            "private_wallet" | "privatewallet" => Some(Self::PrivateFunds {
-                sub: PrivateFundsSubRoute::Overview,
-            }),
-            "private_ppv2" | "privateppv2" => Some(Self::PrivateFunds {
-                sub: PrivateFundsSubRoute::PrivacyPools,
-            }),
-            "private_railgun" | "privaterailgun" => Some(Self::PrivateFunds {
-                sub: PrivateFundsSubRoute::Railgun,
-            }),
-            "private_zcash" | "privatezcash" => Some(Self::PrivateFunds {
-                sub: PrivateFundsSubRoute::Zcash,
-            }),
+            "settings" => settings(SettingsSubRoute::General),
+            "private_wallet" | "privatewallet" => private(PrivateFundsSubRoute::Overview),
+            "private_ppv2" | "privateppv2" => private(PrivateFundsSubRoute::PrivacyPools),
+            "private_railgun" | "privaterailgun" => private(PrivateFundsSubRoute::Railgun),
+            "private_zcash" | "privatezcash" => private(PrivateFundsSubRoute::Zcash),
             "work_overview" | "workoverview" | "all_work" | "allwork" => {
                 Some(Self::work(WorkSubRoute::Overview))
             }
@@ -538,25 +503,18 @@ impl CloakDestination {
             "regents_patchbay" => Some(Self::regents(RegentsSubRoute::Patchbay)),
             "regents_pairing" => Some(Self::regents(RegentsSubRoute::Companion)),
             _ => {
-                if let Some(slug) = norm
-                    .strip_prefix("workapp:")
-                    .or_else(|| norm.strip_prefix("work_app:"))
-                {
-                    let trimmed = slug.trim();
-                    let alias = if trimmed == "arkhai scm" {
-                        "arkhai"
-                    } else {
-                        trimmed
-                    };
-                    return WorkSubRoute::from_alias(alias).map(Self::work);
+                let (prefix, slug) = norm.split_once(':')?;
+                let slug = slug.trim();
+                match prefix {
+                    "workapp" | "work_app" => {
+                        let alias = if slug == "arkhai scm" { "arkhai" } else { slug };
+                        WorkSubRoute::from_alias(alias).map(Self::work)
+                    }
+                    "regentsapp" | "regents_app" => {
+                        RegentsSubRoute::from_alias(slug).map(Self::regents)
+                    }
+                    _ => None,
                 }
-                if let Some(slug) = norm
-                    .strip_prefix("regentsapp:")
-                    .or_else(|| norm.strip_prefix("regents_app:"))
-                {
-                    return RegentsSubRoute::from_alias(slug.trim()).map(Self::regents);
-                }
-                None
             }
         }
     }
@@ -565,24 +523,16 @@ impl CloakDestination {
     /// echoing query secrets.
     pub fn parse_cloak_url(raw: &str) -> Result<Self, String> {
         let rest = strip_and_validate_cloak_url(raw)?;
-        let (before_frag, anchor) = match rest.split_once('#') {
-            Some((head, frag)) => {
-                let a = frag.trim();
-                (head, (!a.is_empty()).then(|| a.to_owned()))
-            }
-            None => (rest, None),
-        };
-        let raw_parts: Vec<_> = cloak_route_parts(before_frag).collect();
-        let host = raw_parts
-            .first()
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let sub = raw_parts.get(1).map(|s| s.to_ascii_lowercase());
-        let third = raw_parts.get(2).map(|s| s.to_ascii_lowercase());
-        let tail_item = |start: usize| -> Option<String> {
-            (raw_parts.len() > start)
-                .then(|| raw_parts[start..].join("/"))
-                .and_then(normalize_item_id)
+        let raw_parts: Vec<_> = cloak_route_parts(rest).collect();
+        let part = |index: usize| raw_parts.get(index).map(|s| s.to_ascii_lowercase());
+        let host = part(0).unwrap_or_default();
+        let sub = part(1);
+        let slug = sub.as_deref().unwrap_or_default();
+        let nested_slug = |root: &str| if host == root { slug } else { host.as_str() };
+        let tail_item = |start: usize| {
+            raw_parts
+                .get(start..)
+                .and_then(|tail| normalize_item_id(tail.join("/")))
         };
 
         match host.as_str() {
@@ -590,13 +540,11 @@ impl CloakDestination {
                 item_id: tail_item(1),
             }),
             "help" | "guide" => {
-                let page_key = (raw_parts.len() > 1).then(|| {
-                    raw_parts[1..]
-                        .iter()
-                        .map(|s| s.to_ascii_lowercase())
-                        .collect::<Vec<_>>()
-                        .join("/")
-                });
+                let page_key =
+                    (raw_parts.len() > 1).then(|| raw_parts[1..].join("/").to_ascii_lowercase());
+                let anchor = rest
+                    .split_once('#')
+                    .and_then(|(_, frag)| normalize_item_id(frag.to_owned()));
                 Ok(Self::Help { page_key, anchor })
             }
             "wheel" | "command-wheel" => {
@@ -606,75 +554,50 @@ impl CloakDestination {
                     .or_else(|| Self::from_wheel_action(target))
                     .ok_or_else(|| format!("Unsupported command wheel target '{target}'."))
             }
-            "local" => {
-                let slug = sub.as_deref().unwrap_or("models");
-                let parsed = LocalSubRoute::from_alias(slug).unwrap_or(LocalSubRoute::Overview);
-                Ok(Self::Local { sub: parsed })
-            }
-            "cloud" | "credits" => {
-                let slug = sub.as_deref().unwrap_or("overview");
-                if slug == "local" {
-                    return Ok(Self::Local {
-                        sub: LocalSubRoute::Models,
-                    });
-                }
-                let parsed = CloudSubRoute::from_alias(slug).unwrap_or(CloudSubRoute::Overview);
-                Ok(Self::Cloud { sub: parsed })
-            }
+            "local" => Ok(Self::Local {
+                sub: LocalSubRoute::from_alias(sub.as_deref().unwrap_or("models"))
+                    .unwrap_or(LocalSubRoute::Overview),
+            }),
+            "cloud" | "credits" if slug == "local" => Ok(Self::Local {
+                sub: LocalSubRoute::Models,
+            }),
+            "cloud" | "credits" => Ok(Self::Cloud {
+                sub: CloudSubRoute::from_alias(slug).unwrap_or(CloudSubRoute::Overview),
+            }),
             "apps" | "agent-home" | "agenthome" | "proposals" | "activity" | "permissions" => {
-                let slug = if host == "apps" {
-                    sub.as_deref().unwrap_or("apps")
-                } else {
-                    &host
-                };
-                let parsed = match slug {
-                    "agent-home" | "agenthome" | "proposals" => AppsSubRoute::AgentHome,
-                    "activity" | "live-activity" => AppsSubRoute::LiveActivity,
-                    "permissions" | "mcp" => AppsSubRoute::Permissions,
-                    _ => AppsSubRoute::AppsAndRules,
-                };
-                Ok(Self::Apps { sub: parsed })
+                Ok(Self::Apps {
+                    sub: AppsSubRoute::from_alias(nested_slug("apps"))
+                        .unwrap_or(AppsSubRoute::AppsAndRules),
+                })
             }
             "private-funds" | "privatefunds" | "shieldedwallet" | "private" => {
-                let slug = sub.as_deref().unwrap_or("overview");
-                let parsed = PrivateFundsSubRoute::from_alias(slug)
-                    .unwrap_or(PrivateFundsSubRoute::Overview);
-                Ok(Self::PrivateFunds { sub: parsed })
-            }
-            "work" | "local-work" | "localwork" => {
-                let slug = sub.as_deref().unwrap_or("overview");
-                let parsed = WorkSubRoute::from_alias(slug).unwrap_or(WorkSubRoute::Overview);
-                Ok(Self::Work {
-                    sub: parsed,
-                    item_id: tail_item(2),
+                Ok(Self::PrivateFunds {
+                    sub: PrivateFundsSubRoute::from_alias(slug)
+                        .unwrap_or(PrivateFundsSubRoute::Overview),
                 })
             }
-            "regents" => {
-                let slug = sub.as_deref().unwrap_or("gallery");
-                let parsed = RegentsSubRoute::from_alias(slug).unwrap_or(RegentsSubRoute::Gallery);
-                Ok(Self::Regents {
-                    sub: parsed,
-                    item_id: tail_item(2),
-                })
-            }
+            "work" | "local-work" | "localwork" => Ok(Self::Work {
+                sub: WorkSubRoute::from_alias(slug).unwrap_or(WorkSubRoute::Overview),
+                item_id: tail_item(2),
+            }),
+            "regents" => Ok(Self::Regents {
+                sub: RegentsSubRoute::from_alias(slug).unwrap_or(RegentsSubRoute::Gallery),
+                item_id: tail_item(2),
+            }),
             "settings" | "updates" | "status" | "trust-proofs" | "advanced" | "feedback"
             | "themes" | "shortcuts" | "notifications" | "remote-hosts" | "developer" => {
-                let slug = if host == "settings" {
-                    sub.as_deref().unwrap_or("general")
-                } else {
-                    &host
-                };
-                let parsed =
-                    SettingsSubRoute::from_alias(slug).unwrap_or(SettingsSubRoute::General);
-                Ok(Self::Settings { sub: parsed })
+                Ok(Self::Settings {
+                    sub: SettingsSubRoute::from_alias(nested_slug("settings"))
+                        .unwrap_or(SettingsSubRoute::General),
+                })
             }
             "oauth"
                 if raw_parts.len() == 3
-                    && matches!(sub.as_deref(), Some("orbio" | "monerium" | "openrouter"))
-                    && third.as_deref() == Some("callback") =>
+                    && matches!(slug, "orbio" | "monerium" | "openrouter")
+                    && part(2).as_deref() == Some("callback") =>
             {
                 Ok(Self::OAuthCallbackRedacted {
-                    provider: sub.unwrap_or_default(),
+                    provider: slug.into(),
                 })
             }
             // Top-level work integration routes (`cloak://taskmarket/<id>`, `cloak://arkhai/<id>`, ...)
@@ -1067,37 +990,27 @@ impl WheelSector {
         Self::Regents,
     ];
 
-    pub const fn slug(self) -> &'static str {
+    const fn labels(self) -> (&'static str, &'static str, char) {
         match self {
-            Self::Ask => "ask",
-            Self::Local => "local",
-            Self::Cloud => "cloud",
-            Self::Private => "private",
-            Self::Work => "work",
-            Self::Regents => "regents",
+            Self::Ask => ("ask", "Ask", 'a'),
+            Self::Local => ("local", "Local", 'l'),
+            Self::Cloud => ("cloud", "Cloud", 'c'),
+            Self::Private => ("private", "Private", 'p'),
+            Self::Work => ("work", "Work", 'w'),
+            Self::Regents => ("regents", "Regents", 'r'),
         }
+    }
+
+    pub const fn slug(self) -> &'static str {
+        self.labels().0
     }
 
     pub const fn title(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask",
-            Self::Local => "Local",
-            Self::Cloud => "Cloud",
-            Self::Private => "Private",
-            Self::Work => "Work",
-            Self::Regents => "Regents",
-        }
+        self.labels().1
     }
 
     pub const fn mnemonic(self) -> char {
-        match self {
-            Self::Ask => 'a',
-            Self::Local => 'l',
-            Self::Cloud => 'c',
-            Self::Private => 'p',
-            Self::Work => 'w',
-            Self::Regents => 'r',
-        }
+        self.labels().2
     }
 
     pub fn from_mnemonic(ch: char) -> Option<Self> {
@@ -1385,18 +1298,14 @@ impl RadialCommandWheelSnapshot {
         darkbloom_available: bool,
         platform: WheelPlatform,
     ) -> Vec<WheelAppDescriptor> {
-        let base = if platform == WheelPlatform::MacOs {
-            WORK_CATALOG_MAC
-        } else {
-            WORK_CATALOG_DESKTOP
+        let (base, db_detail) = match platform {
+            WheelPlatform::MacOs => (WORK_CATALOG_MAC, "Serve idle Mac compute"),
+            WheelPlatform::Windows | WheelPlatform::Linux => {
+                (WORK_CATALOG_DESKTOP, "Serve idle compute")
+            }
         };
-        let mut catalog: Vec<(&str, &str, &str)> = Vec::with_capacity(base.len() + 1);
+        let mut catalog = Vec::with_capacity(base.len() + 1);
         if darkbloom_available {
-            let db_detail = if platform == WheelPlatform::MacOs {
-                "Serve idle Mac compute"
-            } else {
-                "Serve idle compute"
-            };
             catalog.push(("darkbloom", "Darkbloom", db_detail));
         }
         catalog.extend_from_slice(base);
@@ -1624,33 +1533,29 @@ impl RadialCommandWheelSnapshot {
             "All Apps, Keyfleet, Patchbay & SIWA",
         );
 
-        let cloud_tint = if ctx.apps_paused || ctx.pending_proposals_count > 0 {
-            WheelTint::Amber
-        } else if ctx.connected_apps_count > 0 {
-            WheelTint::Green
+        let (cloud_sub, cloud_tint) = if ctx.apps_paused {
+            ("External apps paused", WheelTint::Amber)
+        } else if let Some(pending) = pending.as_deref() {
+            (pending, WheelTint::Amber)
         } else {
-            WheelTint::None
-        };
-        let local_sub = if !ctx.local_visible {
-            "Hidden in Sidebar"
-        } else if ctx.platform == WheelPlatform::MacOs {
-            if ctx.local_ready {
-                "Models ready · files & notebooks"
+            let tint = if ctx.connected_apps_count > 0 {
+                WheelTint::Green
             } else {
-                "Models, files & notebooks"
-            }
-        } else if ctx.local_ready {
-            "Models ready · files & voice"
-        } else {
-            "Models, files & memory"
+                WheelTint::None
+            };
+            (balance.unwrap_or("Cloud AI & external apps"), tint)
         };
-        let cloud_sub = if ctx.apps_paused {
-            "External apps paused"
+        let local_sub = match (ctx.platform, ctx.local_ready) {
+            _ if !ctx.local_visible => "Hidden in Sidebar",
+            (WheelPlatform::MacOs, true) => "Models ready · files & notebooks",
+            (WheelPlatform::MacOs, false) => "Models, files & notebooks",
+            (_, true) => "Models ready · files & voice",
+            (_, false) => "Models, files & memory",
+        };
+        let (private_sub, private_action) = if ctx.private_visible {
+            ("Wallet, posture & scrub", "privateWallet")
         } else {
-            pending
-                .as_deref()
-                .or(balance)
-                .unwrap_or("Cloud AI & external apps")
+            ("Posture & clipboard scrub", "scrubClipboard")
         };
 
         let sector_states = BTreeMap::from([
@@ -1686,22 +1591,7 @@ impl RadialCommandWheelSnapshot {
                 ctx.pending_proposals_count,
                 !ctx.cloud_visible,
             ),
-            make_sector_state(
-                Private,
-                if ctx.private_visible {
-                    "Wallet, posture & scrub"
-                } else {
-                    "Posture & clipboard scrub"
-                },
-                if ctx.private_visible {
-                    "privateWallet"
-                } else {
-                    "scrubClipboard"
-                },
-                hub_tint,
-                0,
-                false,
-            ),
+            make_sector_state(Private, private_sub, private_action, hub_tint, 0, false),
             work_state,
             regents_state,
         ]);
