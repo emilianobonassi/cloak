@@ -159,12 +159,19 @@ pub(crate) fn clear_all_chat_notes(g: &mut ServiceInner) -> usize {
     cleared
 }
 
-fn formatted_chat_prefs_bytes(items: &[String]) -> usize {
-    if items.is_empty() {
-        return 0;
+// The prompt has a header, "- " before every item, and newlines only between items.
+fn chat_pref_bytes_after(used: usize, text: &str) -> usize {
+    let prefix = if used == 0 { CHAT_PREFS_HEADER } else { "\n" };
+    used + prefix.len() + 2 + text.len()
+}
+
+fn include_chat_note(used: &mut usize, note: &EphemeralChatPreference, budget: usize) -> bool {
+    let next = chat_pref_bytes_after(*used, &note.text);
+    if next > budget {
+        return false;
     }
-    let body: usize = items.iter().map(|p| 2 + p.len()).sum();
-    CHAT_PREFS_HEADER.len() + body + items.len().saturating_sub(1)
+    *used = next;
+    true
 }
 
 pub(crate) fn partition_chat_notes_for_budget(
@@ -172,19 +179,13 @@ pub(crate) fn partition_chat_notes_for_budget(
     notes: &[EphemeralChatPreference],
     budget_bytes: usize,
 ) -> (Vec<EphemeralChatPreference>, Vec<EphemeralChatPreference>) {
-    let mut prompt = base_items.to_vec();
-    let mut included = Vec::new();
-    let mut omitted = Vec::new();
-    for note in notes {
-        prompt.push(note.text.clone());
-        if formatted_chat_prefs_bytes(&prompt) <= budget_bytes {
-            included.push(note.clone());
-        } else {
-            prompt.pop();
-            omitted.push(note.clone());
-        }
-    }
-    (included, omitted)
+    let mut used = base_items
+        .iter()
+        .fold(0, |n, text| chat_pref_bytes_after(n, text));
+    notes
+        .iter()
+        .cloned()
+        .partition(|note| include_chat_note(&mut used, note, budget_bytes))
 }
 
 fn strip_capture_prefix(raw: &str) -> String {
@@ -283,10 +284,7 @@ fn verify_onefold_dir_has_no_escaping_symlinks(folder: &Path) -> Result<(), Pref
                 continue;
             };
             if meta.file_type().is_symlink() {
-                let escapes = std::fs::canonicalize(&p)
-                    .map(|target| !target.starts_with(&canon_root))
-                    .unwrap_or(true);
-                if escapes {
+                if !std::fs::canonicalize(&p).is_ok_and(|target| target.starts_with(&canon_root)) {
                     return Err(PreferencesError::Onefold(format!(
                         "Refused Onefold folder containing symlink escaping the selected directory: {}",
                         p.display()
@@ -643,14 +641,7 @@ impl DesktopService {
 
     /// Deletes a saved preference item and invalidates any stale share plans.
     pub fn delete_preference_item(&self, id: Uuid) -> Result<(), ServiceError> {
-        self.commit_rev(|p| {
-            let before = p.items.len();
-            p.items.retain(|i| i.id != id);
-            if p.items.len() == before {
-                return Err(PreferencesError::NotFound(id.to_string()).into());
-            }
-            Ok(())
-        })
+        self.commit_rev(|p| remove_matching(&mut p.items, id, |item| item.id == id))
     }
 
     /// Field-scoped enable/disable toggle for an optional guide.
@@ -659,8 +650,8 @@ impl DesktopService {
             let guide = guide_mut(p, id)?;
             guide.enabled = enabled;
             guide.updated_at = Utc::now();
-            if !enabled && p.active_agent_guide_id.as_deref() == Some(id) {
-                p.active_agent_guide_id = None;
+            if !enabled {
+                p.active_agent_guide_id.take_if(|active| active == id);
             }
             Ok(())
         })
@@ -680,13 +671,12 @@ impl DesktopService {
 
     pub fn set_active_agent_guide(&self, guide_id: Option<String>) -> Result<(), ServiceError> {
         self.commit_rev(|p| {
-            if let Some(ref gid) = guide_id {
-                let valid = p.guides.iter().any(|guide| {
+            if let Some(gid) = &guide_id
+                && !p.guides.iter().any(|guide| {
                     guide.id == *gid && guide.status == PreferenceStatus::Approved && guide.enabled
-                });
-                if !valid {
-                    return Err(PreferencesError::NotFound(gid.clone()).into());
-                }
+                })
+            {
+                return Err(PreferencesError::NotFound(gid.clone()).into());
             }
             p.active_agent_guide_id = guide_id;
             Ok(())
@@ -724,14 +714,8 @@ impl DesktopService {
     /// Deletes a local manual guide and clears active selection if needed.
     pub fn delete_guide(&self, id: &str) -> Result<(), ServiceError> {
         self.commit_rev(|p| {
-            let before = p.guides.len();
-            p.guides.retain(|guide| guide.id != id);
-            if p.guides.len() == before {
-                return Err(PreferencesError::NotFound(id.to_owned()).into());
-            }
-            if p.active_agent_guide_id.as_deref() == Some(id) {
-                p.active_agent_guide_id = None;
-            }
+            remove_matching(&mut p.guides, id, |guide| guide.id == id)?;
+            p.active_agent_guide_id.take_if(|active| active == id);
             Ok(())
         })
     }
@@ -809,6 +793,7 @@ impl DesktopService {
             )
         };
         let resolved = resolve_preferences(&doc, req)?;
+        let mut estimated_bytes = resolved.estimated_bytes;
         let mut included: Vec<_> = resolved.selected_items.into_iter()
             .map(|item| ProvenanceRow {
                 id: item.id,
@@ -825,45 +810,11 @@ impl DesktopService {
             .collect();
         let mut available = Vec::new();
         let mut excluded = Vec::new();
-        let mut estimated_bytes = resolved.estimated_bytes;
-        let make_note_row =
-            |ep: EphemeralChatPreference, detail: &str, bytes: usize| ProvenanceRow {
-                id: format!("chat-only:{}", ep.id),
-                label: "Just this chat".into(),
-                text_preview: ep.text,
-                source_label: format!("Session only · {} (not saved to disk)", ep.created_at),
-                reason_detail: detail.into(),
-                bytes,
-            };
-        if req.destination == ResolutionDestination::LocalChat
-            && resolved.personalization_active
-            && !isolated
-        {
-            let mut prompt: Vec<_> = included
-                .iter()
-                .map(|row| row.text_preview.clone())
-                .collect();
-            let (fit, omitted) = partition_chat_notes_for_budget(&prompt, &notes, req.budget_bytes);
-            if !fit.is_empty() {
-                for note in fit {
-                    let bytes = 2 + note.text.len();
-                    prompt.push(note.text.clone());
-                    included.push(make_note_row(
-                        note,
-                        "Included for this chat session only.",
-                        bytes,
-                    ));
-                }
-                estimated_bytes = estimated_bytes.max(formatted_chat_prefs_bytes(&prompt));
-            }
-            for ep in omitted {
-                excluded.push(make_note_row(
-                    ep,
-                    "Excluded because it exceeds the local chat preference budget.",
-                    0,
-                ));
-            }
-        } else {
+        let mut used = included
+            .iter()
+            .fold(0, |n, row| chat_pref_bytes_after(n, &row.text_preview));
+        for note in notes {
+            let mut bytes = 0;
             let (rows, detail) = if req.destination == ResolutionDestination::LocalCloakAgent {
                 (
                     &mut available,
@@ -871,13 +822,29 @@ impl DesktopService {
                 )
             } else if isolated {
                 (&mut excluded, "Excluded for isolated work thread.")
-            } else {
+            } else if !resolved.personalization_active {
                 (
                     &mut excluded,
                     "Excluded because Chat personalization is turned off.",
                 )
+            } else if include_chat_note(&mut used, &note, req.budget_bytes) {
+                estimated_bytes = estimated_bytes.max(used);
+                bytes = 2 + note.text.len();
+                (&mut included, "Included for this chat session only.")
+            } else {
+                (
+                    &mut excluded,
+                    "Excluded because it exceeds the local chat preference budget.",
+                )
             };
-            rows.extend(notes.into_iter().map(|note| make_note_row(note, detail, 0)));
+            rows.push(ProvenanceRow {
+                id: format!("chat-only:{}", note.id),
+                label: "Just this chat".into(),
+                text_preview: note.text,
+                source_label: format!("Session only · {} (not saved to disk)", note.created_at),
+                reason_detail: detail.into(),
+                bytes,
+            });
         }
         for om in resolved.omitted_items {
             let (text, source_label) = preference_details(&doc, &om.id);
@@ -940,11 +907,10 @@ impl DesktopService {
         run_id: &str,
         expected_revision: &str,
     ) -> Result<JuniperAgentRun, ServiceError> {
-        let mut state = self.unlocked_preference_session("applying Juniper changes")?;
+        let state = &mut *self.unlocked_preference_session("applying Juniper changes")?;
         let mut run = state.juniper_run(run_id)?;
-        let prefs = state.preferences.clone();
         apply_juniper_run_patch(
-            &prefs,
+            &state.preferences,
             &mut state.juniper_project,
             &mut run,
             expected_revision,
@@ -1341,6 +1307,18 @@ fn scrub_and_validate_text(raw: &str, kind_label: &str) -> Result<String, Servic
     Ok(scrubbed)
 }
 
+fn remove_matching<T>(
+    entries: &mut Vec<T>,
+    id: impl ToString,
+    matches: impl Fn(&T) -> bool,
+) -> Result<(), ServiceError> {
+    let before = entries.len();
+    entries.retain(|entry| !matches(entry));
+    (entries.len() < before)
+        .then_some(())
+        .ok_or_else(|| PreferencesError::NotFound(id.to_string()).into())
+}
+
 fn guide_mut<'a>(
     doc: &'a mut PreferencesDocument,
     id: &str,
@@ -1383,16 +1361,10 @@ fn long_profile_description(body: &str) -> String {
 fn build_lossless_guide(body: &str, status: PreferenceStatus) -> PreferenceGuide {
     let category = AiProfileCategory::HowIWork.title();
     let body_sha256 = sha256_prefixed(body);
-    let title_preview: String = body
-        .lines()
-        .next()
-        .unwrap_or(category)
-        .chars()
-        .take(48)
-        .collect();
+    let title_preview = body.lines().next().unwrap_or(category);
     PreferenceGuide {
         id: format!("profile-long-{}", Uuid::new_v4().simple()),
-        title: format!("{category} · {title_preview}"),
+        title: format!("{category} · {title_preview:.48}"),
         when: long_profile_description(body),
         inline_hint: Some("Preserved whole across Swift 500-char & Rust 1,200-char stores.".into()),
         body: body.to_owned(),

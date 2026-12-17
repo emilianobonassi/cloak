@@ -39,29 +39,36 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-#[cfg(any(test, feature = "fixture-pilot"))]
-use wallet_clear_sign_core::fixtures;
 use wallet_clear_sign_core::{
     DecisionRequest, DisplayLocale, OwnerChoice, OwnerReviewProjection, ReviewSemantics,
     RiskSeverity, TxStatus, format_exact_decimal,
 };
+#[cfg(any(test, feature = "fixture-pilot"))]
+use wallet_clear_sign_core::{ReviewPlanV1, fixtures};
+
+fn review_line(text: String) -> Div {
+    div().text_xs().child(text)
+}
+
+fn review_box() -> Div {
+    v_flex().p_2().rounded_sm()
+}
 
 fn review_card(title: &'static str, cx: &App) -> Div {
-    v_flex()
-        .p_2()
+    review_box()
         .gap_0p5()
-        .rounded_sm()
         .bg(cx.theme().secondary)
         .child(section_heading_xs(title))
 }
 
 fn review_panel(border: Hsla) -> Div {
-    v_flex()
-        .p_2()
-        .gap_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(border)
+    review_box().gap_1().border_1().border_color(border)
+}
+
+fn review_ready(review: &ReviewSession) -> bool {
+    review.projection.can_execute
+        && review.all_required_acks_checked()
+        && review.amount_matches_plan()
 }
 
 fn copied_lease_matches(state: &AppsUiState, clipboard: Option<&str>) -> bool {
@@ -203,11 +210,7 @@ impl WorkspaceWindow {
         let Some(review) = self.active_review.as_ref() else {
             return;
         };
-        if matches!(choice, OwnerChoice::Confirm)
-            && (!review.projection.can_execute
-                || !review.all_required_acks_checked()
-                || !review.amount_matches_plan())
-        {
+        if matches!(choice, OwnerChoice::Confirm) && !review_ready(review) {
             return;
         }
         let req = DecisionRequest {
@@ -277,22 +280,16 @@ impl WorkspaceWindow {
                         && r.all_required_acks_checked()
                         && r.checked_acks == req.acknowledged_risk_ids
                 });
-                let message = if !still_matches {
-                    "Review changed or closed during authentication; action was not submitted."
-                        .into()
-                } else {
-                    match auth_res {
-                        Ok(Ok(presence)) => {
-                            return this.submit_review_decision(
-                                &req,
-                                &presence,
-                                success_notice,
-                                cx,
-                            );
-                        }
-                        Ok(Err(err)) => err.to_string(),
-                        Err(_) => "Owner authentication did not complete.".into(),
+                let message = match auth_res {
+                    _ if !still_matches => {
+                        "Review changed or closed during authentication; action was not submitted."
+                            .into()
                     }
+                    Ok(Ok(presence)) => {
+                        return this.submit_review_decision(&req, &presence, success_notice, cx);
+                    }
+                    Ok(Err(err)) => err.to_string(),
+                    Err(_) => "Owner authentication did not complete.".into(),
                 };
                 this.set_session_notice(message, cx);
                 this.refresh_all_stores(cx);
@@ -318,12 +315,18 @@ impl WorkspaceWindow {
     }
 
     #[cfg(any(test, feature = "fixture-pilot"))]
-    fn apply_p1_mutation(
+    fn mutate_fixture_p1(
         &mut self,
-        proj: OwnerReviewProjection,
+        plan: fn() -> ReviewPlanV1,
         banner: &'static str,
         cx: &mut Context<Self>,
     ) {
+        if !self.service.is_fixture_mode() {
+            return;
+        }
+        let Ok(proj) = self.service.mutate_proposal("p1", plan()) else {
+            return;
+        };
         let live_gen = self.session.read(cx).service_generation;
         if let Some(r) = self.active_review.as_mut()
             && r.proposal_id == "p1"
@@ -336,34 +339,22 @@ impl WorkspaceWindow {
 
     pub fn trigger_p1_mutation_amount(&mut self, cx: &mut Context<Self>) {
         #[cfg(any(test, feature = "fixture-pilot"))]
-        if self.service.is_fixture_mode()
-            && let Ok(proj) = self
-                .service
-                .mutate_proposal("p1", fixtures::fixture_p1_rev8_amount())
-        {
-            self.apply_p1_mutation(
-                proj,
-                "Amount changed to 25.000001 Demo USD (+1 atomic unit). Revision 7 is invalid.",
-                cx,
-            );
-        }
+        self.mutate_fixture_p1(
+            fixtures::fixture_p1_rev8_amount,
+            "Amount changed to 25.000001 Demo USD (+1 atomic unit). Revision 7 is invalid.",
+            cx,
+        );
         #[cfg(not(any(test, feature = "fixture-pilot")))]
         let _ = cx;
     }
 
     #[cfg(any(test, feature = "fixture-pilot"))]
     pub fn trigger_p1_mutation_recipient(&mut self, cx: &mut Context<Self>) {
-        if self.service.is_fixture_mode()
-            && let Ok(proj) = self
-                .service
-                .mutate_proposal("p1", fixtures::fixture_p1_rev8_recipient())
-        {
-            self.apply_p1_mutation(
-                proj,
-                "Recipient changed to Test account C. Revision 7 is invalid.",
-                cx,
-            );
-        }
+        self.mutate_fixture_p1(
+            fixtures::fixture_p1_rev8_recipient,
+            "Recipient changed to Test account C. Revision 7 is invalid.",
+            cx,
+        );
     }
 
     #[cfg(any(test, feature = "fixture-pilot"))]
@@ -459,8 +450,7 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn refresh_apps_disk_state(&self, show_tool_notice: bool, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx).clone();
-        let stamp = stamp_from_session(&sess);
+        let stamp = stamp_from_session(self.session.read(cx));
         let service = self.service.clone();
         let door_port = effective_door_port(self.host_readonly.read(cx).host.door_port);
         let data_dir = self.service.data_dir();
@@ -491,14 +481,13 @@ impl WorkspaceWindow {
                 .background_executor()
                 .spawn(async move {
                     let tool_scan = scan_gen.and_then(|_| {
-                        storage::user_home_dir().map(|home| {
-                            scan_installed_tools_blocking(
-                                &home,
-                                &data_dir,
-                                door_port,
-                                Some(&profile),
-                            )
-                        })
+                        let home = storage::user_home_dir()?;
+                        Some(scan_installed_tools_blocking(
+                            &home,
+                            &data_dir,
+                            door_port,
+                            Some(&profile),
+                        ))
                     });
                     let policy = fw_gen.map(|_| load_firewall_policy_readonly(&data_dir));
                     let neural = neural_gen.map(|_| inspect_neural_pii_readonly(&data_dir));
@@ -616,6 +605,7 @@ impl WorkspaceWindow {
             self.apps_ui(cx).cloned().unwrap_or_default()
         };
         let ws_weak = cx.weak_entity();
+        let banner = |content: Div| div().px_3().pt_2().child(content);
         let mode = self.break_ui_mode(cx);
 
         v_flex()
@@ -638,19 +628,14 @@ impl WorkspaceWindow {
             }))
             .child(self.render_apps_subtab_bar(&ui, items.len(), door_port, cx))
             .when(mode != BreakUiMode::Normal, |el| {
-                el.child(div().px_3().pt_2().child(dev_preview_banner(
+                el.child(banner(dev_preview_banner(
                     mode,
                     "Synthetic preview fixture data is displayed (not live leases, grants, or activity).",
                     cx,
                 )))
             })
             .when_some(ui.status_notice.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px_3()
-                        .pt_2()
-                        .child(notice_banner(ui.status_notice_tone, msg, None, cx)),
-                )
+                el.child(banner(notice_banner(ui.status_notice_tone, msg, None, cx)))
             })
             .child(
                 h_flex()
@@ -800,6 +785,7 @@ impl WorkspaceWindow {
         items: Vec<wallet_clear_sign_core::InboxProposalRef>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let metadata = |text: String| quiet_value(text, cx);
         v_flex()
             .id("agent-home-inbox-column")
             .w(px(210.))
@@ -808,27 +794,22 @@ impl WorkspaceWindow {
             .gap_2()
             .when_some(sess.last_notice.clone(), |el, notice| {
                 el.child(
-                    div()
+                    review_line(notice)
                         .id("pilot-notice-banner")
                         .p_2()
                         .rounded_sm()
                         .border_1()
                         .border_color(cx.theme().border)
-                        .bg(cx.theme().secondary)
-                        .text_xs()
-                        .child(notice),
+                        .bg(cx.theme().secondary),
                 )
             })
             .when(sess.locked, |el| {
                 el.child(
                     card_box("wallet-locked-card", cx)
                         .child(section_heading_sm("Wallet review locked"))
-                        .child(quiet_value(
-                            sess.lock_reason.clone().unwrap_or_else(|| {
-                                "Locked. Re-authenticate to inspect details.".into()
-                            }),
-                            cx,
-                        ))
+                        .child(metadata(sess.lock_reason.clone().unwrap_or_else(|| {
+                            "Locked. Re-authenticate to inspect details.".into()
+                        })))
                         .child(
                             Button::new("wallet-unlock-btn")
                                 .small()
@@ -853,28 +834,24 @@ impl WorkspaceWindow {
                         cx,
                     ))
                     .children(items.into_iter().map(|item| {
-                        let pid = item.proposal_id.clone();
+                        let summary = end_truncate(&item.summary_label, 34);
                         review_panel(cx.theme().border)
                             .id(format!("inbox-item-{}", item.proposal_id))
-                            .child(div().text_xs().font_medium().child(format!(
-                                "{} · {}",
-                                item.proposal_id,
-                                end_truncate(&item.summary_label, 34)
+                            .child(
+                                review_line(format!("{} · {}", item.proposal_id, summary))
+                                    .font_medium(),
+                            )
+                            .child(metadata(format!(
+                                "rev {} · {} · {}",
+                                item.revision, item.state, item.environment_badge
                             )))
-                            .child(quiet_value(
-                                format!(
-                                    "rev {} · {} · {}",
-                                    item.revision, item.state, item.environment_badge
-                                ),
-                                cx,
-                            ))
                             .child(btn(
                                 format!("inbox-row-{}", item.proposal_id),
                                 "Open review",
                                 Btn::Ghost,
                                 sess.locked || sess.os_auth_in_progress,
                                 cx.listener(move |this, _, window, cx| {
-                                    this.open_proposal_review(&pid, window, cx);
+                                    this.open_proposal_review(&item.proposal_id, window, cx);
                                 }),
                             ))
                     })),
@@ -890,10 +867,10 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let proj = &review.projection;
         let plan = &proj.plan;
-        let confirm_enabled = proj.can_execute
-            && review.all_required_acks_checked()
-            && review.amount_matches_plan()
-            && !os_auth_in_progress;
+        let chain = &plan.chain_context;
+        let caller = &plan.caller;
+        let confirm_enabled = review_ready(review) && !os_auth_in_progress;
+        let metadata = |text: String| quiet_value(text, cx);
         let primary_qty = plan
             .formatted_primary_amount(locale)
             .unwrap_or_else(|| "See ordered effects below".into());
@@ -942,16 +919,13 @@ impl WorkspaceWindow {
                             .min_w_0()
                             .gap_0p5()
                             .child(section_heading_sm(plan.headline.clone()))
-                            .child(quiet_value(
-                                format!(
-                                    "{} · rev {} · {} · {}",
-                                    plan.proposal_id,
-                                    plan.revision,
-                                    plan.chain_context.chain_name,
-                                    plan.chain_context.network_class.persistent_badge()
-                                ),
-                                cx,
-                            )),
+                            .child(metadata(format!(
+                                "{} · rev {} · {} · {}",
+                                plan.proposal_id,
+                                plan.revision,
+                                chain.chain_name,
+                                chain.network_class.persistent_badge()
+                            ))),
                     )
                     .child(act_btn(
                         "wallet-review-close",
@@ -976,75 +950,56 @@ impl WorkspaceWindow {
                                     "Request changed — review updated fields carefully",
                                 ))
                                 .when_some(review.stale_banner.clone(), |el, msg| {
-                                    el.child(div().text_xs().child(msg))
+                                    el.child(review_line(msg))
                                 })
                                 .children(proj.diff_from_previous.iter().map(|d| {
-                                    div()
-                                        .text_xs()
-                                        .child(format!("{}: {} -> {}", d.field, d.before, d.after))
+                                    review_line(format!("{}: {} -> {}", d.field, d.before, d.after))
                                 })),
                         )
                     })
                     .child(
                         review_card("1. Request Identity", cx)
-                            .child(div().text_xs().child(format!(
+                            .child(review_line(format!(
                                 "Authenticated caller: {} ({})",
-                                plan.caller.authenticated_label, plan.caller.authenticated_id
+                                caller.authenticated_label, caller.authenticated_id
                             )))
-                            .child(div().text_xs().child(format!(
+                            .child(review_line(format!(
                                 "Account & signer: {} · {}",
                                 plan.account_role, plan.signer_route.signer_label
                             )))
-                            .child(quiet_value(
-                                format!(
-                                    "Chain: {} · Instance: {}",
-                                    plan.chain_context.caip2, plan.chain_context.instance_generation
-                                ),
-                                cx,
-                            ))
-                            .when_some(plan.caller.caller_note.as_ref(), |el, note| {
-                                el.child(quiet_value(
-                                    format!("Untrusted caller text: {}", note.sanitized_display()),
-                                    cx,
-                                ))
+                            .child(metadata(format!("Chain: {} · Instance: {}", chain.caip2, chain.instance_generation)))
+                            .when_some(caller.caller_note.as_ref(), |el, note| {
+                                el.child(metadata(format!("Untrusted caller text: {}", note.sanitized_display())))
                             }),
                     )
                     .child(
                         review_card("2. Effects & Exact Amounts", cx)
-                            .child(div().text_xs().font_medium().child(format!("Amount: {primary_qty}")))
-                            .child(div().text_xs().child(format!("Maximum fee (separate asset): {fee_line}")))
+                            .child(review_line(format!("Amount: {primary_qty}")).font_medium())
+                            .child(review_line(format!("Maximum fee (separate asset): {fee_line}")))
                             .children(plan.effects.iter().map(|eff| {
                                 v_flex()
                                     .min_w_0()
                                     .gap_0p5()
-                                    .child(div().text_xs().font_medium().child(format!(
+                                    .child(review_line(format!(
                                         "#{}: {} — {}",
                                         eff.index + 1,
                                         eff.action,
                                         eff.counterparty_label
-                                    )))
-                                    .child(div().text_xs().child(format!(
-                                        "Full address: {}",
-                                        eff.counterparty_address
-                                    )))
+                                    )).font_medium())
+                                    .child(review_line(format!("Full address: {}", eff.counterparty_address)))
                             }))
-                            .when_some(
-                                match &plan.semantics {
-                                    ReviewSemantics::SafeBatchV141(safe) => Some(safe),
-                                    _ => None,
-                                },
-                                |el, safe| {
-                                    el.child(div().text_xs().child(format!(
-                                        "Safe v1.4.1 {} · threshold {}/{} · nonce {} · executor {} · fee payer {}",
-                                        middle_truncate(&safe.safe_address, 26),
-                                        safe.threshold,
-                                        safe.owner_count,
-                                        safe.nonce,
-                                        middle_truncate(&safe.executor_account, 22),
-                                        middle_truncate(&safe.fee_payer_account, 22),
-                                    )))
-                                },
-                            )
+                            .children(match &plan.semantics {
+                                ReviewSemantics::SafeBatchV141(safe) => Some(review_line(format!(
+                                    "Safe v1.4.1 {} · threshold {}/{} · nonce {} · executor {} · fee payer {}",
+                                    middle_truncate(&safe.safe_address, 26),
+                                    safe.threshold,
+                                    safe.owner_count,
+                                    safe.nonce,
+                                    middle_truncate(&safe.executor_account, 22),
+                                    middle_truncate(&safe.fee_payer_account, 22),
+                                ))),
+                                _ => None,
+                            })
                             .child(
                                 h_flex()
                                     .pt_1()
@@ -1052,18 +1007,12 @@ impl WorkspaceWindow {
                                     .items_center()
                                     .flex_wrap()
                                     .child(Input::new(&self.amount_input).id("wallet-amount-input").flex_1())
-                                    .child(
-                                        div()
-                                            .id("wallet-amount-parse-status")
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(amount_parse_status),
-                                    ),
+                                    .child(metadata(amount_parse_status).id("wallet-amount-parse-status")),
                             ),
                     )
                     .child(
                         review_card("3. Certainty", cx)
-                            .child(div().text_xs().child(format!(
+                            .child(review_line(format!(
                                 "Decode: {} · Simulation: {}",
                                 plan.descriptor_provenance.source, plan.simulation.label
                             )))
@@ -1074,14 +1023,14 @@ impl WorkspaceWindow {
                                     RiskSeverity::Warning => "Notice",
                                     RiskSeverity::Info => "Info",
                                 };
-                                div().text_xs().child(format!("[{sev}] {}: {}", r.title, r.detail))
+                                review_line(format!("[{sev}] {}: {}", r.title, r.detail))
                             })),
                     )
                     .child(
                         review_card("4. Who Can See This?", cx)
-                            .child(div().text_xs().child(format!("Caller receives: {}", plan.disclosure.caller_receives)))
-                            .child(div().text_xs().child(format!("Network services see: {}", plan.disclosure.network_services_see)))
-                            .child(div().text_xs().child(format!("Public ledger: {}", plan.disclosure.becomes_public))),
+                            .child(review_line(format!("Caller receives: {}", plan.disclosure.caller_receives)))
+                            .child(review_line(format!("Network services see: {}", plan.disclosure.network_services_see)))
+                            .child(review_line(format!("Public ledger: {}", plan.disclosure.becomes_public))),
                     )
                     .child(
                         v_flex()
@@ -1102,13 +1051,10 @@ impl WorkspaceWindow {
                                 }),
                             ))
                             .when(review.show_technical_details, |el| {
-                                el.child(quiet_value(
-                                    format!(
-                                        "Plan JCS SHA-256: {} · Challenge: {}",
-                                        proj.plan_digest_sha256, proj.challenge_nonce
-                                    ),
-                                    cx,
-                                ))
+                                el.child(metadata(format!(
+                                    "Plan JCS SHA-256: {} · Challenge: {}",
+                                    proj.plan_digest_sha256, proj.challenge_nonce
+                                )))
                             }),
                     ),
             )
@@ -1136,9 +1082,9 @@ impl WorkspaceWindow {
                         el.child(
                             v_flex()
                                 .gap_0p5()
-                                .child(div().text_xs().font_medium().child(reason))
+                                .child(review_line(reason).font_medium())
                                 .when_some(proj.blocked_remedy.clone(), |el, rem| {
-                                    el.child(quiet_value(rem, cx))
+                                    el.child(metadata(rem))
                                 }),
                         )
                     })
@@ -1203,7 +1149,7 @@ impl WorkspaceWindow {
                     review_panel(cx.theme().border)
                         .id("wallet-operation-result")
                         .child(section_heading_xs("6. Operation Result & Recovery"))
-                        .child(div().text_xs().font_medium().child(op.status_summary.clone()))
+                        .child(review_line(op.status_summary.clone()).font_medium())
                         .children(op.transactions.iter().map(|t| {
                             let tag = match t.status {
                                 TxStatus::Confirmed => "Confirmed",
@@ -1215,9 +1161,7 @@ impl WorkspaceWindow {
                                 TxStatus::OutcomeUnknown => "Status unknown",
                                 TxStatus::PreparedNotSent => "Prepared (not sent)",
                             };
-                            div()
-                                .text_xs()
-                                .child(format!("{} [{}]: {}", t.tx_ref, tag, t.status_message))
+                            review_line(format!("{} [{}]: {}", t.tx_ref, tag, t.status_message))
                         }))
                         .when(op.has_uncertain_or_in_flight_tx(), |el| {
                             el.child(v_ghost(
