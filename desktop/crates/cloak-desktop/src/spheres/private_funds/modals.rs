@@ -7,13 +7,15 @@ use std::path::PathBuf;
 use super::state::FixtureSweep;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
-    LiveClearSignDispatchOutcome, ZeroizingText,
+    LiveAllowanceEntry, LiveClearSignDispatchOutcome, ZeroizingText,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateClearSignPlan,
     PrivateFundsPostureDecision, PrivateFundsRailId, evaluate_safe_zodiac_policy,
 };
-use cloak_desktop_service::{ActivityOutcome, DesktopService, PresenceEvidence, ServiceError};
+use cloak_desktop_service::{
+    ActivityOutcome, DesktopService, PresenceEvidence, ServiceError, ServiceSnapshot,
+};
 #[cfg(any(test, feature = "fixture-pilot"))]
 use cloak_ui_kit::act_btn;
 use cloak_ui_kit::{
@@ -51,6 +53,81 @@ async fn receive_presence(
         Ok(result) => result.map_err(|err| err.to_string()),
         Err(_) => Err("Owner authentication did not complete.".into()),
     }
+}
+
+fn session_restricted(snapshot: &ServiceSnapshot) -> bool {
+    snapshot.locked
+        || snapshot.offline_session_enforced
+        || snapshot.security_profile == SecurityProfile::LocalOnly
+}
+
+fn session_current(now: &ServiceSnapshot, generation: u64, epoch: u64, require_tor: bool) -> bool {
+    !session_restricted(now)
+        && (!require_tor || now.tor_available)
+        && now.service_generation == generation
+        && now.policy_epoch == epoch
+}
+
+fn all_acknowledged(st: &PrivateFundsUiState, plan: &PrivateClearSignPlan) -> bool {
+    plan.required_acks
+        .iter()
+        .all(|(id, _)| st.clear_sign_acks.contains(id))
+}
+
+fn staged_allowance<'a>(
+    s: &'a mut PrivateFundsUiState,
+    effect: Option<&StagedConfirmEffect>,
+) -> Option<(&'a mut AllowanceItem, AllowanceBadgeState)> {
+    let StagedConfirmEffect::AllowanceRevoke {
+        allowance_id,
+        prior_state,
+    } = effect?
+    else {
+        return None;
+    };
+    let item = s.allowances.iter_mut().find(|a| a.id == *allowance_id)?;
+    Some((item, *prior_state))
+}
+
+fn apply_allowance_scan(s: &mut PrivateFundsUiState, entries: Vec<LiveAllowanceEntry>) {
+    use AllowanceBadgeState::{RevokePending, RevokedVerified};
+    let pair = |chain, token: &str, spender: &str| {
+        (
+            chain,
+            token.to_ascii_lowercase(),
+            spender.to_ascii_lowercase(),
+        )
+    };
+    let mut pending = std::collections::BTreeSet::new();
+    for item in &s.allowances {
+        if item.state == RevokePending {
+            let chain = s.allowance_chain_ids.get(&item.id).copied();
+            pending.insert(pair(chain, &item.token_address, &item.spender_address));
+        }
+    }
+    let count = entries.len();
+    s.allowance_chain_ids.clear();
+    s.allowances.clear();
+    for mut e in entries {
+        s.allowance_chain_ids.insert(e.id.clone(), e.chain_id);
+        let key = pair(Some(e.chain_id), &e.token_address, &e.spender_address);
+        if e.state != RevokedVerified && pending.contains(&key) {
+            e.state = RevokePending;
+        }
+        s.allowances.push(AllowanceItem {
+            id: e.id,
+            token_symbol: e.token_symbol,
+            token_decimals: e.token_decimals,
+            token_address: e.token_address,
+            spender_label: e.spender_label,
+            spender_address: e.spender_address,
+            amount_display: e.amount_display,
+            state: e.state,
+        });
+    }
+    s.allowance_scan_status = Some(format!(
+        "Scanned over Tor: {count} active ERC-20 spending approval(s)."
+    ));
 }
 
 fn clear_wallet_reviews(s: &mut PrivateFundsUiState) {
@@ -272,9 +349,22 @@ impl WorkspaceWindow {
         let field = |id: &'static str, label: &'static str, text: &str| {
             selectable_row(id, label, text, true, div(), cx)
         };
-        if let Some(plan) = &st.clear_sign_plan
-            && plan.rail == PrivateFundsRailId::Overview
-        {
+        let review = |body| {
+            (
+                "ERC-7730 Clear-Sign Review",
+                "Local calldata decoder, Safe v1.4.1 EIP-712 verifier, and ApprovalBindingV3 digest.",
+                body,
+            )
+        };
+        let Some(plan) = &st.clear_sign_plan else {
+            return review(banner(
+                NoticeTone::Neutral,
+                "No ERC-7730 clear-sign plan staged",
+                "Stage a transfer, revoke, Safe batch, HOPR connect, or Monerium order.",
+                cx,
+            ));
+        };
+        if plan.rail == PrivateFundsRailId::Overview {
             let quoted = st.wallet_views.quote.as_ref();
             let expiry = super::state::quote_expiry(plan, quoted)
                 .map(|time| time.to_rfc3339())
@@ -327,241 +417,224 @@ impl WorkspaceWindow {
             });
             return ("Review request", "Preview only. No funds will move.", body);
         }
-        let body = match st.clear_sign_plan.as_ref() {
-            None => banner(
-                NoticeTone::Neutral,
-                "No ERC-7730 clear-sign plan staged",
-                "Stage a transfer, revoke, Safe batch, HOPR connect, or Monerium order.",
+        let all_acks = all_acknowledged(st, plan);
+        let g = eval_clear_sign_guard(
+            &self.service,
+            st,
+            plan,
+            st.last_service_generation,
+            st.last_policy_epoch,
+        );
+        let mut rows = vec![
+            kv_sub(
+                "Rail & Chain",
+                format!("Rev {} · Policy epoch {}", plan.revision, plan.policy_epoch),
+                format!("{} · Chain {}", plan.rail.spec().short_label, plan.chain_id),
                 cx,
             ),
-            Some(plan) => {
-                let all_acks = plan
-                    .required_acks
-                    .iter()
-                    .all(|(id, _)| st.clear_sign_acks.contains(id));
-                let g = eval_clear_sign_guard(
-                    &self.service,
-                    st,
-                    plan,
-                    st.last_service_generation,
-                    st.last_policy_epoch,
-                );
-                let mut rows = vec![
-                    kv_sub(
-                        "Rail & Chain",
-                        format!("Rev {} · Policy epoch {}", plan.revision, plan.policy_epoch),
-                        format!("{} · Chain {}", plan.rail.spec().short_label, plan.chain_id),
-                        cx,
-                    ),
-                    kv_sub(
-                        "Exact Amount",
-                        "Exact integer / U256 units (zero float rounding)",
-                        plan.amount_display.clone(),
-                        cx,
-                    ),
-                    field(
-                        "pf-cs-target",
-                        "Target / Counterparty",
-                        &plan.target_display,
-                    ),
-                    field(
-                        "pf-cs-jcs-digest",
-                        "RFC 8785 JCS Digest",
-                        &plan.plan_jcs_sha256,
-                    ),
-                ];
-                if let Some(ref dec) = plan.decoded_call {
-                    rows.push(kv_sub(
-                        format!("ERC-7730 Decode · {}", dec.protocol),
-                        dec.summary.clone(),
-                        pick(dec.blind_calldata_warning, "Blind calldata", &dec.action),
-                        cx,
-                    ));
-                }
-                if let Some(ref sh) = plan.safe_hashes {
-                    let pol = evaluate_safe_zodiac_policy(
-                        &plan.target_display,
-                        plan.safe_operation.unwrap_or(0),
-                        plan.requested_micro_usd.unwrap_or(0),
-                        st.safe_zodiac_cap_micro_usd,
-                    );
-                    rows.push(selectable_row(
-                        "pf-cs-safe-tx-hash",
-                        "Safe v1.4.1 EIP-712 Hash",
-                        sh.safe_tx_hash_hex.clone(),
-                        true,
-                        quiet_value(pol.reason, cx),
-                        cx,
-                    ));
-                }
-                let sidecar_ready = st.wallet_sidecar_ready();
-                let live_custody_path = !self.service.is_fixture_mode()
-                    && !PrivateFundsUiState::is_synthetic_preview_mode(self.break_ui_mode(cx))
-                    && sidecar_ready
-                    && is_live_custody_clear_sign_op(&plan.operation_kind);
-                let dispatching = st.clear_sign_dispatch_gen.is_some();
-                rows.push(kv_sub(
-                    "Custody Sidecar",
-                    if sidecar_ready {
-                        "Verified cloak-wallet sidecar staged (Tor-only broadcast)."
-                    } else {
-                        "Custody sidecar not staged — local Clear-Sign dry-run review only."
-                    },
-                    pick(sidecar_ready, "Staged · Verified", "Not staged"),
-                    cx,
-                ));
-                if !plan.operation_kind.starts_with("ppv2.")
-                    && let Some(hw) = st.selected_hardware_device()
-                {
-                    rows.push(kv_sub(
-                        "USB Hardware Signer",
-                        format!("{} {} · FW {}", hw.vendor, hw.model, hw.firmware_version),
-                        hw.transport,
-                        cx,
-                    ));
-                }
-                let (effective_live_outcome, receipt) =
-                    plan_outcome(&self.service, plan, st.clear_sign_live_receipt.as_ref());
-                let blocked = dispatching
-                    || offline_or_local
-                    || blocks_resubmit(effective_live_outcome)
-                    || g.stale
-                    || g.posture_blocked
-                    || st.clear_sign_dry_run_confirmed;
-                let confirm_lbl = if dispatching {
-                    "Authorizing & Broadcasting…"
-                } else if let Some(outcome) = effective_live_outcome {
-                    outcome.label()
-                } else if st.clear_sign_dry_run_confirmed {
-                    "Dry-Run Recorded"
-                } else if live_custody_path {
-                    "Confirm with Owner Presence & Broadcast"
-                } else {
-                    "Verify Plan & Record Dry-Run"
-                };
-                let confirm_btn = btn(
-                    "pf-cs-confirm-plan",
-                    confirm_lbl,
-                    Btn::Primary,
-                    blocked || !all_acks,
-                    cx.listener(|this, _, _, cx| this.confirm_staged_clear_sign(cx)),
-                )
-                .small();
-                let actions = wrap_bar().justify_end();
-                #[cfg(any(test, feature = "fixture-pilot"))]
-                let actions = actions.when(self.service.is_fixture_mode(), |actions| {
-                    actions.justify_between().child(act_btn(
-                        "pf-cs-sim-mutation",
-                        "Simulate Revision Mutation",
-                        Btn::Ghost,
-                        cx.listener(|this, _, _, cx| {
-                            this.pf_update(cx, |s| {
-                                s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
-                                let rev = s.clear_sign_revision;
-                                s.invalidate_clear_sign(&format!(
-                                    "Mutated to rev {rev}; all checkboxes cleared."
-                                ));
-                            });
-                        }),
-                    ))
-                });
-                let outcome = effective_live_outcome.or(st
-                    .clear_sign_dry_run_confirmed
-                    .then_some(ActivityOutcome::PreviewDryRun));
-                let warning = |title: SharedString, detail: SharedString| {
-                    banner(NoticeTone::SecurityOrange, title, detail, cx)
-                };
-                col()
-                    .when_some(st.clear_sign_mutated_banner.clone(), |el, msg| {
-                        el.child(banner(
-                            NoticeTone::ErrorRed,
-                            "Plan mutated — acks cleared",
-                            msg,
-                            cx,
-                        ))
-                    })
-                    .when(g.posture_blocked && !g.stale, |el| {
-                        let notice = if g.zama_revoked {
-                            warning(
-                                "Zama wrapper revoked — action blocked".into(),
-                                "Revoked wrapper contracts are blocked even with a staged plan."
-                                    .into(),
-                            )
-                        } else {
-                            warning(g.posture.headline.into(), g.posture.detail.into())
-                        };
-                        el.child(notice)
-                    })
-                    .when(plan.is_mainnet, |el| {
-                        el.child(warning(
-                            "Mainnet live funds guard".into(),
-                            "Explicit opt-in required per tx; pressing Enter never confirms."
-                                .into(),
-                        ))
-                    })
-                    .child(grouped_rows("clear-sign-fields-group", rows, cx))
-                    .child(banner(
-                        NoticeTone::Neutral,
-                        "Privacy & Execution Boundary",
-                        format!(
-                            "{} {}",
-                            plan.disclosure_note, plan.honest_execution_boundary
-                        ),
-                        cx,
-                    ))
-                    .child(v_flex().gap_1p5().children(plan.required_acks.iter().map(
-                        |(id, lbl)| {
-                            let aid = id.clone();
-                            labeled_checkbox(
-                                format!("pf-cs-ack-{id}"),
-                                lbl.clone(),
-                                st.clear_sign_acks.contains(id),
-                                blocked,
-                                cx.listener(move |this, checked, _, cx| {
-                                    this.pf_update(cx, |s| {
-                                        if *checked {
-                                            s.clear_sign_acks.insert(aid.clone());
-                                        } else {
-                                            s.clear_sign_acks.remove(&aid);
-                                        }
-                                    });
-                                }),
-                            )
-                        },
-                    )))
-                    .when_some(outcome, |el, outcome| {
-                        let (label, tone) = activity_outcome_badge(outcome);
-                        let (title, detail) = match receipt {
-                            Some(r) if r.stage == "failed" => {
-                                ("Rejected before broadcast", r.summary.clone())
-                            }
-                            Some(r) if r.stage == "awaiting_hardware_signature" => (
-                                "Awaiting hardware signature · Not sent",
-                                format!(
-                                    "{} ({} packets prepared)",
-                                    r.summary,
-                                    r.hardware_packets_hex.len()
-                                ),
-                            ),
-                            Some(r) => (label, r.summary.clone()),
-                            None if outcome == ActivityOutcome::PreviewDryRun => {
-                                (label, "Reviewed locally. Nothing was sent.".into())
-                            }
-                            None => (
-                                label,
-                                "Check the recorded outcome in Activity before retrying.".into(),
-                            ),
-                        };
-                        el.child(banner(tone, title, detail, cx))
-                    })
-                    .child(actions.child(confirm_btn))
-            }
+            kv_sub(
+                "Exact Amount",
+                "Exact integer / U256 units (zero float rounding)",
+                plan.amount_display.clone(),
+                cx,
+            ),
+            field(
+                "pf-cs-target",
+                "Target / Counterparty",
+                &plan.target_display,
+            ),
+            field(
+                "pf-cs-jcs-digest",
+                "RFC 8785 JCS Digest",
+                &plan.plan_jcs_sha256,
+            ),
+        ];
+        if let Some(ref dec) = plan.decoded_call {
+            rows.push(kv_sub(
+                format!("ERC-7730 Decode · {}", dec.protocol),
+                dec.summary.clone(),
+                pick(dec.blind_calldata_warning, "Blind calldata", &dec.action),
+                cx,
+            ));
+        }
+        if let Some(ref sh) = plan.safe_hashes {
+            let pol = evaluate_safe_zodiac_policy(
+                &plan.target_display,
+                plan.safe_operation.unwrap_or(0),
+                plan.requested_micro_usd.unwrap_or(0),
+                st.safe_zodiac_cap_micro_usd,
+            );
+            rows.push(selectable_row(
+                "pf-cs-safe-tx-hash",
+                "Safe v1.4.1 EIP-712 Hash",
+                sh.safe_tx_hash_hex.clone(),
+                true,
+                quiet_value(pol.reason, cx),
+                cx,
+            ));
+        }
+        let sidecar_ready = st.wallet_sidecar_ready();
+        let live_custody_path = !self.service.is_fixture_mode()
+            && !PrivateFundsUiState::is_synthetic_preview_mode(self.break_ui_mode(cx))
+            && sidecar_ready
+            && is_live_custody_clear_sign_op(&plan.operation_kind);
+        let dispatching = st.clear_sign_dispatch_gen.is_some();
+        rows.push(kv_sub(
+            "Custody Sidecar",
+            if sidecar_ready {
+                "Verified cloak-wallet sidecar staged (Tor-only broadcast)."
+            } else {
+                "Custody sidecar not staged — local Clear-Sign dry-run review only."
+            },
+            pick(sidecar_ready, "Staged · Verified", "Not staged"),
+            cx,
+        ));
+        if !plan.operation_kind.starts_with("ppv2.")
+            && let Some(hw) = st.selected_hardware_device()
+        {
+            rows.push(kv_sub(
+                "USB Hardware Signer",
+                format!("{} {} · FW {}", hw.vendor, hw.model, hw.firmware_version),
+                hw.transport,
+                cx,
+            ));
+        }
+        let (effective_live_outcome, receipt) =
+            plan_outcome(&self.service, plan, st.clear_sign_live_receipt.as_ref());
+        let blocked = dispatching
+            || offline_or_local
+            || blocks_resubmit(effective_live_outcome)
+            || g.stale
+            || g.posture_blocked
+            || st.clear_sign_dry_run_confirmed;
+        let confirm_lbl = if dispatching {
+            "Authorizing & Broadcasting…"
+        } else if let Some(outcome) = effective_live_outcome {
+            outcome.label()
+        } else if st.clear_sign_dry_run_confirmed {
+            "Dry-Run Recorded"
+        } else if live_custody_path {
+            "Confirm with Owner Presence & Broadcast"
+        } else {
+            "Verify Plan & Record Dry-Run"
         };
-        (
-            "ERC-7730 Clear-Sign Review",
-            "Local calldata decoder, Safe v1.4.1 EIP-712 verifier, and ApprovalBindingV3 digest.",
-            body,
+        let confirm_btn = btn(
+            "pf-cs-confirm-plan",
+            confirm_lbl,
+            Btn::Primary,
+            blocked || !all_acks,
+            cx.listener(|this, _, _, cx| this.confirm_staged_clear_sign(cx)),
         )
+        .small();
+        let actions = wrap_bar().justify_end();
+        #[cfg(any(test, feature = "fixture-pilot"))]
+        let actions = actions.when(self.service.is_fixture_mode(), |actions| {
+            actions.justify_between().child(act_btn(
+                "pf-cs-sim-mutation",
+                "Simulate Revision Mutation",
+                Btn::Ghost,
+                cx.listener(|this, _, _, cx| {
+                    this.pf_update(cx, |s| {
+                        s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
+                        let rev = s.clear_sign_revision;
+                        s.invalidate_clear_sign(&format!(
+                            "Mutated to rev {rev}; all checkboxes cleared."
+                        ));
+                    });
+                }),
+            ))
+        });
+        let outcome = effective_live_outcome.or(st
+            .clear_sign_dry_run_confirmed
+            .then_some(ActivityOutcome::PreviewDryRun));
+        let warning = |title: SharedString, detail: SharedString| {
+            banner(NoticeTone::SecurityOrange, title, detail, cx)
+        };
+        let body = col()
+            .when_some(st.clear_sign_mutated_banner.clone(), |el, msg| {
+                el.child(banner(
+                    NoticeTone::ErrorRed,
+                    "Plan mutated — acks cleared",
+                    msg,
+                    cx,
+                ))
+            })
+            .when(g.posture_blocked && !g.stale, |el| {
+                let notice = if g.zama_revoked {
+                    warning(
+                        "Zama wrapper revoked — action blocked".into(),
+                        "Revoked wrapper contracts are blocked even with a staged plan.".into(),
+                    )
+                } else {
+                    warning(g.posture.headline.into(), g.posture.detail.into())
+                };
+                el.child(notice)
+            })
+            .when(plan.is_mainnet, |el| {
+                el.child(warning(
+                    "Mainnet live funds guard".into(),
+                    "Explicit opt-in required per tx; pressing Enter never confirms.".into(),
+                ))
+            })
+            .child(grouped_rows("clear-sign-fields-group", rows, cx))
+            .child(banner(
+                NoticeTone::Neutral,
+                "Privacy & Execution Boundary",
+                format!(
+                    "{} {}",
+                    plan.disclosure_note, plan.honest_execution_boundary
+                ),
+                cx,
+            ))
+            .child(
+                v_flex()
+                    .gap_1p5()
+                    .children(plan.required_acks.iter().map(|(id, lbl)| {
+                        let aid = id.clone();
+                        labeled_checkbox(
+                            format!("pf-cs-ack-{id}"),
+                            lbl.clone(),
+                            st.clear_sign_acks.contains(id),
+                            blocked,
+                            cx.listener(move |this, checked, _, cx| {
+                                this.pf_update(cx, |s| {
+                                    if *checked {
+                                        s.clear_sign_acks.insert(aid.clone());
+                                    } else {
+                                        s.clear_sign_acks.remove(&aid);
+                                    }
+                                });
+                            }),
+                        )
+                    })),
+            )
+            .when_some(outcome, |el, outcome| {
+                let (label, tone) = activity_outcome_badge(outcome);
+                let (title, detail) = match receipt {
+                    Some(r) if r.stage == "failed" => {
+                        ("Rejected before broadcast", r.summary.clone())
+                    }
+                    Some(r) if r.stage == "awaiting_hardware_signature" => (
+                        "Awaiting hardware signature · Not sent",
+                        format!(
+                            "{} ({} packets prepared)",
+                            r.summary,
+                            r.hardware_packets_hex.len()
+                        ),
+                    ),
+                    Some(r) => (label, r.summary.clone()),
+                    None if outcome == ActivityOutcome::PreviewDryRun => {
+                        (label, "Reviewed locally. Nothing was sent.".into())
+                    }
+                    None => (
+                        label,
+                        "Check the recorded outcome in Activity before retrying.".into(),
+                    ),
+                };
+                el.child(banner(tone, title, detail, cx))
+            })
+            .child(actions.child(confirm_btn));
+        review(body)
     }
 
     #[cfg(any(test, feature = "fixture-pilot"))]
@@ -667,10 +740,7 @@ impl WorkspaceWindow {
         let is_preview = PrivateFundsUiState::is_synthetic_preview_mode(self.break_ui_mode(cx));
         let live_prep = with_window_state(cx, &win_id, |s| {
             let p = s.clear_sign_plan.clone()?;
-            let all_acks = p
-                .required_acks
-                .iter()
-                .all(|(id, _)| s.clear_sign_acks.contains(id));
+            let all_acks = all_acknowledged(s, &p);
             if p.rail == PrivateFundsRailId::Overview
                 || s.clear_sign_dry_run_confirmed
                 || s.clear_sign_dispatch_gen.is_some()
@@ -681,11 +751,7 @@ impl WorkspaceWindow {
                 return None;
             }
             let g = eval_clear_sign_guard(&svc, s, &p, snap.service_generation, snap.policy_epoch);
-            let drifted = snap.locked
-                || snap.offline_session_enforced
-                || snap.security_profile == SecurityProfile::LocalOnly
-                || g.stale
-                || g.posture_blocked;
+            let drifted = session_restricted(&snap) || g.stale || g.posture_blocked;
             if drifted {
                 s.clear_sign_acks.clear();
                 s.clear_sign_dry_run_confirmed = false;
@@ -708,24 +774,18 @@ impl WorkspaceWindow {
                 if let Some((rev, eff)) = s.staged_effect.clone()
                     && rev == p.revision
                 {
-                    match eff {
-                        StagedConfirmEffect::MoneriumOrder {
-                            idem,
-                            cents,
-                            is_prod,
-                        } => {
-                            if let Err(err) =
-                                s.monerium_ledger_for(is_prod).check_would_fit(&idem, cents)
-                            {
-                                s.set_error(err);
-                                return None;
-                            }
-                            s.staged_effect = None;
-                        }
-                        StagedConfirmEffect::AllowanceRevoke { .. } => {
-                            s.staged_effect = None;
-                        }
+                    if let StagedConfirmEffect::MoneriumOrder {
+                        idem,
+                        cents,
+                        is_prod,
+                    } = eff
+                        && let Err(err) =
+                            s.monerium_ledger_for(is_prod).check_would_fit(&idem, cents)
+                    {
+                        s.set_error(err);
+                        return None;
                     }
+                    s.staged_effect = None;
                 }
                 s.record_local_preview(&p);
                 s.clear_sign_dry_run_confirmed = true;
@@ -783,12 +843,7 @@ impl WorkspaceWindow {
                         });
                         return false;
                     };
-                    if now.locked
-                        || now.offline_session_enforced
-                        || now.security_profile == SecurityProfile::LocalOnly
-                        || now.service_generation != sgen
-                        || now.policy_epoch != epoch
-                    {
+                    if !session_current(&now, sgen, epoch, false) {
                         this.service
                             .teardown_custody_sidecars("Posture changed during Owner Presence");
                         this.pf_update(cx, |s| {
@@ -797,10 +852,7 @@ impl WorkspaceWindow {
                         return false;
                     }
                     let ok = with_window_state(cx, &win_id, |s| {
-                        let all_acks = plan
-                            .required_acks
-                            .iter()
-                            .all(|(id, _)| s.clear_sign_acks.contains(id));
+                        let all_acks = all_acknowledged(s, &plan);
                         let guard = eval_clear_sign_guard(
                             &svc,
                             s,
@@ -826,12 +878,7 @@ impl WorkspaceWindow {
                             finish_request(&mut s.clear_sign_dispatch_gen, seq);
                             return false;
                         }
-                        if let Some(StagedConfirmEffect::AllowanceRevoke {
-                            ref allowance_id, ..
-                        }) = staged_eff
-                            && let Some(item) =
-                                s.allowances.iter_mut().find(|a| a.id == *allowance_id)
-                        {
+                        if let Some((item, _)) = staged_allowance(s, staged_eff.as_ref()) {
                             item.state = AllowanceBadgeState::RevokePending;
                         }
                         s.set_status(
@@ -848,12 +895,15 @@ impl WorkspaceWindow {
             }
 
             let svc_bg = svc.clone();
-            let plan_bg = plan.clone();
-            let hw_bg = selected_hw.clone();
-            let outcome: Result<LiveClearSignDispatchOutcome, _> = cx
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    svc_bg.dispatch_live_clear_sign_plan(&plan_bg, &presence, hw_bg.as_ref(), None)
+                    svc_bg.dispatch_live_clear_sign_plan(
+                        &plan,
+                        &presence,
+                        selected_hw.as_ref(),
+                        None,
+                    )
                 })
                 .await;
 
@@ -868,26 +918,25 @@ impl WorkspaceWindow {
                     }
                     match outcome {
                         Ok(rec) => {
-                            let is_awaiting_hw = rec.stage == "awaiting_hardware_signature";
                             let is_failed =
                                 matches!(rec.stage.as_str(), "failed" | "reverted_with_fees");
-                            let is_expired = rec.stage == "expired";
-                            if let Some(StagedConfirmEffect::AllowanceRevoke {
-                                ref allowance_id,
-                                prior_state,
-                            }) = staged_eff
-                                && let Some(item) =
-                                    s.allowances.iter_mut().find(|a| a.id == *allowance_id)
+                            let keep_staged = is_failed
+                                || matches!(
+                                    rec.stage.as_str(),
+                                    "awaiting_hardware_signature" | "expired"
+                                );
+                            if let Some((item, prior_state)) =
+                                staged_allowance(s, staged_eff.as_ref())
                             {
                                 item.state = if rec.stage == "confirmed" && rec.receipt_verified {
                                     AllowanceBadgeState::RevokedVerified
-                                } else if is_awaiting_hw || is_failed || is_expired {
+                                } else if keep_staged {
                                     prior_state
                                 } else {
                                     AllowanceBadgeState::RevokePending
                                 };
                             }
-                            if !is_awaiting_hw && !is_failed && !is_expired {
+                            if !keep_staged {
                                 // Live outcomes are persisted as typed `ClearSignActivityRecord`
                                 // rows in `DesktopService` before returning — never inserted into
                                 // `dry_run_records` or flagged as `clear_sign_dry_run_confirmed`.
@@ -902,12 +951,8 @@ impl WorkspaceWindow {
                         }
                         Err(err) => {
                             if is_definitive_pre_broadcast_error(&err)
-                                && let Some(StagedConfirmEffect::AllowanceRevoke {
-                                    ref allowance_id,
-                                    prior_state,
-                                }) = staged_eff
-                                && let Some(item) =
-                                    s.allowances.iter_mut().find(|a| a.id == *allowance_id)
+                                && let Some((item, prior_state)) =
+                                    staged_allowance(s, staged_eff.as_ref())
                             {
                                 item.state = prior_state;
                             }
@@ -931,10 +976,7 @@ impl WorkspaceWindow {
         let Ok(live) = self.service.snapshot() else {
             return;
         };
-        if live.locked
-            || live.offline_session_enforced
-            || live.security_profile == SecurityProfile::LocalOnly
-        {
+        if session_restricted(&live) {
             self.pf_update(cx, |s| {
                 s.hw_scan_status = Some(
                     "USB hardware scan blocked while locked, Offline Session, or Local only."
@@ -943,8 +985,7 @@ impl WorkspaceWindow {
             });
             return;
         }
-        let win_id = self.window_id.clone();
-        let (ui_gen, seq) = with_window_state(cx, &win_id, |s| {
+        let (ui_gen, seq) = with_window_state(cx, &self.window_id, |s| {
             let seq = s.next_async_seq();
             s.hw_scan_gen = Some(seq);
             s.hw_scan_status = Some("Scanning USB HID devices via cloak-wallet…".into());
@@ -1006,6 +1047,7 @@ impl WorkspaceWindow {
         let break_mode = self.break_ui_mode(cx);
         let scanning = st.hw_scan_gen.is_some();
         let is_preview = PrivateFundsUiState::is_synthetic_preview_mode(break_mode);
+        let device_row = |id: String, row: AnyElement| div().id(id).child(row).into_any_element();
         let (device_count, dev_rows): (usize, Vec<AnyElement>) = if is_preview {
             let devices = hardware_devices_for_mode(break_mode);
             let rows = devices
@@ -1016,15 +1058,9 @@ impl WorkspaceWindow {
                     } else {
                         pick(d.verified, "USB Verified", "Manual verify")
                     };
-                    div()
-                        .id(format!("hw-dev-{}", d.id))
-                        .child(kv_sub(
-                            format!("{} · {}", d.model, d.transport),
-                            format!("{} — {}", d.firmware, d.note),
-                            badge,
-                            cx,
-                        ))
-                        .into_any_element()
+                    let title = format!("{} · {}", d.model, d.transport);
+                    let detail = format!("{} — {}", d.firmware, d.note);
+                    device_row(format!("hw-dev-{}", d.id), kv_sub(title, detail, badge, cx))
                 })
                 .collect();
             (devices.len(), rows)
@@ -1086,15 +1122,8 @@ impl WorkspaceWindow {
                     } else {
                         status_pill("Blocked", NoticeTone::ErrorRed, cx).into_any_element()
                     };
-                    div()
-                        .id(format!("hw-dev-{idx}"))
-                        .child(pf_row(
-                            format!("{} {} · {}", d.vendor, d.model, d.transport),
-                            fw_sub,
-                            right,
-                            cx,
-                        ))
-                        .into_any_element()
+                    let title = format!("{} {} · {}", d.vendor, d.model, d.transport);
+                    device_row(format!("hw-dev-{idx}"), pf_row(title, fw_sub, right, cx))
                 })
                 .collect();
             (st.hw_live_devices.len(), rows)
@@ -1174,11 +1203,7 @@ impl WorkspaceWindow {
         let Ok(live) = self.service.snapshot() else {
             return;
         };
-        if live.locked
-            || live.offline_session_enforced
-            || live.security_profile == SecurityProfile::LocalOnly
-            || !live.tor_available
-        {
+        if session_restricted(&live) || !live.tor_available {
             self.pf_update(cx, |s| {
                 s.allowance_scan_status = Some(
                     "Allowance scan requires an unlocked session and active Private Funds Tor circuit."
@@ -1187,8 +1212,7 @@ impl WorkspaceWindow {
             });
             return;
         }
-        let win_id = self.window_id.clone();
-        let (ui_gen, seq, owner) = with_window_state(cx, &win_id, |s| {
+        let (ui_gen, seq, owner) = with_window_state(cx, &self.window_id, |s| {
             let seq = s.next_async_seq();
             s.allowance_scan_gen = Some(seq);
             s.allowance_scan_status =
@@ -1206,14 +1230,10 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.scan_token_allowances(owner_req.as_deref()) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let live = this.service.snapshot().is_ok_and(|now| {
-                    !now.locked
-                        && !now.offline_session_enforced
-                        && now.security_profile != SecurityProfile::LocalOnly
-                        && now.tor_available
-                        && now.service_generation == sgen
-                        && now.policy_epoch == epoch
-                });
+                let live = this
+                    .service
+                    .snapshot()
+                    .is_ok_and(|now| session_current(&now, sgen, epoch, true));
                 this.pf_update(cx, |s| {
                     if !finish_request(&mut s.allowance_scan_gen, seq) {
                         return;
@@ -1223,57 +1243,8 @@ impl WorkspaceWindow {
                         return;
                     }
                     match res {
-                        Ok(entries) => {
-                            let pending_pairs: std::collections::BTreeSet<_> = s
-                                .allowances
-                                .iter()
-                                .filter(|a| a.state == AllowanceBadgeState::RevokePending)
-                                .map(|a| {
-                                    (
-                                        s.allowance_chain_ids.get(&a.id).copied(),
-                                        a.token_address.to_ascii_lowercase(),
-                                        a.spender_address.to_ascii_lowercase(),
-                                    )
-                                })
-                                .collect();
-                            let count = entries.len();
-                            s.allowance_chain_ids.clear();
-                            s.allowances = entries
-                                .into_iter()
-                                .map(|e| {
-                                    s.allowance_chain_ids.insert(e.id.clone(), e.chain_id);
-                                    let pair = (
-                                        Some(e.chain_id),
-                                        e.token_address.to_ascii_lowercase(),
-                                        e.spender_address.to_ascii_lowercase(),
-                                    );
-                                    let state = if e.state != AllowanceBadgeState::RevokedVerified
-                                        && pending_pairs.contains(&pair)
-                                    {
-                                        AllowanceBadgeState::RevokePending
-                                    } else {
-                                        e.state
-                                    };
-                                    AllowanceItem {
-                                        id: e.id,
-                                        token_symbol: e.token_symbol,
-                                        token_decimals: e.token_decimals,
-                                        token_address: e.token_address,
-                                        spender_label: e.spender_label,
-                                        spender_address: e.spender_address,
-                                        amount_display: e.amount_display,
-                                        state,
-                                    }
-                                })
-                                .collect();
-                            s.allowance_scan_status = Some(format!(
-                                "Scanned over Tor: {} active ERC-20 spending approval(s).",
-                                count
-                            ));
-                        }
-                        Err(err) => {
-                            s.allowance_scan_status = Some(err.to_string());
-                        }
+                        Ok(entries) => apply_allowance_scan(s, entries),
+                        Err(err) => s.allowance_scan_status = Some(err.to_string()),
                     }
                 });
             });
@@ -1406,10 +1377,7 @@ impl WorkspaceWindow {
         let Ok(live) = self.service.snapshot() else {
             return;
         };
-        if live.locked
-            || live.offline_session_enforced
-            || live.security_profile == SecurityProfile::LocalOnly
-        {
+        if session_restricted(&live) {
             return self.seed_note(
                 "Seed and recovery operations require an unlocked session (not Local only / Offline).",
                 cx,
@@ -1453,14 +1421,10 @@ impl WorkspaceWindow {
             };
             let still_live = weak
                 .update(cx, |this, cx| {
-                    let live = this.service.snapshot().is_ok_and(|now| {
-                        !now.locked
-                            && !now.offline_session_enforced
-                            && now.security_profile != SecurityProfile::LocalOnly
-                            && (!require_tor || now.tor_available)
-                            && now.service_generation == sgen
-                            && now.policy_epoch == epoch
-                    });
+                    let live = this
+                        .service
+                        .snapshot()
+                        .is_ok_and(|now| session_current(&now, sgen, epoch, require_tor));
                     let proceed = with_window_state(cx, &win_id, |s| {
                         if s.seed_busy_gen != Some(seq) {
                             return false;
@@ -1661,6 +1625,128 @@ impl WorkspaceWindow {
         )
     }
 
+    fn create_recovery_seed(&self, is_zcash: bool, cx: &mut Context<Self>) {
+        if is_zcash {
+            self.run_presence_gated_seed_op(
+                "Confirm it is you to create an isolated 24-word Zcash Orchard seed.",
+                false,
+                |svc, pres| svc.create_zcash_seed(&pres),
+                |s, mut created| {
+                    let m24 = std::mem::take(&mut created.mnemonic24);
+                    let ua = std::mem::take(&mut created.unified_address);
+                    s.zcash_seed_revealed = Some(m24);
+                    s.zcash_unified_address = (!ua.is_empty()).then_some(ua);
+                    s.zcash_spendable_zatoshis = 0;
+                    s.zcash_unknown_outcome_txs.clear();
+                    s.zcash_synced_height = created.birthday_height;
+                    s.zcash_tip_height = created.birthday_height;
+                    format!(
+                        "Created 24-word Zcash Orchard seed (birthday {}). Record offline, then wipe.",
+                        created.birthday_height
+                    )
+                },
+                cx,
+            );
+        } else {
+            self.run_presence_gated_seed_op(
+                "Confirm it is you to generate a 12-word EVM shielded seed.",
+                false,
+                |svc, pres| svc.create_evm_shielded_seed(&pres),
+                |s, mut created| {
+                    let phrase = std::mem::take(&mut created.phrase);
+                    s.seed_phrase_revealed = Some(phrase);
+                    format!(
+                        "Generated {}-word EVM seed in volatile RAM. Record it offline, then wipe.",
+                        created.word_count
+                    )
+                },
+                cx,
+            );
+        }
+    }
+
+    fn open_recovery_seed(&self, is_zcash: bool, cx: &mut Context<Self>) {
+        let words = if is_zcash { 24 } else { 12 };
+        let invalid = pick(
+            is_zcash,
+            "Enter an exact 24-word Zcash recovery phrase above first.",
+            "Enter an exact 12-word EVM recovery phrase above first.",
+        );
+        let Some(phrase) = self.take_and_clear_seed_draft(words, invalid, cx) else {
+            return;
+        };
+        if is_zcash {
+            self.run_presence_gated_seed_op(
+                "Confirm it is you to restore a 24-word Zcash Orchard wallet over Tor.",
+                true,
+                move |svc, pres| svc.restore_zcash_seed(&phrase, None, &pres),
+                |s, restored| {
+                    s.zcash_unified_address =
+                        (!restored.unified_address.is_empty()).then_some(restored.unified_address);
+                    s.zcash_synced_height = restored.birthday_height;
+                    s.zcash_tip_height = restored.birthday_height;
+                    s.zcash_spendable_zatoshis = 0;
+                    s.zcash_unknown_outcome_txs = restored.pending_txids;
+                    format!(
+                        "Restored Zcash Orchard wallet ({}, birthday {}).",
+                        restored.network, restored.birthday_height
+                    )
+                },
+                cx,
+            );
+        } else {
+            let chain_id = with_window_state(cx, &self.window_id, |s| s.seed_evm_chain_id);
+            self.run_presence_gated_seed_op(
+                "Confirm it is you to import and open a 12-word EVM wallet over Tor.",
+                true,
+                move |svc, pres| svc.import_evm_shielded_seed(&phrase, chain_id, &pres),
+                |s, opened| {
+                    clear_wallet_reviews(s);
+                    wipe_opt_secret(&mut s.railgun_viewing_key_revealed);
+                    s.wallet_chain_id = Some(opened.chain_id);
+                    s.wallet_public_address = opened.public_address.clone();
+                    s.wallet_private_address = (!opened.private_address.is_empty())
+                        .then_some(opened.private_address.clone());
+                    format!(
+                        "Opened EVM shielded wallet {} (chain {}, block {}).",
+                        opened.wallet_id, opened.chain_id, opened.synced_block
+                    )
+                },
+                cx,
+            );
+        }
+    }
+
+    fn restore_recovery_backup(&self, cx: &mut Context<Self>) {
+        let pass = self.take_and_clear_passphrase_draft(cx);
+        let raw_path = with_window_state(cx, &self.window_id, |s| {
+            s.vault_restore_path_draft.trim().to_owned()
+        });
+        if raw_path.is_empty() || pass.trim().is_empty() {
+            drop(pass);
+            return self.seed_note(
+                "Enter both the .cloakvault file path and passphrase above.",
+                cx,
+            );
+        }
+        let path = PathBuf::from(raw_path);
+        self.run_presence_gated_seed_op(
+            "Confirm it is you to decrypt and restore a .cloakvault backup.",
+            false,
+            move |svc, pres| svc.restore_cloakvault_backup(&path, &pass, &pres),
+            |s, restored| {
+                if restored.imported_count > 0 {
+                    clear_wallet_reviews(s);
+                }
+                format!(
+                    "Restored {} wallet(s) ({} duplicate skipped; {} total in store).",
+                    restored.imported_count, restored.skipped_duplicates, restored.total_wallets
+                )
+            },
+            cx,
+        );
+    }
+
     fn render_seed_recovery_modal(
         &self,
         st: &PrivateFundsUiState,
@@ -1668,8 +1754,7 @@ impl WorkspaceWindow {
         offline_or_local: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let busy = st.seed_busy_gen.is_some();
-        let gated = offline_or_local || busy;
+        let gated = offline_or_local || st.seed_busy_gen.is_some();
         let input_field =
             |width: f32, input: Input| div().flex_1().min_w(px(width)).max_w_full().child(input);
         let inp_row = match st.inputs.as_ref() {
@@ -1717,203 +1802,74 @@ impl WorkspaceWindow {
             )),
         };
 
-        let evm_seed_row: AnyElement = if let Some(ref phrase) = st.seed_phrase_revealed {
-            self.render_revealed_seed_row(phrase, offline_or_local, false, cx)
-        } else {
-            pf_row(
-                "12-Word EVM Shielded Seed (cloak-wallet)",
-                "Generated via verified custody sidecar; zero plaintext seed written to disk or logs.",
-                btn_pair(
-                    btn(
-                        "pf-seed-evm-create",
-                        "Create 12-Word Seed",
-                        Btn::Primary,
-                        gated,
-                        cx.listener(|this, _, _, cx| {
-                            this.run_presence_gated_seed_op(
-                                "Confirm it is you to generate a 12-word EVM shielded seed.",
-                                false,
-                                |svc, pres| svc.create_evm_shielded_seed(&pres),
-                                |s, mut created| {
-                                    let phrase = std::mem::take(&mut created.phrase);
-                                    s.seed_phrase_revealed = Some(phrase);
-                                    format!(
-                                        "Generated {}-word EVM seed in volatile RAM. Record it offline, then wipe.",
-                                        created.word_count
-                                    )
-                                },
-                                cx,
-                            );
-                        }),
-                    ),
-                    btn(
-                        "pf-seed-evm-import",
-                        "Import & Open (Tor)",
-                        Btn::Ghost,
-                        gated || !tor_available,
-                        cx.listener(|this, _, _, cx| {
-                            let Some(phrase) = this.take_and_clear_seed_draft(
-                                12,
-                                "Enter an exact 12-word EVM recovery phrase above first.",
-                                cx,
-                            ) else {
-                                return;
-                            };
-                            let chain_id =
-                                with_window_state(cx, &this.window_id, |s| s.seed_evm_chain_id);
-                            this.run_presence_gated_seed_op(
-                                "Confirm it is you to import and open a 12-word EVM wallet over Tor.",
-                                true,
-                                move |svc, pres| {
-                                    svc.import_evm_shielded_seed(&phrase, chain_id, &pres)
-                                },
-                                |s, opened| {
-                                    clear_wallet_reviews(s);
-                                    wipe_opt_secret(&mut s.railgun_viewing_key_revealed);
-                                    s.wallet_chain_id = Some(opened.chain_id);
-                                    s.wallet_public_address = opened.public_address.clone();
-                                    s.wallet_private_address =
-                                        (!opened.private_address.is_empty())
-                                            .then_some(opened.private_address.clone());
-                                    format!(
-                                        "Opened EVM shielded wallet {} (chain {}, block {}).",
-                                        opened.wallet_id, opened.chain_id, opened.synced_block
-                                    )
-                                },
-                                cx,
-                            );
-                        }),
-                    ),
-                ),
-                cx,
-            )
+        let mut seed_row = |is_zcash: bool| {
+            let (phrase, title, detail, (create_id, create_label, style), (open_id, open_label)) =
+                if is_zcash {
+                    (
+                        &st.zcash_seed_revealed,
+                        "24-Word Zcash Orchard Seed (cloak-zcash-wallet)",
+                        "Isolated Zcash Orchard mnemonic (separate from EVM; transparent t-addresses blocked).",
+                        ("pf-seed-zcash-create", "Create 24-Word Seed", Btn::Ghost),
+                        ("pf-seed-zcash-restore", "Restore 24-Word (Tor)"),
+                    )
+                } else {
+                    (
+                        &st.seed_phrase_revealed,
+                        "12-Word EVM Shielded Seed (cloak-wallet)",
+                        "Generated via verified custody sidecar; zero plaintext seed written to disk or logs.",
+                        ("pf-seed-evm-create", "Create 12-Word Seed", Btn::Primary),
+                        ("pf-seed-evm-import", "Import & Open (Tor)"),
+                    )
+                };
+            if let Some(phrase) = phrase {
+                return self.render_revealed_seed_row(phrase, offline_or_local, is_zcash, cx);
+            }
+            let create = btn(
+                create_id,
+                create_label,
+                style,
+                gated,
+                cx.listener(move |this, _, _, cx| this.create_recovery_seed(is_zcash, cx)),
+            );
+            let restore = btn(
+                open_id,
+                open_label,
+                Btn::Ghost,
+                gated || !tor_available,
+                cx.listener(move |this, _, _, cx| this.open_recovery_seed(is_zcash, cx)),
+            );
+            pf_row(title, detail, btn_pair(create, restore), cx)
         };
-
-        let zcash_seed_row: AnyElement = if let Some(ref phrase) = st.zcash_seed_revealed {
-            self.render_revealed_seed_row(phrase, offline_or_local, true, cx)
-        } else {
-            pf_row(
-                "24-Word Zcash Orchard Seed (cloak-zcash-wallet)",
-                "Isolated Zcash Orchard mnemonic (separate from EVM; transparent t-addresses blocked).",
-                btn_pair(
-                    btn(
-                        "pf-seed-zcash-create",
-                        "Create 24-Word Seed",
-                        Btn::Ghost,
-                        gated,
-                        cx.listener(|this, _, _, cx| {
-                            this.run_presence_gated_seed_op(
-                                "Confirm it is you to create an isolated 24-word Zcash Orchard seed.",
-                                false,
-                                |svc, pres| svc.create_zcash_seed(&pres),
-                                |s, mut created| {
-                                    let m24 = std::mem::take(&mut created.mnemonic24);
-                                    let ua = std::mem::take(&mut created.unified_address);
-                                    s.zcash_seed_revealed = Some(m24);
-                                    s.zcash_unified_address = (!ua.is_empty()).then_some(ua);
-                                    s.zcash_spendable_zatoshis = 0;
-                                    s.zcash_unknown_outcome_txs.clear();
-                                    s.zcash_synced_height = created.birthday_height;
-                                    s.zcash_tip_height = created.birthday_height;
-                                    format!(
-                                        "Created 24-word Zcash Orchard seed (birthday {}). Record offline, then wipe.",
-                                        created.birthday_height
-                                    )
-                                },
-                                cx,
-                            );
-                        }),
-                    ),
-                    btn(
-                        "pf-seed-zcash-restore",
-                        "Restore 24-Word (Tor)",
-                        Btn::Ghost,
-                        gated || !tor_available,
-                        cx.listener(|this, _, _, cx| {
-                            let Some(phrase) = this.take_and_clear_seed_draft(
-                                24,
-                                "Enter an exact 24-word Zcash recovery phrase above first.",
-                                cx,
-                            ) else {
-                                return;
-                            };
-                            this.run_presence_gated_seed_op(
-                                "Confirm it is you to restore a 24-word Zcash Orchard wallet over Tor.",
-                                true,
-                                move |svc, pres| svc.restore_zcash_seed(&phrase, None, &pres),
-                                |s, restored| {
-                                    s.zcash_unified_address = (!restored.unified_address.is_empty())
-                                        .then_some(restored.unified_address);
-                                    s.zcash_synced_height = restored.birthday_height;
-                                    s.zcash_tip_height = restored.birthday_height;
-                                    s.zcash_spendable_zatoshis = 0;
-                                    s.zcash_unknown_outcome_txs = restored.pending_txids;
-                                    format!(
-                                        "Restored Zcash Orchard wallet ({}, birthday {}).",
-                                        restored.network, restored.birthday_height
-                                    )
-                                },
-                                cx,
-                            );
-                        }),
-                    ),
-                ),
-                cx,
-            )
-        };
-
+        let evm = seed_row(false);
+        let zcash = seed_row(true);
+        let backup =
+            |id: &'static str, label: &'static str, style, run: fn(&Self, &mut Context<Self>)| {
+                btn(
+                    id,
+                    label,
+                    style,
+                    gated,
+                    cx.listener(move |this, _, _, cx| run(this, cx)),
+                )
+            };
         let vault_rows = vec![
-            evm_seed_row,
-            zcash_seed_row,
+            evm,
+            zcash,
             pf_row(
                 "Encrypted .cloakvault Backup (PBKDF2 600k + ChaCha20-Poly1305)",
                 "Exports owner-only 0600 encrypted archive into Cloak's backups folder; zero plaintext secrets.",
                 btn_pair(
-                    btn(
+                    backup(
                         "pf-vault-export",
                         "Export .cloakvault (0600)",
                         Btn::Primary,
-                        gated,
-                        cx.listener(|this, _, _, cx| this.export_recovery_backup(false, cx)),
+                        |this, cx| this.export_recovery_backup(false, cx),
                     ),
-                    btn(
+                    backup(
                         "pf-vault-restore",
                         "Restore .cloakvault",
                         Btn::Ghost,
-                        gated,
-                        cx.listener(|this, _, _, cx| {
-                            let pass = this.take_and_clear_passphrase_draft(cx);
-                            let raw_path = with_window_state(cx, &this.window_id, |s| {
-                                s.vault_restore_path_draft.trim().to_owned()
-                            });
-                            if raw_path.is_empty() || pass.trim().is_empty() {
-                                drop(pass);
-                                return this.seed_note(
-                                    "Enter both the .cloakvault file path and passphrase above.",
-                                    cx,
-                                );
-                            }
-                            let path = PathBuf::from(raw_path);
-                            this.run_presence_gated_seed_op(
-                                "Confirm it is you to decrypt and restore a .cloakvault backup.",
-                                false,
-                                move |svc, pres| {
-                                    svc.restore_cloakvault_backup(&path, &pass, &pres)
-                                },
-                                |s, restored| {
-                                    if restored.imported_count > 0 {
-                                        clear_wallet_reviews(s);
-                                    }
-                                    format!(
-                                        "Restored {} wallet(s) ({} duplicate skipped; {} total in store).",
-                                        restored.imported_count,
-                                        restored.skipped_duplicates,
-                                        restored.total_wallets
-                                    )
-                                },
-                                cx,
-                            );
-                        }),
+                        Self::restore_recovery_backup,
                     ),
                 ),
                 cx,
@@ -1921,12 +1877,11 @@ impl WorkspaceWindow {
             pf_row(
                 "Encrypted 0600 Zcash Recovery Envelope",
                 "Exports an encrypted .cloakzcash recovery file via cloak-zcash-wallet using the passphrase above.",
-                btn(
+                backup(
                     "pf-seed-zcash-export",
                     "Export .cloakzcash",
                     Btn::Ghost,
-                    gated,
-                    cx.listener(|this, _, _, cx| this.export_recovery_backup(true, cx)),
+                    |this, cx| this.export_recovery_backup(true, cx),
                 ),
                 cx,
             ),
@@ -2034,55 +1989,48 @@ impl WorkspaceWindow {
             ),
             cx,
         ));
-        let body = body.when(!blocked && !fixture && !preview, |body| {
-            body.children(
-                views
-                    .vaults
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|vault| {
-                        let index = vault.address_index;
-                        let checking =
-                            matches!(views.pending, Some((WalletRead::Sweep(i), _)) if i == index);
-                        let action = wrap_bar().when_some(vault.sweep_request_id, |bar, id| {
-                            bar.child(btn(
-                                format!("pf-sweep-preview-{index}"),
-                                pick(checking, "Checking…", "Preview sweep to my pool"),
-                                Btn::Ghost,
-                                views.pending.is_some(),
-                                cx.listener(move |this, _, _, cx| {
-                                    this.load_wallet_view(
-                                        WalletRead::Sweep(index),
-                                        move |svc| svc.simulate_owner_pool_sweep(index, id),
-                                        |s, simulation| s.wallet_views.sweep = Some(simulation),
-                                        cx,
-                                    );
-                                }),
-                            ))
-                        });
-                        let mut detail = format!(
-                            "{} · {}",
-                            vault.ephemeral_address,
-                            super::models::vault_summary(vault)
-                        );
-                        if let Some(sim) = views.sweep.as_ref().filter(|v| v.address_index == index)
-                        {
-                            detail.push_str(&format!(
-                                " · Preview only · {} {} to your {} pool. Exact fees unavailable.",
-                                sim.amount_decimal, sim.symbol, sim.pool
-                            ));
-                        }
-                        selectable_row(
-                            format!("pf-vault-{index}"),
-                            format!("Vault #{index}"),
-                            detail,
-                            true,
-                            action,
-                            cx,
-                        )
-                    }),
-            )
+        let body = body.when(!blocked && !fixture && !preview, |mut body| {
+            for vault in views.vaults.as_deref().unwrap_or_default() {
+                let index = vault.address_index;
+                let checking =
+                    matches!(views.pending, Some((WalletRead::Sweep(i), _)) if i == index);
+                let action = wrap_bar().when_some(vault.sweep_request_id, |bar, id| {
+                    bar.child(btn(
+                        format!("pf-sweep-preview-{index}"),
+                        pick(checking, "Checking…", "Preview sweep to my pool"),
+                        Btn::Ghost,
+                        views.pending.is_some(),
+                        cx.listener(move |this, _, _, cx| {
+                            this.load_wallet_view(
+                                WalletRead::Sweep(index),
+                                move |svc| svc.simulate_owner_pool_sweep(index, id),
+                                |s, simulation| s.wallet_views.sweep = Some(simulation),
+                                cx,
+                            );
+                        }),
+                    ))
+                });
+                let mut detail = format!(
+                    "{} · {}",
+                    vault.ephemeral_address,
+                    super::models::vault_summary(vault)
+                );
+                if let Some(sim) = views.sweep.as_ref().filter(|v| v.address_index == index) {
+                    detail.push_str(&format!(
+                        " · Preview only · {} {} to your {} pool. Exact fees unavailable.",
+                        sim.amount_decimal, sim.symbol, sim.pool
+                    ));
+                }
+                body = body.child(selectable_row(
+                    format!("pf-vault-{index}"),
+                    format!("Vault #{index}"),
+                    detail,
+                    true,
+                    action,
+                    cx,
+                ));
+            }
+            body
         });
         #[cfg(any(test, feature = "fixture-pilot"))]
         let body = body.when(!blocked && fixture, |body| {
@@ -2164,21 +2112,16 @@ impl WorkspaceWindow {
     ) {
         let win_id = self.window_id.clone();
         ensure_window_inputs(window, cx, &win_id);
+        let error =
+            |msg: &'static str, cx: &mut Context<Self>| self.pf_update(cx, |s| s.set_error(msg));
         let Ok(sp_bytes) = parse_eip55_or_hex_address(&item.spender_address) else {
-            self.pf_update(cx, |s| {
-                s.set_error("Invalid spender address for allowance revoke.");
-            });
-            return;
+            return error("Invalid spender address for allowance revoke.", cx);
         };
         if sp_bytes == [0u8; 20] {
-            self.pf_update(cx, |s| s.set_error("Zero spender address is blocked."));
-            return;
+            return error("Zero spender address is blocked.", cx);
         }
         let Ok(token_addr) = parse_nonzero_evm_addr(&item.token_address) else {
-            self.pf_update(cx, |s| {
-                s.set_error("Invalid or zero token address for allowance revoke.");
-            });
-            return;
+            return error("Invalid or zero token address for allowance revoke.", cx);
         };
         let sp: String = sp_bytes.iter().map(|b| format!("{b:02x}")).collect();
         let Some(chain_id) = with_window_state(cx, &win_id, |s| {
@@ -2188,10 +2131,10 @@ impl WorkspaceWindow {
                 .copied()
                 .or(s.wallet_chain_id)
         }) else {
-            self.pf_update(cx, |s| {
-                s.set_error("Rescan allowances to confirm the chain ID before revoking.");
-            });
-            return;
+            return error(
+                "Rescan allowances to confirm the chain ID before revoking.",
+                cx,
+            );
         };
         let is_mainnet = is_known_mainnet_chain(chain_id);
         let mut spec = RailClearSignSpec::simple(

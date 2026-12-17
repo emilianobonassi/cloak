@@ -4,15 +4,15 @@
 //! 0-network demo, and verified on-device Neural PII (`cloak_core::neural_pii::NeuralPiiManager`).
 
 use super::break_ui::preview_remote_leases;
+use super::copied_lease_matches;
 use super::state::{
-    AppsPostureStamp, AppsSphereGlobal, AppsUiState, CancelHandle, DoorGatewayPolicy,
-    HermesAuditUiSummary, NeuralPiiDiskSnapshot, OneTimeLeaseBanner, RemoteLeaseMeta,
-    RemoteLeaseUiRow, check_remote_mcp_store_safe, clear_clipboard_if_matches,
-    effective_backup_dir, effective_door_port, inspect_neural_pii_readonly,
-    load_remote_leases_readonly, neural_pii_dir, probe_lease_clipboard_if_needed,
-    recv_tokio_oneshot, reject_store_and_lock_symlink, reject_tool_write_symlinks,
-    scan_installed_tools_blocking, stamp_from_session, tool_target_paths,
-    update_firewall_policy_fields, zeroize_string,
+    AppsPostureStamp, AppsUiState, CancelHandle, DoorGatewayPolicy, HermesAuditUiSummary,
+    NeuralPiiDiskSnapshot, OneTimeLeaseBanner, RemoteLeaseMeta, RemoteLeaseUiRow,
+    check_remote_mcp_store_safe, clear_clipboard_if_matches, effective_backup_dir,
+    effective_door_port, inspect_neural_pii_readonly, load_remote_leases_readonly, neural_pii_dir,
+    probe_lease_clipboard_if_needed, recv_tokio_oneshot, reject_store_and_lock_symlink,
+    reject_tool_write_symlinks, scan_installed_tools_blocking, stamp_from_session,
+    tool_target_paths, update_firewall_policy_fields, zeroize_string,
 };
 use crate::workspace::WorkspaceWindow;
 use cloak_core::agents::{
@@ -32,17 +32,14 @@ use cloak_core::remote_mcp::{
     RemoteMcpLeaseOptions, create_remote_mcp_lease, revoke_remote_mcp_lease,
 };
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::state::{
-    CloakConfig, ConnectedAppPolicy, ConnectedAppRecord, generate_app_api_key,
-};
+use cloak_core::state::{CloakConfig, ConnectedAppRecord, generate_app_api_key};
 use cloak_core::storage;
 use cloak_desktop_service::{DesktopService, LifecycleEvent};
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, btn_pair, choice_btn,
-    empty_group, end_truncate, grouped_rows, header_bar, human_plural, labeled_checkbox,
-    middle_truncate, notice_banner, padded_notice, padded_quiet, pick, quiet_value, row_divider,
-    row_sub, row_wrap, section_heading_xs, section_sub, settings_group, status_pill, switch_row,
-    v_scroll,
+    BreakUiMode, Btn, NoticeTone, act_btn, action_row, btn, btn_pair, choice_btn, end_truncate,
+    grouped_rows, header_bar, human_plural, labeled_checkbox, maybe_group_rows, middle_truncate,
+    notice_banner, padded_notice, padded_quiet, pick, quiet_value, row_divider, row_sub, row_wrap,
+    section_heading_xs, section_sub, settings_group, status_pill, switch_row, v_btn, v_scroll,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, h_flex, switch::Switch, v_flex};
@@ -51,6 +48,30 @@ use gpui_kit::*;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
+
+async fn download_neural_pii(dir: &Path) -> Result<NeuralPiiDiskSnapshot, String> {
+    let mgr = NeuralPiiManager::new(dir);
+    let model_dir = mgr.model_directory();
+    storage::reject_symlink_path(dir)
+        .and_then(|()| storage::reject_symlink_path(&model_dir))
+        .map_err(|e| format!("Refused symlink Neural PII directory: {e}"))?;
+    for file in mgr.pinned_files() {
+        storage::reject_symlink_path(&model_dir.join(file.path))
+            .map_err(|e| format!("Refused symlink Neural PII file: {e}"))?;
+    }
+    let snap = mgr.download_and_load().await?;
+    if !snap.is_installed_on_disk || !matches!(snap.status, NeuralPiiStatus::Ready) {
+        return Err(format!(
+            "Neural PII model did not pass verification ({}).",
+            snap.status.summary()
+        ));
+    }
+    Ok(NeuralPiiDiskSnapshot {
+        is_installed_on_disk: true,
+        formatted_size: snap.formatted_size,
+        model_version: snap.model_version,
+    })
+}
 
 fn apply_firewall_to_gateway(
     svc: &DesktopService,
@@ -102,6 +123,15 @@ enum ToolChange {
     Rule(PerAppRule),
 }
 
+enum LeaseResult {
+    Created(Result<OneTimeLeaseBanner, String>),
+    Revoked(String, Result<usize, String>),
+}
+
+fn private_cloud_online(stamp: AppsPostureStamp) -> bool {
+    !stamp.offline && stamp.effective_profile == SecurityProfile::PrivateCloud
+}
+
 fn read_connected_apps_checked(data_dir: &Path) -> Result<Vec<ConnectedAppRecord>, String> {
     let path = data_dir.join("connected-apps.json");
     read_bounded_json::<Vec<ConnectedAppRecord>>(&path, DEFAULT_JOURNAL_MAX_BYTES)
@@ -131,15 +161,11 @@ fn persist_connected_app_for_tool(
         if apps.iter().any(|r| r.matches_key(raw_key)) {
             return Ok(());
         }
-        let prev_policy: Option<ConnectedAppPolicy> = apps
-            .iter()
-            .find(|r| r.name == tool_name)
-            .map(|r| r.policy.clone());
-        apps.retain(|r| r.name != tool_name);
         let mut rec = ConnectedAppRecord::new(tool_name, raw_key);
-        if let Some(policy) = prev_policy {
-            rec.policy = policy;
+        if let Some(previous) = apps.iter().find(|r| r.name == tool_name) {
+            rec.policy = previous.policy.clone();
         }
+        apps.retain(|r| r.name != tool_name);
         apps.push(rec);
         write_connected_apps(&path, &apps)
     })
@@ -202,11 +228,7 @@ fn wired_mcp_api_key(tool_id: &str, hermes_profile: &str, home: &Path) -> Option
     }
     let root =
         read_bounded_json::<serde_json::Value>(&mcp_path, DEFAULT_JOURNAL_MAX_BYTES).ok()??;
-    let section = if tool_id == "opencode" {
-        "mcp"
-    } else {
-        "mcpServers"
-    };
+    let section = pick(tool_id == "opencode", "mcp", "mcpServers");
     let auth = root
         .get(section)?
         .get(AgentAutoWirer::CONTEXT_MCP_SERVER_NAME)?
@@ -216,6 +238,15 @@ fn wired_mcp_api_key(tool_id: &str, hermes_profile: &str, home: &Path) -> Option
     extract_bearer_token(auth)
 }
 
+fn wired_tool_key(tool_id: &str, hermes_profile: &str, home: &Path) -> Option<String> {
+    if tool_id == "hermes" {
+        wired_hermes_api_key_for_profile(Some(hermes_profile), home)
+            .or_else(|| wired_hermes_api_key(home))
+    } else {
+        AgentAutoWirer::wired_api_key(tool_id, home)
+    }
+}
+
 fn find_registered_key_for_tool(
     apps: &[ConnectedAppRecord],
     tool_id: &str,
@@ -223,12 +254,7 @@ fn find_registered_key_for_tool(
     home: &Path,
 ) -> Option<String> {
     let candidates = [
-        if tool_id == "hermes" {
-            wired_hermes_api_key_for_profile(Some(hermes_profile), home)
-                .or_else(|| wired_hermes_api_key(home))
-        } else {
-            AgentAutoWirer::wired_api_key(tool_id, home)
-        },
+        wired_tool_key(tool_id, hermes_profile, home),
         wired_mcp_api_key(tool_id, hermes_profile, home),
     ];
     let mut matched: Option<String> = None;
@@ -269,7 +295,10 @@ fn execute_wire_with_home(
         .ok_or_else(|| format!("Unknown coding tool '{tool_id}'."))?;
     let shell = TargetShell::current();
     let backup_dir = effective_backup_dir(data_dir, home, spec.id, hermes_profile, false);
-    reject_tool_write_symlinks(spec.id, home, data_dir, &backup_dir, shell, hermes_profile)?;
+    let check_backup = |dir: &Path| {
+        reject_tool_write_symlinks(spec.id, home, data_dir, dir, shell, hermes_profile)
+    };
+    check_backup(&backup_dir)?;
 
     if !wire {
         let restored = if spec.id == "hermes" {
@@ -280,14 +309,7 @@ fn execute_wire_with_home(
                 effective_backup_dir(data_dir, home, spec.id, hermes_profile, true);
             let mut mcp_restored = false;
             if mcp_backup_dir != backup_dir {
-                reject_tool_write_symlinks(
-                    spec.id,
-                    home,
-                    data_dir,
-                    &mcp_backup_dir,
-                    shell,
-                    hermes_profile,
-                )?;
+                check_backup(&mcp_backup_dir)?;
                 mcp_restored =
                     AgentAutoWirer::unwire_context_mcp(spec.id, home, Some(&mcp_backup_dir))
                         .map_err(|e| {
@@ -299,11 +321,7 @@ fn execute_wire_with_home(
                 | mcp_restored
         };
         let keep_hermes_app = spec.id == "hermes" && wired_hermes_api_key(home).is_some();
-        let removed_app = if keep_hermes_app {
-            false
-        } else {
-            remove_connected_app_for_tool(data_dir, spec.name)?
-        };
+        let removed_app = !keep_hermes_app && remove_connected_app_for_tool(data_dir, spec.name)?;
         return if restored || removed_app {
             Ok(format!(
                 "Unwired {} and restored previous configuration from backup.",
@@ -368,14 +386,7 @@ fn execute_wire_with_home(
         .map_err(|e| format!("Could not wire {}: {e}", spec.name))
     };
 
-    let (summary, hint) = match write_res {
-        Ok(pair) => pair,
-        Err(err) => {
-            zeroize_string(&mut api_key);
-            return Err(err);
-        }
-    };
-
+    let (summary, hint) = write_res.inspect_err(|_| zeroize_string(&mut api_key))?;
     if minted_new && let Err(err) = persist_connected_app_for_tool(data_dir, spec.name, &api_key) {
         zeroize_string(&mut api_key);
         if spec.id == "hermes" {
@@ -444,13 +455,7 @@ fn execute_mcp_with_home(
         )
         .map_err(|e| format!("Could not wire Context MCP for {}: {e}", spec.name))
     };
-    let out = match out {
-        Ok(o) => o,
-        Err(err) => {
-            zeroize_string(&mut api_key);
-            return Err(err);
-        }
-    };
+    let out = out.inspect_err(|_| zeroize_string(&mut api_key))?;
     if minted_new && let Err(err) = persist_connected_app_for_tool(data_dir, spec.name, &api_key) {
         zeroize_string(&mut api_key);
         if spec.id == "hermes" {
@@ -475,12 +480,7 @@ fn execute_rule_with_home(
         .ok_or_else(|| format!("Unknown coding tool '{tool_id}'."))?;
     let path = data_dir.join("connected-apps.json");
     reject_store_and_lock_symlink(&path, "connected-apps.json")?;
-    let mut wired_key = if spec.id == "hermes" {
-        wired_hermes_api_key_for_profile(Some(hermes_profile), home)
-            .or_else(|| wired_hermes_api_key(home))
-    } else {
-        AgentAutoWirer::wired_api_key(spec.id, home)
-    };
+    let mut wired_key = wired_tool_key(spec.id, hermes_profile, home);
     let msg = storage::with_file_lock::<String, io::Error>(&path, || {
         storage::reject_symlink_path(&path)?;
         let not_wired = || {
@@ -497,22 +497,21 @@ fn execute_rule_with_home(
             .and_then(|k| apps.iter().position(|r| r.matches_key(k)))
             .or_else(|| apps.iter().position(|r| r.name == spec.name))
             .ok_or_else(not_wired)?;
+        let policy = &mut apps[idx].policy;
         let label = match rule {
             PerAppRule::LocalOnly => {
-                apps[idx].policy.local_only = !apps[idx].policy.local_only;
-                if apps[idx].policy.local_only {
-                    format!("Saved Local-only rule for {}.", spec.name)
-                } else {
-                    format!("Restored global routing rule for {}.", spec.name)
-                }
+                policy.local_only = !policy.local_only;
+                let action = pick(
+                    policy.local_only,
+                    "Saved Local-only rule",
+                    "Restored global routing rule",
+                );
+                format!("{action} for {}.", spec.name)
             }
             PerAppRule::Paused => {
-                apps[idx].policy.is_paused = !apps[idx].policy.is_paused;
-                if apps[idx].policy.is_paused {
-                    format!("Paused {} in connected-apps.json.", spec.name)
-                } else {
-                    format!("Resumed {} in connected-apps.json.", spec.name)
-                }
+                policy.is_paused = !policy.is_paused;
+                let action = pick(policy.is_paused, "Paused", "Resumed");
+                format!("{action} {} in connected-apps.json.", spec.name)
             }
         };
         write_connected_apps(&path, &apps)?;
@@ -526,10 +525,16 @@ fn execute_rule_with_home(
 }
 
 impl WorkspaceWindow {
-    fn apps_rules_state<'a>(&self, cx: &'a mut App) -> &'a mut AppsUiState {
-        cx.default_global::<AppsSphereGlobal>()
-            .0
-            .entry_mut(&self.window_id)
+    fn run_rules_job<T: Send + 'static>(
+        cx: &mut Context<Self>,
+        work: impl Future<Output = T> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        cx.spawn(async move |weak, cx| {
+            let result = cx.background_executor().spawn(work).await;
+            let _ = weak.update(cx, |this, cx| apply(this, result, cx));
+        })
+        .detach();
     }
 
     fn guard_can_mutate_apps(
@@ -537,7 +542,7 @@ impl WorkspaceWindow {
         action_label: &str,
         cx: &mut Context<Self>,
     ) -> Option<(AppsPostureStamp, String, u16)> {
-        let sess = self.session.read(cx).clone();
+        let sess = self.session.read(cx);
         if sess.locked {
             self.update_apps_ui(cx, |st| {
                 st.set_notice(
@@ -547,9 +552,9 @@ impl WorkspaceWindow {
             });
             return None;
         }
-        let stamp = stamp_from_session(&sess);
+        let stamp = stamp_from_session(sess);
         let mode = self.break_ui_mode(cx);
-        let profile = self.apps_rules_state(cx).hermes_profile.clone();
+        let profile = self.apps_ui_mut(cx).hermes_profile.clone();
         if mode != BreakUiMode::Normal {
             self.update_apps_ui(cx, |st| {
                 st.set_notice(
@@ -566,7 +571,7 @@ impl WorkspaceWindow {
     pub(super) fn trigger_tool_scan_async(&self, show_notice: bool, cx: &mut Context<Self>) {
         let door_port = effective_door_port(self.host_readonly.read(cx).host.door_port);
         let data_dir = self.service.data_dir();
-        let st = self.apps_rules_state(cx);
+        let st = self.apps_ui_mut(cx);
         if st.scan_in_flight || st.wire_in_flight.is_some() {
             return;
         }
@@ -574,16 +579,14 @@ impl WorkspaceWindow {
         let my_gen = st.next_scan_gen();
         let profile = st.hermes_profile.clone();
         cx.notify();
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    storage::user_home_dir().map(|home| {
-                        scan_installed_tools_blocking(&home, &data_dir, door_port, Some(&profile))
-                    })
+        Self::run_rules_job(
+            cx,
+            async move {
+                storage::user_home_dir().map(|home| {
+                    scan_installed_tools_blocking(&home, &data_dir, door_port, Some(&profile))
                 })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+            },
+            move |this, res, cx| {
                 this.update_apps_ui(cx, |st| {
                     if st.scan_gen != my_gen {
                         return;
@@ -599,9 +602,8 @@ impl WorkspaceWindow {
                         }
                     }
                 });
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn dispatch_tool_change(
@@ -619,7 +621,7 @@ impl WorkspaceWindow {
         let Some((stamp, profile, port)) = self.guard_can_mutate_apps(action, cx) else {
             return;
         };
-        let st = self.apps_rules_state(cx);
+        let st = self.apps_ui_mut(cx);
         if st.wire_in_flight.is_some() {
             return;
         }
@@ -627,88 +629,74 @@ impl WorkspaceWindow {
         let (my_gen, my_scan_gen) = (st.next_wire_gen(), st.next_scan_gen());
         let dir = self.service.data_dir();
         cx.notify();
-        cx.spawn(async move |weak, cx| {
-            let (res, scan) = cx
-                .background_executor()
-                .spawn(async move {
-                    let Some(home) = storage::user_home_dir() else {
-                        let error = match change {
-                            ToolChange::Wire(..) => {
-                                "Could not determine home directory for config wiring."
-                            }
-                            _ => "Could not determine home directory.",
-                        };
-                        return (Err(error.to_owned()), None);
+        Self::run_rules_job(
+            cx,
+            async move {
+                let Some(home) = storage::user_home_dir() else {
+                    let error = match change {
+                        ToolChange::Wire(..) => {
+                            "Could not determine home directory for config wiring."
+                        }
+                        _ => "Could not determine home directory.",
                     };
-                    let res = match change {
-                        ToolChange::Wire(wire, opts) => {
-                            execute_wire_with_home(tool_id, wire, opts, &profile, port, &home, &dir)
-                        }
-                        ToolChange::ContextMcp(enable) => {
-                            execute_mcp_with_home(tool_id, enable, &profile, port, &home, &dir)
-                        }
-                        ToolChange::Rule(rule) => {
-                            execute_rule_with_home(tool_id, rule, &profile, &home, &dir)
-                        }
-                    };
-                    let scan = scan_installed_tools_blocking(&home, &dir, port, Some(&profile));
-                    (res, Some(scan))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+                    return (Err(error.to_owned()), None);
+                };
+                let res = match change {
+                    ToolChange::Wire(wire, opts) => {
+                        execute_wire_with_home(tool_id, wire, opts, &profile, port, &home, &dir)
+                    }
+                    ToolChange::ContextMcp(enable) => {
+                        execute_mcp_with_home(tool_id, enable, &profile, port, &home, &dir)
+                    }
+                    ToolChange::Rule(rule) => {
+                        execute_rule_with_home(tool_id, rule, &profile, &home, &dir)
+                    }
+                };
+                let scan = scan_installed_tools_blocking(&home, &dir, port, Some(&profile));
+                (res, Some(scan))
+            },
+            move |this, (res, scan), cx| {
                 let live_gen = this.session.read(cx).service_generation;
                 this.update_apps_ui(cx, |st| {
                     if st.wire_gen != my_gen {
                         return;
                     }
                     st.wire_in_flight = None;
-                    if live_gen != stamp.service_generation {
-                        if st.scan_gen == my_scan_gen {
-                            st.scan_in_flight = false;
-                        }
-                        return;
-                    }
+                    let current = live_gen == stamp.service_generation;
                     if st.scan_gen == my_scan_gen {
-                        if let Some(s) = scan {
-                            st.apply_tool_scan(s, false);
-                        } else {
-                            st.scan_in_flight = false;
+                        match scan {
+                            Some(s) if current => st.apply_tool_scan(s, false),
+                            _ => st.scan_in_flight = false,
                         }
+                    }
+                    if !current {
+                        return;
                     }
                     match res {
                         Ok(msg) => st.set_notice(NoticeTone::LiveGreen, msg),
                         Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
                     }
                 });
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn trigger_hermes_audit(&self, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx).clone();
-        let stamp = stamp_from_session(&sess);
-        if stamp.locked || stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud
-        {
+        let stamp = stamp_from_session(self.session.read(cx));
+        if stamp.locked || !private_cloud_online(stamp) {
             return;
         }
-        let st = self.apps_rules_state(cx);
+        let st = self.apps_ui_mut(cx);
         let my_gen = st.next_audit_gen();
         let profile = st.hermes_profile.clone();
-        cx.spawn(async move |weak, cx| {
-            let report_opt = cx
-                .background_executor()
-                .spawn(async move {
-                    storage::user_home_dir()
-                        .map(|h| audit_hermes_profile_for_cloud(Some(&profile), &h))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+        Self::run_rules_job(
+            cx,
+            async move {
+                storage::user_home_dir().map(|h| audit_hermes_profile_for_cloud(Some(&profile), &h))
+            },
+            move |this, report_opt, cx| {
                 let live_stamp = stamp_from_session(this.session.read(cx));
-                if live_stamp != stamp
-                    || live_stamp.offline
-                    || live_stamp.effective_profile != SecurityProfile::PrivateCloud
-                {
+                if live_stamp != stamp || !private_cloud_online(live_stamp) {
                     return;
                 }
                 this.update_apps_ui(cx, |st| {
@@ -732,9 +720,8 @@ impl WorkspaceWindow {
                         ),
                     }
                 });
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn trigger_create_remote_lease(&self, cx: &mut Context<Self>) {
@@ -743,7 +730,7 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        if stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud {
+        if !private_cloud_online(stamp) {
             self.update_apps_ui(cx, |st| {
                 st.set_notice(
                     NoticeTone::SecurityOrange,
@@ -752,12 +739,7 @@ impl WorkspaceWindow {
             });
             return;
         }
-        let st = self.apps_rules_state(cx);
-        if st.lease_busy {
-            return;
-        }
-        st.lease_busy = true;
-        let my_gen = st.next_lease_gen();
+        let st = self.apps_ui_mut(cx);
         let opts = RemoteMcpLeaseOptions {
             label: "Remote Agent".into(),
             ttl_minutes: st.lease_ttl_minutes,
@@ -766,92 +748,23 @@ impl WorkspaceWindow {
             allow_write_draft: st.lease_allow_write_draft,
             ..RemoteMcpLeaseOptions::default()
         };
-        cx.notify();
-        let data_dir = self.service.data_dir();
-        cx.spawn(async move |weak, cx| {
-            let (res, (rows, meta, store_err)) = cx
-                .background_executor()
-                .spawn(async move {
-                    let res = check_remote_mcp_store_safe(&data_dir).and_then(|()| {
-                        create_remote_mcp_lease(
-                            &data_dir,
-                            door_port,
-                            &opts,
-                            stamp.effective_profile,
-                            stamp.offline,
-                        )
-                        .map(OneTimeLeaseBanner::from_outcome)
-                        .map_err(|e| format!("Could not create Remote MCP lease: {e}"))
-                    });
-                    let reloaded = load_remote_leases_readonly(
-                        &data_dir,
+        self.run_lease_change(
+            stamp,
+            move |dir| {
+                LeaseResult::Created(check_remote_mcp_store_safe(dir).and_then(|()| {
+                    create_remote_mcp_lease(
+                        dir,
+                        door_port,
+                        &opts,
                         stamp.effective_profile,
                         stamp.offline,
-                    );
-                    (res, reloaded)
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let live_stamp = stamp_from_session(this.session.read(cx));
-                let allowed_now = !live_stamp.locked
-                    && live_stamp.service_generation == stamp.service_generation
-                    && !live_stamp.offline
-                    && live_stamp.effective_profile == SecurityProfile::PrivateCloud;
-                let clip_now = probe_lease_clipboard_if_needed(&this.window_id, cx);
-                let in_break = this.is_any_break_ui_active(cx);
-                let mut clear_prev_clip = false;
-                this.update_apps_ui(cx, |st| {
-                    if st.lease_gen != my_gen {
-                        if let Ok(ref banner) = res {
-                            banner.wipe();
-                        }
-                        return;
-                    }
-                    st.lease_busy = false;
-                    if in_break {
-                        if let Ok(ref banner) = res {
-                            banner.wipe();
-                        }
-                        return;
-                    }
-                    st.remote_leases = rows;
-                    st.lease_meta = meta;
-                    st.remote_leases_error = store_err;
-                    match res {
-                        Ok(banner) if allowed_now => {
-                            clear_prev_clip = st.should_probe_lease_clipboard()
-                                && clip_now.as_deref().is_some_and(|c| {
-                                    st.one_time_lease
-                                        .as_ref()
-                                        .is_some_and(|b| b.matches_clipboard(c))
-                                });
-                            if let Some(prev) = st.one_time_lease.replace(banner) {
-                                prev.wipe();
-                            }
-                            st.one_time_lease_copied = false;
-                            st.set_notice(
-                                NoticeTone::LiveGreen,
-                                "Created Remote MCP lease. Copy the one-time token now; \
-                                 only its SHA-256 hash is stored on disk.",
-                            );
-                        }
-                        Ok(banner) => {
-                            banner.wipe();
-                            st.set_notice(
-                                NoticeTone::SecurityOrange,
-                                "Session changed while creating lease; one-time token was wiped.",
-                            );
-                        }
-                        Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
-                    }
-                });
-                if clear_prev_clip {
-                    cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                    let _ = this.service.set_owned_clipboard_secret(None);
-                }
-            });
-        })
-        .detach();
+                    )
+                    .map(OneTimeLeaseBanner::from_outcome)
+                    .map_err(|e| format!("Could not create Remote MCP lease: {e}"))
+                }))
+            },
+            cx,
+        );
     }
 
     fn trigger_revoke_remote_lease(&self, lease_id: String, cx: &mut Context<Self>) {
@@ -865,88 +778,117 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        let st = self.apps_rules_state(cx);
+        self.run_lease_change(
+            stamp,
+            move |dir| {
+                let result = check_remote_mcp_store_safe(dir).and_then(|()| {
+                    revoke_remote_mcp_lease(dir, Some(&lease_id))
+                        .map_err(|e| format!("Could not revoke Remote MCP lease: {e}"))
+                });
+                LeaseResult::Revoked(lease_id, result)
+            },
+            cx,
+        );
+    }
+
+    fn run_lease_change(
+        &self,
+        stamp: AppsPostureStamp,
+        work: impl FnOnce(&Path) -> LeaseResult + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let st = self.apps_ui_mut(cx);
         if st.lease_busy {
             return;
         }
         st.lease_busy = true;
         let my_gen = st.next_lease_gen();
         cx.notify();
-        let data_dir = self.service.data_dir();
-        let id_for_worker = lease_id.clone();
-        cx.spawn(async move |weak, cx| {
-            let (res, (rows, meta, store_err)) = cx
-                .background_executor()
-                .spawn(async move {
-                    let res = check_remote_mcp_store_safe(&data_dir).and_then(|()| {
-                        revoke_remote_mcp_lease(&data_dir, Some(&id_for_worker))
-                            .map_err(|e| format!("Could not revoke Remote MCP lease: {e}"))
-                    });
-                    let reloaded = load_remote_leases_readonly(
-                        &data_dir,
-                        stamp.effective_profile,
-                        stamp.offline,
-                    );
-                    (res, reloaded)
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                let live_stamp = stamp_from_session(this.session.read(cx));
-                let clip_now = probe_lease_clipboard_if_needed(&this.window_id, cx);
+        let dir = self.service.data_dir();
+        Self::run_rules_job(
+            cx,
+            async move {
+                let result = work(&dir);
+                let leases =
+                    load_remote_leases_readonly(&dir, stamp.effective_profile, stamp.offline);
+                (result, leases)
+            },
+            move |this, (result, (rows, meta, store_err)), cx| {
+                let live = stamp_from_session(this.session.read(cx));
+                let same_session = live.service_generation == stamp.service_generation;
+                let clip = probe_lease_clipboard_if_needed(&this.window_id, cx);
+                // Preview suppresses creation. Revocation only applies to its original session.
+                let stale = match result {
+                    LeaseResult::Created(_) => this.is_any_break_ui_active(cx),
+                    LeaseResult::Revoked(..) => !same_session,
+                };
                 let mut clear_clip = false;
                 this.update_apps_ui(cx, |st| {
-                    if st.lease_gen != my_gen {
-                        return;
+                    let current = st.lease_gen == my_gen;
+                    if current {
+                        st.lease_busy = false;
                     }
-                    st.lease_busy = false;
-                    if live_stamp.service_generation != stamp.service_generation {
+                    if !current || stale {
+                        if let LeaseResult::Created(Ok(banner)) = result {
+                            banner.wipe();
+                        }
                         return;
                     }
                     st.remote_leases = rows;
                     st.lease_meta = meta;
                     st.remote_leases_error = store_err;
-                    match res {
-                        Ok(count) => {
-                            if st
-                                .one_time_lease
-                                .as_ref()
-                                .is_some_and(|b| b.lease_id == lease_id)
-                            {
-                                if st.one_time_lease_copied
-                                    && let Some(ref clip) = clip_now
-                                    && st
-                                        .one_time_lease
-                                        .as_ref()
-                                        .is_some_and(|b| b.matches_clipboard(clip))
-                                {
-                                    clear_clip = true;
-                                }
-                                if let Some(b) = st.one_time_lease.take() {
-                                    b.wipe();
+                    match result {
+                        LeaseResult::Created(Ok(banner))
+                            if same_session && !live.locked && private_cloud_online(live) =>
+                        {
+                            clear_clip = copied_lease_matches(st, clip.as_deref());
+                            if let Some(prev) = st.one_time_lease.replace(banner) {
+                                prev.wipe();
+                            }
+                            st.one_time_lease_copied = false;
+                            st.set_notice(
+                                NoticeTone::LiveGreen,
+                                "Created Remote MCP lease. Copy the one-time token now; \
+                                 only its SHA-256 hash is stored on disk.",
+                            );
+                        }
+                        LeaseResult::Created(Ok(banner)) => {
+                            banner.wipe();
+                            st.set_notice(
+                                NoticeTone::SecurityOrange,
+                                "Session changed while creating lease; one-time token was wiped.",
+                            );
+                        }
+                        LeaseResult::Revoked(id, Ok(count)) => {
+                            if st.one_time_lease.as_ref().is_some_and(|b| b.lease_id == id) {
+                                clear_clip = copied_lease_matches(st, clip.as_deref());
+                                if let Some(banner) = st.one_time_lease.take() {
+                                    banner.wipe();
                                 }
                                 st.one_time_lease_copied = false;
                             }
-                            let msg = if count > 0 {
-                                "Revoked Remote MCP lease on disk."
-                            } else {
-                                "Lease was already revoked or expired."
-                            };
+                            let msg = pick(
+                                count > 0,
+                                "Revoked Remote MCP lease on disk.",
+                                "Lease was already revoked or expired.",
+                            );
                             st.set_notice(NoticeTone::InfoBlue, msg);
                         }
-                        Err(err) => st.set_notice(NoticeTone::SecurityOrange, err),
+                        LeaseResult::Created(Err(err)) | LeaseResult::Revoked(_, Err(err)) => {
+                            st.set_notice(NoticeTone::SecurityOrange, err);
+                        }
                     }
                 });
                 if clear_clip {
                     cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
                     let _ = this.service.set_owned_clipboard_secret(None);
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn dismiss_one_time_lease(&self, cx: &mut Context<Self>) {
-        let st = self.apps_rules_state(cx);
+        let st = self.apps_ui_mut(cx);
         let banner = st.one_time_lease.take();
         let was_copied = std::mem::take(&mut st.one_time_lease_copied);
         clear_clipboard_if_matches(banner.as_ref(), was_copied, self, cx);
@@ -967,7 +909,7 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        let st = self.apps_rules_state(cx);
+        let st = self.apps_ui_mut(cx);
         if st.firewall_busy {
             return;
         }
@@ -976,30 +918,28 @@ impl WorkspaceWindow {
         cx.notify();
         let data_dir = self.service.data_dir();
         let svc = self.service.clone();
-        cx.spawn(async move |weak, cx| {
-            let res: Result<(DoorGatewayPolicy, Option<NeuralPiiDiskSnapshot>), String> = cx
-                .background_executor()
-                .spawn(async move {
-                    let neural = if neural_pii_enabled == Some(true) {
-                        let snap = inspect_neural_pii_readonly(&data_dir)?;
-                        if !snap.is_installed_on_disk {
-                            return Err("Download the Neural PII model before enabling it.".into());
-                        }
-                        Some(snap)
-                    } else {
-                        None
-                    };
-                    let policy = update_firewall_policy_fields(
-                        &data_dir,
-                        block_secrets,
-                        mask_entities,
-                        neural_pii_enabled,
-                    )?;
-                    apply_firewall_to_gateway(&svc, &policy)?;
-                    Ok((policy, neural))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+        Self::run_rules_job(
+            cx,
+            async move {
+                let neural = if neural_pii_enabled == Some(true) {
+                    let snap = inspect_neural_pii_readonly(&data_dir)?;
+                    if !snap.is_installed_on_disk {
+                        return Err("Download the Neural PII model before enabling it.".into());
+                    }
+                    Some(snap)
+                } else {
+                    None
+                };
+                let policy = update_firewall_policy_fields(
+                    &data_dir,
+                    block_secrets,
+                    mask_entities,
+                    neural_pii_enabled,
+                )?;
+                apply_firewall_to_gateway(&svc, &policy)?;
+                Ok::<_, String>((policy, neural))
+            },
+            move |this, res, cx| {
                 let live_stamp = stamp_from_session(this.session.read(cx));
                 this.update_apps_ui(cx, |st| {
                     if st.firewall_gen != my_gen {
@@ -1020,9 +960,8 @@ impl WorkspaceWindow {
                         }
                     }
                 });
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     fn trigger_neural_pii_download(&self, cx: &mut Context<Self>) {
@@ -1031,7 +970,7 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        if stamp.offline || stamp.effective_profile != SecurityProfile::PrivateCloud {
+        if !private_cloud_online(stamp) {
             self.update_apps_ui(cx, |st| {
                 st.set_notice(
                     NoticeTone::SecurityOrange,
@@ -1041,7 +980,7 @@ impl WorkspaceWindow {
             });
             return;
         }
-        let st = self.apps_rules_state(cx);
+        let st = self.apps_ui_mut(cx);
         if st.neural_pii_busy {
             return;
         }
@@ -1053,70 +992,21 @@ impl WorkspaceWindow {
         let my_gen = st.next_neural_pii_gen();
         let data_dir = self.service.data_dir();
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let dir_for_task = neural_pii_dir(&data_dir);
-        let data_dir_for_task = data_dir.clone();
         let join = self.service.runtime_bridge().spawn(async move {
-            let res: Result<NeuralPiiDiskSnapshot, String> = {
-                let mgr = NeuralPiiManager::new(&dir_for_task);
-                let model_dir = mgr.model_directory();
-                let mut paths_ok = storage::reject_symlink_path(&dir_for_task)
-                    .and_then(|()| storage::reject_symlink_path(&model_dir))
-                    .map_err(|e| format!("Refused symlink Neural PII directory: {e}"));
-                if paths_ok.is_ok() {
-                    for f in mgr.pinned_files() {
-                        if let Err(e) = storage::reject_symlink_path(&model_dir.join(f.path)) {
-                            paths_ok = Err(format!("Refused symlink Neural PII file: {e}"));
-                            break;
-                        }
-                    }
-                }
-                match paths_ok {
-                    Err(e) => Err(e),
-                    Ok(()) => match mgr.download_and_load().await {
-                        Ok(snap)
-                            if snap.is_installed_on_disk
-                                && matches!(snap.status, NeuralPiiStatus::Ready) =>
-                        {
-                            Ok(NeuralPiiDiskSnapshot {
-                                is_installed_on_disk: true,
-                                formatted_size: snap.formatted_size,
-                                model_version: snap.model_version,
-                            })
-                        }
-                        Ok(snap) => Err(format!(
-                            "Neural PII model did not pass verification ({}).",
-                            snap.status.summary()
-                        )),
-                        Err(err) => Err(err),
-                    },
-                }
-            };
-            let refreshed = inspect_neural_pii_readonly(&data_dir_for_task).ok();
+            let res = download_neural_pii(&neural_pii_dir(&data_dir)).await;
+            let refreshed = inspect_neural_pii_readonly(&data_dir).ok();
             let _ = tx.send((res, refreshed));
         });
         let abort = join.abort_handle();
         let cancel = CancelHandle::new(move || abort.abort());
-        self.apps_rules_state(cx).neural_pii_abort = Some(cancel);
+        self.apps_ui_mut(cx).neural_pii_abort = Some(cancel);
         cx.notify();
         cx.spawn(async move |weak, cx| {
             let outcome = recv_tokio_oneshot(rx, cx.background_executor()).await;
             let _ = weak.update(cx, |this, cx| {
-                let Some((res, refreshed)) = outcome else {
-                    this.update_apps_ui(cx, |st| {
-                        if st.neural_pii_gen == my_gen {
-                            st.neural_pii_busy = false;
-                            st.neural_pii_abort = None;
-                            st.set_notice(
-                                NoticeTone::SecurityOrange,
-                                "Neural PII download stopped unexpectedly before completing.",
-                            );
-                        }
-                    });
-                    cx.notify();
-                    return;
-                };
                 let live_stamp = stamp_from_session(this.session.read(cx));
                 let in_break = this.is_any_break_ui_active(cx);
+                let interrupted = outcome.is_none();
                 let mut should_enable = false;
                 this.update_apps_ui(cx, |st| {
                     if st.neural_pii_gen != my_gen {
@@ -1124,6 +1014,13 @@ impl WorkspaceWindow {
                     }
                     st.neural_pii_busy = false;
                     st.neural_pii_abort = None;
+                    let Some((res, refreshed)) = outcome else {
+                        st.set_notice(
+                            NoticeTone::SecurityOrange,
+                            "Neural PII download stopped unexpectedly before completing.",
+                        );
+                        return;
+                    };
                     if live_stamp.service_generation != stamp.service_generation {
                         return;
                     }
@@ -1131,26 +1028,19 @@ impl WorkspaceWindow {
                         Ok(snap) => {
                             let size = snap.formatted_size.clone();
                             st.apply_firewall_policy(None, Some(snap));
-                            let eligible = !live_stamp.locked
-                                && !live_stamp.offline
-                                && live_stamp.effective_profile == SecurityProfile::PrivateCloud
-                                && !in_break;
+                            let eligible =
+                                !live_stamp.locked && private_cloud_online(live_stamp) && !in_break;
                             should_enable = eligible && !st.firewall_busy;
-                            if eligible && st.firewall_busy {
-                                st.set_notice(
-                                    NoticeTone::InfoBlue,
-                                    format!(
-                                        "Downloaded and verified NewmeanPII ({size}). Another \
-                                         firewall update is running — toggle the switch to enable \
-                                         it once finished."
-                                    ),
+                            let mut message = format!("Downloaded and verified NewmeanPII ({size}).");
+                            let tone = if eligible && st.firewall_busy {
+                                message.push_str(
+                                    " Another firewall update is running — toggle the switch to enable it once finished."
                                 );
+                                NoticeTone::InfoBlue
                             } else {
-                                st.set_notice(
-                                    NoticeTone::LiveGreen,
-                                    format!("Downloaded and verified NewmeanPII ({size})."),
-                                );
-                            }
+                                NoticeTone::LiveGreen
+                            };
+                            st.set_notice(tone, message);
                         }
                         Err(err) => {
                             if let Some(r) = refreshed {
@@ -1166,7 +1056,9 @@ impl WorkspaceWindow {
                         }
                     }
                 });
-                if should_enable {
+                if interrupted {
+                    cx.notify();
+                } else if should_enable {
                     this.trigger_firewall_policy_patch(None, None, Some(true), cx);
                 }
             });
@@ -1179,7 +1071,7 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        let st = self.apps_rules_state(cx);
+        let st = self.apps_ui_mut(cx);
         if st.neural_pii_busy {
             return;
         }
@@ -1188,31 +1080,27 @@ impl WorkspaceWindow {
         cx.notify();
         let data_dir = self.service.data_dir();
         let svc = self.service.clone();
-        cx.spawn(async move |weak, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let dir = neural_pii_dir(&data_dir);
-                    storage::reject_symlink_path(&dir)
-                        .map_err(|e| format!("Refused symlink Neural PII directory: {e}"))?;
-                    let mgr = NeuralPiiManager::new(&dir);
-                    storage::reject_symlink_path(&mgr.model_directory())
-                        .map_err(|e| format!("Refused symlink Neural PII model directory: {e}"))?;
-                    if let NeuralPiiStatus::Failed { message } = mgr.remove_model() {
-                        return Err(message);
-                    }
-                    let disk = inspect_neural_pii_readonly(&data_dir)?;
-                    if disk.is_installed_on_disk {
-                        return Err("Model files could not be removed from disk.".into());
-                    }
-                    let policy_res =
-                        update_firewall_policy_fields(&data_dir, None, None, Some(false)).and_then(
-                            |policy| apply_firewall_to_gateway(&svc, &policy).map(|()| policy),
-                        );
-                    Ok::<_, String>((disk, policy_res))
-                })
-                .await;
-            let _ = weak.update(cx, |this, cx| {
+        Self::run_rules_job(
+            cx,
+            async move {
+                let dir = neural_pii_dir(&data_dir);
+                storage::reject_symlink_path(&dir)
+                    .map_err(|e| format!("Refused symlink Neural PII directory: {e}"))?;
+                let mgr = NeuralPiiManager::new(&dir);
+                storage::reject_symlink_path(&mgr.model_directory())
+                    .map_err(|e| format!("Refused symlink Neural PII model directory: {e}"))?;
+                if let NeuralPiiStatus::Failed { message } = mgr.remove_model() {
+                    return Err(message);
+                }
+                let disk = inspect_neural_pii_readonly(&data_dir)?;
+                if disk.is_installed_on_disk {
+                    return Err("Model files could not be removed from disk.".into());
+                }
+                let policy_res = update_firewall_policy_fields(&data_dir, None, None, Some(false))
+                    .and_then(|policy| apply_firewall_to_gateway(&svc, &policy).map(|()| policy));
+                Ok::<_, String>((disk, policy_res))
+            },
+            move |this, res, cx| {
                 let live_stamp = stamp_from_session(this.session.read(cx));
                 this.update_apps_ui(cx, |st| {
                     if st.neural_pii_gen != my_gen {
@@ -1248,9 +1136,8 @@ impl WorkspaceWindow {
                         ),
                     }
                 });
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(super) fn render_apps_rules_tab(
@@ -1296,64 +1183,66 @@ impl WorkspaceWindow {
         } else {
             ui.tools.iter().filter(|t| t.wired).count()
         };
-        let remote_mcp_allowed =
-            !offline && stamp.effective_profile == SecurityProfile::PrivateCloud;
+        let remote_mcp_allowed = private_cloud_online(stamp);
 
+        let toggle = Switch::new("apps-incognito-hero-switch")
+            .accessibility_label("Toggle Cloak Incognito Conduit")
+            .checked(incognito_on)
+            .disabled(!can_mutate)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                let action = "toggling Cloak Incognito Conduit";
+                if this.guard_can_mutate_apps(action, cx).is_none() {
+                    return;
+                }
+                let event = LifecycleEvent::DoorPaused(!*checked);
+                let _ = this.service.handle_lifecycle_event(event);
+                this.refresh_all_stores(cx);
+                cx.notify();
+            }));
+        let wired = human_plural(wired_count, "app", "apps");
+        let hero = settings_group("apps-incognito-hero", cx)
+            .child(row_sub(
+                "Cloak Incognito Conduit",
+                format!("http://127.0.0.1:{door_port} · {conduit_status} · {wired} wired"),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(quiet_value(pick(incognito_on, "On", "Paused"), cx))
+                    .child(toggle),
+                cx,
+            ))
+            .when(!incognito_on, |el| {
+                let msg = format!(
+                    "All localhost:{door_port} requests from coding tools are paused until resumed."
+                );
+                el.child(row_divider(cx)).child(padded_notice(
+                    NoticeTone::SecurityOrange,
+                    "Connected Apps paused",
+                    Some(msg.into()),
+                    cx,
+                ))
+            });
+        let scan_label = if ui.scan_in_flight {
+            "Scanning…"
+        } else {
+            pick(ui.tools_scanned, "Re-scan PATH", "Scan PATH (Read-Only)")
+        };
+        let scan = v_btn(
+            "apps-scan-tools-btn",
+            scan_label,
+            Btn::Ghost,
+            ui.scan_in_flight,
+            |this, cx| this.trigger_tool_scan_async(true, cx),
+            cx,
+        );
+        let store_notice = |error: &Option<String>, cx: &App| {
+            error
+                .as_ref()
+                .filter(|_| break_mode == BreakUiMode::Normal)
+                .map(|msg| notice_banner(NoticeTone::SecurityOrange, msg.clone(), None, cx))
+        };
         v_scroll("apps-rules-scroll")
-            .child(
-                settings_group("apps-incognito-hero", cx)
-                    .child(adaptive_row(
-                        "Cloak Incognito Conduit",
-                        Some(
-                            format!(
-                                "http://127.0.0.1:{door_port} · {conduit_status} · {} wired",
-                                human_plural(wired_count, "app", "apps")
-                            )
-                            .into(),
-                        ),
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(quiet_value(pick(incognito_on, "On", "Paused"), cx))
-                            .child(
-                                Switch::new("apps-incognito-hero-switch")
-                                    .accessibility_label("Toggle Cloak Incognito Conduit")
-                                    .checked(incognito_on)
-                                    .disabled(!can_mutate)
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        if this
-                                            .guard_can_mutate_apps(
-                                                "toggling Cloak Incognito Conduit",
-                                                cx,
-                                            )
-                                            .is_none()
-                                        {
-                                            return;
-                                        }
-                                        let _ = this.service.handle_lifecycle_event(
-                                            LifecycleEvent::DoorPaused(!*checked),
-                                        );
-                                        this.refresh_all_stores(cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                        cx,
-                    ))
-                    .when(!incognito_on, |el| {
-                        el.child(row_divider(cx)).child(padded_notice(
-                            NoticeTone::SecurityOrange,
-                            "Connected Apps paused",
-                            Some(
-                                format!(
-                                    "All localhost:{door_port} requests from coding tools are \
-                                     paused until resumed."
-                                )
-                                .into(),
-                            ),
-                            cx,
-                        ))
-                    }),
-            )
+            .child(hero)
             .child(section_sub(
                 "Hermes Agent · Migration & Remote MCP",
                 "Comment-preserving config.yaml wiring, $0 local auxiliary split, and bounded \
@@ -1385,30 +1274,10 @@ impl WorkspaceWindow {
                      MCP."
                         .into(),
                 ),
-                Some(
-                    btn(
-                        "apps-scan-tools-btn",
-                        if ui.scan_in_flight {
-                            "Scanning…"
-                        } else {
-                            pick(ui.tools_scanned, "Re-scan PATH", "Scan PATH (Read-Only)")
-                        },
-                        Btn::Ghost,
-                        ui.scan_in_flight,
-                        cx.listener(|this, _, _, cx| {
-                            this.trigger_tool_scan_async(true, cx);
-                        }),
-                    )
-                    .into_any_element(),
-                ),
+                Some(scan.into_any_element()),
                 cx,
             ))
-            .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then(|| ui.apps_store_error.clone())
-                    .flatten(),
-                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
-            )
+            .children(store_notice(&ui.apps_store_error, cx))
             .child(self.render_coding_agent_wirers_group(ui, can_mutate, cx))
             .child(section_sub(
                 "Secret Firewall & Neural PII",
@@ -1416,12 +1285,7 @@ impl WorkspaceWindow {
                  this device.",
                 cx,
             ))
-            .when_some(
-                (break_mode == BreakUiMode::Normal)
-                    .then(|| ui.firewall_policy_error.clone())
-                    .flatten(),
-                |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
-            )
+            .children(store_notice(&ui.firewall_policy_error, cx))
             .child(self.render_firewall_and_neural_pii_group(ui, stamp, can_mutate, cx))
             .child(self.render_connected_apps_share_card(cx))
     }
@@ -1432,7 +1296,7 @@ impl WorkspaceWindow {
         p: HermesCardProps,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let wire_busy = ui.wire_in_flight.is_some();
+        let wire_disabled = !p.can_mutate || ui.wire_in_flight.is_some();
         let opts = HermesWireOptions {
             profile_name: Some(ui.hermes_profile.clone()),
             switch_active_model: ui.hermes_active_model_routed,
@@ -1455,7 +1319,7 @@ impl WorkspaceWindow {
                 Switch::new("hermes-wire-switch")
                     .accessibility_label("Toggle Hermes privacy wiring")
                     .checked(p.wired)
-                    .disabled(p.worst_case || !p.can_mutate || wire_busy)
+                    .disabled(p.worst_case || wire_disabled)
                     .on_click({
                         let mut opts = opts.clone();
                         opts.switch_active_model = true;
@@ -1489,7 +1353,7 @@ impl WorkspaceWindow {
             (
                 "hermes-active-model-routed-switch",
                 p.active_routed,
-                !p.wired || p.worst_case || !p.can_mutate || wire_busy,
+                !p.wired || p.worst_case || wire_disabled,
             ),
             {
                 let opts = opts.clone();
@@ -1514,7 +1378,7 @@ impl WorkspaceWindow {
                     "hermes-local-aux-check",
                     "Local aux $0",
                     ui.hermes_local_aux,
-                    !p.can_mutate || wire_busy,
+                    wire_disabled,
                     cx.listener(move |this, checked: &bool, _, cx| {
                         if wired_now {
                             let mut opts = opts.clone();
@@ -1530,7 +1394,7 @@ impl WorkspaceWindow {
                     "hermes-ctx-mcp-check",
                     "Context MCP",
                     ui.hermes_context_mcp,
-                    !p.can_mutate || wire_busy,
+                    wire_disabled,
                     cx.listener(move |this, checked: &bool, _, cx| {
                         let v = *checked;
                         if wired_now || mcp_on_disk {
@@ -1565,6 +1429,11 @@ impl WorkspaceWindow {
         }
 
         let lease_disabled = !p.can_mutate || !p.remote_mcp_allowed || ui.lease_busy;
+        let set_scope = |set: fn(&mut AppsUiState, bool)| {
+            cx.listener(move |this, value: &bool, _, cx| {
+                this.update_apps_ui(cx, |st| set(st, *value))
+            })
+        };
         let lease_controls = row_wrap()
             .gap_1()
             .items_center()
@@ -1583,20 +1452,14 @@ impl WorkspaceWindow {
                 "Memory",
                 ui.lease_allow_memory,
                 lease_disabled,
-                cx.listener(|this, v: &bool, _, cx| {
-                    let val = *v;
-                    this.update_apps_ui(cx, |st| st.lease_allow_memory = val);
-                }),
+                set_scope(|st, value| st.lease_allow_memory = value),
             ))
             .child(labeled_checkbox(
                 "rmcp-scope-drafts",
                 "Drafts",
                 ui.lease_allow_write_draft,
                 lease_disabled,
-                cx.listener(|this, v: &bool, _, cx| {
-                    let val = *v;
-                    this.update_apps_ui(cx, |st| st.lease_allow_write_draft = val);
-                }),
+                set_scope(|st, value| st.lease_allow_write_draft = value),
             ))
             .child(btn(
                 "hermes-mint-remote-lease-btn",
@@ -1768,22 +1631,15 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let break_mode = self.break_ui_mode(cx);
-        let visible_tools: Vec<_> = match break_mode {
-            BreakUiMode::Empty => Vec::new(),
-            BreakUiMode::One => ui.tools.iter().take(1).collect(),
-            _ => ui.tools.iter().collect(),
+        let visible_tools = match break_mode {
+            BreakUiMode::Empty => &[][..],
+            BreakUiMode::One => &ui.tools[..ui.tools.len().min(1)],
+            _ => ui.tools.as_slice(),
         };
-        if visible_tools.is_empty() {
-            return empty_group(
-                "apps-14-wirers-group",
-                "No coding tools detected on PATH yet.",
-                cx,
-            );
-        }
         let worst_case = break_mode == BreakUiMode::WorstCase;
         let wire_busy = ui.wire_in_flight.is_some();
         let rows: Vec<AnyElement> = visible_tools
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(idx, tool)| {
                 let tid = tool.id;
@@ -1814,7 +1670,21 @@ impl WorkspaceWindow {
                 let is_this_busy = ui.wire_in_flight.as_deref() == Some(tid);
                 let disable_write = !can_mutate || wire_busy || tool.wsl;
                 let expanded = ui.expanded_tool_preflight == Some(tid);
-                let change_btn = |prefix: &str, label: &'static str, change: ToolChange| {
+                let wire = pick(is_this_busy, "Working…", pick(tool.wired, "Unwire", "Wire"));
+                let mcp = pick(tool.context_mcp_wired, "MCP On", "MCP Off");
+                let local = pick(tool.per_app_local_only, "Local Only", "Global Rule");
+                let pause = pick(tool.per_app_paused, "Resume", "Pause");
+                let changes = [
+                    ("wire", wire, ToolChange::Wire(!tool.wired, None)),
+                    (
+                        "mcp-wire",
+                        mcp,
+                        ToolChange::ContextMcp(!tool.context_mcp_wired),
+                    ),
+                    ("rule-local", local, ToolChange::Rule(PerAppRule::LocalOnly)),
+                    ("rule-pause", pause, ToolChange::Rule(PerAppRule::Paused)),
+                ];
+                let buttons = changes.into_iter().map(|(prefix, label, change)| {
                     let rule_requires_app =
                         matches!(change, ToolChange::Rule(_)) && !tool.connected_app_registered;
                     btn(
@@ -1826,40 +1696,18 @@ impl WorkspaceWindow {
                             this.dispatch_tool_change(tid, change.clone(), cx);
                         }),
                     )
-                };
-                let controls = row_wrap()
-                    .gap_1()
-                    .child(change_btn(
-                        "wire",
-                        pick(is_this_busy, "Working…", pick(tool.wired, "Unwire", "Wire")),
-                        ToolChange::Wire(!tool.wired, None),
-                    ))
-                    .child(change_btn(
-                        "mcp-wire",
-                        pick(tool.context_mcp_wired, "MCP On", "MCP Off"),
-                        ToolChange::ContextMcp(!tool.context_mcp_wired),
-                    ))
-                    .child(change_btn(
-                        "rule-local",
-                        pick(tool.per_app_local_only, "Local Only", "Global Rule"),
-                        ToolChange::Rule(PerAppRule::LocalOnly),
-                    ))
-                    .child(change_btn(
-                        "rule-pause",
-                        pick(tool.per_app_paused, "Resume", "Pause"),
-                        ToolChange::Rule(PerAppRule::Paused),
-                    ))
-                    .child(act_btn(
-                        format!("tool-preflight-btn-{tid}"),
-                        pick(expanded, "Hide Diff", "Diff"),
-                        Btn::Ghost,
-                        cx.listener(move |this, _, _, cx| {
-                            this.update_apps_ui(cx, |st| {
-                                st.expanded_tool_preflight =
-                                    (st.expanded_tool_preflight != Some(tid)).then_some(tid);
-                            });
-                        }),
-                    ));
+                });
+                let controls = row_wrap().gap_1().children(buttons).child(act_btn(
+                    format!("tool-preflight-btn-{tid}"),
+                    pick(expanded, "Hide Diff", "Diff"),
+                    Btn::Ghost,
+                    cx.listener(move |this, _, _, cx| {
+                        this.update_apps_ui(cx, |st| {
+                            st.expanded_tool_preflight =
+                                (st.expanded_tool_preflight != Some(tid)).then_some(tid);
+                        });
+                    }),
+                ));
                 v_flex()
                     .child(row_sub(
                         format!("{}{}", tool.name, pick(tool.wired, " · Wired", "")),
@@ -1878,7 +1726,12 @@ impl WorkspaceWindow {
                     .into_any_element()
             })
             .collect();
-        grouped_rows("apps-14-wirers-group", rows, cx)
+        maybe_group_rows(
+            "apps-14-wirers-group",
+            "No coding tools detected on PATH yet.",
+            rows,
+            cx,
+        )
     }
 
     fn render_firewall_and_neural_pii_group(
@@ -1888,8 +1741,7 @@ impl WorkspaceWindow {
         can_mutate: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let download_allowed =
-            !stamp.offline && stamp.effective_profile == SecurityProfile::PrivateCloud;
+        let download_allowed = private_cloud_online(stamp);
         let size = &ui.neural_pii_size_label;
         let version_tag = if ui.neural_pii_version.is_empty() {
             String::new()
@@ -1932,25 +1784,24 @@ impl WorkspaceWindow {
                     });
                 }),
             )
-        } else if ui.neural_pii_installed {
-            btn(
-                "neural-pii-install-btn",
-                if ui.neural_pii_busy {
-                    "Removing…"
-                } else {
-                    "Remove Model"
-                },
-                Btn::Ghost,
-                !can_mutate || ui.neural_pii_busy,
-                cx.listener(|this, _, _, cx| this.trigger_neural_pii_remove(cx)),
-            )
         } else {
+            let installed = ui.neural_pii_installed;
+            let label = if installed {
+                pick(ui.neural_pii_busy, "Removing…", "Remove Model").to_owned()
+            } else {
+                format!("Download {size}")
+            };
+            let action = if installed {
+                Self::trigger_neural_pii_remove
+            } else {
+                Self::trigger_neural_pii_download
+            };
             btn(
                 "neural-pii-install-btn",
-                format!("Download {size}"),
+                label,
                 Btn::Ghost,
-                !can_mutate || !download_allowed || ui.neural_pii_busy,
-                cx.listener(|this, _, _, cx| this.trigger_neural_pii_download(cx)),
+                !can_mutate || ui.neural_pii_busy || (!installed && !download_allowed),
+                cx.listener(move |this, _, _, cx| action(this, cx)),
             )
         };
 
@@ -2024,6 +1875,20 @@ impl WorkspaceWindow {
         ];
 
         if let Some(demo) = ui.firewall_demo.clone() {
+            let masked = end_truncate(&demo.masked_pii_output, 110);
+            let restored = end_truncate(&demo.restored_pii_output, 110);
+            let details = [
+                format!(
+                    "Blocked kinds: {} · Bytes sent: {}",
+                    demo.detected_secret_kinds.join(", "),
+                    demo.bytes_sent
+                ),
+                format!("Masked outbound: {masked}"),
+                format!(
+                    "Restored locally (exact={}): {restored}",
+                    demo.pii_roundtrip_exact
+                ),
+            ];
             rows.push(
                 v_flex()
                     .id("apps-firewall-demo-result")
@@ -2031,29 +1896,7 @@ impl WorkspaceWindow {
                     .py_2()
                     .gap_1()
                     .child(section_heading_xs(demo.summary))
-                    .child(quiet_value(
-                        format!(
-                            "Blocked kinds: {} · Bytes sent: {}",
-                            demo.detected_secret_kinds.join(", "),
-                            demo.bytes_sent
-                        ),
-                        cx,
-                    ))
-                    .child(quiet_value(
-                        format!(
-                            "Masked outbound: {}",
-                            end_truncate(&demo.masked_pii_output, 110)
-                        ),
-                        cx,
-                    ))
-                    .child(quiet_value(
-                        format!(
-                            "Restored locally (exact={}): {}",
-                            demo.pii_roundtrip_exact,
-                            end_truncate(&demo.restored_pii_output, 110)
-                        ),
-                        cx,
-                    ))
+                    .children(details.into_iter().map(|line| quiet_value(line, cx)))
                     .into_any_element(),
             );
         }
@@ -2066,35 +1909,34 @@ fn format_lease_scope_note(meta: Option<&RemoteLeaseMeta>) -> String {
     let Some(m) = meta else {
         return String::new();
     };
-    let mut tags: Vec<String> = Vec::new();
-    let has_context = m.allowed_tools.iter().any(|t| {
-        matches!(
-            t.as_str(),
+    let mut tags = Vec::new();
+    let mut domains = BTreeSet::new();
+    let mut context = false;
+    for tool in &m.allowed_tools {
+        context |= matches!(
+            tool.as_str(),
             "cloak_get_profile"
                 | "cloak_search_library"
                 | "cloak_get_projects"
                 | "cloak_pack_get"
                 | "cloak_pack_list_handoffs"
-        )
-    });
-    if has_context {
-        tags.push("context".into());
-    }
-    if m.allowed_tools.iter().any(|t| t == "cloak_get_memory") {
-        tags.push("memory".into());
-    }
-    if m.allowed_tools.iter().any(|t| t == "cloak_write_draft") {
-        tags.push("drafts".into());
-    }
-    let mut domains: BTreeSet<&'static str> = BTreeSet::new();
-    for tool in &m.allowed_tools {
+        );
         if let Some(desc) = find_domain_for_tool(tool) {
             domains.insert(desc.domain_id);
         }
     }
-    for dom in domains {
-        tags.push(dom.into());
+    if context {
+        tags.push("context");
     }
+    for (name, label) in [
+        ("cloak_get_memory", "memory"),
+        ("cloak_write_draft", "drafts"),
+    ] {
+        if m.allowed_tools.iter().any(|tool| tool == name) {
+            tags.push(label);
+        }
+    }
+    tags.extend(domains);
     let scope = if tags.is_empty() {
         String::new()
     } else {

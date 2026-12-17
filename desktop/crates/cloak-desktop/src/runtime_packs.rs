@@ -27,7 +27,7 @@ use cloak_desktop_service::domains::workspace_agent::execution_guest::{
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, banner, break_ui_mode_for, btn,
-    ensure_global_window_eviction, format_bytes, middle_truncate, window_mount_hook,
+    ensure_global_window_eviction, format_bytes, middle_truncate, pick, window_mount_hook,
 };
 use gpui_kit::component::h_flex;
 use gpui_kit::*;
@@ -314,7 +314,7 @@ impl RuntimePackStatus {
                 total_bytes,
                 via_tor,
             } => {
-                let via = if *via_tor { " over Tor" } else { "" };
+                let via = pick(*via_tor, " over Tor", "");
                 if *total_bytes > 0 {
                     let pct = ((*bytes_done as u128 * 100) / (*total_bytes as u128)).min(100);
                     format!("Downloading… {pct}%{via}")
@@ -562,6 +562,20 @@ impl RuntimePacksGlobal {
         cx.update_global::<Self, R>(|g, _| f(g.inner.entry_mut(window_id)))
     }
 
+    fn update_existing(
+        cx: &mut App,
+        window_id: &str,
+        f: impl FnOnce(&mut WindowRuntimePacksState),
+    ) {
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|g, _| {
+                if let Some(st) = g.inner.windows.get_mut(window_id) {
+                    f(st);
+                }
+            });
+        }
+    }
+
     pub(crate) fn sync_and_snapshot(
         window_id: &str,
         data_dir: &Path,
@@ -597,15 +611,13 @@ impl RuntimePacksGlobal {
                         .spawn(async move { scan_all_packs_and_datasets_readonly(&dir) })
                         .await;
                     cx.update(|cx| {
-                        let Some(st) = cx.default_global::<Self>().inner.windows.get_mut(&id)
-                        else {
-                            return;
-                        };
-                        if st.policy_gen != generation {
-                            return;
+                        let windows = &mut cx.default_global::<Self>().inner.windows;
+                        if let Some(st) = windows.get_mut(&id)
+                            && st.policy_gen == generation
+                        {
+                            st.apply_scan(fresh);
+                            cx.refresh_windows();
                         }
-                        st.apply_scan(fresh);
-                        cx.refresh_windows();
                     });
                 });
                 Self::update_win(cx, window_id, |st| st.scan = Some(task));
@@ -664,13 +676,7 @@ impl RuntimePacksGlobal {
     }
 
     pub(crate) fn clear_notice(window_id: &str, cx: &mut App) {
-        if cx.has_global::<Self>() {
-            cx.update_global::<Self, _>(|g, _| {
-                if let Some(st) = g.inner.windows.get_mut(window_id) {
-                    st.last_notice = None;
-                }
-            });
-        }
+        Self::update_existing(cx, window_id, |st| st.last_notice = None);
     }
 
     fn rescan_idle_packs(window_id: &str, data_dir: &Path, cx: &mut App) {
@@ -684,13 +690,7 @@ impl RuntimePacksGlobal {
 
     fn cancel_pack(window_id: &str, data_dir: &Path, pack_id: &'static str, cx: &mut App) {
         let (disk_st, meta) = inspect_single_pack_and_meta_readonly(data_dir, pack_id);
-        if cx.has_global::<Self>() {
-            cx.update_global::<Self, _>(|g, _| {
-                if let Some(st) = g.inner.windows.get_mut(window_id) {
-                    st.finish_job(pack_id, disk_st, meta);
-                }
-            });
-        }
+        Self::update_existing(cx, window_id, |st| st.finish_job(pack_id, disk_st, meta));
     }
 }
 
@@ -833,13 +833,12 @@ fn walk_pack_tree(root: &Path, strict_symlinks: bool) -> io::Result<u64> {
                     Ok(total)
                 };
             }
-            let path = match entry {
-                Ok(e) => e.path(),
-                Err(e) if strict_symlinks => return Err(e),
-                Err(_) => continue,
-            };
-            let meta = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
+            let file = entry.and_then(|entry| {
+                let path = entry.path();
+                fs::symlink_metadata(&path).map(|meta| (path, meta))
+            });
+            let (path, meta) = match file {
+                Ok(pair) => pair,
                 Err(e) if strict_symlinks => return Err(e),
                 Err(_) => continue,
             };
@@ -867,19 +866,15 @@ fn linux_vm_manifest_target_matches(
         return false;
     }
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-    let (root_compat, root_explicit) = target_matches(
-        doc.target_os.as_deref(),
-        doc.target_arch.as_deref(),
-        os,
-        arch,
-    );
+    let (root_os, root_arch) = (doc.target_os.as_deref(), doc.target_arch.as_deref());
+    let (root_compat, root_explicit) = target_matches(root_os, root_arch, os, arch);
     if !root_compat {
         return false;
     }
     let (pack_compat, pack_explicit) = match pack {
         Some(p) => target_matches(
-            p.target_os.as_deref().or(doc.target_os.as_deref()),
-            p.target_arch.as_deref().or(doc.target_arch.as_deref()),
+            p.target_os.as_deref().or(root_os),
+            p.target_arch.as_deref().or(root_arch),
             os,
             arch,
         ),
@@ -925,6 +920,11 @@ fn resolve_pack_part_specs(
         .collect()
 }
 
+fn pack_root(data_dir: &Path, pack_id: &str) -> PathBuf {
+    let root = pick(is_directory_pack(pack_id), "runtime-packs", "runtimes");
+    data_dir.join(root)
+}
+
 fn locate_existing_part_file(
     data_dir: &Path,
     bundle_dir: Option<&Path>,
@@ -939,12 +939,7 @@ fn locate_existing_part_file(
     {
         return Some((bundled, sz));
     }
-    let root = if is_directory_pack(pack_id) {
-        "runtime-packs"
-    } else {
-        "runtimes"
-    };
-    let installed = data_dir.join(root).join(rel_path);
+    let installed = pack_root(data_dir, pack_id).join(rel_path);
     safe_regular_file_size(&installed).map(|sz| (installed, sz))
 }
 
@@ -1163,10 +1158,15 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     })
 }
 
-fn run_tar_checked(args: &[&OsStr], cancel: &Arc<AtomicBool>) -> Result<String, String> {
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
+    Ok(())
+}
+
+fn run_tar_checked(args: &[&OsStr], cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    check_cancelled(cancel)?;
     #[cfg(windows)]
     let tar = {
         let root = std::env::var_os("SystemRoot")
@@ -1220,12 +1220,11 @@ fn run_tar_checked(args: &[&OsStr], cancel: &Arc<AtomicBool>) -> Result<String, 
             }
         }
     };
-    let (out, out_truncated) = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let (err, _) = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let read_output = |handle: Option<std::thread::JoinHandle<_>>| {
+        handle.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let (out, out_truncated) = read_output(stdout_handle);
+    let (err, _) = read_output(stderr_handle);
     if !status.success() {
         let msg = String::from_utf8_lossy(&err).trim().to_owned();
         return Err(if msg.is_empty() {
@@ -1629,11 +1628,8 @@ async fn run_pack_verify_or_install(
             reject_symlink_path(&runtimes_dir.join(&pin.path)).map_err(|e| e.to_string())?;
         }
     }
-    let part_path = runtimes_dir.join(format!(
-        ".{}-{}.tar.gz.part",
-        pack.id,
-        Uuid::new_v4().simple()
-    ));
+    let id = pack.id;
+    let part_path = runtimes_dir.join(format!(".{id}-{}.tar.gz.part", Uuid::new_v4().simple()));
     // The window owns the service. Read and drop the short-lived handle off the Tokio runtime.
     run_blocking_io(move || {
         let service = service
@@ -1675,8 +1671,7 @@ async fn run_pack_verify_or_install(
         return Ok(cancelled("download"));
     };
 
-    let staging_dir =
-        runtimes_dir.join(format!(".staging-{}-{}", pack.id, Uuid::new_v4().simple()));
+    let staging_dir = runtimes_dir.join(format!(".staging-{id}-{}", Uuid::new_v4().simple()));
     reject_symlink_path(&staging_dir).map_err(|e| e.to_string())?;
     let staging_guard = Arc::new(TempPathGuard(staging_dir, true));
     // Cancelling the async task cannot remove files still in use by the detached worker.
@@ -1846,9 +1841,7 @@ fn extract_verify_and_install_blocking(
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let title = pack.title;
-    if cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".into());
-    }
+    check_cancelled(cancel)?;
     let actual_archive_sha = sha256_file_hex(part_path)
         .map(|h| h.to_ascii_lowercase())
         .map_err(|e| format!("Could not hash downloaded archive for '{title}': {e}"))?;
@@ -1886,9 +1879,7 @@ fn extract_verify_and_install_blocking(
 
     let mut first_part_prefix = String::new();
     for pin in required_pins {
-        if cancel.load(Ordering::SeqCst) {
-            return Err("cancelled".into());
-        }
+        check_cancelled(cancel)?;
         let staged_file = staging_dir.join(&pin.path);
         if safe_regular_file_size(&staged_file).is_none() {
             return Err(format!(
@@ -1922,9 +1913,7 @@ fn extract_verify_and_install_blocking(
             first_part_prefix = actual.chars().take(10).collect();
         }
     }
-    if cancel.load(Ordering::SeqCst) {
-        return Err("cancelled".into());
-    }
+    check_cancelled(cancel)?;
     install_verified_staging_files(data_dir, staging_dir, pack.id, required_pins)
         .map_err(|e| format!("Could not install verified files for '{title}': {e}"))?;
     Ok(first_part_prefix)
@@ -1978,50 +1967,40 @@ impl WorkspaceWindow {
         idle_style: Btn,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let id = pack.id;
         if view.is_busy {
-            btn(
-                format!("pack-cancel-{}", pack.id),
-                if view.removing {
-                    "Removing…"
-                } else {
-                    "Cancel"
-                },
+            return btn(
+                format!("pack-cancel-{id}"),
+                pick(view.removing, "Removing…", "Cancel"),
                 Btn::Ghost,
                 view.removing,
                 cx.listener(move |this, _, _, cx| this.cancel_runtime_pack_operation(pack, cx)),
             )
-            .into_any_element()
-        } else {
-            let reinstall = view.needs_reinstall;
-            let mut buttons = h_flex().gap_1().items_center();
-            if !view.unpublished {
-                buttons = buttons.child(btn(
-                    format!("{idle_id_prefix}-{}", pack.id),
-                    view.button_label,
-                    idle_style,
-                    !view.can_act,
-                    cx.listener(move |this, _, _, cx| {
-                        // The main workspace owns pack jobs, even when Settings has its own window.
-                        this.start_pack_job(
-                            pack,
-                            PackRequest::CheckOrInstall {
-                                force_reinstall: reinstall,
-                            },
-                            cx,
-                        );
-                    }),
-                ));
-            }
-            if view.can_remove {
-                buttons = buttons.child(act_btn(
-                    format!("{idle_id_prefix}-remove-{}", pack.id),
-                    "Remove",
-                    Btn::Ghost,
-                    cx.listener(move |this, _, _, cx| this.remove_runtime_pack_from_disk(pack, cx)),
-                ));
-            }
-            buttons.into_any_element()
+            .into_any_element();
         }
+        let mut buttons = h_flex().gap_1().items_center();
+        if !view.unpublished {
+            // The main workspace owns pack jobs, even when Settings has its own window.
+            let request = PackRequest::CheckOrInstall {
+                force_reinstall: view.needs_reinstall,
+            };
+            buttons = buttons.child(btn(
+                format!("{idle_id_prefix}-{id}"),
+                view.button_label,
+                idle_style,
+                !view.can_act,
+                cx.listener(move |this, _, _, cx| this.start_pack_job(pack, request, cx)),
+            ));
+        }
+        if view.can_remove {
+            buttons = buttons.child(act_btn(
+                format!("{idle_id_prefix}-remove-{id}"),
+                "Remove",
+                Btn::Ghost,
+                cx.listener(move |this, _, _, cx| this.remove_runtime_pack_from_disk(pack, cx)),
+            ));
+        }
+        buttons.into_any_element()
     }
 
     pub(crate) fn remove_runtime_pack_from_disk(
@@ -2041,16 +2020,17 @@ impl WorkspaceWindow {
             Ok(()) => removed_any = true,
             Err(err) => remove_err = Some(err),
         };
-        if is_directory_pack(pack.id) {
-            let root = data_dir.join("runtime-packs");
+        let root = pack_root(data_dir, pack.id);
+        if reject_symlink_path(&root).is_err() {
+            refused_symlink = true;
+        } else if is_directory_pack(pack.id) {
             let dir = root.join(pack.id);
-            if reject_symlink_path(&root).is_err() || reject_symlink_path(&dir).is_err() {
+            if reject_symlink_path(&dir).is_err() {
                 refused_symlink = true;
             } else if dir.is_dir() {
                 record(fs::remove_dir_all(&dir));
             }
         } else {
-            let runtimes_root = data_dir.join("runtimes");
             let mut rel_paths: Vec<String> =
                 resolve_pack_part_specs(pack.id, manifest_pair.as_ref().map(|(_, m)| m))
                     .into_iter()
@@ -2063,22 +2043,13 @@ impl WorkspaceWindow {
                     }
                 }
             }
-            if reject_symlink_path(&runtimes_root).is_err() {
-                refused_symlink = true;
-            } else {
-                for rel in rel_paths {
-                    if !is_safe_rel_path(&rel) {
-                        continue;
-                    }
-                    let path = runtimes_root.join(&rel);
-                    let parent_safe = path.parent().is_none_or(|p| reject_symlink_path(p).is_ok());
-                    if !parent_safe || reject_symlink_path(&path).is_err() {
-                        refused_symlink = true;
-                        continue;
-                    }
-                    if path.is_file() {
-                        record(fs::remove_file(&path));
-                    }
+            for rel in rel_paths.into_iter().filter(|rel| is_safe_rel_path(rel)) {
+                let path = root.join(rel);
+                let parent_safe = path.parent().is_none_or(|p| reject_symlink_path(p).is_ok());
+                if !parent_safe || reject_symlink_path(&path).is_err() {
+                    refused_symlink = true;
+                } else if path.is_file() {
+                    record(fs::remove_file(&path));
                 }
             }
         }
@@ -2161,7 +2132,8 @@ impl WorkspaceWindow {
         };
         let is_network_download = !removing
             && (force_reinstall || !inspect_single_pack_readonly(&data_dir, pack.id).is_on_disk());
-        if (removing || is_network_download) && self.service.has_external_readonly_host() {
+        let writes_disk = removing || is_network_download;
+        if writes_disk && self.service.has_external_readonly_host() {
             return self
                 .emit_runtime_pack_notice("Runtime packs are read-only in this workspace.", cx);
         }
@@ -2247,50 +2219,51 @@ impl WorkspaceWindow {
 
         let (policy_gen, pack_gen) = RuntimePacksGlobal::update_win(cx, &win_id, |st| {
             st.next_pack_gen = st.next_pack_gen.saturating_add(1);
-            let pgen = st.next_pack_gen;
+            let pack_gen = st.next_pack_gen;
             st.last_notice = None;
-            st.statuses.insert(
-                pack.id,
-                if removing {
-                    RuntimePackStatus::Removing
-                } else {
-                    RuntimePackStatus::Checking
-                },
-            );
-            st.active_jobs.insert(
-                pack.id,
-                ActivePackJob {
-                    pack_gen: pgen,
-                    cancel,
-                    abort: Some(Box::new(move || join.abort())),
-                },
-            );
-            (st.policy_gen, pgen)
+            let status = if removing {
+                RuntimePackStatus::Removing
+            } else {
+                RuntimePackStatus::Checking
+            };
+            st.statuses.insert(pack.id, status);
+            let job = ActivePackJob {
+                pack_gen,
+                cancel,
+                abort: Some(Box::new(move || join.abort())),
+            };
+            st.active_jobs.insert(pack.id, job);
+            (st.policy_gen, pack_gen)
         });
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
-            let is_current = |this: &Self, cx: &App| {
-                RuntimePacksGlobal::get_win(cx, &this.window_id).is_some_and(|st| {
-                    st.policy_gen == policy_gen
-                        && st
-                            .active_jobs
-                            .get(pack.id)
-                            .is_some_and(|job| job.pack_gen == pack_gen)
-                })
-            };
             let mut done = false;
-            while let Ok(ev) = rx.recv().await {
+            while !done {
+                let event = rx.recv().await;
+                done = event.is_err();
                 let _ = weak.update(cx, |this, cx| {
-                    if !is_current(this, cx) {
+                    let current = RuntimePacksGlobal::get_win(cx, &this.window_id)
+                        .filter(|st| st.policy_gen == policy_gen)
+                        .and_then(|st| st.active_jobs.get(pack.id))
+                        .is_some_and(|job| job.pack_gen == pack_gen);
+                    if !current {
                         done = true;
                         return;
                     }
+                    let Ok(ev) = event else {
+                        let d = this.service.data_dir();
+                        RuntimePacksGlobal::cancel_pack(&this.window_id, &d, pack.id, cx);
+                        let title = pack.title;
+                        let msg =
+                            format!("Runtime pack worker stopped unexpectedly for '{title}'.");
+                        this.emit_runtime_pack_notice(msg, cx);
+                        return;
+                    };
                     let live_ok = service.snapshot().is_ok_and(|live| {
                         policy == PackPolicy::from_snapshot(&live)
                             && !this.is_any_break_ui_active(cx)
-                            && (!(removing || is_network_download)
-                                || !service.has_external_readonly_host())
+                            && (!writes_disk || !service.has_external_readonly_host())
                     });
                     if !live_ok {
                         let d = this.service.data_dir();
@@ -2299,10 +2272,10 @@ impl WorkspaceWindow {
                         done = true;
                         return;
                     }
-                    let wid = this.window_id.clone();
+                    let wid = &this.window_id;
                     match ev {
                         PackWorkerEvent::Progress(status) => {
-                            RuntimePacksGlobal::update_win(cx, &wid, |st| {
+                            RuntimePacksGlobal::update_win(cx, wid, |st| {
                                 st.statuses.insert(pack.id, status);
                             });
                             cx.notify();
@@ -2313,7 +2286,7 @@ impl WorkspaceWindow {
                             notice,
                         } => {
                             done = true;
-                            RuntimePacksGlobal::update_win(cx, &wid, |st| {
+                            RuntimePacksGlobal::update_win(cx, wid, |st| {
                                 st.finish_job(pack.id, status, meta);
                             });
                             if pack.id == "linux_vm" {
@@ -2321,24 +2294,6 @@ impl WorkspaceWindow {
                             }
                             this.emit_runtime_pack_notice(notice, cx);
                         }
-                    }
-                });
-                if done {
-                    break;
-                }
-            }
-            if !done {
-                let _ = weak.update(cx, |this, cx| {
-                    if is_current(this, cx) {
-                        let d = this.service.data_dir();
-                        RuntimePacksGlobal::cancel_pack(&this.window_id, &d, pack.id, cx);
-                        this.emit_runtime_pack_notice(
-                            format!(
-                                "Runtime pack worker stopped unexpectedly for '{}'.",
-                                pack.title
-                            ),
-                            cx,
-                        );
                     }
                 });
             }
