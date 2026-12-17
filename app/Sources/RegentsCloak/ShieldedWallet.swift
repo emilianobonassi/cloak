@@ -464,7 +464,9 @@ final class ShieldedWallet {
     }
 
     func stopForQuit() {
-        close(); startingTestChain = false
+        close()
+        stopTor()
+        startingTestChain = false
         guard let p = testChain else { return }
         testChain = nil; try? testChainInput?.close(); testChainInput = nil
         if p.isRunning {

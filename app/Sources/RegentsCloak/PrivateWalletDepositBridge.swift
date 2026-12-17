@@ -574,7 +574,7 @@ struct FundedWorkCloudWalletsSection: View {
                         : (torPaused
                             ? "Start Cloak Tor to check Work & Cloud balances."
                             : (store.isScanning
-                                ? (settings.tokenTor ? "Checking Work & Cloud wallets over Tor…" : "Checking Work & Cloud wallets…")
+                                ? "Checking Work & Cloud wallets over Tor…"
                                 : (store.allSources.isEmpty
                                     ? "No Work or Cloud Base wallets created yet."
                                     : "No non-zero Work or Cloud balances detected right now."))))

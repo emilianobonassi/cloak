@@ -1795,7 +1795,7 @@ pub fn collect_pending_proposals(
                 prop.amount_atomic,
                 prop.asset_symbol,
                 prop.merchant_id,
-                &prop.plan_sha256[..prop.plan_sha256.len().min(12)],
+                prop.plan_sha256.chars().take(12).collect::<String>(),
             ),
             proposed_by: prop.caller_label,
             status: if pp_blocked { PendingProposalStatus::Stale } else { PendingProposalStatus::Pending },
