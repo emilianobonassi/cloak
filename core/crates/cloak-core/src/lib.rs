@@ -60,6 +60,7 @@ pub mod local_ai_power;
 pub mod local_ai_wave2;
 pub mod local_models_studio;
 pub mod local_models_workflows;
+pub mod malibu;
 pub mod mcp_firewall;
 pub mod memory_governor;
 pub mod model_matrix;
@@ -176,6 +177,14 @@ pub use app_platform::{
     malibu_mcp_tool_definitions, mint_two_step_jcs_digests, read_bounded_json,
     reconcile_saved_record_digest, reject_symlink_path, sanitize_shell_comment,
     validate_remote_domain_mcp_call,
+};
+pub use malibu::{
+    MALIBU_API_BASE, MALIBU_API_ORIGIN, MALIBU_DEFAULT_MODEL, MALIBU_GITHUB_KEY_START_URL,
+    MALIBU_HOST_PORTAL_URL, MALIBU_MODEL_STATS_URL, MALIBU_MODELS_URL, MALIBU_STATUS_URL,
+    MalibuAgentRoutePlan, MalibuDisclosureFacts, MalibuHarnessRecipe, MalibuMergedModel,
+    MalibuPoolCounts, MalibuPoolSnapshot, MalibuRoutePlanInput, build_malibu_agent_route_plan,
+    fetch_malibu_pool_snapshot, load_cached_malibu_pool_snapshot, parse_malibu_pool_snapshot,
+    save_cached_malibu_pool_snapshot,
 };
 pub use remote_mcp::{
     CLOAK_SESSION_AFFINITY_HEADER, CLOAK_TASK_ID_HEADER, REMOTE_MCP_ARKHAI_PROPOSE_TOOLS,

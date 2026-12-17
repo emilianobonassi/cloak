@@ -127,7 +127,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: 5
         case .visa: 5
         case .yukon: 6
-        case .malibu: 2
+        case .malibu: 4
         default: 0
         }
     }

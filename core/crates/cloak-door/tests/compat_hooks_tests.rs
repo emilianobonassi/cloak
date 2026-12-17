@@ -193,4 +193,26 @@ fn malibu_hooks_enforce_n_equals_1_quota_mapping_and_opt_in_attribution_gate() {
     )
     .unwrap_err();
     assert_eq!(quota_err.code, "malibu_quota_exhausted");
+
+    // Empty or cloak-local model defaults to glm-5.3-flash-uncensored; HTTP 503 maps to malibu_no_ready_host.
+    let def_req = compat_prepare_request(
+        DoorRoute::Malibu,
+        &cloud_cfg,
+        "/chat/completions",
+        "POST",
+        Some(json!({ "model": "cloak-local", "messages": [] })),
+    )
+    .unwrap();
+    assert_eq!(def_req.body.as_ref().unwrap()["model"], json!("glm-5.3-flash-uncensored"));
+
+    let busy_err = compat_postprocess(
+        DoorRoute::Malibu,
+        &cloud_cfg,
+        503,
+        false,
+        b"no free slots",
+    )
+    .unwrap_err();
+    assert_eq!(busy_err.code, "malibu_no_ready_host");
+    assert!(compat_postprocess(DoorRoute::Malibu, &cloud_cfg, 200, true, b"not-json").is_err());
 }

@@ -550,6 +550,75 @@ export function previewRpc<TRes>(cmd: string, args?: Record<string, unknown>): T
   if (cmd === "update_spend_policy") { if (args?.patch) state = { ...state, spendPolicy: { ...state.spendPolicy, ...(args.patch as Partial<T.SpendPolicyDto>) } }; return structuredClone(state) as TRes; }
   if (cmd === "update_settings") { if (args?.patch) state = { ...state, ...(defined(args.patch as Record<string, unknown>) as Partial<T.AppStateSnapshot>) }; return structuredClone(state) as TRes; }
   if (cmd === "set_default_route") { state = { ...state, defaultRoute: (args?.route as T.DoorRoute) ?? state.defaultRoute }; return structuredClone(state) as TRes; }
+  if (cmd === "get_malibu_pool_snapshot") {
+    const empty = cfg.dataset === "empty";
+    const worst = cfg.dataset === "worst" || cfg.dataset === "huge";
+    const count = empty ? 0 : cfg.dataset === "one" ? 1 : cfg.dataset === "huge" ? 200 : worst ? 6 : 3;
+    const models: T.MalibuMergedModelDto[] = Array.from({ length: count }, (_, i) => ({
+      id: i === 0 ? "glm-5.3-flash-uncensored" : `malibu/model-${i + 1}`,
+      statusId: i === 0 ? "Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2" : `mlx-community/model-${i + 1}`,
+      aliases: i === 0 ? ["Solstice-AI/GLM-5.3-Flash-UNCENSORED-mlx-oQ4e-DFlash2"] : [],
+      available: !(worst && i === 0),
+      providerCount: worst ? 120 : 3 + i,
+      readyProviderCount: worst && i === 0 ? 0 : 2 + i,
+      totalSlots: worst ? 512 : 8,
+      slotsFree: worst && i === 0 ? 0 : 4,
+      maxContextTokens: 200_000,
+      maxOutputTokens: 65_536,
+      tools: true,
+      reasoning: i === 0,
+      responseFormat: true,
+      vision: false,
+      hashVerificationStatus: "all_verified",
+      verifiedProviderCount: 2,
+      ttftP50Ms: 420 + i * 30,
+      ttftP95Ms: 980 + i * 40,
+      decodeTokPerSP50: 84.5,
+      uptime24hPct: 99.2,
+      cacheHitRatePct: 73.8,
+      sampleCount24h: 129,
+    }));
+    return {
+      status: empty ? "unknown" : worst ? "degraded" : "up",
+      degraded: worst,
+      checkedAt: NOW_ISO,
+      pool: { totalProviders: empty ? 0 : 5, ready: empty ? 0 : 3, busy: empty ? 0 : 2, degraded: worst ? 1 : 0, draining: 0, unavailable: 0 },
+      models,
+      disclosures: {
+        isHardwareTeeVerified: false,
+        weightHashStatus: "Weight hashes verified (model files only)",
+        computeIntegrityStatus: "Unavailable (weight hashes do not prove honest compute)",
+        plaintextBoundaryStatus: "Relay-blind unavailable on direct API (serving hosts see plaintext; Cloak Privacy Shield scrubs prompts before sending)",
+        appAttestBoundary: "macOS 27+ Apple App Attest binds to Malibu.app's bundle ID; Cloak never forges another app's attestation.",
+        usdcEarningsNotice: "USDC earnings are recorded per served work on Base Mainnet (chain 8453); payouts remain gated by coordinator beta flag (payoutsEnabled).",
+        malibuPointsNotice: "MALIBU beta points track Provisional/Trusted tier progress; held points are not released and have no withdrawals yet.",
+      },
+      rateLimitRetryAfterSecs: worst ? 60 : null,
+      warnings: worst ? ["Simulated degraded Malibu pool"] : [],
+      fetchedAt: NOW_ISO,
+    } satisfies T.MalibuPoolSnapshotDto as TRes;
+  }
+  if (cmd === "get_malibu_agent_route_plan") {
+    const modelId = String(args?.model || state.chatModels.malibu || "glm-5.3-flash-uncensored");
+    const cloakBaseUrl = `http://127.0.0.1:${state.doorPort}/v1`;
+    const envSnippet = `export OPENAI_BASE_URL="${cloakBaseUrl}"\nexport OPENAI_API_KEY="<Cloak Connected App token>"\nexport OPENAI_MODEL="${modelId}"`;
+    return {
+      route: "malibu",
+      modelId,
+      cloakBaseUrl,
+      apiKeyPolicy: "Keep your Malibu mp_... key inside Cloak's Keyring.",
+      allowedByPosture: state.securityProfile === "privateCloud" && !state.offlineSessionEnforced,
+      blockReason: state.securityProfile === "privateCloud" ? null : "Requires Cloud allowed.",
+      apiKeyConfigured: true,
+      privacyShieldEnabled: true,
+      torRequested: state.firewallSnapshot.tokenTor,
+      torRunning: true,
+      hostingPlatformNote: "Malibu Cloud Client works on macOS, Windows, and Linux; MLX hosting is Apple Silicon macOS only.",
+      plaintextDisclosure: "Serving hosts see plaintext; Cloak Privacy Shield scrubs before sending.",
+      envSnippet,
+      recipes: [{ id: "openai-env", label: "Any OpenAI-Compatible Agent", snippet: envSnippet, note: "Routes through Cloak Incognito." }],
+    } satisfies T.MalibuAgentRoutePlanDto as TRes;
+  }
   if (cmd === "set_local_server") { state = { ...state, localServerUrl: (args?.baseUrl as string | null) ?? null, defaultModel: (args?.model as string | undefined) ?? state.defaultModel }; return structuredClone(state) as TRes; }
   if (cmd === "restore_defaults") { resetMutableState(); return structuredClone(state) as TRes; }
   if (cmd === "scrub_preview") { const raw = String(args?.text ?? ""), has = /sk-[A-Za-z0-9_-]{8,}/.test(raw); return { scrubbed: raw.replace(/sk-[A-Za-z0-9_-]{8,}/g, "[REDACTED_SECRET]"), secretCount: has ? 1 : 0, secretKinds: has ? ["OpenAI API Key"] : [], entityCount: cfg.dataset === "worst" ? 1284 : 0 } satisfies T.ScrubPreviewResult as TRes; }

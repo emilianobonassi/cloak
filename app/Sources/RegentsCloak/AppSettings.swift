@@ -868,19 +868,54 @@ final class AppSettings {
 }
 private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }
 enum DoorPayment: String, CaseIterable, Identifiable, Sendable {
-    case local, near, venice, surplus, tempo, zkapi
+    case local, near, venice, surplus, tempo, zkapi, malibu
     var id: Self { self }
-    var payment: Payment { switch self { case .local, .near, .zkapi: .zkapi; case .venice, .surplus, .tempo: .tempo } }
-    var macRoute: Door.MacRoute { switch self { case .local: .local; case .near: .near; case .venice: .venice; case .surplus: .surplus; case .tempo: .tempo; case .zkapi: .zkapi } }
-    var title: String {
+    var payment: Payment {
         switch self {
-        case .local: "Local · Free"; case .near: "NEAR AI"; case .venice: "Venice · Base USDC / Key"
-        case .surplus: "Surplus · Base USDC x402 / Key"; case .tempo: "Boundless · Tempo USDC.e"; case .zkapi: "Anon Inference · Unlinkable ETH"
+        case .local, .near, .zkapi: .zkapi
+        case .venice, .surplus, .tempo, .malibu: .tempo
         }
     }
-    var shortTitle: String { switch self { case .local: "Local"; case .near: "NEAR AI"; case .venice: "Venice"; case .surplus: "Surplus"; case .tempo: "Boundless"; case .zkapi: "Anon Inference" } }
+    var macRoute: Door.MacRoute {
+        switch self {
+        case .local: .local
+        case .near: .near
+        case .venice: .venice
+        case .surplus: .surplus
+        case .tempo: .tempo
+        case .zkapi: .zkapi
+        case .malibu: .malibu
+        }
+    }
+    var title: String {
+        switch self {
+        case .local: "Local · Free"
+        case .near: "NEAR AI"
+        case .venice: "Venice · Base USDC / Key"
+        case .surplus: "Surplus · Base USDC x402 / Key"
+        case .tempo: "Boundless · Tempo USDC.e"
+        case .zkapi: "Anon Inference · Unlinkable ETH"
+        case .malibu: "Malibu · Apple Silicon Pool"
+        }
+    }
+    var shortTitle: String {
+        switch self {
+        case .local: "Local"
+        case .near: "NEAR AI"
+        case .venice: "Venice"
+        case .surplus: "Surplus"
+        case .tempo: "Boundless"
+        case .zkapi: "Anon Inference"
+        case .malibu: "Malibu"
+        }
+    }
     func isAllowed(in profile: SecurityProfile) -> Bool {
-        switch self { case .local: true; case .zkapi: profile.allowsZkAPI; case .near: profile.allowsNear; case .venice, .surplus, .tempo: profile.allowsTokenInference }
+        switch self {
+        case .local: true
+        case .zkapi: profile.allowsZkAPI
+        case .near: profile.allowsNear
+        case .venice, .surplus, .tempo, .malibu: profile.allowsTokenInference
+        }
     }
 }
 enum PayProvider: String, CaseIterable, Identifiable, Sendable {

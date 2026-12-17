@@ -29,6 +29,8 @@ final class MalibuStore {
         )
     }
 
+    static let reservedLeaseBytes: UInt64 = 4 * 1_073_741_824
+
     private(set) var status: MalibuStatusResponse?
     private(set) var statsByModel: [String: MalibuModelStatRow] = [:]
     private(set) var modelsCatalog: MalibuModelsResponse?
@@ -48,6 +50,8 @@ final class MalibuStore {
     private(set) var lastCLIExitCode: Int32?
     private(set) var cliVersion: String?
     private(set) var hostDaemonRunning = false
+    private(set) var hostSummary: MalibuHostCLISummary?
+    private(set) var agentRouteFeedback: String?
 
     enum InstallerPhase: Equatable, Sendable {
         case idle, staging, dryRunning, executing
@@ -61,13 +65,22 @@ final class MalibuStore {
     private(set) var installerMessage: String?
     private(set) var lastInstallClassification: WorkInstallExitClassification?
 
+    private(set) var activeWorkLeaseId: UInt64?
+    private(set) var workLeasePreempted = false
+    private(set) var workLeaseDenialReason: String?
+    private(set) var stateRevision: UInt64 = 0
+
+    var systemPhysicalMemoryBytes: UInt64 { ProcessInfo.processInfo.physicalMemory }
+
     private var refreshTask: Task<Void, Never>?
     private var refreshGen: UInt64 = 0
-    private var probeGeneration: UInt64 = 0
+    private var probeGen: UInt64 = 0
+    private var keychainGen: UInt64 = 0
+    private var cliGen: UInt64 = 0
     @ObservationIgnored private let acquireWorkLease: @MainActor (UInt64) async -> Result<UInt64, WorkLeaseFailure>
     @ObservationIgnored private let releaseWorkLease: @MainActor (UInt64) -> Void
-    private var activeWorkLeaseId: UInt64?
     private var workLeaseDeniedDuringProbe = false
+
     #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
     @ObservationIgnored private var isBreakUIFixture = false
     init(breakUIFixture: Bool) {
@@ -84,15 +97,29 @@ final class MalibuStore {
         cliVersion: String?, hostDaemonRunning: Bool,
         stagedScript: MalibuStagedScript?, installerMessage: String?
     ) {
-        self.status = status; self.statsByModel = statsByModel; self.modelsCatalog = modelsCatalog
-        self.disclosures = disclosures; self.lastUpdated = lastUpdated; self.networkError = networkError
+        self.status = status
+        self.statsByModel = statsByModel
+        self.modelsCatalog = modelsCatalog
+        self.disclosures = disclosures
+        self.lastUpdated = lastUpdated
+        self.networkError = networkError
         if let retry = rateLimitRetryAfter {
-            _ = MalibuPostureGate.applyRateLimitIfNeeded(statusCode: 429, retryAfterHeader: retry, gate: &rateLimitGate)
+            _ = MalibuPostureGate.applyRateLimitIfNeeded(
+                statusCode: 429, retryAfterHeader: retry, gate: &rateLimitGate
+            )
         }
-        self.localProbe = localProbe; self.hasInviteKey = hasInviteKey; self.hasApiKey = hasApiKey
-        self.lastCLIAction = lastCLIAction; self.lastCLIOutput = lastCLIOutput; self.lastCLIExitCode = lastCLIExitCode
-        self.cliVersion = cliVersion; self.hostDaemonRunning = hostDaemonRunning
-        self.stagedScript = stagedScript; self.installerMessage = installerMessage
+        self.localProbe = localProbe
+        self.hasInviteKey = hasInviteKey
+        self.hasApiKey = hasApiKey
+        self.lastCLIAction = lastCLIAction
+        self.lastCLIOutput = lastCLIOutput
+        self.lastCLIExitCode = lastCLIExitCode
+        self.cliVersion = cliVersion
+        self.hostDaemonRunning = hostDaemonRunning
+        self.activeWorkLeaseId = hostDaemonRunning ? 7 : nil
+        self.hostSummary = lastCLIAction.flatMap { MalibuHostCLISummary.parse(action: $0, output: lastCLIOutput) }
+        self.stagedScript = stagedScript
+        self.installerMessage = installerMessage
     }
     #endif
 
@@ -113,14 +140,21 @@ final class MalibuStore {
     }
 
     func handleWorkLeasePreempted() {
+        workLeasePreempted = true
         workLeaseDeniedDuringProbe = true
-        installerMessage = "Malibu host cannot be auto-paused by Cloak yet; stop the Malibu host manually to free unified memory for local AI."
+        stateRevision &+= 1
+        let msg = "Malibu host cannot be auto-paused by Cloak yet; stop the Malibu host manually to free unified memory for local AI."
+        workLeaseDenialReason = msg
+        installerMessage = msg
     }
 
     private func releaseWorkLeaseIfHeld(expectedLeaseId: UInt64? = nil) {
         guard let leaseId = activeWorkLeaseId else { return }
         if let expectedLeaseId, expectedLeaseId != leaseId { return }
         activeWorkLeaseId = nil
+        workLeasePreempted = false
+        workLeaseDenialReason = nil
+        stateRevision &+= 1
         releaseWorkLease(leaseId)
     }
 
@@ -128,13 +162,20 @@ final class MalibuStore {
         if running {
             guard activeWorkLeaseId == nil else { return }
             if fromStatusProbe && workLeaseDeniedDuringProbe { return }
-            switch await acquireWorkLease(4 * 1_073_741_824) {
+            switch await acquireWorkLease(Self.reservedLeaseBytes) {
             case .success(let leaseId):
                 activeWorkLeaseId = leaseId
+                workLeasePreempted = false
                 workLeaseDeniedDuringProbe = false
+                workLeaseDenialReason = nil
+                stateRevision &+= 1
             case .failure(let denial):
                 workLeaseDeniedDuringProbe = true
-                installerMessage = "Malibu host is running outside Cloak's memory budget (\(denial.message)); stop Malibu manually to free unified memory."
+                let msg = "Malibu host is running outside Cloak's memory budget (\(denial.message)); "
+                    + "stop Malibu manually to free unified memory."
+                workLeaseDenialReason = msg
+                installerMessage = msg
+                stateRevision &+= 1
             }
         } else {
             workLeaseDeniedDuringProbe = false
@@ -156,12 +197,55 @@ final class MalibuStore {
         )
     }
 
+    func availableModelIDs() -> [String] {
+        var ids: [String] = []
+        if let catalog = modelsCatalog {
+            for entry in catalog.data where !ids.contains(entry.id) {
+                ids.append(entry.id)
+            }
+        }
+        if let st = status {
+            for model in st.models {
+                let canonical = MalibuCatalogBridge.resolve(
+                    statusModelID: model.id, catalog: modelsCatalog, statsByModel: statsByModel
+                ).canonicalID
+                if !ids.contains(canonical) { ids.append(canonical) }
+            }
+        }
+        if !ids.contains(MalibuEndpoints.defaultChatModel) {
+            ids.insert(MalibuEndpoints.defaultChatModel, at: 0)
+        }
+        return ids
+    }
+
+    func routeAgentsViaMalibu(settings: AppSettings, modelID: String) {
+        guard canUseNetwork(settings: settings) else {
+            agentRouteFeedback = blockMessage(settings: settings)
+            return
+        }
+        guard hasApiKey else {
+            agentRouteFeedback = "Add your Malibu API key (mp_...) in Cloud AI → Malibu first."
+            return
+        }
+        let chosen = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = chosen.isEmpty ? MalibuEndpoints.defaultChatModel : chosen
+        settings.setCompatModel(effective, for: .malibu)
+        settings.doorPayment = .malibu
+        stateRevision &+= 1
+        agentRouteFeedback = "Cloak Incognito (127.0.0.1:\(settings.doorPort)) now routes coding agents "
+            + "via Malibu (\(effective)) with Privacy Shield active."
+    }
+
     func refreshKeychainPresence() async {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
+        keychainGen &+= 1
+        let gen = keychainGen
+        let rev = stateRevision
         let invitePresent = (try? await ProviderKeychain.malibuInvite.has()) ?? false
         let apiPresent = (try? await ProviderKeychain.malibu.has()) ?? false
+        guard gen == keychainGen, rev == stateRevision else { return }
         hasInviteKey = invitePresent
         hasApiKey = apiPresent
     }
@@ -173,6 +257,7 @@ final class MalibuStore {
         case .success(let parsed):
             do {
                 try await ProviderKeychain.malibuInvite.store(parsed.normalizedKey)
+                keychainGen &+= 1
                 hasInviteKey = true
                 return .success(())
             } catch {
@@ -183,20 +268,20 @@ final class MalibuStore {
 
     func removeInviteKey() async {
         try? await ProviderKeychain.malibuInvite.remove()
+        keychainGen &+= 1
         hasInviteKey = false
     }
 
-    /// Offloads local filesystem checks off `@MainActor` with monotonic generation guarding.
     func refreshLocalHostProbe() async {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
-        probeGeneration &+= 1
-        let gen = probeGeneration
+        probeGen &+= 1
+        let gen = probeGen
         let probed = await Task.detached(priority: .utility) {
             Self.probeLocalHostFilesSync()
         }.value
-        guard gen == probeGeneration else { return }
+        guard gen == probeGen else { return }
         localProbe = probed
     }
 
@@ -205,20 +290,22 @@ final class MalibuStore {
         let home = homeURL.path
         let fm = FileManager.default
         let binaryProbe = MalibuHostResolver.resolve(homeDirectory: homeURL)
-        let plist = "\(home)/Library/LaunchAgents/live.malibu.provider.plist"
-        let cfg = "\(home)/.config/macprovider/config.yaml"
-        let dir = "\(home)/macprovider"
-        let manifest = "\(home)/Library/Application Support/macprovider/install_manifest.json"
-        let sockURL = MalibuHostResolver.controlSocketURL()
         return LocalHostProbe(
             binaryProbe: binaryProbe,
-            launchAgentInstalled: fm.fileExists(atPath: plist),
-            configInstalled: fm.fileExists(atPath: cfg),
-            installDirPresent: fm.fileExists(atPath: dir),
-            installManifestPresent: fm.fileExists(atPath: manifest),
-            controlSocketPresent: WorkControlSocketPath.isVerifiedOwnerSocket(at: sockURL),
+            launchAgentInstalled: fm.fileExists(atPath: "\(home)/Library/LaunchAgents/live.malibu.provider.plist"),
+            configInstalled: fm.fileExists(atPath: "\(home)/.config/macprovider/config.yaml"),
+            installDirPresent: fm.fileExists(atPath: "\(home)/macprovider"),
+            installManifestPresent: fm.fileExists(atPath: "\(home)/Library/Application Support/macprovider/install_manifest.json"),
+            controlSocketPresent: WorkControlSocketPath.isVerifiedOwnerSocket(at: MalibuHostResolver.controlSocketURL()),
             checkedAt: .now
         )
+    }
+
+    func cancelTelemetryRefresh() {
+        refreshGen &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        isRefreshing = false
     }
 
     func refreshPublicTelemetry(settings: AppSettings) {
@@ -228,6 +315,7 @@ final class MalibuStore {
         refreshTask?.cancel()
         refreshGen &+= 1
         let gen = refreshGen
+        let rev = stateRevision
         guard canUseNetwork(settings: settings) else {
             isRefreshing = false
             networkError = blockMessage(settings: settings)
@@ -236,8 +324,7 @@ final class MalibuStore {
         rateLimitGate.clearIfExpired()
         if rateLimitGate.isLimited() {
             isRefreshing = false
-            let rem = rateLimitGate.remainingSeconds()
-            networkError = "Malibu rate limit active — retry in \(rem)s."
+            networkError = "Malibu rate limit active — retry in \(rateLimitGate.remainingSeconds())s."
             return
         }
 
@@ -253,7 +340,7 @@ final class MalibuStore {
                 async let modelsData = Self.fetchJSON(url: MalibuEndpoints.modelsURL)
 
                 let (stRes, statsRes, modRes) = try await (statusData, statsData, modelsData)
-                guard !Task.isCancelled, self.refreshGen == gen else { return }
+                guard !Task.isCancelled, self.refreshGen == gen, self.stateRevision == rev else { return }
                 guard self.canUseNetwork(settings: settings) else {
                     self.networkError = self.blockMessage(settings: settings)
                     return
@@ -271,21 +358,35 @@ final class MalibuStore {
                 }
 
                 let decoder = JSONDecoder()
-                var anyOK = false, errors: [String] = []
+                var anyOK = false
+                var errors: [String] = []
                 func decode<T: Decodable>(_ type: T.Type, _ res: FetchResult, _ name: String) -> T? {
-                    guard (200..<300).contains(res.statusCode) else { errors.append("\(name) HTTP \(res.statusCode)"); return nil }
-                    guard let value = try? decoder.decode(type, from: res.data) else { errors.append("\(name) decode failed"); return nil }
-                    anyOK = true; return value
+                    guard (200..<300).contains(res.statusCode) else {
+                        errors.append("\(name) HTTP \(res.statusCode)")
+                        return nil
+                    }
+                    guard let value = try? decoder.decode(type, from: res.data) else {
+                        errors.append("\(name) decode failed")
+                        return nil
+                    }
+                    anyOK = true
+                    return value
                 }
                 if let s = decode(MalibuStatusResponse.self, stRes, "status") { self.status = s }
                 if let stats = decode(MalibuModelStatsResponse.self, statsRes, "stats") {
                     self.statsByModel = Dictionary(stats.models.map { ($0.model, $0) }, uniquingKeysWith: { _, latest in latest })
                 }
                 if let mods = decode(MalibuModelsResponse.self, modRes, "models") {
-                    self.modelsCatalog = mods; self.disclosures = MalibuDisclosureSummary.evaluate(from: mods)
+                    self.modelsCatalog = mods
+                    self.disclosures = MalibuDisclosureSummary.evaluate(from: mods)
                 }
-                if anyOK { self.lastUpdated = .now }
-                if !errors.isEmpty { self.networkError = "Malibu telemetry incomplete: \(errors.joined(separator: ", "))." }
+                if anyOK {
+                    self.lastUpdated = .now
+                    self.persistPoolCacheForMCP()
+                }
+                if !errors.isEmpty {
+                    self.networkError = "Malibu telemetry incomplete: \(errors.joined(separator: ", "))."
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -295,12 +396,75 @@ final class MalibuStore {
         }
     }
 
+    private func persistPoolCacheForMCP() {
+        guard let st = status else { return }
+        let modelsPayload: [[String: Any]] = st.models.map { m in
+            let joined = MalibuCatalogBridge.resolve(
+                statusModelID: m.id, catalog: modelsCatalog, statsByModel: statsByModel
+            )
+            var item: [String: Any] = [
+                "id": joined.canonicalID,
+                "statusId": m.id,
+                "aliases": joined.entry?.aliases ?? [],
+                "available": m.available,
+                "providerCount": max(0, m.providerCount),
+                "readyProviderCount": max(0, m.readyProviderCount),
+                "totalSlots": max(0, m.totalSlots),
+                "slotsFree": min(max(0, m.slotsFree), max(0, m.totalSlots)),
+                "tools": joined.entry?.capabilities?.tools ?? false,
+                "reasoning": joined.entry?.capabilities?.reasoning ?? false,
+                "responseFormat": joined.entry?.capabilities?.responseFormat ?? false,
+                "vision": joined.entry?.capabilities?.vision ?? false,
+            ]
+            if let ctx = m.maxContextTokens { item["maxContextTokens"] = ctx }
+            if let v = joined.stats?.ttftP50Ms, v.isFinite, v >= 0 { item["ttftP50Ms"] = v }
+            if let v = joined.stats?.decodeTokPerSP50, v.isFinite, v >= 0 { item["decodeTokPerSP50"] = v }
+            if let v = joined.stats?.uptime24hPct, v.isFinite { item["uptime24hPct"] = min(max(v, 0), 100) }
+            if let v = joined.stats?.cacheHitRatePct, v.isFinite { item["cacheHitRatePct"] = min(max(v, 0), 100) }
+            return item
+        }
+        let payload: [String: Any] = [
+            "status": st.status,
+            "degraded": st.degraded,
+            "pool": [
+                "totalProviders": max(0, st.pool.totalProviders),
+                "ready": max(0, st.pool.ready),
+                "busy": max(0, st.pool.busy),
+                "degraded": max(0, st.pool.degraded),
+                "draining": max(0, st.pool.draining),
+                "unavailable": max(0, st.pool.unavailable),
+            ],
+            "models": modelsPayload,
+            "disclosures": [
+                "isHardwareTeeVerified": false,
+                "weightHashStatus": disclosures.weightHashStatus,
+                "computeIntegrityStatus": disclosures.computeIntegrityStatus,
+                "plaintextBoundaryStatus": disclosures.relayBlindStatus,
+                "appAttestBoundary": disclosures.attestationBoundaryNote,
+                "usdcEarningsNotice": disclosures.usdcEarningsNotice,
+                "malibuPointsNotice": disclosures.malibuPointsNotice,
+            ],
+            "warnings": [],
+            "fetchedAt": ISO8601DateFormatter().string(from: .now),
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let dir = Launch.layout.support.appendingPathComponent("malibu", isDirectory: true)
+        Task.detached(priority: .utility) {
+            _ = try? MalibuVerifiedInstaller.writeOwnerOnlyAtomic(
+                data: data, toDirectory: dir, filename: "pool_cache.json"
+            )
+        }
+    }
+
     func runReadOnlyCLI(_ action: MalibuCLIAction, settings: AppSettings) async {
         guard !isRunningCLI else { return }
+        cliGen &+= 1
+        let gen = cliGen
         isRunningCLI = true
         lastCLIAction = action
-        defer { isRunningCLI = false }
+        defer { if cliGen == gen { isRunningCLI = false } }
         await refreshLocalHostProbe()
+        guard cliGen == gen else { return }
         guard let executable = localProbe.cliPath else {
             lastCLIExitCode = nil
             if case .rejected(let path, let reason) = localProbe.codesignStatus {
@@ -323,26 +487,28 @@ final class MalibuStore {
             stdinData: nil,
             timeoutSeconds: 15
         )
+        guard cliGen == gen else { return }
+        if !action.isOfflineSafe && !canUseNetwork(settings: settings) { return }
         lastCLIExitCode = result.exitCode
         lastCLIOutput = result.combinedOutput.isEmpty ? "(no output)" : result.combinedOutput
 
         if action == .version, result.exitCode == 0,
-           let line = result.combinedOutput.split(whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) {
+           let line = result.combinedOutput
+               .split(whereSeparator: \.isNewline)
+               .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+               .first(where: { !$0.isEmpty }) {
             cliVersion = line
         }
-        if action == .statusJSON, result.exitCode == 0 {
-            let lower = result.combinedOutput.lowercased()
-            let running = lower.contains("\"running\":true")
-                || lower.contains("\"running\": true")
-                || lower.contains("\"status\":\"ready\"")
-                || lower.contains("\"status\": \"ready\"")
-            hostDaemonRunning = running
-            await syncWorkLease(running: running, fromStatusProbe: true)
+        if result.exitCode == 0,
+           let parsed = MalibuHostCLISummary.parse(action: action, output: result.combinedOutput) {
+            hostSummary = parsed
+            if action == .statusJSON {
+                hostDaemonRunning = parsed.running
+                await syncWorkLease(running: parsed.running, fromStatusProbe: true)
+            }
         }
     }
 
-    /// Stage 1 & 2 ONLY: Fetch from pinned origin, atomically write `0600` via `O_NOFOLLOW`, compute SHA-256,
-    /// and run parse-only `bash -n -s` over verified in-memory bytes. NEVER executes the script during Fetch & Inspect.
     func stageAndInspectScript(_ kind: MalibuScriptKind, settings: AppSettings) async {
         guard installerPhase == .idle else { return }
         installerMessage = nil
@@ -356,11 +522,12 @@ final class MalibuStore {
             return
         }
         installerPhase = .staging
+        let rev = stateRevision
         defer { if installerPhase == .staging { installerPhase = .idle } }
 
         do {
             let fetched = try await Self.fetchJSON(url: kind.pinnedURL, maxBytes: MalibuVerifiedInstaller.maxScriptBytes)
-            guard canUseNetwork(settings: settings) else {
+            guard stateRevision == rev, canUseNetwork(settings: settings) else {
                 installerMessage = blockMessage(settings: settings)
                 return
             }
@@ -372,13 +539,10 @@ final class MalibuStore {
             let stagingDir = Launch.layout.support.appendingPathComponent("malibu-staging", isDirectory: true)
             let targetURL = try await Task.detached(priority: .userInitiated) {
                 try MalibuVerifiedInstaller.writeOwnerOnlyAtomic(
-                    data: fetched.data,
-                    toDirectory: stagingDir,
-                    filename: kind.stagedFilename
+                    data: fetched.data, toDirectory: stagingDir, filename: kind.stagedFilename
                 )
             }.value
 
-            // Stage 2: Parse-only syntax check (`bash -n -s` over verified in-memory bytes — ZERO execution).
             let syntax = await Self.runProcess(
                 executablePath: "/bin/bash",
                 arguments: ["-n", "-s"],
@@ -388,7 +552,7 @@ final class MalibuStore {
                 timeoutSeconds: 10
             )
             let syntaxOK = syntax.exitCode == 0
-
+            guard stateRevision == rev else { return }
             stagedScript = MalibuStagedScript(
                 kind: kind,
                 sourceURL: kind.pinnedURL,
@@ -445,8 +609,6 @@ final class MalibuStore {
         await work(script, verifiedBytes)
     }
 
-    /// Stage 3 (Explicit Human-Approved Dry-Run): Re-reads & verifies exact staged bytes into memory via `O_NOFOLLOW`,
-    /// then pipes verified bytes to `/bin/bash -s -- --dry-run` (zero verify->close->exec path TOCTOU).
     func runVerifiedDryRun(settings: AppSettings) async {
         await runWithVerifiedStagedBytes(phase: .dryRunning, abortNoun: "dry-run", settings: settings) { script, verifiedBytes in
             let dry = await Self.runProcess(
@@ -457,42 +619,29 @@ final class MalibuStore {
                 stdinData: verifiedBytes,
                 timeoutSeconds: 20
             )
-            let output = dry.combinedOutput.isEmpty
-                ? "Dry-run exited with status \(dry.exitCode)."
-                : dry.combinedOutput
+            let output = dry.combinedOutput.isEmpty ? "Dry-run exited with status \(dry.exitCode)." : dry.combinedOutput
             stagedScript = MalibuStagedScript(
-                kind: script.kind,
-                sourceURL: script.sourceURL,
-                stagedPath: script.stagedPath,
-                byteCount: script.byteCount,
-                sha256Hex: script.sha256Hex,
-                syntaxCheckPassed: script.syntaxCheckPassed,
-                syntaxCheckOutput: script.syntaxCheckOutput,
-                dryRunOutput: output,
-                previewLines: script.previewLines,
-                fetchedAt: script.fetchedAt
+                kind: script.kind, sourceURL: script.sourceURL, stagedPath: script.stagedPath,
+                byteCount: script.byteCount, sha256Hex: script.sha256Hex,
+                syntaxCheckPassed: script.syntaxCheckPassed, syntaxCheckOutput: script.syntaxCheckOutput,
+                dryRunOutput: output, previewLines: script.previewLines, fetchedAt: script.fetchedAt
             )
             installerMessage = "Verified dry-run completed (exit \(dry.exitCode))."
         }
     }
 
-    /// Stage 4 (Explicit Human-Approved Execution): Re-reads & verifies exact staged bytes via `O_NOFOLLOW`,
-    /// pipes verified in-memory bytes directly to `/bin/bash -s` under a stripped non-inherited environment,
-    /// and when installing with a Keychain invite key, hands it off via an ephemeral `0600` `MACPROVIDER_REFERRAL_CODE_FILE`
-    /// that is zeroized and unlinked immediately on exit.
     func executeVerifiedStagedScript(settings: AppSettings) async {
         await runWithVerifiedStagedBytes(
-            phase: .executing,
-            abortNoun: "execution",
-            clearClassification: true,
-            settings: settings
+            phase: .executing, abortNoun: "execution", clearClassification: true, settings: settings
         ) { script, verifiedBytes in
             var acquiredLeaseForInstall: UInt64?
             if script.kind == .install, activeWorkLeaseId == nil {
-                switch await acquireWorkLease(4 * 1_073_741_824) {
+                switch await acquireWorkLease(Self.reservedLeaseBytes) {
                 case .success(let leaseId):
                     activeWorkLeaseId = leaseId
                     acquiredLeaseForInstall = leaseId
+                    workLeasePreempted = false
+                    workLeaseDenialReason = nil
                 case .failure(let denial):
                     installerMessage = "Cannot start Malibu host right now: \(denial.message)"
                     return
@@ -505,28 +654,18 @@ final class MalibuStore {
                 do {
                     referralFile = try await Task.detached(priority: .userInitiated) {
                         let key = try ProviderKeychain.malibuInvite.key()
-                        return try EphemeralSecretFile.create(
-                            secret: key,
-                            inDirectory: stagingDir,
-                            prefix: "malibu-referral"
-                        )
+                        return try EphemeralSecretFile.create(secret: key, inDirectory: stagingDir, prefix: "malibu-referral")
                     }.value
                 } catch {
-                    if let leaseId = acquiredLeaseForInstall {
-                        releaseWorkLeaseIfHeld(expectedLeaseId: leaseId)
-                    }
+                    if let leaseId = acquiredLeaseForInstall { releaseWorkLeaseIfHeld(expectedLeaseId: leaseId) }
                     installerMessage = "Could not stage saved Keychain invite safely: \(error.localizedDescription)"
                     return
                 }
             }
-            defer {
-                referralFile?.zeroizeAndRemove()
-            }
+            defer { referralFile?.zeroizeAndRemove() }
 
             var env: [String: String] = ["MACPROVIDER_NO_PROMPT": "1"]
-            if let referralFile {
-                env["MACPROVIDER_REFERRAL_CODE_FILE"] = referralFile.url.path
-            }
+            if let referralFile { env["MACPROVIDER_REFERRAL_CODE_FILE"] = referralFile.url.path }
 
             let result = await Self.runProcess(
                 executablePath: "/bin/bash",
@@ -552,6 +691,7 @@ final class MalibuStore {
             } else {
                 if result.exitCode == 0 {
                     hostDaemonRunning = false
+                    hostSummary = nil
                     await syncWorkLease(running: false)
                 }
                 installerMessage = result.exitCode == 0
@@ -564,9 +704,7 @@ final class MalibuStore {
 
     func discardStagedScript() {
         guard installerPhase == .idle else { return }
-        if let path = stagedScript?.stagedPath {
-            unlink(path)
-        }
+        if let path = stagedScript?.stagedPath { unlink(path) }
         stagedScript = nil
         installerMessage = nil
         lastInstallClassification = nil
@@ -577,11 +715,12 @@ final class MalibuStore {
         if isBreakUIFixture { return }
         #endif
         refreshGen &+= 1
+        keychainGen &+= 1
+        cliGen &+= 1
+        stateRevision &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         isRefreshing = false
-        // Do NOT release an active Malibu work lease here: changing settings or clearing view
-        // telemetry does not stop an external Malibu host daemon.
         discardStagedScript()
         status = nil
         statsByModel = [:]
@@ -589,6 +728,7 @@ final class MalibuStore {
         disclosures = .defaultOffline
         lastUpdated = nil
         networkError = nil
+        agentRouteFeedback = nil
     }
 
     // MARK: - Private Network & Swift-6-Safe Subprocess Helpers
@@ -626,23 +766,15 @@ final class MalibuStore {
     ) async -> ProcessOutput {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let output = runProcessSync(
-                    executablePath: executablePath,
-                    arguments: arguments,
-                    extraEnvironment: extraEnvironment,
-                    useCleanInstallerEnv: useCleanInstallerEnv,
-                    stdinData: stdinData,
-                    timeoutSeconds: timeoutSeconds
-                )
-                continuation.resume(returning: output)
+                continuation.resume(returning: runProcessSync(
+                    executablePath: executablePath, arguments: arguments,
+                    extraEnvironment: extraEnvironment, useCleanInstallerEnv: useCleanInstallerEnv,
+                    stdinData: stdinData, timeoutSeconds: timeoutSeconds
+                ))
             }
         }
     }
 
-    /// Synchronous blocking subprocess helper executed strictly on a GCD worker thread (never in a Swift async task):
-    /// - Closes parent's write end of output pipe immediately after `run()`.
-    /// - Feeds `stdinData` asynchronously and closes stdin pipe so scripts >64 KiB never deadlock.
-    /// - Drains stdout/stderr to EOF under `NSLock`, discarding bytes past `512 KiB` so noisy children never deadlock.
     private nonisolated static func runProcessSync(
         executablePath: String,
         arguments: [String],
@@ -657,14 +789,12 @@ final class MalibuStore {
 
         let homeURL = FileManager.default.homeDirectoryForCurrentUser
         let tempURL = FileManager.default.temporaryDirectory
-        let home = homeURL.path
         if useCleanInstallerEnv {
             process.environment = VerifiedScriptEnvelope.cleanInstallerEnvironment(
-                homeDirectory: homeURL,
-                temporaryDirectory: tempURL,
-                extra: extraEnvironment
+                homeDirectory: homeURL, temporaryDirectory: tempURL, extra: extraEnvironment
             )
         } else {
+            let home = homeURL.path
             var env: [String: String] = [
                 "HOME": home,
                 "TMPDIR": tempURL.path,
@@ -678,72 +808,35 @@ final class MalibuStore {
         let outPipe = Pipe()
         process.standardOutput = outPipe
         process.standardError = outPipe
-
-        let inPipe: Pipe?
-        if stdinData != nil {
-            let p = Pipe()
-            process.standardInput = p
-            inPipe = p
-        } else {
-            process.standardInput = FileHandle.nullDevice
-            inPipe = nil
-        }
+        let inPipe: Pipe? = stdinData != nil ? Pipe() : nil
+        process.standardInput = inPipe ?? FileHandle.nullDevice
 
         do {
             try process.run()
         } catch {
             try? outPipe.fileHandleForReading.close()
             try? outPipe.fileHandleForWriting.close()
-            if let inPipe {
-                try? inPipe.fileHandleForReading.close()
-                try? inPipe.fileHandleForWriting.close()
-            }
+            try? inPipe?.fileHandleForReading.close()
+            try? inPipe?.fileHandleForWriting.close()
             return ProcessOutput(exitCode: -1, combinedOutput: "Failed to launch \(executablePath): \(error.localizedDescription)")
         }
 
-        // Close parent's unused pipe ends immediately so EOF propagates cleanly.
         try? outPipe.fileHandleForWriting.close()
-        if let inPipe {
-            try? inPipe.fileHandleForReading.close()
-        }
-
-        if let stdinData, let inPipe {
-            let writeHandle = inPipe.fileHandleForWriting
+        try? inPipe?.fileHandleForReading.close()
+        if let stdinData, let writeHandle = inPipe?.fileHandleForWriting {
             DispatchQueue.global(qos: .userInitiated).async {
                 try? writeHandle.write(contentsOf: stdinData)
                 try? writeHandle.close()
             }
         }
 
-        final class LockedBuffer: @unchecked Sendable {
-            private let lock = NSLock()
-            private var data = Data()
-            private var truncated = false
-            private let cap: Int
-
-            init(cap: Int) { self.cap = cap }
-
-            func append(_ chunk: Data) {
-                lock.lock()
-                defer { lock.unlock() }
-                if data.count < cap {
-                    let take = min(chunk.count, cap - data.count)
-                    data.append(chunk.prefix(take))
-                    if take < chunk.count { truncated = true }
-                } else {
-                    truncated = true
-                }
-            }
-
-            func snapshot() -> (data: Data, truncated: Bool) {
-                lock.lock()
-                defer { lock.unlock() }
-                return (data, truncated)
-            }
+        final class Collector: @unchecked Sendable {
+            let lock = NSLock()
+            var data = Data()
+            var truncated = false
         }
-
         let maxOut = 512 * 1024
-        let buffer = LockedBuffer(cap: maxOut)
+        let collector = Collector()
         let readHandle = outPipe.fileHandleForReading
         let readGroup = DispatchGroup()
         readGroup.enter()
@@ -752,16 +845,21 @@ final class MalibuStore {
                 try? readHandle.close()
                 readGroup.leave()
             }
-            // Keep draining to true EOF even past `maxOut` so noisy children never deadlock on a full pipe.
             while let chunk = try? readHandle.read(upToCount: 16_384), !chunk.isEmpty {
-                buffer.append(chunk)
+                collector.lock.withLock {
+                    if collector.data.count < maxOut {
+                        let take = min(chunk.count, maxOut - collector.data.count)
+                        collector.data.append(chunk.prefix(take))
+                        if take < chunk.count { collector.truncated = true }
+                    } else {
+                        collector.truncated = true
+                    }
+                }
             }
         }
 
         let deadline = Date().addingTimeInterval(timeoutSeconds)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
+        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
         if process.isRunning {
             process.terminate()
             Thread.sleep(forTimeInterval: 0.15)
@@ -772,11 +870,9 @@ final class MalibuStore {
         }
 
         _ = readGroup.wait(timeout: .now() + 1.0)
-        let snap = buffer.snapshot()
-        var text = String(decoding: snap.data, as: UTF8.self)
-        if snap.truncated {
-            text += "\n… (output truncated at 512 KiB)"
-        }
+        let (data, truncated) = collector.lock.withLock { (collector.data, collector.truncated) }
+        var text = String(decoding: data, as: UTF8.self)
+        if truncated { text += "\n… (output truncated at 512 KiB)" }
         return ProcessOutput(exitCode: process.terminationStatus, combinedOutput: text)
     }
 }
