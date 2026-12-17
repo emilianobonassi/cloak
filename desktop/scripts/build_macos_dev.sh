@@ -628,7 +628,7 @@ if [ -d "$ROOT/agent-worker/THIRD_PARTY_LICENSES/nanocode" ]; then
 fi
 
 BUILD_NUMBER="$(git -C "$ROOT" rev-list --count HEAD 2>/dev/null || echo 1)"
-SHORT_VERSION="1.0.0-gpui-dev"
+SHORT_VERSION="0.12.0-dev"
 # Dev bundles MUST register only per-letter cloak-dev-<letter>:// so they never hijack
 # production cloak:// or another agent/branch's Cloak Dev bundle links.
 URL_SCHEME="cloak-dev-${DEV_LABEL_LOWER}"

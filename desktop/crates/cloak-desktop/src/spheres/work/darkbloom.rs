@@ -3853,8 +3853,7 @@ impl WorkWorkbenchView {
                 cx,
             ),
         };
-        let auth =
-            "Control Auth Token|Owner-only 0600 connection.json (O_NOFOLLOW + UID + PID).|Redacted";
+        let auth = "Control Auth Token|Owner-only connection.json (symlinks rejected, process ID checked).|Redacted";
         let cli = "Terminal Diagnostics|`darkbloom status` · `darkbloom doctor` · `darkbloom fan status`|Local CLI";
         let rows = [ep_row, info_row(auth, cx), info_row(cli, cx)];
         out.child(self.render_hw_controls(s, st, lease, cx))

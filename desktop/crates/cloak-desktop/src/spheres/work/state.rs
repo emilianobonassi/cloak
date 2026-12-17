@@ -535,6 +535,7 @@ pub struct WorkWorkbenchView {
     pub(crate) active_tab: WorkTabId,
     pub(crate) is_visible: bool,
     pub(crate) filter_query: String,
+    search_drafts: BTreeMap<WorkTabId, String>,
     pub(crate) submitted_query: String,
     pub(crate) active_facet: String,
     pub(crate) rows_by_tab: BTreeMap<WorkTabId, Vec<WorkItemRow>>,
@@ -857,6 +858,7 @@ impl WorkWorkbenchView {
             active_tab: WorkTabId::Overview,
             is_visible: initial_visible,
             filter_query: String::new(),
+            search_drafts: BTreeMap::new(),
             submitted_query: String::new(),
             active_facet: "All".into(),
             rows_by_tab,
@@ -1095,8 +1097,9 @@ impl WorkWorkbenchView {
 
     pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>, cx: &App) {
         let target = sub.map(WorkTabId::from_slug).unwrap_or(self.active_tab);
-        let changed = self.active_tab != target;
-        if changed && self.active_tab == WorkTabId::Taskmarket {
+        let previous = self.active_tab;
+        let changed = previous != target;
+        if changed && previous == WorkTabId::Taskmarket {
             self.tm.last_selected_id = self.selected_item_id.clone();
         }
         self.invalidate_in_flight();
@@ -1114,7 +1117,9 @@ impl WorkWorkbenchView {
         }
         if changed {
             self.active_facet = "All".into();
-            let q = match target {
+            self.search_drafts
+                .insert(previous, std::mem::take(&mut self.filter_query));
+            let default_query = match target {
                 WorkTabId::Taskmarket => {
                     self.sync_tab_rows(WorkTabId::Taskmarket, cx);
                     self.submitted_query.clone()
@@ -1122,6 +1127,7 @@ impl WorkWorkbenchView {
                 WorkTabId::Antseed => self.antseed_nav().network_query,
                 _ => String::new(),
             };
+            let q = self.search_drafts.remove(&target).unwrap_or(default_query);
             self.filter_query = q.clone();
             self.pending_sync_search = Some(q);
             self.status_notice = None;
@@ -1175,17 +1181,28 @@ impl WorkWorkbenchView {
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
     }
 
+    fn search_placeholder(&self) -> SharedString {
+        if self.active_tab == WorkTabId::Taskmarket {
+            "Search tasks, IDs, or paste taskmarket.dev/tasks/<id>...".into()
+        } else {
+            format!("Search {}…", self.active_tab.spec().filter_hint).into()
+        }
+    }
+
     fn sync_search_input(&mut self, w: &mut Window, cx: &mut Cx) {
-        if let Some(value) = self.pending_sync_search.take()
-            && let Some(input) = &self.search_input
+        if let Some(input) = &self.search_input
+            && let Some(value) = self.pending_sync_search.take()
         {
-            input.update(cx, |state, cx| state.set_value(value, w, cx));
+            input.update(cx, |state, cx| {
+                state.set_placeholder(self.search_placeholder(), w, cx);
+                state.set_value(value, w, cx);
+            });
         }
     }
 
     pub(crate) fn ensure_mounted(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.search_input.is_none() {
-            let ph = "Search tasks, IDs, or paste taskmarket.dev/tasks/<id>...";
+            let ph = self.search_placeholder();
             let inp = cx.new(|cx| capped_input(w, cx, ph, 512));
             let sub = cx.subscribe_in(&inp, w, |this, state, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Change => {

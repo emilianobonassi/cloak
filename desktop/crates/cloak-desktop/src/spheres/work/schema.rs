@@ -297,7 +297,7 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
     ),
     tab(
         (WorkTabId::Yukon, "yukon", "Yukon"),
-        "Research Workbench, frontier/Pareto, O_NOFOLLOW inspector.",
+        "Research Workbench, frontier/Pareto, safe checkout inspector.",
         (Mkt, AllOs, 1),
         "cloak_yukon_challenges, cloak_yukon_inspect_checkout, cloak_yukon_preflight_scan, cloak_yukon_ops",
         "track, receipt, or run",

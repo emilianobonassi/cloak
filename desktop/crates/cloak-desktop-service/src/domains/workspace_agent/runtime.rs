@@ -1108,10 +1108,20 @@ pub(crate) struct AutoStartGguf {
 }
 
 pub(crate) enum LocalEndpointPlan {
-    Running { url: String, observed_model: String },
+    Running {
+        url: String,
+        observed_model: String,
+    },
     AutoStart(AutoStartGguf),
-    EnvLoopback { url: String, model_id: String },
-    ApprovedExternal { url: String, model_id: String },
+    #[cfg(any(debug_assertions, test))]
+    EnvLoopback {
+        url: String,
+        model_id: String,
+    },
+    ApprovedExternal {
+        url: String,
+        model_id: String,
+    },
 }
 
 pub(crate) fn resolve_builtin_local_endpoint(
@@ -1531,6 +1541,7 @@ pub(crate) fn prepare_ask_dispatch(
                 url,
                 observed_model,
             } => (Some(url), None, observed_model, false),
+            #[cfg(any(debug_assertions, test))]
             LocalEndpointPlan::EnvLoopback { url, model_id: m } => (Some(url), None, m, false),
             LocalEndpointPlan::ApprovedExternal { url, model_id: m } => (Some(url), None, m, true),
             LocalEndpointPlan::AutoStart(g) => (None, Some(g), model_id, false),
@@ -3444,8 +3455,9 @@ pub(crate) fn prepare_agent_dispatch(
             url,
             observed_model,
         } => (Some(url), None, observed_model),
-        LocalEndpointPlan::EnvLoopback { url, model_id }
-        | LocalEndpointPlan::ApprovedExternal { url, model_id } => (Some(url), None, model_id),
+        #[cfg(any(debug_assertions, test))]
+        LocalEndpointPlan::EnvLoopback { url, model_id } => (Some(url), None, model_id),
+        LocalEndpointPlan::ApprovedExternal { url, model_id } => (Some(url), None, model_id),
         LocalEndpointPlan::AutoStart(g) => (None, Some(g), wire_model),
     };
     Ok(PreparedAgentDispatch {
