@@ -125,7 +125,9 @@ impl OpenAiCompatHooks for AntseedHooks {
             429 => DoorFailure::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "antseed_peer_at_capacity",
-                format!("Pinned Antseed peer is at full concurrency. Pick another offer with spare capacity.{suffix}"),
+                format!(
+                    "Pinned Antseed peer is at full concurrency. Pick another offer with spare capacity.{suffix}"
+                ),
             ),
             502 | 503 => DoorFailure::new(
                 StatusCode::SERVICE_UNAVAILABLE,

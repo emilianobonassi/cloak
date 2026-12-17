@@ -3,8 +3,16 @@ import type { DoorRoute, SecurityProfile } from "../types/cloak";
 
 export type CloakSphere = "chat" | "local" | "cloud" | "apps" | "privateFunds" | "localWork" | "regents" | "settings";
 export type OperationalSphere = Exclude<CloakSphere, "settings">;
-export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl";
-export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = ["darkbloom", "antseed", "taskmarket", "arkhai", "yukon", "pearl"];
+export type LocalWorkTab = "darkbloom" | "antseed" | "taskmarket" | "arkhai" | "yukon" | "pearl" | "visa";
+export const LOCAL_WORK_TABS: readonly LocalWorkTab[] = [
+  "darkbloom",
+  "antseed",
+  "taskmarket",
+  "arkhai",
+  "yukon",
+  "pearl",
+  "visa",
+];
 export type LocalPillar = "models" | "swarm" | "files" | "voiceMedia" | "inboxProfile" | "secretsBroker" | "offlinePacks";
 export type LocalPage = "models" | "swarm" | "library" | "websites" | "voice" | "inbox" | "aiProfile" | "memoryProjects" | "secretsBroker" | "datasets" | "archive" | "localAccess" | "overview";
 export type CloudProviderTab =
@@ -168,6 +176,7 @@ const SCREEN_ROUTES = {
   taskmarket: { sphere: "localWork", localWorkTab: "taskmarket" },
   yukon: { sphere: "localWork", localWorkTab: "yukon" },
   pearl: { sphere: "localWork", localWorkTab: "pearl" },
+  visa: { sphere: "localWork", localWorkTab: "visa" },
   regents: { sphere: "regents", regentsSlug: "gallery" },
   general: PREFS, settings: PREFS, updates: { sphere: "settings", settingsTab: "preferences", checkUpdates: true },
   status: { sphere: "settings", settingsTab: "status" }, "trust-proofs": { sphere: "settings", settingsTab: "status", openTrustProofs: true },

@@ -9,8 +9,7 @@
       "target/cloud-binaries": "binaries",
       "target/installer-guest": "guest",
       "target/llama-runtime": "llama-runtime",
-      "target/web-tools": "web-tools",
-      "target/workspace-agent": "workspace-agent"
+      "target/web-tools": "web-tools"
     }
   }
 }

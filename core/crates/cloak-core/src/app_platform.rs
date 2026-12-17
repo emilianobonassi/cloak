@@ -746,6 +746,24 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         remote_propose_safe: false,
         remote_private_cloud_only: true,
     },
+    DomainMcpDescriptor {
+        domain_id: "visa",
+        display_name: "Visa",
+        sphere: "localWork",
+        tab_id: "visa",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_visa_"],
+        read_tools: crate::visa::VISA_MCP_READ_TOOLS,
+        propose_tools: crate::visa::VISA_MCP_PROPOSE_TOOLS,
+        corpus_tools: &[
+            "cloak_visa_draft_save",
+            "cloak_visa_review_draft",
+            "cloak_visa_propose_submission",
+        ],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
 ];
 
 pub fn domain_mcp_registry() -> &'static [DomainMcpDescriptor] {
@@ -790,6 +808,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(crate::zama::zama_mcp_tool_definitions());
     out.extend(crate::darkbloom_mcp::darkbloom_mcp_tool_definitions());
     out.extend(crate::antseed_mcp::antseed_mcp_tool_definitions());
+    out.extend(crate::visa::visa_mcp_tool_definitions());
     out.extend(crate::agent_home::agent_home_mcp_tool_definitions());
     out.extend(swarm_mcp_tool_definitions());
     out
@@ -1201,6 +1220,7 @@ pub fn dispatch_domain_mcp_tool_sync(
         }
         "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
         "antseed" => crate::antseed_mcp::dispatch_antseed_mcp_tool(data_dir, name, args, ctx),
+        "visa" => crate::visa::dispatch_visa_mcp_tool(data_dir, name, args, ctx),
         "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, home_dir, name, args, ctx),
         "zama" => crate::zama::dispatch_zama_mcp_tool(data_dir, name, args, ctx),
         "darkbloom" => crate::darkbloom_mcp::dispatch_darkbloom_mcp_tool(data_dir, home_dir, name, args, ctx),
@@ -1753,6 +1773,12 @@ pub fn collect_pending_proposals(
         data_dir,
         private_cloud_blocked,
         policy_epoch,
+        now,
+    ));
+    items.extend(crate::visa::collect_visa_pending_proposals(
+        data_dir,
+        private_cloud_blocked,
+        effective_ah_epoch,
         now,
     ));
 

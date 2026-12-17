@@ -1,8 +1,8 @@
 # Regents Cloak: agent instructions
 
-Live desktop release line as of `2026-12-15`:
-- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.4` 3-OS release line superseding `0.11.3 (1474)` (adds the 6-sector Apps Radial Command Wheel, native virtualized POIDH/Pearl/Yukon lists with inline filters, `0.0px` `320px` flagship responsive layouts, Antseed/pack `WriteDrafts` + principal binding, `SandboxedLinePipe`/Tor teardown fixes, `-4,407` lines of structural deduplication, zero Rust `1.100.1` wallet warnings, tightened diff-mode guards, and `50` TLA+ models / `233` configs; Aztec/PQAI/SEAL/Tacit/Zama mainnet locks remain active).
-- **Windows 11 & Linux (`0.11.4` source / live prereleases):** Source manifests aligned at `0.11.4` for `windows-hyperv-boot.yml` and `linux-release.yml` (published prereleases remain on their live tags until `windows-0.11.4` / `linux-0.11.4` publish).
+Live desktop release line as of `2026-12-16`:
+- **macOS Stable + Beta (`origin/main` == `origin/beta`):** Synchronized `0.11.6` 3-OS release line superseding `0.11.5 (1517)` (adds Taskmarket native Visa TAP verification & RFC 9421 signing + public animated GIF gallery + zero-dependency local Video-to-GIF studio + 1-click free multi-artifact bounty composer, Work → Visa task previews & project drafts with purchases off and Visa CLI connect on Apple silicon Mac, 14 patched high/critical dependency CVEs + Windows Tauri API/updater sync, and `50` TLA+ models / `233` configs; Aztec/PQAI/SEAL/Tacit/Zama mainnet locks remain active).
+- **Windows 11 & Linux (`0.11.6` source / live prereleases):** Source manifests aligned at `0.11.6` for `windows-hyperv-boot.yml` and `linux-release.yml` (published prereleases remain on their live tags until `windows-0.11.6` / `linux-0.11.6` publish).
 
 Verify each platform's release record, signed artifact, and download independently before announcing availability. Never describe unshipped `main` commits as released.
 

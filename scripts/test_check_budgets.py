@@ -63,6 +63,18 @@ mod tests {
         # Line 19 (`#[cfg(test)]`)..40 (`}`) = 22 lines
         self.assertEqual(check_budgets.count_rust_cfg_test_lines(src), 24)
 
+    def test_split_legacy_and_desktop_gpui_budgets(self) -> None:
+        self.assertEqual(
+            check_budgets.MAX_PROD_LOC,
+            check_budgets.MAX_LEGACY_PROD_LOC + check_budgets.MAX_DESKTOP_PROD_LOC,
+        )
+        self.assertEqual(check_budgets.MAX_DESKTOP_PROD_LOC, 65_000)
+        self.assertTrue(check_budgets.is_desktop_prod("desktop/src/main.rs"))
+        self.assertTrue(check_budgets.is_desktop_prod("desktop-gpui/crates/app/src/lib.rs"))
+        self.assertFalse(check_budgets.is_desktop_prod("desktop/tests/smoke.rs"))
+        self.assertFalse(check_budgets.is_desktop_prod("app/Sources/RegentsCloak/App.swift"))
+        self.assertFalse(check_budgets.is_desktop_prod("windows/src/App.tsx"))
+
 
 if __name__ == "__main__":
     unittest.main()

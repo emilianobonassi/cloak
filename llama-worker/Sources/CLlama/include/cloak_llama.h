@@ -47,6 +47,10 @@ typedef struct {
     size_t       text_length;
     char *       reasoning;      ///< an answer's parsed reasoning/thinking text (UTF-8, not terminated), or NULL when none; free with cloak_result_free
     size_t       reasoning_length;
+    /// an answer's parsed OpenAI tool_calls JSON array (UTF-8, not terminated),
+    /// or NULL when none; free with cloak_result_free
+    char *       tool_calls_json;
+    size_t       tool_calls_json_length;
     int32_t      prompt_tokens;
     int32_t      generated_tokens;
     uint32_t     context_tokens; ///< the size of the request's own context
@@ -103,10 +107,14 @@ cloak_result cloak_engine_rewrite(cloak_engine * engine, const char * system, co
 /// streams (thinking is never sent). Returns CLOAK_FINISH_TOO_LONG when prompt
 /// + max_answer_tokens exceeds max_context, and CLOAK_FINISH_THINKING_EXHAUSTED
 /// when thinking consumes its budget without producing an answer.
+/// Optional `tool_calls_jsons[i]` carries a JSON array of OpenAI tool_calls for
+/// assistant turns, `tool_call_ids[i]` carries the `tool_call_id` for tool turns,
+/// and `tools_json` carries a JSON array of OpenAI function tool definitions.
 cloak_result cloak_engine_answer(cloak_engine * engine, const char * const * roles, const char * const * contents,
-                                 const char * const * reasonings, const size_t * image_counts,
+                                 const char * const * reasonings, const char * const * tool_calls_jsons,
+                                 const char * const * tool_call_ids, const size_t * image_counts,
                                  const cloak_image_buffer * images, size_t total_images, size_t count,
-                                 const char * reasoning_effort, int32_t max_answer_tokens,
+                                 const char * reasoning_effort, const char * tools_json, int32_t max_answer_tokens,
                                  int32_t max_thinking_tokens, uint32_t max_context,
                                  cloak_partial_callback on_partial, void * user_data);
 

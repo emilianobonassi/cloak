@@ -19,6 +19,7 @@ pub const SENDER: Part = part("sender", "binaries", "cloak-sender.exe", "cloak-s
 pub const HANDOFF: Part = part("handoff", "binaries", "cloak-handoff.exe", "cloak-handoff");
 pub const WALLET: Part = part("wallet", "binaries", "cloak-wallet.exe", "cloak-wallet");
 pub const ZCASH_WALLET: Part = part("zcash-wallet", "binaries", "cloak-zcash-wallet.exe", "cloak-zcash-wallet");
+pub const AGENT_WORKER: Part = part("agent-worker", "binaries", "cloak-agent.exe", "cloak-agent");
 pub const WORKER: Part = part("worker", "llama-runtime", "llama-server.exe", "llama-server");
 
 fn is_shared_library(file: &str) -> bool {

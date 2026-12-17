@@ -287,6 +287,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return store
     }
 
+    var madeTaskmarketStore: TaskmarketStore?
+    var taskmarketStore: TaskmarketStore {
+        if let madeTaskmarketStore { return madeTaskmarketStore }
+        let store = TaskmarketStore(settings: .standard, supervisor: supervisor)
+        madeTaskmarketStore = store
+        return store
+    }
+
     #if DARKBLOOM
     var madeDarkbloomMode: DarkbloomMode?
     let darkbloomQoSMonitor = DarkbloomQoSMonitor()
@@ -500,7 +508,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 throw LocalServerDiscovery.DiscoveryError.unreachable("No local model is configured in Settings → Local Models.")
             }
             let supportsVision = LocalModelCatalog.builtInRecord(for: model.name)?.capabilities.images ?? false
-            let (_, messages, toolsJSON) = LocalOpenAIRequest.parse(from: body, supportsVision: supportsVision, supportsTools: model.engine == .vmlx || model.engine == .nano)
+            let (_, messages, toolsJSON) = LocalOpenAIRequest.parse(
+                from: body,
+                supportsVision: supportsVision,
+                supportsTools: true
+            )
             let lora = UserDefaults.standard.bool(forKey: AppSettings.Key.unfilteredLocal.rawValue) ? model.unfilteredLora : nil
             let reply = try await supervisor.answer(messages, with: model, lora: lora, reasoningEffort: AppSettings.localReasoningEffort(in: .standard), toolsJSON: toolsJSON)
             var responseMessage: [String: Any] = ["role": "assistant", "content": reply.text]

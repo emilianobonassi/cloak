@@ -7,9 +7,16 @@ import RewriterKit
 public final class Engine: @unchecked Sendable {
     public struct Rewrite: Sendable {
         public enum Finish: Sendable { case stop, length, cancelled, tooLong, thinkingExhausted, failed(step: String, code: Int32) }
-        public let finish: Finish; public let text: String; public let reasoning: String?
-        public let promptTokens: Int; public let generatedTokens: Int; public let contextTokens: UInt32
-        public let promptSeconds: Double; public let generateSeconds: Double; public let metalAllocatedBytes: UInt64
+        public let finish: Finish
+        public let text: String
+        public let reasoning: String?
+        public let toolCalls: [Conversation.ToolCallWire]
+        public let promptTokens: Int
+        public let generatedTokens: Int
+        public let contextTokens: UInt32
+        public let promptSeconds: Double
+        public let generateSeconds: Double
+        public let metalAllocatedBytes: UInt64
     }
     public enum Ask: Sendable { case rewrite, details }
 
@@ -86,9 +93,27 @@ public final class Engine: @unchecked Sendable {
         await run {
             let roles = conversation.messages.map { strdup($0.role) }
             let contents = conversation.messages.map { strdup($0.content) }
-            let reasonings: [UnsafeMutablePointer<CChar>?] = conversation.messages.map { $0.reasoningContent.flatMap { strdup($0) } }
+            let reasonings: [UnsafeMutablePointer<CChar>?] = conversation.messages.map {
+                $0.reasoningContent.flatMap { strdup($0) }
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.withoutEscapingSlashes]
+            let toolCallsJSONs: [UnsafeMutablePointer<CChar>?] = conversation.messages.map { msg in
+                guard let calls = msg.toolCalls, !calls.isEmpty,
+                      let encoded = try? encoder.encode(calls),
+                      let text = String(data: encoded, encoding: .utf8) else { return nil }
+                return strdup(text)
+            }
+            let toolCallIDs: [UnsafeMutablePointer<CChar>?] = conversation.messages.map {
+                $0.toolCallId.flatMap { strdup($0) }
+            }
             let effort = conversation.reasoningEffort.flatMap { strdup($0) }
-            defer { (roles + contents + reasonings).forEach { free($0) }; free(effort) }
+            let toolsJSON = conversation.toolsJSON.flatMap { strdup($0) }
+            defer {
+                (roles + contents + reasonings + toolCallsJSONs + toolCallIDs).forEach { free($0) }
+                free(effort)
+                free(toolsJSON)
+            }
 
             let perMsg = decodedImages ?? Array(repeating: [], count: conversation.messages.count)
             let imageCounts = perMsg.map(\.count), totalImages = imageCounts.reduce(0, +)
@@ -114,11 +139,24 @@ public final class Engine: @unchecked Sendable {
                 imageCounts.withUnsafeBufferPointer { countsPtr in
                     imageBuffers.withUnsafeBufferPointer { imagesPtr in
                         cloak_engine_answer(
-                            self.engine, roles.map { UnsafePointer($0) }, contents.map { UnsafePointer($0) },
+                            self.engine,
+                            roles.map { UnsafePointer($0) },
+                            contents.map { UnsafePointer($0) },
                             reasonings.map { $0.map { UnsafePointer<CChar>($0) } },
-                            countsPtr.baseAddress, imagesPtr.baseAddress, totalImages, roles.count,
-                            effort.map { UnsafePointer($0) }, maxAnswerTokens, maxThinkingTokens, maxContext,
-                            callback, box.map { Unmanaged.passUnretained($0).toOpaque() })
+                            toolCallsJSONs.map { $0.map { UnsafePointer<CChar>($0) } },
+                            toolCallIDs.map { $0.map { UnsafePointer<CChar>($0) } },
+                            countsPtr.baseAddress,
+                            imagesPtr.baseAddress,
+                            totalImages,
+                            roles.count,
+                            effort.map { UnsafePointer($0) },
+                            toolsJSON.map { UnsafePointer($0) },
+                            maxAnswerTokens,
+                            maxThinkingTokens,
+                            maxContext,
+                            callback,
+                            box.map { Unmanaged.passUnretained($0).toOpaque() }
+                        )
                     }
                 }
             }
@@ -137,11 +175,31 @@ public final class Engine: @unchecked Sendable {
                 case CLOAK_FINISH_THINKING_EXHAUSTED: .thinkingExhausted
                 default: .failed(step: String(cString: r.failed_step), code: r.failed_code)
                 }
-                let text = r.text.map { String(decoding: UnsafeRawBufferPointer(start: $0, count: r.text_length), as: UTF8.self) } ?? ""
-                let reasoning = r.reasoning.flatMap { r.reasoning_length > 0 ? String(decoding: UnsafeRawBufferPointer(start: $0, count: r.reasoning_length), as: UTF8.self) : nil }
-                cont.resume(returning: Rewrite(finish: finish, text: text, reasoning: reasoning, promptTokens: Int(r.prompt_tokens),
-                                               generatedTokens: Int(r.generated_tokens), contextTokens: r.context_tokens,
-                                               promptSeconds: r.prompt_seconds, generateSeconds: r.generate_seconds, metalAllocatedBytes: r.metal_allocated_bytes))
+                let text = r.text.map {
+                    String(decoding: UnsafeRawBufferPointer(start: $0, count: r.text_length), as: UTF8.self)
+                } ?? ""
+                let reasoning = r.reasoning.flatMap {
+                    r.reasoning_length > 0
+                        ? String(decoding: UnsafeRawBufferPointer(start: $0, count: r.reasoning_length), as: UTF8.self)
+                        : nil
+                }
+                let toolCalls: [Conversation.ToolCallWire] = r.tool_calls_json.flatMap { ptr in
+                    guard r.tool_calls_json_length > 0 else { return nil }
+                    let data = Data(bytes: ptr, count: r.tool_calls_json_length)
+                    return try? JSONDecoder().decode([Conversation.ToolCallWire].self, from: data)
+                } ?? []
+                cont.resume(returning: Rewrite(
+                    finish: finish,
+                    text: text,
+                    reasoning: reasoning,
+                    toolCalls: toolCalls,
+                    promptTokens: Int(r.prompt_tokens),
+                    generatedTokens: Int(r.generated_tokens),
+                    contextTokens: r.context_tokens,
+                    promptSeconds: r.prompt_seconds,
+                    generateSeconds: r.generate_seconds,
+                    metalAllocatedBytes: r.metal_allocated_bytes
+                ))
             }
         }
     }

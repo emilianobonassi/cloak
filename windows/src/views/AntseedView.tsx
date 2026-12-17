@@ -77,7 +77,9 @@ export function AntseedView({ state, onOpenGeneral, onStartTor, onOpenFunds, onA
       if (!Array.isArray(next?.offerings) || typeof updatedAt !== "number"
         || !Number.isFinite(updatedAt) || updatedAt <= 0 || updatedAt > Date.now() + 300_000) {
         setAntscanErr("Antscan could not confirm current offers.")
-      } else if (next.offerings.some((o) => !o || typeof o.id !== "string" || !o.id.trim() || typeof o.service !== "string")) {
+      } else if (next.offerings.some((o) => !o || typeof o.id !== "string" || !o.id.trim()
+        || typeof o.service !== "string"
+        || [o.peerId, o.serviceDisplayName, o.sellerName, o.provider].some((v) => v != null && typeof v !== "string"))) {
         setAntscanErr("Antscan returned an unreadable offer. Try refreshing again.")
       } else if (antscan?.updatedAt != null && updatedAt < antscan.updatedAt) {
         setAntscanErr("Antscan returned an older snapshot.")

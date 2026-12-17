@@ -118,7 +118,7 @@ private struct LocalOnboardingCard: View {
                 }
             }
         }
-        .padding(.top, 8).animation(reduceMotion ? nil : Motion.settle, value: download.isUnderWay).animation(reduceMotion ? nil : Motion.settle, value: line)
+        .padding(.top, 8).animation(reduceMotion ? nil : Motion.settle, value: download.isUnderWay)
         .task { await Notifier.shared.refresh() }
         .confirmationDialog("Cancel download", isPresented: $confirmingCancel) {
             Button("Cancel Download", role: .destructive) { download.cancel() }; Button("Keep Files", role: .cancel) {}
@@ -137,7 +137,8 @@ private struct LocalOnboardingCard: View {
                         Text(download.model.label).font(.headline)
                         if isRecommended && download.state != .installed { StatusPill("Recommended", .ready) }
                     }
-                    Text(line).font(.callout).foregroundStyle(.secondary).monospacedDigit().contentTransition(.numericText()).fixedSize(horizontal: false, vertical: true)
+                    Text(line).font(.callout).foregroundStyle(.secondary).monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let source = download.model.repositoryURL {
                     InfoButton("Source", hint: "Where the model comes from") {
