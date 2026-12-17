@@ -590,11 +590,13 @@ impl DesktopService {
                 let live_epoch = g.meta.policy_epoch;
                 let cur_prof = wire_to_profile(&g.meta.security_profile);
                 let cur_off = g.meta.offline_session_enforced;
-                g.workspace_agent
-                    .enforce_lifecycle_boundary(true, cur_prof, cur_off);
-                if g.door_gateway.is_paranoid_enabled() {
-                    g.workspace_agent.paranoid_mode = true;
-                }
+                let paranoid_enabled = g.door_gateway.is_paranoid_enabled();
+                g.workspace_agent.enforce_lifecycle_boundary(
+                    true,
+                    cur_prof,
+                    cur_off,
+                    paranoid_enabled,
+                );
                 let lock_msg = format!("Hard lock teardown at gen {live_gen} epoch {live_epoch}.");
                 let _ = g
                     .ledger

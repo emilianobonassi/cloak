@@ -5,8 +5,7 @@
 
 use super::state::ChatViewCtx;
 use cloak_desktop_service::{
-    AgentRunState, ConversationThread, LocalPickerModel,
-    domains::workspace_agent::catalog::ROUTE_CATALOG,
+    ConversationThread, LocalPickerModel, domains::workspace_agent::catalog::ROUTE_CATALOG,
 };
 use cloak_ui_kit::{
     BreakUiMode, NoticeTone, end_truncate, format_bytes, format_usd_micros, notice_banner,
@@ -444,7 +443,14 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
     let parent = view_ctx.parent;
     let rec = &ws.missing_model_guidance;
     let show_import = ui.read(cx).show_model_import;
+    let model_importing = ui.read(cx).model_importing;
     let import_inp = ui.read(cx).model_import_input.clone();
+    let target_thread_id = ws
+        .active_thread
+        .as_deref()
+        .map(|t| t.id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| (!ws.active_thread_id.is_empty()).then(|| ws.active_thread_id.clone()));
     let url = rec.download_url.clone();
 
     v_flex()
@@ -588,6 +594,7 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                     &parent.read(cx).window_id,
                     cx,
                 );
+            let import_disabled = pick_disabled || model_importing;
             el.child(
                 h_flex()
                     .w_full()
@@ -605,17 +612,25 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                         Button::new("chat-model-import-browse-btn")
                             .xsmall()
                             .ghost()
-                            .disabled(pick_disabled)
+                            .disabled(import_disabled)
                             .label("Browse…")
                             .accessibility_label("Browse for a .gguf model file or MLX folder")
                             .tooltip(if view_ctx.sess.locked {
                                 "Unlock Cloak to browse for a model"
+                            } else if model_importing {
+                                "Wait for the current model import to finish"
                             } else if pick_disabled {
                                 "Disabled while BreakUI preview is active"
                             } else {
                                 "Choose a local .gguf file or MLX folder"
                             })
                             .on_click(move |_, window, cx| {
+                                if pick_disabled
+                                    || ui_browse.read(cx).model_importing
+                                    || par_browse.read(cx).session.read(cx).locked
+                                {
+                                    return;
+                                }
                                 super::prompt_chat_path_into_input(
                                     PathPromptOptions {
                                         files: true,
@@ -637,33 +652,136 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                         Button::new("chat-model-import-submit")
                             .xsmall()
                             .primary()
-                            .label("Import offline")
+                            .disabled(import_disabled)
+                            .label(if model_importing {
+                                "Importing…"
+                            } else {
+                                "Import offline"
+                            })
                             .on_click(move |_, window, cx| {
-                                let p = inp_c.read(cx).value().to_string();
-                                let snap = svc.workspace_import_local_model(&p);
-                                let import_failed = snap.active_thread.as_deref().is_some_and(|t| {
-                                    matches!(
-                                        &t.run_state,
-                                        AgentRunState::NeedsReview { reason }
-                                            if reason.starts_with("Could not import")
-                                    )
-                                });
-                                if !import_failed {
-                                    inp_c.update(cx, |s, cx| s.set_value("", window, cx));
-                                    ui_c.update(cx, |u, cx| {
-                                        u.show_model_import = false;
-                                        u.bump_gen_and_toast("Imported local model offline.");
-                                        cx.notify();
-                                    });
-                                } else {
-                                    ui_c.update(cx, |u, cx| {
-                                        u.bump_gen_and_toast(
-                                            "Model path not found or unsupported — choose a .gguf file or MLX folder.",
-                                        );
-                                        cx.notify();
-                                    });
+                                if pick_disabled
+                                    || ui_c.read(cx).model_importing
+                                    || ui_c.read(cx).break_ui_mode != BreakUiMode::Normal
+                                    || par.update(cx, |v, cx| v.is_any_break_ui_active(cx))
+                                {
+                                    return;
                                 }
+                                let session = par.read(cx).session.clone();
+                                let captured_svc_gen = {
+                                    let s = session.read(cx);
+                                    if s.locked {
+                                        return;
+                                    }
+                                    s.service_generation
+                                };
+                                let weak_par = par.downgrade();
+                                let weak_par_obs = weak_par.clone();
+                                let weak_ui = ui_c.downgrade();
+                                let weak_ui_obs = weak_ui.clone();
+                                let Some(captured_gen) = ui_c.update(cx, |u, cx| {
+                                    if u.model_importing {
+                                        return None;
+                                    }
+                                    u.model_import_gen = u.model_import_gen.saturating_add(1);
+                                    let next_import_gen = u.model_import_gen;
+                                    u.model_importing = true;
+                                    u.model_import_session_sub =
+                                        Some(cx.observe(&session, move |u, sess, cx| {
+                                            let live = sess.read(cx);
+                                            if (live.locked
+                                                || live.service_generation != captured_svc_gen)
+                                                && u.model_import_gen == next_import_gen
+                                            {
+                                                let bumped = u.model_import_gen.saturating_add(1);
+                                                u.model_import_gen = bumped;
+                                                u.model_importing = false;
+                                                cx.notify();
+                                                let wu = weak_ui_obs.clone();
+                                                let wp = weak_par_obs.clone();
+                                                cx.defer(move |cx| {
+                                                    let _ = wu.update(cx, |u, _| {
+                                                        if u.model_import_gen == bumped {
+                                                            u.model_import_session_sub = None;
+                                                        }
+                                                    });
+                                                    let _ = wp.update(cx, |_, cx| cx.notify());
+                                                });
+                                            }
+                                        }));
+                                    cx.notify();
+                                    Some(next_import_gen)
+                                }) else {
+                                    return;
+                                };
                                 par.update(cx, |_, cx| cx.notify());
+                                let p = inp_c.read(cx).value().to_string();
+                                let p_bg = p.clone();
+                                let svc_bg = svc.clone();
+                                let tid_bg = target_thread_id.clone();
+                                let win_handle = window.window_handle();
+                                let weak_inp = inp_c.downgrade();
+                                // Run hashing/persistence on GPUI's non-Tokio background executor
+                                // so dropping the last `DesktopService` clone there is safe.
+                                cx.spawn(async move |cx| {
+                                    let (res, service_valid) = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let res = svc_bg.workspace_import_local_model(
+                                                &p_bg,
+                                                tid_bg.as_deref(),
+                                                Some(captured_svc_gen),
+                                            );
+                                            let valid = svc_bg.snapshot().is_ok_and(|s| {
+                                                !s.locked
+                                                    && s.service_generation == captured_svc_gen
+                                            });
+                                            (res, valid)
+                                        })
+                                        .await;
+                                    let _ = cx.update_window(win_handle, |_, window, cx| {
+                                        let ui_valid = weak_par
+                                            .read_with(cx, |v, cx| {
+                                                let s = v.session.read(cx);
+                                                !s.locked
+                                                    && s.service_generation == captured_svc_gen
+                                            })
+                                            .unwrap_or(false);
+                                        let session_valid = service_valid && ui_valid;
+                                        let gen_matched = weak_ui
+                                            .update(cx, |u, cx| {
+                                                if u.model_import_gen != captured_gen {
+                                                    return false;
+                                                }
+                                                u.model_importing = false;
+                                                u.model_import_session_sub = None;
+                                                if session_valid {
+                                                    if res.is_ok() {
+                                                        u.show_model_import = false;
+                                                        u.bump_gen_and_toast(
+                                                            "Imported local model offline.",
+                                                        );
+                                                    } else {
+                                                        u.bump_gen_and_toast(concat!(
+                                                            "Model path not found or unsupported ",
+                                                            "— choose a .gguf file or MLX folder.",
+                                                        ));
+                                                    }
+                                                }
+                                                cx.notify();
+                                                true
+                                            })
+                                            .unwrap_or(false);
+                                        if gen_matched && session_valid && res.is_ok() {
+                                            let _ = weak_inp.update(cx, |s, cx| {
+                                                if s.value().as_ref() == p.as_str() {
+                                                    s.set_value("", window, cx);
+                                                }
+                                            });
+                                        }
+                                        let _ = weak_par.update(cx, |_, cx| cx.notify());
+                                    });
+                                })
+                                .detach();
                             }),
                     ),
             )

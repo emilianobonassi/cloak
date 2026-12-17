@@ -8,7 +8,7 @@
 # - Uses shared CARGO_TARGET_DIR (/tmp/cloak-gpui-swarm-target) + lockf + sccache
 #   so desktop/target/, core/target/, and agent-worker/target/ are never created.
 # - Stages bundled helpers into exact discovery paths:
-#     Contents/Helpers/{cloak-agent,cloak-share-worker,cloak-dictate,cloak-check-host}
+#     Contents/Helpers/{cloak-agent,cloak-share-worker,cloak-dictate,cloak-check-host,cloak-wallet}
 #     Contents/MacOS/cloak-handoff
 #     Contents/Resources/cloak-check-linux-arm64
 #     Contents/Resources/web-tools/{cloak-web,firecrawl-local}
@@ -30,17 +30,21 @@ BUILD_PROFILE="release"
 DO_INSTALL=1
 BUNDLE_HELPERS=1
 SKIP_WEB_TOOLS="${CLOAK_SKIP_WEB_TOOLS:-0}"
+WALLET_MODE="auto"
+SKIP_WALLET="${CLOAK_SKIP_WALLET:-0}"
 
 usage() {
   cat >&2 <<'EOF'
-usage: desktop/scripts/build_macos_dev.sh [--release|--debug] [--no-install] [--no-helpers] [--no-web-tools] <A-Z>
+usage: desktop/scripts/build_macos_dev.sh [--release|--debug] [--no-install] [--no-helpers] [--no-web-tools] [--with-wallet|--no-wallet] <A-Z>
 
 Options:
   --release       Build optimized release binaries (default)
   --debug         Build unoptimized debug binaries for fast iteration
   --no-install    Stage, sign, and verify in a temp dir without writing to /Applications
-  --no-helpers    Skip building/staging bundled helpers (agent, share-worker, handoff, dictate, check-host, cloak-web)
+  --no-helpers    Skip building/staging bundled helpers (agent, share-worker, handoff, dictate, check-host, cloak-web, cloak-wallet)
   --no-web-tools  Skip optional web-tools/build.py (cloak-web + firecrawl-local) build
+  --with-wallet   Require building/staging cloak-wallet into Contents/Helpers/ (fail fast if unavailable)
+  --no-wallet     Skip building/staging cloak-wallet (overrides --release default and CLOAK_WALLET_BIN)
   <A-Z>           Mandatory single uppercase letter label (e.g. S -> Cloak Dev S.app)
 EOF
 }
@@ -52,6 +56,8 @@ for arg in "$@"; do
     --no-install) DO_INSTALL=0 ;;
     --no-helpers) BUNDLE_HELPERS=0 ;;
     --no-web-tools) SKIP_WEB_TOOLS=1 ;;
+    --with-wallet) WALLET_MODE="with" ;;
+    --no-wallet) WALLET_MODE="no" ;;
     -h|--help)
       usage
       exit 0
@@ -102,6 +108,10 @@ if [ -n "${CLOAK_HANDOFF_BIN:-}" ] && [ ! -f "$CLOAK_HANDOFF_BIN" ]; then
   echo "error: CLOAK_HANDOFF_BIN points to missing file '$CLOAK_HANDOFF_BIN'" >&2
   exit 1
 fi
+if [ -n "${CLOAK_WALLET_BIN:-}" ] && [ ! -f "$CLOAK_WALLET_BIN" ]; then
+  echo "error: CLOAK_WALLET_BIN points to missing file '$CLOAK_WALLET_BIN'" >&2
+  exit 1
+fi
 if [ -n "${CLOAK_WEB_TOOLS_DIR:-}" ]; then
   if [ ! -f "$CLOAK_WEB_TOOLS_DIR/cloak-web" ] || [ ! -f "$CLOAK_WEB_TOOLS_DIR/firecrawl-local" ]; then
     echo "error: CLOAK_WEB_TOOLS_DIR must contain both cloak-web and firecrawl-local ('$CLOAK_WEB_TOOLS_DIR')" >&2
@@ -110,6 +120,7 @@ if [ -n "${CLOAK_WEB_TOOLS_DIR:-}" ]; then
 fi
 
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/cloak-gpui-swarm-target}"
+WALLET_TARGET_DIR="${CLOAK_WALLET_TARGET_DIR:-/tmp/cloak-gpui-wallet-target}"
 BUILD_LOCK="${CLOAK_GPUI_BUILD_LOCK:-/tmp/cloak-gpui-build.lock}"
 TOOLCHAIN="${CLOAK_GPUI_TOOLCHAIN:-1.100.1}"
 
@@ -212,10 +223,12 @@ STAGED_DICTATE=0
 STAGED_CHECK_HOST=0
 STAGED_CHECK_GUEST=0
 STAGED_WEB_TOOLS=0
+STAGED_WALLET=0
 HANDOFF_STATUS="skipped (--no-helpers)"
 DICTATE_STATUS="skipped (--no-helpers)"
 CHECK_HOST_STATUS="skipped (--no-helpers)"
 WEB_TOOLS_STATUS="skipped (--no-helpers)"
+WALLET_STATUS="skipped (--no-helpers)"
 
 # Discover signing identity before staging optional helpers so web-tools/build.py
 # receives --codesign-identity when building with a Developer ID certificate.
@@ -409,8 +422,95 @@ if [ -n "$WEB_TOOLS_SRC" ]; then
   STAGED_WEB_TOOLS=1
 fi
 
+# Build or stage custody wallet sidecar (`cloak-wallet`) into Contents/Helpers/cloak-wallet.
+# Uses its own target dir and `env -u RUSTUP_TOOLCHAIN` so wallet/rust-toolchain.toml (1.97.1)
+# never mixes artifacts into CARGO_TARGET_DIR (1.100.1).
+BUNDLE_WALLET=0
+WALLET_REQUIRED=0
+if [ "$WALLET_MODE" = "no" ]; then
+  WALLET_STATUS="skipped (--no-wallet)"
+elif [ "$WALLET_MODE" = "auto" ] && [ "$SKIP_WALLET" = "1" ]; then
+  WALLET_STATUS="skipped (CLOAK_SKIP_WALLET=1)"
+elif [ -n "${CLOAK_WALLET_BIN:-}" ]; then
+  BUNDLE_WALLET=1
+  WALLET_REQUIRED=1
+elif [ "$WALLET_MODE" = "with" ]; then
+  BUNDLE_WALLET=1
+  WALLET_REQUIRED=1
+elif [ "$BUNDLE_HELPERS" -eq 0 ]; then
+  WALLET_STATUS="skipped (--no-helpers)"
+elif [ "$BUILD_PROFILE" = "release" ]; then
+  BUNDLE_WALLET=1
+  WALLET_REQUIRED=0
+else
+  WALLET_STATUS="skipped (--debug; pass --with-wallet or set CLOAK_WALLET_BIN)"
+fi
+
+WALLET_CANDIDATE=""
+if [ "$BUNDLE_WALLET" -eq 1 ]; then
+  if [ -n "${CLOAK_WALLET_BIN:-}" ]; then
+    WALLET_CANDIDATE="$CLOAK_WALLET_BIN"
+    WALLET_STATUS="staged from CLOAK_WALLET_BIN -> Contents/Helpers/cloak-wallet"
+  elif [ ! -f "$ROOT/wallet/Cargo.toml" ]; then
+    if [ "$WALLET_REQUIRED" -eq 1 ]; then
+      echo "error: missing '$ROOT/wallet/Cargo.toml' required for --with-wallet" >&2
+      exit 1
+    fi
+    WALLET_STATUS="skipped (wallet/Cargo.toml not found)"
+    echo "warning: $WALLET_STATUS" >&2
+  else
+    if [ "$WALLET_TARGET_DIR" = "$CARGO_TARGET_DIR" ]; then
+      echo "error: CLOAK_WALLET_TARGET_DIR must differ from CARGO_TARGET_DIR ('$CARGO_TARGET_DIR')" >&2
+      exit 1
+    fi
+    WALLET_TOOLCHAIN=""
+    if [ -f "$ROOT/wallet/rust-toolchain.toml" ]; then
+      WALLET_TOOLCHAIN="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+        "$ROOT/wallet/rust-toolchain.toml" | head -n 1)"
+    fi
+    WALLET_TOOLCHAIN="${WALLET_TOOLCHAIN:-1.97.1}"
+    if ! command -v rustup >/dev/null 2>&1 ||
+       ! rustup toolchain list 2>/dev/null | grep -q "^${WALLET_TOOLCHAIN}"; then
+      if [ "$WALLET_REQUIRED" -eq 1 ]; then
+        echo "error: rustup toolchain '${WALLET_TOOLCHAIN}' is required for cloak-wallet (--with-wallet)" >&2
+        exit 1
+      fi
+      WALLET_STATUS="skipped (rustup toolchain ${WALLET_TOOLCHAIN} not installed)"
+      echo "warning: $WALLET_STATUS" >&2
+    else
+      echo "==> Building cloak-wallet (release, toolchain=${WALLET_TOOLCHAIN}, target=${WALLET_TARGET_DIR})"
+      WALLET_ENV=(env -u RUSTUP_TOOLCHAIN "CARGO_TARGET_DIR=${WALLET_TARGET_DIR}" "CARGO_INCREMENTAL=0")
+      if [ -n "${RUSTC_WRAPPER:-}" ]; then
+        WALLET_ENV+=("RUSTC_WRAPPER=${RUSTC_WRAPPER}")
+      fi
+      if command -v lockf >/dev/null 2>&1; then
+        (cd "$ROOT/wallet" && lockf -k "$BUILD_LOCK" "${WALLET_ENV[@]}" cargo build --locked --release --bin cloak-wallet)
+      else
+        (cd "$ROOT/wallet" && "${WALLET_ENV[@]}" cargo build --locked --release --bin cloak-wallet)
+      fi
+      WALLET_CANDIDATE="${WALLET_TARGET_DIR}/release/cloak-wallet"
+      if [ ! -f "$WALLET_CANDIDATE" ]; then
+        echo "error: expected built wallet binary at '$WALLET_CANDIDATE'" >&2
+        exit 1
+      fi
+      WALLET_STATUS="built via wallet/ (${WALLET_TOOLCHAIN}) -> Contents/Helpers/cloak-wallet"
+    fi
+  fi
+fi
+
+if [ -n "$WALLET_CANDIDATE" ]; then
+  install -m 0755 "$WALLET_CANDIDATE" "$STAGE_APP/Contents/Helpers/cloak-wallet"
+  if [ -f "$ROOT/wallet/THIRD-PARTY-NOTICES.txt" ]; then
+    install -m 0644 "$ROOT/wallet/THIRD-PARTY-NOTICES.txt" \
+      "$STAGE_APP/Contents/Resources/Shielded-Wallet-Notices.txt"
+  fi
+  STAGED_HELPERS+=("cloak-wallet")
+  STAGED_WALLET=1
+fi
+
 echo "==> Helper staging summary:"
 echo "    cloak-agent / cloak-share-worker : $([ "$BUNDLE_HELPERS" -eq 1 ] && echo 'staged -> Contents/Helpers/' || echo 'skipped (--no-helpers)')"
+echo "    cloak-wallet                     : ${WALLET_STATUS}"
 echo "    cloak-handoff                    : ${HANDOFF_STATUS}"
 echo "    cloak-dictate                    : ${DICTATE_STATUS}"
 echo "    cloak-check-host                 : ${CHECK_HOST_STATUS}"
@@ -558,11 +658,12 @@ if [ "$SIGN_MODE" = "developer_id" ]; then
 fi
 
 echo "==> Probing staged bundle helper discovery & manifest verification"
-PROBE_JSON="$(env -u CLOAK_HANDOFF_BIN -u CLOAK_WEB_HELPER_BIN "$STAGE_APP/Contents/MacOS/cloak-desktop" --bundle-probe-json -)"
+PROBE_JSON="$(env -u CLOAK_HANDOFF_BIN -u CLOAK_WEB_HELPER_BIN -u CLOAK_WALLET_BIN "$STAGE_APP/Contents/MacOS/cloak-desktop" --bundle-probe-json -)"
 printf '%s\n' "$PROBE_JSON"
 
 python3 - "$DISPLAY_NAME" "$BUNDLE_ID" "$DEV_LABEL" "$BUNDLE_HELPERS" \
-  "$STAGED_HANDOFF" "$STAGED_DICTATE" "$STAGED_CHECK_HOST" "$STAGED_CHECK_GUEST" "$STAGED_WEB_TOOLS" \
+  "$STAGED_HANDOFF" "$STAGED_DICTATE" "$STAGED_CHECK_HOST" "$STAGED_CHECK_GUEST" \
+  "$STAGED_WEB_TOOLS" "$STAGED_WALLET" \
   "$STAGE_APP/Contents" "$PROBE_JSON" <<'PY'
 import hashlib, json, os, sys
 from pathlib import Path
@@ -577,9 +678,10 @@ from pathlib import Path
     staged_check_host,
     staged_check_guest,
     staged_web_tools,
+    staged_wallet,
     contents_str,
     raw,
-) = sys.argv[1:12]
+) = sys.argv[1:13]
 contents = Path(contents_str)
 data = json.loads(raw)
 assert data["channel"] == "dev", f"expected dev channel: {data}"
@@ -622,6 +724,8 @@ if staged_check_guest == "1":
 if staged_web_tools == "1":
     assert_pinned("Resources/web-tools/cloak-web", require_exec=True)
     assert_pinned("Resources/web-tools/firecrawl-local", require_exec=True)
+if staged_wallet == "1":
+    assert_pinned("Helpers/cloak-wallet", require_exec=True)
 PY
 
 if [ "$DO_INSTALL" -eq 1 ]; then

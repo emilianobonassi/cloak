@@ -1131,12 +1131,24 @@ pub fn parse_deep_link_with_oauth_params(
     }
 }
 
+fn record_unique_param(slot: &mut Option<String>, seen: &mut bool, val: String) {
+    if *seen {
+        *slot = None;
+    } else {
+        *seen = true;
+        if !val.is_empty() {
+            *slot = Some(val);
+        }
+    }
+}
+
 fn parse_oauth_query_params(provider: &str, query: &str) -> OAuthCallbackParams {
     let mut code = None;
+    let mut code_seen = false;
     let mut state = None;
+    let mut state_seen = false;
     let mut iss = None;
     let mut iss_seen = false;
-    let mut iss_duplicate = false;
     let mut error = None;
     let mut error_description = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -1146,23 +1158,14 @@ fn parse_oauth_query_params(provider: &str, query: &str) -> OAuthCallbackParams 
         };
         let key = percent_decode_query(raw_k).to_ascii_lowercase();
         let val = percent_decode_query(raw_v);
-        if key == "iss" {
-            if iss_seen {
-                iss_duplicate = true;
-                iss = None;
-                continue;
-            }
-            iss_seen = true;
-        }
-        if val.is_empty() {
-            continue;
-        }
         match key.as_str() {
-            "code" if code.is_none() => code = Some(val),
-            "state" if state.is_none() => state = Some(val),
-            "iss" if !iss_duplicate && iss.is_none() => iss = Some(val),
-            "error" if error.is_none() => error = Some(val),
-            "error_description" if error_description.is_none() => error_description = Some(val),
+            "code" => record_unique_param(&mut code, &mut code_seen, val),
+            "state" => record_unique_param(&mut state, &mut state_seen, val),
+            "iss" => record_unique_param(&mut iss, &mut iss_seen, val),
+            "error" if !val.is_empty() && error.is_none() => error = Some(val),
+            "error_description" if !val.is_empty() && error_description.is_none() => {
+                error_description = Some(val);
+            }
             _ => {}
         }
     }

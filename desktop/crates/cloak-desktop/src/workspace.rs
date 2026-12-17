@@ -394,7 +394,13 @@ impl WorkspaceWindow {
         cx.update_global::<StartupNativeHotkeysGlobal, _>(|g, _| {
             g.targets.insert(my_win_id, (my_win_handle, my_weak_hotkey));
         });
-        if !cfg!(test) && !service.is_fixture_mode() {
+        let hotkeys_disabled = std::env::var_os("CLOAK_DISABLE_NATIVE_HOTKEYS")
+            .is_some_and(|v| !v.is_empty() && v != "0");
+        if !cfg!(test)
+            && !service.is_fixture_mode()
+            && !is_headless_cli_probe()
+            && !hotkeys_disabled
+        {
             let db_path = service.db_path();
             if let Some(rx) =
                 crate::spheres::settings::init_native_hotkeys(&window_id, &db_path, cx)
@@ -717,30 +723,34 @@ impl WorkspaceWindow {
                 self.execute_tray_action(TrayMenuAction::ShowChat, window, cx);
             }
             TrayAction::ToggleDoor => {
-                let sess = self.session.read(cx).clone();
-                let door = self.service.door_gateway_snapshot();
-                if sess.locked
-                    || sess.offline_session_enforced
-                    || door.suspended
-                    || self.is_any_break_ui_active(cx)
-                {
+                if self.onboarding.modal_open {
                     activate_window(window, cx);
-                    self.execute_tray_action(TrayMenuAction::ShowApps, window, cx);
                 } else {
-                    let cfg = if door.running {
-                        DoorGatewayConfig {
-                            paused: Some(true),
-                            ..DoorGatewayConfig::default()
-                        }
+                    let sess = self.session.read(cx).clone();
+                    let door = self.service.door_gateway_snapshot();
+                    if sess.locked
+                        || sess.offline_session_enforced
+                        || door.suspended
+                        || self.is_any_break_ui_active(cx)
+                    {
+                        activate_window(window, cx);
+                        self.execute_tray_action(TrayMenuAction::ShowApps, window, cx);
                     } else {
-                        DoorGatewayConfig {
-                            enabled: Some(true),
-                            paused: Some(false),
-                            port: Some(self.settings_door_port(cx)),
-                            ..DoorGatewayConfig::default()
-                        }
-                    };
-                    self.apply_door_config_from_ui(cfg, None, cx);
+                        let cfg = if door.running {
+                            DoorGatewayConfig {
+                                paused: Some(true),
+                                ..DoorGatewayConfig::default()
+                            }
+                        } else {
+                            DoorGatewayConfig {
+                                enabled: Some(true),
+                                paused: Some(false),
+                                port: Some(self.settings_door_port(cx)),
+                                ..DoorGatewayConfig::default()
+                            }
+                        };
+                        self.apply_door_config_from_ui(cfg, None, cx);
+                    }
                 }
             }
             TrayAction::OpenQuickBar => {
@@ -758,36 +768,48 @@ impl WorkspaceWindow {
             }
             TrayAction::ShowLocal => {
                 activate_window(window, cx);
-                self.execute_tray_action(TrayMenuAction::ShowLocal, window, cx);
+                if !self.onboarding.modal_open {
+                    self.execute_tray_action(TrayMenuAction::ShowLocal, window, cx);
+                }
             }
             TrayAction::ShowWork => {
                 activate_window(window, cx);
-                self.execute_tray_action(TrayMenuAction::ShowWork, window, cx);
+                if !self.onboarding.modal_open {
+                    self.execute_tray_action(TrayMenuAction::ShowWork, window, cx);
+                }
             }
             TrayAction::ShowCloud => {
                 activate_window(window, cx);
-                self.execute_tray_action(TrayMenuAction::ShowCloud, window, cx);
+                if !self.onboarding.modal_open {
+                    self.execute_tray_action(TrayMenuAction::ShowCloud, window, cx);
+                }
             }
             TrayAction::ShowPrivateFunds => {
                 activate_window(window, cx);
-                self.execute_tray_action(TrayMenuAction::ShowPrivateFunds, window, cx);
+                if !self.onboarding.modal_open {
+                    self.execute_tray_action(TrayMenuAction::ShowPrivateFunds, window, cx);
+                }
             }
             TrayAction::CheckUpdates => {
                 activate_window(window, cx);
-                self.execute_tray_action(TrayMenuAction::CheckUpdates, window, cx);
-                let state = crate::updater::updater_snapshot(cx).state;
-                if matches!(
-                    state,
-                    crate::updater::UpdaterState::Idle
-                        | crate::updater::UpdaterState::UpToDate { .. }
-                        | crate::updater::UpdaterState::Error(_)
-                ) {
-                    self.trigger_live_update_check(cx);
+                if !self.onboarding.modal_open {
+                    self.execute_tray_action(TrayMenuAction::CheckUpdates, window, cx);
+                    let state = crate::updater::updater_snapshot(cx).state;
+                    if matches!(
+                        state,
+                        crate::updater::UpdaterState::Idle
+                            | crate::updater::UpdaterState::UpToDate { .. }
+                            | crate::updater::UpdaterState::Error(_)
+                    ) {
+                        self.trigger_live_update_check(cx);
+                    }
                 }
             }
             TrayAction::OpenSettings => {
                 activate_window(window, cx);
-                self.execute_tray_action(TrayMenuAction::ShowSettings, window, cx);
+                if !self.onboarding.modal_open {
+                    self.execute_tray_action(TrayMenuAction::ShowSettings, window, cx);
+                }
             }
             TrayAction::LockNow => {
                 self.onboarding.close_for_lock();

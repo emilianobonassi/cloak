@@ -8,7 +8,7 @@ use crate::state::{AppSession, CloakSphere};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::door_gateway::DoorGatewaySnapshot;
-use cloak_platform::chrome::CloakDestination;
+use cloak_platform::chrome::{CloakDestination, RegentsSubRoute};
 use cloak_ui_kit::{LucideIcon, NoticeTone, clamped_sheet, lucide_icon, quiet_value};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -234,8 +234,9 @@ const MODE_CHOICES: &[ModeChoice] = &[
         title: "Anon only",
         badge: "Tor",
         summary: concat!(
-            "Tor-routed anonymous cloud with prompt rewriting and bounded cover traffic. ",
-            "Requires Tor to be running (and supported routes) before cloud requests can send."
+            "Tor-routed anonymous cloud with optional prompt rewriting and bounded cover traffic ",
+            "(turned on automatically by Paranoid Mode). Requires Tor to be running (and ",
+            "supported routes) before cloud requests can send."
         ),
     },
     ModeChoice {
@@ -350,6 +351,7 @@ impl WorkspaceWindow {
         &mut self,
         dismiss_tour: bool,
         start_tour_idx: Option<usize>,
+        dest_override: Option<CloakDestination>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -393,7 +395,11 @@ impl WorkspaceWindow {
             self.onboarding.tour_open = false;
         }
         self.persist_onboarding_flags_inner(Some(true), Some(dismiss_tour), staged.is_some(), cx);
-        if let Some(idx) = start_tour_idx {
+        if !locked_now && let Some(dest) = dest_override {
+            self.return_link = None;
+            self.close_transient_popovers();
+            let _ = self.navigate_destination(dest, window, cx);
+        } else if !locked_now && let Some(idx) = start_tour_idx {
             let clamped = idx.min(TOUR_ROUTES.len() - 1);
             let _ = self.navigate_destination(TOUR_ROUTES[clamped].destination(), window, cx);
         } else {
@@ -747,16 +753,40 @@ impl WorkspaceWindow {
                                 })),
                         )
                     } else {
+                        let show_pair_phone = !self
+                            .settings_hidden_spheres(cx)
+                            .contains(CloakSphere::Regents.id());
                         h_flex()
                             .gap_1p5()
                             .items_center()
+                            .flex_wrap()
+                            .when(show_pair_phone, |el| {
+                                el.child(
+                                    Button::new("onboarding-pair-phone")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Pair Phone")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.finish_onboarding(
+                                                true,
+                                                None,
+                                                Some(CloakDestination::Regents {
+                                                    sub: RegentsSubRoute::Companion,
+                                                    item_id: None,
+                                                }),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("onboarding-start-tour")
                                     .xsmall()
                                     .ghost()
                                     .label("Start Tour")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.finish_onboarding(false, Some(0), window, cx);
+                                        this.finish_onboarding(false, Some(0), None, window, cx);
                                     })),
                             )
                             .child(
@@ -765,7 +795,7 @@ impl WorkspaceWindow {
                                     .primary()
                                     .label("Get Started")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.finish_onboarding(true, None, window, cx);
+                                        this.finish_onboarding(true, None, None, window, cx);
                                     })),
                             )
                     }),
@@ -912,11 +942,20 @@ impl WorkspaceWindow {
     }
 
     fn render_onboarding_step_routes(&self, door_port: u16, cx: &mut Context<Self>) -> Div {
+        let hidden = self.settings_hidden_spheres(cx);
+        let mut visible: Vec<(usize, &TourRouteSpec)> = TOUR_ROUTES
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.sphere == CloakSphere::Chat || !hidden.contains(r.sphere.id()))
+            .collect();
+        if visible.is_empty() {
+            visible = TOUR_ROUTES.iter().enumerate().collect();
+        }
         v_flex()
             .w_full()
             .min_w_0()
             .gap_1p5()
-            .children(TOUR_ROUTES.iter().enumerate().map(|(idx, route)| {
+            .children(visible.into_iter().map(|(idx, route)| {
                 let shortcut = route.shortcut_label();
                 let example_text = route.example_for_port(door_port);
                 h_flex()
@@ -954,13 +993,39 @@ impl WorkspaceWindow {
                             .child(quiet_value(example_text, cx)),
                     )
                     .child(
-                        Button::new(format!("onboarding-go-{}", route.id))
-                            .xsmall()
-                            .ghost()
-                            .label(format!("Go to {}", route.name))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.finish_onboarding(false, Some(idx), window, cx);
-                            })),
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_wrap()
+                            .when(route.sphere == CloakSphere::Regents, |el| {
+                                el.child(
+                                    Button::new("onboarding-pair-phone-step2")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Pair Phone")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.finish_onboarding(
+                                                true,
+                                                None,
+                                                Some(CloakDestination::Regents {
+                                                    sub: RegentsSubRoute::Companion,
+                                                    item_id: None,
+                                                }),
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("onboarding-go-{}", route.id))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(format!("Go to {}", route.name))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.finish_onboarding(false, Some(idx), None, window, cx);
+                                    })),
+                            ),
                     )
             }))
     }

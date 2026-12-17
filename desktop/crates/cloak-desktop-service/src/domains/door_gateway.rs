@@ -2518,6 +2518,10 @@ impl DesktopService {
                 let mut g = self.inner.lock().expect("service lock");
                 g.workspace_agent.paranoid_mode = true;
                 g.workspace_agent.save_history_enabled = false;
+                if let Some(t) = g.workspace_agent.active_thread_mut() {
+                    t.pending_cloud_prompt = None;
+                    t.cloud_inspector = None;
+                }
                 g.workspace_agent.sync_worker_contract_for_active();
             }
         } else {
