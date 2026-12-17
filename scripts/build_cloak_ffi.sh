@@ -45,7 +45,7 @@ NM_TMP="$(mktemp)"
 trap 'rm -f "$NM_TMP"' EXIT
 # Exclude rustc random base36 CGU archive headers (*.rcgu.o:) which can randomly contain
 # short substrings like "whir" while still inspecting 100% of exported symbol lines.
-nm -gU "$LIB_PATH" | grep -v '\.rcgu\.o:$' > "$NM_TMP"
+nm -gU --no-llvm-bc "$LIB_PATH" | grep -v '\.rcgu\.o:$' > "$NM_TMP"
 FORBIDDEN_RE='ShieldedWallet|RAILGUN|Railgun|ShieldedHardware|ShieldedMacUSB|PrivacyPools|PrivacyPoolV2|0xbow|LeanSphincs|LeanSPHINCS|lean_vm|FramesAccount|FramesEncoder|Eip8141|Eip8250|Eip8288|Daisugi|PqFrames|PqSigner|LeanPcs|Whir|PcsClaim|PrivacyRail'
 if [[ "$DEV_PRIVATE_FUNDS" != "1" ]]; then
   FORBIDDEN_RE="${FORBIDDEN_RE}|Aztec|dev_private_funds|cloak_aztec_mainnet_audited|cloak_seal_helper|cloak_seal_mainnet_audited|cloak_zama_mainnet_audited|zama_mainnet_audited"
