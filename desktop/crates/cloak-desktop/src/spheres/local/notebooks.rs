@@ -21,12 +21,14 @@ use cloak_core::notebooks::{
     notebook_template_catalog, trust_allows_runtime,
 };
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::state::constant_time_eq;
 use cloak_core::storage::{
     read_bounded_regular_file_if_present, reject_symlink_path, user_home_dir,
 };
 use cloak_core::{ProcessJobObject, spawn_managed_child};
+use cloak_desktop_service::DesktopService;
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
-    random_clipboard_salt, salted_clipboard_digest,
+    OWNED_CLIPBOARD_MARKER, random_clipboard_salt, salted_clipboard_digest,
 };
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, banner, btn, btn_pair, card_box, choice_btn, end_truncate,
@@ -49,7 +51,7 @@ use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -100,18 +102,35 @@ fn wipe_clipboard_digest(digest: &mut ClipboardDigest) {
     compiler_fence(Ordering::SeqCst);
 }
 
-fn scrub_clipboard_if_matching(digest: Option<ClipboardDigest>, cx: &mut App) {
+fn scrub_clipboard_if_matching(
+    digest: Option<ClipboardDigest>,
+    service: &DesktopService,
+    cx: &mut App,
+) {
     let Some(mut target) = digest else {
         return;
     };
+    let mut scrubbed = false;
     if let Some(mut cur) = cx.read_from_clipboard().and_then(|item| item.text()) {
-        let matches = salted_clipboard_digest(&target.0, &cur) == target.1;
+        let mut actual = salted_clipboard_digest(&target.0, &cur);
+        let matches = constant_time_eq(&actual, &target.1);
+        for b in &mut actual {
+            // SAFETY: `b` points to an initialized byte inside a local stack array.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        compiler_fence(Ordering::SeqCst);
         wipe_secret_string(&mut cur);
         if matches {
             cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            scrubbed = true;
         }
     }
     wipe_clipboard_digest(&mut target);
+    // Clear the shared non-secret marker only when we actually scrubbed our matching token, so we
+    // never clobber another domain's owned-clipboard marker (`lifecycle.rs` shares one marker slot).
+    if scrubbed {
+        let _ = service.set_owned_clipboard_secret(None);
+    }
 }
 
 /// Session authentication token kept strictly in memory; never formatted or persisted.
@@ -175,14 +194,15 @@ enum MarimoSessionPhase {
 struct ManagedMarimoHandle {
     cancel: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
-    job: Option<ProcessJobObject>,
+    job: Arc<Mutex<Option<ProcessJobObject>>>,
 }
 
 impl ManagedMarimoHandle {
     fn take_for_shutdown(&mut self) -> (Option<Child>, Option<ProcessJobObject>) {
-        self.cancel.store(true, Ordering::Release);
-        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        (child, self.job.take())
+        self.cancel.store(true, Ordering::SeqCst);
+        let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let mut job_guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        (child_guard.take(), job_guard.take())
     }
 }
 
@@ -266,6 +286,8 @@ struct NotebookRuntimeState {
 
     edit_doc_id: Option<String>,
     edit_cell_id: Option<String>,
+    edit_saved_code: Option<String>,
+    edit_drafts: BTreeMap<(String, String), String>,
     edit_cell_textarea: Option<Entity<TextareaState>>,
     edit_pending_sync: Option<String>,
     edit_save_gen: u64,
@@ -304,6 +326,8 @@ impl Default for NotebookRuntimeState {
             token_copied_at: None,
             edit_doc_id: None,
             edit_cell_id: None,
+            edit_saved_code: None,
+            edit_drafts: BTreeMap::new(),
             edit_cell_textarea: None,
             edit_pending_sync: None,
             edit_save_gen: 1,
@@ -336,6 +360,7 @@ impl NotebookRuntimeState {
     fn clear_editor(&mut self) {
         self.edit_doc_id = None;
         self.edit_cell_id = None;
+        self.edit_saved_code = None;
         self.edit_status = None;
         self.edit_save_gen = self.edit_save_gen.saturating_add(1);
         self.edit_pending_sync = Some(String::new());
@@ -402,7 +427,8 @@ impl NotebookRuntimeState {
                 || self.probe.python_bin.is_some()
                 || self.probe.uv_bin.is_some()
                 || self.edit_cell_id.is_some()
-                || self.edit_doc_id.is_some();
+                || self.edit_doc_id.is_some()
+                || !self.edit_drafts.is_empty();
             self.session_phase = MarimoSessionPhase::Idle;
             self.session_logs.clear();
             self.session_notice = None;
@@ -411,6 +437,10 @@ impl NotebookRuntimeState {
                 configured_port: DEFAULT_MARIMO_LOOPBACK_PORT,
                 ..RuntimeProbeSnapshot::default()
             };
+            for draft in self.edit_drafts.values_mut() {
+                wipe_secret_string(draft);
+            }
+            self.edit_drafts.clear();
             self.clear_editor();
         }
         (p || s || wiped, stopped_doc, digest)
@@ -516,7 +546,12 @@ fn notebook_rt_entity(window_id: &str, cx: &mut App) -> Entity<NotebookRuntimeSt
     created
 }
 
-fn ensure_notebook_rt_window_bound(window_id: &str, window: &mut Window, cx: &mut App) {
+fn ensure_notebook_rt_window_bound(
+    window_id: &str,
+    service: &DesktopService,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let live_id = window.window_handle().window_id();
     let ent = notebook_rt_entity(window_id, cx);
     let (prev_win, has_textarea, pending_sync) = {
@@ -544,7 +579,7 @@ fn ensure_notebook_rt_window_bound(window_id: &str, window: &mut Window, cx: &mu
             st._window_subs.clear();
             d
         });
-        scrub_clipboard_if_matching(digest, cx);
+        scrub_clipboard_if_matching(digest, service, cx);
     }
     let ta = cx.new(|cx| {
         TextareaState::new(window, cx)
@@ -552,6 +587,7 @@ fn ensure_notebook_rt_window_bound(window_id: &str, window: &mut Window, cx: &mu
             .soft_wrap(true)
     });
     let close_key = window_id.to_owned();
+    let close_svc = service.clone();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
         if closed_id == live_id
             && cx.has_global::<NotebookRuntimeGlobal>()
@@ -566,10 +602,11 @@ fn ensure_notebook_rt_window_bound(window_id: &str, window: &mut Window, cx: &mu
                 .remove(&close_key)
         {
             let digest = removed.update(cx, |st, _| st.stop_all(true, None).2);
-            scrub_clipboard_if_matching(digest, cx);
+            scrub_clipboard_if_matching(digest, &close_svc, cx);
         }
     });
     let quit_key = window_id.to_owned();
+    let quit_svc = service.clone();
     let quit_sub = cx.on_app_quit(move |cx| {
         let mut digest = None;
         let to_wait = cx
@@ -590,7 +627,7 @@ fn ensure_notebook_rt_window_bound(window_id: &str, window: &mut Window, cx: &mu
                     (child, job)
                 })
             });
-        scrub_clipboard_if_matching(digest, cx);
+        scrub_clipboard_if_matching(digest, &quit_svc, cx);
         let bg = cx.background_executor().clone();
         async move {
             if let Some((child, job)) = to_wait
@@ -1099,9 +1136,32 @@ fn build_marimo_command(
         .env("MARIMO_SKIP_UPDATE_CHECK", "1")
         .env("DO_NOT_TRACK", "1");
     if *network_policy == NotebookNetworkPolicy::Off {
+        // `env_clear()` above already stripped inherited host proxies. Preserve `runtime.rs`'s
+        // loopback proxy blackhole (only accepting explicit loopback blackhole values) and bypass
+        // loopback so the local `127.0.0.1` marimo server remains reachable.
+        let blackhole = |key: &str, fallback: &str| {
+            spec.env
+                .get(key)
+                .map(String::as_str)
+                .filter(|v| matches!(*v, "http://127.0.0.1:0" | "http://127.0.0.1:9"))
+                .unwrap_or(fallback)
+                .to_owned()
+        };
+        let http_proxy = blackhole("HTTP_PROXY", "http://127.0.0.1:0");
+        let https_proxy = blackhole("HTTPS_PROXY", &http_proxy);
+        let no_proxy = spec
+            .env
+            .get("NO_PROXY")
+            .map(String::as_str)
+            .filter(|v| v.contains("127.0.0.1") && v.contains("localhost"))
+            .unwrap_or("127.0.0.1,localhost");
         cmd.env("HF_HUB_OFFLINE", "1")
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost");
+            .env("HTTP_PROXY", &http_proxy)
+            .env("HTTPS_PROXY", &https_proxy)
+            .env("http_proxy", &http_proxy)
+            .env("https_proxy", &https_proxy)
+            .env("NO_PROXY", no_proxy)
+            .env("no_proxy", no_proxy);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1119,13 +1179,18 @@ fn build_marimo_command(
     Ok(cmd)
 }
 
-fn redact_query_secret(input: &str, key: &str, require_delim_before: bool) -> String {
+fn is_query_secret_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ')' | ']' | ',' | ';')
+}
+
+fn redact_query_secret(input: &str, key: &str, require_delim_before: bool) -> (String, Option<u8>) {
     const MARKER: &str = "[REDACTED]";
     let key_low = key.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     let mut rest_low = input.to_ascii_lowercase();
     let mut prev_byte: Option<u8> = None;
+    let mut unterminated: Option<u8> = None;
     while let Some(pos) = rest_low.find(&key_low) {
         let before_byte = if pos > 0 {
             Some(rest.as_bytes()[pos - 1])
@@ -1162,22 +1227,26 @@ fn redact_query_secret(input: &str, key: &str, require_delim_before: bool) -> St
             rest_low = val_low_slice[MARKER.len()..].to_owned();
             continue;
         }
+        if quote.is_none() && val_slice.is_empty() {
+            // Defer empty trailing `key=` so the next chunk's overlap captures even a quoted value.
+            rest = "";
+            break;
+        }
         let val_end = if let Some(q) = quote {
             val_slice.find(q as char).unwrap_or(val_slice.len())
         } else {
             val_slice
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ')' | ']' | ',' | ';')
-                })
+                .find(is_query_secret_delim)
                 .unwrap_or(val_slice.len())
         };
         out.push_str(MARKER);
+        unterminated = (val_end == val_slice.len()).then(|| quote.unwrap_or(0));
         prev_byte = Some(b']');
         rest = &val_slice[val_end..];
         rest_low = val_low_slice[val_end..].to_owned();
     }
     out.push_str(rest);
-    out
+    (out, unterminated)
 }
 
 fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) -> String {
@@ -1205,8 +1274,9 @@ fn replace_ascii_case_insensitive(input: &str, needle: &str, replacement: &str) 
     out
 }
 
-fn redact_session_log_line(raw: &str, token: &str) -> String {
+fn redact_session_log_raw(raw: &str, token: &str) -> (String, Option<u8>) {
     let mut cleaned = raw.to_owned();
+    let mut unterminated: Option<u8> = None;
     for (key, delim) in [
         ("access_token=", false),
         ("token_password=", false),
@@ -1216,7 +1286,11 @@ fn redact_session_log_line(raw: &str, token: &str) -> String {
         ("token=", true),
         ("bearer ", true),
     ] {
-        cleaned = redact_query_secret(&cleaned, key, delim);
+        let (next, u) = redact_query_secret(&cleaned, key, delim);
+        cleaned = next;
+        if u.is_some() {
+            unterminated = u;
+        }
     }
     if !token.is_empty() {
         cleaned = replace_ascii_case_insensitive(&cleaned, token, "[REDACTED]");
@@ -1225,7 +1299,7 @@ fn redact_session_log_line(raw: &str, token: &str) -> String {
         .chars()
         .map(|c| if c.is_control() && c != '\t' { ' ' } else { c })
         .collect();
-    end_truncate(safe.trim_end(), 480)
+    (safe, unterminated)
 }
 
 fn spawn_log_reader(
@@ -1240,32 +1314,93 @@ fn spawn_log_reader(
         .spawn(move || {
             let mut reader = BufReader::new(stream);
             let mut buf = Vec::new();
+            let mut carry = String::new();
+            let mut unterminated_delim: Option<u8> = None;
+            let overlap = token
+                .as_str()
+                .len()
+                .saturating_add(1)
+                .clamp(128, MAX_LOG_LINE_BYTES / 2);
+            let emit = |raw_piece: &str| {
+                let chunk = end_truncate(raw_piece.trim_end(), 480);
+                if chunk.is_empty() {
+                    return;
+                }
+                let msg = if prefix.is_empty() {
+                    chunk
+                } else {
+                    format!("{prefix}{chunk}")
+                };
+                let _ = tx.try_send(msg);
+            };
             loop {
                 if cancel.load(Ordering::Acquire) {
                     break;
                 }
+                buf.fill(0);
                 buf.clear();
                 match reader
                     .by_ref()
                     .take(MAX_LOG_LINE_BYTES as u64)
                     .read_until(b'\n', &mut buf)
                 {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&buf);
-                        let redacted = redact_session_log_line(&line, token.as_str());
-                        if redacted.is_empty() {
-                            continue;
+                    Ok(0) | Err(_) => {
+                        if !carry.is_empty() {
+                            let (mut redacted, _) = redact_session_log_raw(&carry, token.as_str());
+                            emit(&redacted);
+                            wipe_secret_string(&mut redacted);
+                            wipe_secret_string(&mut carry);
                         }
-                        let msg = if prefix.is_empty() {
-                            redacted
+                        break;
+                    }
+                    Ok(_) => {
+                        let ended_newline = buf.last() == Some(&b'\n');
+                        let mut chunk = String::from_utf8_lossy(&buf).into_owned();
+                        let mut slice: &str = &chunk;
+                        if let Some(delim) = unterminated_delim {
+                            let found = if delim != 0 {
+                                slice.find(delim as char)
+                            } else {
+                                slice.find(is_query_secret_delim)
+                            };
+                            if let Some(pos) = found {
+                                slice = &slice[pos..];
+                                unterminated_delim = None;
+                            } else {
+                                slice = "";
+                                if ended_newline {
+                                    unterminated_delim = None;
+                                }
+                            }
+                        }
+                        let mut combined = String::with_capacity(carry.len() + slice.len());
+                        combined.push_str(&carry);
+                        combined.push_str(slice);
+                        wipe_secret_string(&mut chunk);
+                        wipe_secret_string(&mut carry);
+                        let (mut redacted, new_unterm) =
+                            redact_session_log_raw(&combined, token.as_str());
+                        wipe_secret_string(&mut combined);
+                        if ended_newline {
+                            unterminated_delim = None;
+                            emit(&redacted);
                         } else {
-                            format!("{prefix}{redacted}")
-                        };
-                        let _ = tx.try_send(msg);
+                            if let Some(d) = new_unterm {
+                                unterminated_delim = Some(d);
+                            }
+                            let target = redacted.len().saturating_sub(overlap);
+                            let split = redacted.floor_char_boundary(target);
+                            if split > 0 {
+                                emit(&redacted[..split]);
+                            }
+                            carry.push_str(&redacted[split..]);
+                        }
+                        wipe_secret_string(&mut redacted);
                     }
                 }
             }
+            buf.fill(0);
+            wipe_secret_string(&mut carry);
             drop(token);
         });
 }
@@ -1370,7 +1505,8 @@ fn next_new_cell_id(doc: &NotebookDocument) -> String {
 }
 
 struct SpawnedMarimo {
-    child: Child,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
     port: u16,
     pid: u32,
     token: EphemeralSessionToken,
@@ -1379,14 +1515,25 @@ struct SpawnedMarimo {
     doc_title: String,
 }
 
+struct MarimoSpawnSlots<'a> {
+    cancel: &'a AtomicBool,
+    child: &'a Mutex<Option<Child>>,
+    job: &'a Mutex<Option<ProcessJobObject>>,
+}
+
 fn spawn_managed_marimo_blocking(
     data_dir: &Path,
     doc_id: &str,
     profile: SecurityProfile,
     offline: bool,
     read_only: bool,
-    cancel: &AtomicBool,
+    slots: MarimoSpawnSlots<'_>,
 ) -> Result<SpawnedMarimo, String> {
+    let MarimoSpawnSlots {
+        cancel,
+        child: child_slot,
+        job: job_slot,
+    } = slots;
     if cancel.load(Ordering::Acquire) {
         return Err("Session launch cancelled.".into());
     }
@@ -1454,6 +1601,8 @@ fn spawn_managed_marimo_blocking(
         .prepare_launch_spec(doc_id, profile, offline, port, read_only)
         .map_err(|e| format!("Could not prepare marimo launch spec: {e}"))?;
     let cmd_res = build_marimo_command(&marimo_bin, &spec, &live.network_policy);
+    // Wrap immediately so any early return (including `spawn_managed_child` error) wipes the token.
+    let token = EphemeralSessionToken(std::mem::take(&mut spec.ephemeral_token));
     wipe_secret_string(&mut spec.loopback_url);
     let mut wipe_next = false;
     for arg in &mut spec.args {
@@ -1466,29 +1615,39 @@ fn spawn_managed_marimo_blocking(
             wipe_secret_string(arg);
         }
     }
-    let cmd = match cmd_res {
-        Ok(c) => c,
-        Err(e) => {
-            wipe_secret_string(&mut spec.ephemeral_token);
-            return Err(e);
-        }
-    };
-    if cancel.load(Ordering::Acquire) {
-        wipe_secret_string(&mut spec.ephemeral_token);
+    let cmd = cmd_res?;
+    if cancel.load(Ordering::SeqCst) {
         return Err("Session launch cancelled.".into());
     }
-    let child = spawn_managed_child(cmd)
+    let mut child = spawn_managed_child(cmd)
         .map_err(|e| format!("Could not spawn marimo ({}): {e}", marimo_bin.display()))?;
     let pid = child.id();
-    Ok(SpawnedMarimo {
-        child,
-        port: spec.port,
-        pid,
-        token: EphemeralSessionToken(spec.ephemeral_token),
-        network_policy: live.network_policy.clone(),
-        binary_label: middle_truncate(&marimo_bin.display().to_string(), 64),
-        doc_title: live.title.clone(),
-    })
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let job = ProcessJobObject::attach_pid(pid).ok();
+    // Publish `child` and `job` atomically (same `child_slot` -> `job_slot` lock order as
+    // `ManagedMarimoHandle::take_for_shutdown`) and re-check `cancel` so dropping `session_task`
+    // mid-spawn cannot leave an orphan child process behind.
+    {
+        let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+        let mut jg = job_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if !cancel.load(Ordering::SeqCst) {
+            *cg = Some(child);
+            *jg = job;
+            return Ok(SpawnedMarimo {
+                stdout,
+                stderr,
+                port: spec.port,
+                pid,
+                token,
+                network_policy: live.network_policy.clone(),
+                binary_label: middle_truncate(&marimo_bin.display().to_string(), 64),
+                doc_title: live.title.clone(),
+            });
+        }
+    }
+    terminate_child_blocking(Some(child), job);
+    Err("Session launch cancelled.".into())
 }
 
 fn drain_log_rx(rt: &mut NotebookRuntimeState, rx: &smol::channel::Receiver<String>) -> bool {
@@ -1545,7 +1704,7 @@ impl WorkspaceWindow {
                 }
                 (false, None, None)
             });
-            scrub_clipboard_if_matching(digest, cx);
+            scrub_clipboard_if_matching(digest, &this.service, cx);
             if let Some(doc_id) = stopped_doc {
                 this.record_notebook_interrupt_bg(doc_id, cx);
             }
@@ -1554,8 +1713,8 @@ impl WorkspaceWindow {
             }
         });
         let self_sub = cx.observe_self(|this, cx| {
-            let in_local = this.active_sphere == CloakSphere::Local && !this.help_open;
-            if in_local {
+            // Keep a live marimo session running when opening F1 Help inside the Local sphere.
+            if this.active_sphere == CloakSphere::Local {
                 return;
             }
             let rt = notebook_rt_entity(&this.window_id, cx);
@@ -1565,7 +1724,7 @@ impl WorkspaceWindow {
                     Some("Stopped managed marimo session when leaving the Local sphere.".into()),
                 )
             });
-            scrub_clipboard_if_matching(digest, cx);
+            scrub_clipboard_if_matching(digest, &this.service, cx);
             if let Some(doc_id) = stopped_doc {
                 this.record_notebook_interrupt_bg(doc_id, cx);
             }
@@ -1589,7 +1748,7 @@ impl WorkspaceWindow {
                     (false, None)
                 }
             });
-            scrub_clipboard_if_matching(digest, cx);
+            scrub_clipboard_if_matching(digest, &this.service, cx);
             if changed {
                 cx.notify();
             }
@@ -1637,7 +1796,7 @@ impl WorkspaceWindow {
             }
             (None, None)
         });
-        scrub_clipboard_if_matching(digest, cx);
+        scrub_clipboard_if_matching(digest, &self.service, cx);
         if let Some(doc_id) = stopped_doc {
             self.record_notebook_interrupt_bg(doc_id, cx);
         }
@@ -1922,7 +2081,7 @@ impl WorkspaceWindow {
                     res
                 });
                 terminate_child_async(child, job);
-                scrub_clipboard_if_matching(digest, cx);
+                scrub_clipboard_if_matching(digest, &self.service, cx);
                 if let Some(sid) = stopped_doc {
                     self.record_notebook_interrupt_bg(sid, cx);
                 }
@@ -1994,20 +2153,48 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
-        let ta = rt_ent.update(cx, |st, rt_cx| {
+        let next_ta = rt_ent.update(cx, |st, rt_cx| {
+            if st.edit_doc_id.as_deref() == Some(doc_id.as_str())
+                && st.edit_cell_id.as_deref() == Some(cell_id.as_str())
+            {
+                return None;
+            }
+            if let (Some(prev_doc), Some(prev_cid)) =
+                (st.edit_doc_id.clone(), st.edit_cell_id.clone())
+            {
+                let prev_text = st
+                    .edit_cell_textarea
+                    .as_ref()
+                    .map(|ta| ta.read(rt_cx).value().to_string())
+                    .or_else(|| st.edit_pending_sync.clone());
+                if let Some(text) = prev_text {
+                    let key = (prev_doc, prev_cid);
+                    if st.edit_saved_code.as_deref() == Some(text.as_str()) {
+                        st.edit_drafts.remove(&key);
+                    } else {
+                        st.edit_drafts.insert(key, text);
+                    }
+                }
+            }
+            let next_text = st
+                .edit_drafts
+                .get(&(doc_id.clone(), cell_id.clone()))
+                .cloned()
+                .unwrap_or_else(|| initial_code.clone());
             st.edit_doc_id = Some(doc_id);
             st.edit_cell_id = Some(cell_id);
+            st.edit_saved_code = Some(initial_code);
             st.edit_status = None;
             if st.edit_cell_textarea.is_none() {
-                st.edit_pending_sync = Some(initial_code.clone());
+                st.edit_pending_sync = Some(next_text.clone());
             } else {
                 st.edit_pending_sync = None;
             }
             rt_cx.notify();
-            st.edit_cell_textarea.clone()
+            Some((st.edit_cell_textarea.clone(), next_text))
         });
-        if let Some(ta) = ta {
-            ta.update(cx, |s, cx| s.set_value(initial_code, window, cx));
+        if let Some((Some(ta), next_text)) = next_ta {
+            ta.update(cx, |s, cx| s.set_value(next_text, window, cx));
         }
     }
 
@@ -2048,6 +2235,9 @@ impl WorkspaceWindow {
         };
         let rt_done = rt_ent.downgrade();
         let cid_msg = cell_id.clone();
+        let saved_doc = doc_id.clone();
+        let saved_cell = cell_id.clone();
+        let saved_code = code.clone();
         let save_gen = rt_ent.update(cx, |st, rt_cx| {
             st.edit_save_gen = st.edit_save_gen.saturating_add(1);
             st.edit_status = Some(if commit_now {
@@ -2114,9 +2304,31 @@ impl WorkspaceWindow {
                     Ok::<_, String>((svc.snapshot(), doc, msg))
                 })
                 .await;
+            let save_ok = res.is_ok();
             let _ = rt_done.update(cx, |st, rt_cx| {
+                let mut changed = false;
+                if save_ok {
+                    let key = (saved_doc, saved_cell);
+                    let is_active = st.edit_doc_id.as_deref() == Some(key.0.as_str())
+                        && st.edit_cell_id.as_deref() == Some(key.1.as_str());
+                    if is_active {
+                        st.edit_drafts.remove(&key);
+                        if commit_now {
+                            st.edit_saved_code = Some(saved_code);
+                        }
+                    } else if st
+                        .edit_drafts
+                        .get(&key)
+                        .is_some_and(|draft| draft == &saved_code)
+                    {
+                        st.edit_drafts.remove(&key);
+                    }
+                }
                 if st.edit_save_gen == save_gen {
                     st.edit_status = None;
+                    changed = true;
+                }
+                if changed {
                     rt_cx.notify();
                 }
             });
@@ -2185,6 +2397,7 @@ impl WorkspaceWindow {
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
         let cancel = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let job_slot: Arc<Mutex<Option<ProcessJobObject>>> = Arc::new(Mutex::new(None));
         let (captured_gen, read_only, prev_digest) = rt_ent.update(cx, |st, rt_cx| {
             let (_, _, d) = st.stop_all(false, None);
             let ro = st.session_read_only;
@@ -2203,23 +2416,27 @@ impl WorkspaceWindow {
             st.session_handle = Some(ManagedMarimoHandle {
                 cancel: Arc::clone(&cancel),
                 child: Arc::clone(&child_slot),
-                job: None,
+                job: Arc::clone(&job_slot),
             });
             rt_cx.notify();
             (st.session_gen, ro, d)
         });
-        scrub_clipboard_if_matching(prev_digest, cx);
+        scrub_clipboard_if_matching(prev_digest, &self.service, cx);
 
         let data_dir = self.service.data_dir();
+        let svc_clip = self.service.clone();
         let doc_id = doc.document_id.clone();
-        let (profile, offline, expected_svc_gen) = (
+        let (profile, offline, expected_svc_gen, expected_policy_epoch) = (
             sess.security_profile,
             sess.offline_session_enforced,
             sess.service_generation,
+            sess.policy_epoch,
         );
         let weak_rt = rt_ent.downgrade();
         let weak_ui = ui_ent.downgrade();
         let cancel_spawn = Arc::clone(&cancel);
+        let child_slot_spawn = Arc::clone(&child_slot);
+        let job_slot_spawn = Arc::clone(&job_slot);
         let data_dir_spawn = data_dir.clone();
 
         let task = cx.spawn(async move |weak, cx| {
@@ -2233,11 +2450,15 @@ impl WorkspaceWindow {
                         profile,
                         offline,
                         read_only,
-                        &cancel_spawn,
+                        MarimoSpawnSlots {
+                            cancel: &cancel_spawn,
+                            child: &child_slot_spawn,
+                            job: &job_slot_spawn,
+                        },
                     )
                 })
                 .await;
-            let mut spawned = match spawned {
+            let spawned = match spawned {
                 Ok(s) => s,
                 Err(err) => {
                     let _ = weak_rt.update(cx, |st, rt_cx| {
@@ -2252,40 +2473,60 @@ impl WorkspaceWindow {
                 }
             };
 
-            let stdout = spawned.child.stdout.take();
-            let stderr = spawned.child.stderr.take();
-            let job = ProcessJobObject::attach_pid(spawned.pid).ok();
+            let stdout = spawned.stdout;
+            let stderr = spawned.stderr;
             let port = spawned.port;
             let pid = spawned.pid;
-            let doc_title = spawned.doc_title.clone();
-            let binary_label = spawned.binary_label.clone();
-            let net_policy = spawned.network_policy.clone();
+            let doc_title = spawned.doc_title;
+            let binary_label = spawned.binary_label;
+            let net_policy = spawned.network_policy;
             let tok_out = EphemeralSessionToken(spawned.token.as_str().to_owned());
             let tok_err = EphemeralSessionToken(spawned.token.as_str().to_owned());
             let tok_store = spawned.token;
-            *child_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(spawned.child);
 
-            let still_ok = !cancel.load(Ordering::Acquire)
-                && weak
-                    .read_with(cx, |this, cx| {
-                        let live = this.session.read(cx);
-                        !live.locked
-                            && live.service_generation == expected_svc_gen
-                            && this.active_sphere == CloakSphere::Local
-                            && !this.help_open
-                    })
-                    .unwrap_or(false)
-                && weak_ui
-                    .read_with(cx, |u, _| u.break_ui_mode == BreakUiMode::Normal)
-                    .unwrap_or(false)
+            let posture_ok = |policy: &NotebookNetworkPolicy, cx: &mut AsyncApp| -> bool {
+                !cancel.load(Ordering::Acquire)
+                    && weak
+                        .read_with(cx, |this, cx| {
+                            let live = this.session.read(cx);
+                            !live.locked
+                                && live.service_generation == expected_svc_gen
+                                && live.policy_epoch == expected_policy_epoch
+                                && policy
+                                    .validate_for_profile(
+                                        live.security_profile,
+                                        live.offline_session_enforced,
+                                    )
+                                    .is_ok()
+                                && this.active_sphere == CloakSphere::Local
+                        })
+                        .unwrap_or(false)
+                    && weak_ui
+                        .read_with(cx, |u, _| u.break_ui_mode == BreakUiMode::Normal)
+                        .unwrap_or(false)
+            };
+            let abort_spawned = |cx: &mut AsyncApp| {
+                cancel.store(true, Ordering::SeqCst);
+                let (c, j) = {
+                    let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut jg = job_slot.lock().unwrap_or_else(|e| e.into_inner());
+                    (cg.take(), jg.take())
+                };
+                terminate_child_async(c, j);
+                let _ = weak_rt.update(cx, |st, rt_cx| {
+                    if st.session_gen == captured_gen {
+                        st.session_handle = None;
+                        st.session_token = None;
+                        st.session_phase = MarimoSessionPhase::Idle;
+                        rt_cx.notify();
+                    }
+                });
+            };
+
+            let still_ok = posture_ok(&net_policy, cx)
                 && weak_rt
                     .update(cx, |st, rt_cx| {
-                        if st.session_gen != captured_gen {
-                            return false;
-                        }
-                        if let Some(h) = st.session_handle.as_mut() {
-                            h.job = job;
-                        } else {
+                        if st.session_gen != captured_gen || st.session_handle.is_none() {
                             return false;
                         }
                         st.session_token = Some(tok_store);
@@ -2303,14 +2544,7 @@ impl WorkspaceWindow {
                     .unwrap_or(false);
 
             if !still_ok {
-                let c = child_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-                terminate_child_async(c, None);
-                let _ = weak_rt.update(cx, |st, _| {
-                    if st.session_gen == captured_gen {
-                        st.session_handle = None;
-                        st.session_token = None;
-                    }
-                });
+                abort_spawned(cx);
                 return;
             }
 
@@ -2415,6 +2649,10 @@ impl WorkspaceWindow {
                 return;
             }
 
+            if !posture_ok(&net_policy, cx) {
+                abort_spawned(cx);
+                return;
+            }
             let dd_rec = data_dir.clone();
             let did_rec = doc_id.clone();
             let cancel_rec = Arc::clone(&cancel);
@@ -2432,31 +2670,33 @@ impl WorkspaceWindow {
                 return;
             }
             let started_at = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
-            let became_running = weak_rt
-                .update(cx, |st, rt_cx| {
-                    if st.session_gen != captured_gen {
-                        return false;
-                    }
-                    drain_log_rx(st, &log_rx);
-                    st.session_phase = MarimoSessionPhase::Running {
-                        doc_id: doc_id.clone(),
-                        doc_title: doc_title.clone(),
-                        port,
-                        pid,
-                        read_only,
-                        network_policy: net_policy,
-                        started_at,
-                        binary_label,
-                    };
-                    st.session_notice = Some(format!(
-                        "Managed marimo session verified healthy at http://127.0.0.1:{port}/. \
-                         Session token is kept strictly in memory."
-                    ));
-                    rt_cx.notify();
-                    true
-                })
-                .unwrap_or(false);
+            let became_running = posture_ok(&net_policy, cx)
+                && weak_rt
+                    .update(cx, |st, rt_cx| {
+                        if st.session_gen != captured_gen || st.session_handle.is_none() {
+                            return false;
+                        }
+                        drain_log_rx(st, &log_rx);
+                        st.session_phase = MarimoSessionPhase::Running {
+                            doc_id: doc_id.clone(),
+                            doc_title: doc_title.clone(),
+                            port,
+                            pid,
+                            read_only,
+                            network_policy: net_policy,
+                            started_at,
+                            binary_label,
+                        };
+                        st.session_notice = Some(format!(
+                            "Managed marimo session verified healthy at http://127.0.0.1:{port}/. \
+                             Session token is kept strictly in memory."
+                        ));
+                        rt_cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
             if !became_running {
+                abort_spawned(cx);
                 return;
             }
 
@@ -2493,6 +2733,7 @@ impl WorkspaceWindow {
                     }
                 }
                 let mut exit_digest = None;
+                let mut recorded_own_exit = false;
                 let keep_going = weak_rt
                     .update(cx, |st, rt_cx| {
                         if st.session_gen != captured_gen {
@@ -2500,6 +2741,7 @@ impl WorkspaceWindow {
                         }
                         let notify = drain_log_rx(st, &log_rx);
                         if let Some(status) = exited {
+                            recorded_own_exit = true;
                             st.session_handle = None;
                             st.session_token = None;
                             st.token_copied_at = None;
@@ -2528,19 +2770,25 @@ impl WorkspaceWindow {
                     })
                     .unwrap_or(false);
                 if exit_digest.is_some() {
-                    cx.update(|cx| scrub_clipboard_if_matching(exit_digest.take(), cx));
+                    let svc_ref = &svc_clip;
+                    cx.update(|cx| scrub_clipboard_if_matching(exit_digest.take(), svc_ref, cx));
                 }
                 if !keep_going {
-                    let dd_end = data_dir.clone();
-                    let did_end = doc_id.clone();
-                    let _ = cx
-                        .background_executor()
-                        .spawn(async move {
-                            if let Ok(mut svc) = NotebookService::open_live(&dd_end) {
-                                let _ = svc.interrupt(&did_end);
-                            }
-                        })
-                        .await;
+                    if exited.is_some() && recorded_own_exit && !cancel.load(Ordering::Acquire) {
+                        let dd_end = data_dir.clone();
+                        let did_end = doc_id.clone();
+                        let cancel_end = Arc::clone(&cancel);
+                        let _ = cx
+                            .background_executor()
+                            .spawn(async move {
+                                if !cancel_end.load(Ordering::Acquire)
+                                    && let Ok(mut svc) = NotebookService::open_live(&dd_end)
+                                {
+                                    let _ = svc.interrupt(&did_end);
+                                }
+                            })
+                            .await;
+                    }
                     return;
                 }
             }
@@ -2572,7 +2820,7 @@ impl WorkspaceWindow {
             res
         });
         terminate_child_async(child, job);
-        scrub_clipboard_if_matching(digest, cx);
+        scrub_clipboard_if_matching(digest, &self.service, cx);
         if stopped && let Some(doc_id) = stopped_doc {
             self.record_notebook_interrupt_bg(doc_id, cx);
         }
@@ -2660,7 +2908,11 @@ impl WorkspaceWindow {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(secret));
+        let _ = self
+            .service
+            .set_owned_clipboard_secret(Some(OWNED_CLIPBOARD_MARKER.to_owned()));
         let weak_rt = rt_ent.downgrade();
+        let svc_clip = self.service.clone();
         let clear_task = cx.spawn(async move |_, cx| {
             cx.background_executor().timer(TOKEN_CLIPBOARD_TTL).await;
             cx.update(|cx| {
@@ -2668,7 +2920,7 @@ impl WorkspaceWindow {
                     .update(cx, |st, _| st.take_clipboard_digest(Some(seq)))
                     .ok()
                     .flatten();
-                scrub_clipboard_if_matching(digest, cx);
+                scrub_clipboard_if_matching(digest, &svc_clip, cx);
             });
         });
         rt_ent.update(cx, |st, _| {
@@ -3378,9 +3630,10 @@ impl WorkspaceWindow {
         };
 
         let win_hook_id = self.window_id.clone();
+        let win_hook_svc = self.service.clone();
         local_page_shell("local-notebooks-page")
             .child(window_mount_hook(move |window, cx| {
-                ensure_notebook_rt_window_bound(&win_hook_id, window, cx);
+                ensure_notebook_rt_window_bound(&win_hook_id, &win_hook_svc, window, cx);
             }))
             .child(page_header(
                 format!(

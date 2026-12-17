@@ -2481,7 +2481,10 @@ mod linux_native_shell {
             ];
             let pr = unsafe { poll(pfds.as_mut_ptr(), 2, -1) };
             if pr < 0 {
-                continue;
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
             }
             if (pfds[0].revents & POLL_FATAL) != 0 || (pfds[1].revents & POLL_FATAL) != 0 {
                 break;
@@ -2721,6 +2724,7 @@ mod linux_native_shell {
         app_name: &str,
         title: &str,
         body: &str,
+        play_sound: bool,
     ) -> Result<(), PlatformError> {
         let non_empty = |k: &str| {
             std::env::var(k)
@@ -2734,16 +2738,22 @@ mod linux_native_shell {
                 "Linux desktop notification bus or display is unavailable.".into(),
             ));
         }
-        if let Some(bin) = find_binary("notify-send")
-            && Command::new(bin)
-                .args(["--app-name", app_name, "--", title, body])
+        if let Some(bin) = find_binary("notify-send") {
+            let mut cmd = Command::new(bin);
+            cmd.args(["--app-name", app_name]);
+            if !play_sound {
+                cmd.args(["-h", "boolean:suppress-sound:true"]);
+            }
+            if cmd
+                .args(["--", title, body])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success())
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
         }
         if let Some(bin) = find_binary("gdbus") {
             let gvariant_str =
@@ -2751,6 +2761,11 @@ mod linux_native_shell {
             let gv_app = gvariant_str(app_name);
             let gv_title = gvariant_str(title);
             let gv_body = gvariant_str(body);
+            let hints = if play_sound {
+                "@a{sv} {}"
+            } else {
+                "{'suppress-sound': <true>}"
+            };
             let status = Command::new(bin)
                 .args([
                     "call",
@@ -2767,7 +2782,7 @@ mod linux_native_shell {
                     &gv_title,
                     &gv_body,
                     "@as []",
-                    "@a{sv} {}",
+                    hints,
                     "int32 5000",
                 ])
                 .stdin(Stdio::null())
@@ -2797,6 +2812,7 @@ pub(crate) fn post_linux_redacted_notification(
     app_name: &str,
     title: &str,
     body: &str,
+    play_sound: bool,
 ) -> Result<(), PlatformError> {
-    linux_native_shell::post_linux_redacted_notification(app_name, title, body)
+    linux_native_shell::post_linux_redacted_notification(app_name, title, body, play_sound)
 }

@@ -1603,7 +1603,7 @@ mod macos_native_shell {
     use std::ffi::{CStr, c_char, c_int, c_ulong, c_void};
     use std::process::{Command, Stdio};
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -1613,6 +1613,7 @@ mod macos_native_shell {
     const NS_IMAGE_LEADING: isize = 7;
     const RTLD_LAZY: c_int = 1;
     const RTLD_LOCAL: c_int = 0;
+    const UN_AUTH_OPTION_SOUND: usize = 1 << 1;
     const UN_AUTH_OPTION_ALERT: usize = 1 << 2;
     const BLOCK_IS_GLOBAL: c_int = 1 << 28;
     const BLOCK_HAS_SIGNATURE: c_int = 1 << 30;
@@ -2343,7 +2344,7 @@ mod macos_native_shell {
         _invoke: noop_err_completion,
         _descriptor: &raw const ERR_DESC,
     };
-    static UN_AUTH_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static UN_AUTH_OPTIONS_REQUESTED: AtomicUsize = AtomicUsize::new(0);
 
     fn has_main_bundle_identifier() -> bool {
         let cls = unsafe { objc_getClass(c"NSBundle".as_ptr()) };
@@ -2368,7 +2369,7 @@ mod macos_native_shell {
         unsafe { msg_bool_ptr(path, sel(c"hasSuffix:"), suffix.as_ptr()) }
     }
 
-    fn try_post_user_notification(id: &str, title: &str, body: &str) -> bool {
+    fn try_post_user_notification(id: &str, title: &str, body: &str, play_sound: bool) -> bool {
         if !has_main_bundle_identifier() {
             return false;
         }
@@ -2390,7 +2391,14 @@ mod macos_native_shell {
         if center.is_null() {
             return false;
         }
-        if !UN_AUTH_REQUESTED.swap(true, Ordering::SeqCst) {
+        let auth_opts = if play_sound {
+            UN_AUTH_OPTION_ALERT | UN_AUTH_OPTION_SOUND
+        } else {
+            UN_AUTH_OPTION_ALERT
+        };
+        if (UN_AUTH_OPTIONS_REQUESTED.fetch_or(auth_opts, Ordering::SeqCst) & auth_opts)
+            != auth_opts
+        {
             let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *const GlobalAuthBlock) = unsafe {
                 std::mem::transmute::<
                     unsafe extern "C" fn(),
@@ -2401,7 +2409,7 @@ mod macos_native_shell {
                 f(
                     center,
                     sel(c"requestAuthorizationWithOptions:completionHandler:"),
-                    UN_AUTH_OPTION_ALERT,
+                    auth_opts,
                     &raw const AUTH_BLOCK,
                 );
             }
@@ -2421,9 +2429,20 @@ mod macos_native_shell {
             unsafe { objc_release(content) };
             return false;
         };
+        let sound = if play_sound {
+            let sound_cls = unsafe { objc_getClass(c"UNNotificationSound".as_ptr()) };
+            if sound_cls.is_null() {
+                ptr::null()
+            } else {
+                unsafe { msg_ptr(sound_cls, sel(c"defaultSound")) }.cast_const()
+            }
+        } else {
+            ptr::null()
+        };
         unsafe {
             msg_void_ptr(content, sel(c"setTitle:"), ns_title.as_ptr());
             msg_void_ptr(content, sel(c"setBody:"), ns_body.as_ptr());
+            msg_void_ptr(content, sel(c"setSound:"), sound);
         }
         let req = unsafe {
             msg_ptr_3(
@@ -2464,18 +2483,25 @@ mod macos_native_shell {
         id: &str,
         title: &str,
         body: &str,
+        play_sound: bool,
     ) -> Result<(), PlatformError> {
         let _pool = PoolGuard::push();
-        if try_post_user_notification(id, title, body) {
+        if try_post_user_notification(id, title, body, play_sound) {
             return Ok(());
         }
         // Unbundled binary fallback: pass title/body strictly via argv (zero shell/script interpolation).
+        let display_line = if play_sound {
+            "display notification (item 1 of argv) with title (item 2 of argv) \
+             sound name \"default\""
+        } else {
+            "display notification (item 1 of argv) with title (item 2 of argv)"
+        };
         let status = Command::new("/usr/bin/osascript")
             .args([
                 "-e",
                 "on run argv",
                 "-e",
-                "display notification (item 1 of argv) with title (item 2 of argv)",
+                display_line,
                 "-e",
                 "end run",
                 "--",
@@ -2508,6 +2534,7 @@ pub(crate) fn post_macos_redacted_notification(
     id: &str,
     title: &str,
     body: &str,
+    play_sound: bool,
 ) -> Result<(), PlatformError> {
-    macos_native_shell::post_macos_redacted_notification(id, title, body)
+    macos_native_shell::post_macos_redacted_notification(id, title, body, play_sound)
 }

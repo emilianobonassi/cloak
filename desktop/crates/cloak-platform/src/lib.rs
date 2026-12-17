@@ -317,8 +317,14 @@ impl Default for NativeNotificationSink {
     }
 }
 
-impl NotificationSink for NativeNotificationSink {
-    fn post_redacted(&self, id: &str, title: &str, body: &str) -> Result<(), PlatformError> {
+impl NativeNotificationSink {
+    pub fn post_redacted_with_sound(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+        play_sound: bool,
+    ) -> Result<(), PlatformError> {
         let clean_id = sanitize_notification_text(id, 128);
         let clean_title = sanitize_notification_text(title, 120);
         let clean_body = sanitize_notification_text(body, 240);
@@ -336,7 +342,12 @@ impl NotificationSink for NativeNotificationSink {
         #[cfg(target_os = "macos")]
         {
             let _ = app_name;
-            macos::post_macos_redacted_notification(&clean_id, &clean_title, &clean_body)
+            macos::post_macos_redacted_notification(
+                &clean_id,
+                &clean_title,
+                &clean_body,
+                play_sound,
+            )
         }
         #[cfg(target_os = "windows")]
         {
@@ -347,18 +358,29 @@ impl NotificationSink for NativeNotificationSink {
             } else {
                 &app_id
             };
-            windows::post_windows_redacted_notification(app_id, &clean_title, &clean_body)
+            windows::post_windows_redacted_notification(
+                app_id,
+                &clean_title,
+                &clean_body,
+                play_sound,
+            )
         }
         #[cfg(target_os = "linux")]
         {
             let _ = clean_id;
-            linux::post_linux_redacted_notification(app_name, &clean_title, &clean_body)
+            linux::post_linux_redacted_notification(app_name, &clean_title, &clean_body, play_sound)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
-            let _ = (clean_body, app_name);
+            let _ = (clean_body, app_name, play_sound);
             Err(PlatformError::Unsupported("unsupported host OS"))
         }
+    }
+}
+
+impl NotificationSink for NativeNotificationSink {
+    fn post_redacted(&self, id: &str, title: &str, body: &str) -> Result<(), PlatformError> {
+        self.post_redacted_with_sound(id, title, body, true)
     }
 }
 

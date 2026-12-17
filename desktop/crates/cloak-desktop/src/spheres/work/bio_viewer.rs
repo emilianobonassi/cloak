@@ -6,7 +6,7 @@
 //! - Bounded atom rendering cap (`12_000` atoms per model) with automatic `CA`/`P` backbone
 //!   fallback and explicit badges when structures exceed the detail cap.
 //! - Multi-model / conformation trajectory switcher with radius of gyration (Rg) and
-//!   `CA`/`P` RMSD relative to model 1.
+//!   unaligned, translation-centered `CA`/`P` RMSD relative to model 1 (no Kabsch rotation).
 //! - Depth-sorted painter's algorithm with SDF-rounded GPU quads (diffuse + specular dot),
 //!   depth fog, Light/Dark mode palettes, drag-to-orbit, scroll/pinch-to-zoom, and accessible
 //!   toolbar controls.
@@ -890,9 +890,10 @@ fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
             return Err("Structure load cancelled.".into());
         }
         if line.starts_with("HEADER") && header.is_none() {
-            let chars: Vec<char> = line.chars().collect();
-            let cls = pdb_col(&chars, 10, 50);
-            let pdb_id = pdb_col(&chars, 62, 66);
+            chars_buf.clear();
+            chars_buf.extend(line.chars().take(80));
+            let cls = pdb_col(&chars_buf, 10, 50);
+            let pdb_id = pdb_col(&chars_buf, 62, 66);
             let combined = match (pdb_id.is_empty(), cls.is_empty()) {
                 (false, false) => format!("{pdb_id} · {cls}"),
                 (false, true) => pdb_id,
@@ -903,8 +904,9 @@ fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                 header = Some(sanitize_single_line(&combined, 120));
             }
         } else if line.starts_with("TITLE ") {
-            let chars: Vec<char> = line.chars().collect();
-            let part = pdb_col(&chars, 10, 80);
+            chars_buf.clear();
+            chars_buf.extend(line.chars().take(80));
+            let part = pdb_col(&chars_buf, 10, 80);
             if !part.is_empty() && title_parts.len() < 8 {
                 title_parts.push(part);
             }
@@ -919,10 +921,11 @@ fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
         } else if line.starts_with("TER") {
             cur.pending_break = true;
         } else if line.starts_with("CONECT") && conect.len() < MAX_RENDER_BONDS * 2 {
-            let chars: Vec<char> = line.chars().collect();
-            if let Ok(src) = pdb_col(&chars, 6, 11).parse::<u32>() {
+            chars_buf.clear();
+            chars_buf.extend(line.chars().take(80));
+            if let Ok(src) = pdb_col(&chars_buf, 6, 11).parse::<u32>() {
                 for start in [11, 16, 21, 26] {
-                    if let Ok(dst) = pdb_col(&chars, start, start + 5).parse::<u32>()
+                    if let Ok(dst) = pdb_col(&chars_buf, start, start + 5).parse::<u32>()
                         && dst != src
                     {
                         conect.push((src, dst));
@@ -977,7 +980,7 @@ fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                 )
             } else {
                 chars_buf.clear();
-                chars_buf.extend(line.chars());
+                chars_buf.extend(line.chars().take(80));
                 if chars_buf.len() < 54 {
                     continue;
                 }
@@ -1164,13 +1167,29 @@ fn parse_xyz(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
     })
 }
 
-fn tokenize_cif_line(line: &str, out: &mut Vec<(String, bool)>) {
+fn tokenize_cif_line(
+    line: &str,
+    out: &mut Vec<(String, bool)>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let bytes = line.as_bytes();
     let len = bytes.len();
-    let mut i = 0;
+    let mut i = 0usize;
+    let mut next_check = 4_096usize;
+    let check_cancel = |pos: usize, next: &mut usize| -> Result<(), String> {
+        if pos >= *next {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Structure load cancelled.".into());
+            }
+            *next = pos.saturating_add(4_096);
+        }
+        Ok(())
+    };
     while i < len {
+        check_cancel(i, &mut next_check)?;
         while i < len && bytes[i].is_ascii_whitespace() {
             i += 1;
+            check_cancel(i, &mut next_check)?;
         }
         if i >= len || bytes[i] == b'#' {
             break;
@@ -1184,6 +1203,7 @@ fn tokenize_cif_line(line: &str, out: &mut Vec<(String, bool)>) {
                     break;
                 }
                 i += 1;
+                check_cancel(i, &mut next_check)?;
             }
             out.push((line[start..i].to_owned(), true));
             if i < len && bytes[i] == q {
@@ -1193,10 +1213,12 @@ fn tokenize_cif_line(line: &str, out: &mut Vec<(String, bool)>) {
             let start = i;
             while i < len && !bytes[i].is_ascii_whitespace() {
                 i += 1;
+                check_cancel(i, &mut next_check)?;
             }
             out.push((line[start..i].to_owned(), false));
         }
     }
+    Ok(())
 }
 
 fn is_cif_keyword(tok: &str, quoted: bool) -> bool {
@@ -1330,7 +1352,7 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                 in_semicolon = false;
                 line_tokens.push((std::mem::take(&mut semi_buf), true));
                 if !rest.is_empty() {
-                    tokenize_cif_line(rest, &mut line_tokens);
+                    tokenize_cif_line(rest, &mut line_tokens, cancel)?;
                 }
             } else if semi_buf.len() < 1024 {
                 let rem = 1024 - semi_buf.len();
@@ -1352,10 +1374,13 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
             semi_buf.push_str(&trimmed[..take]);
             continue;
         } else {
-            tokenize_cif_line(line, &mut line_tokens);
+            tokenize_cif_line(line, &mut line_tokens, cancel)?;
         }
 
-        for (tok, quoted) in line_tokens.drain(..) {
+        for (tok_ix, (tok, quoted)) in line_tokens.drain(..).enumerate() {
+            if tok_ix & 4095 == 0 && tok_ix > 0 && cancel.load(Ordering::Relaxed) {
+                return Err("Structure load cancelled.".into());
+            }
             if let Mode::LoopHeaders = mode {
                 if !quoted && tok.starts_with('_') {
                     headers.push(tok);
@@ -2586,7 +2611,7 @@ impl WorkWorkbenchView {
             };
             let conf_sub = if mol.models.len() > 1 && model_ix > 0 {
                 format!(
-                    "Rg {:.2} Å · RMSD {:.2} Å vs M1",
+                    "Rg {:.2} Å · Unaligned RMSD {:.2} Å vs M1 (centered, no rotation)",
                     model.rg_angstrom, model.rmsd_vs_first
                 )
             } else {

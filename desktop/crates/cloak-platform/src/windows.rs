@@ -1468,6 +1468,7 @@ mod windows_native_shell {
     const NIF_TIP: u32 = 0x0000_0004;
     const NIF_INFO: u32 = 0x0000_0010;
     const NIIF_INFO: u32 = 0x0000_0001;
+    const NIIF_NOSOUND: u32 = 0x0000_0010;
     const MF_STRING: u32 = 0x0000_0000;
     const MF_GRAYED: u32 = 0x0000_0001;
     const MF_SEPARATOR: u32 = 0x0000_0800;
@@ -1630,7 +1631,7 @@ mod windows_native_shell {
         stopping: AtomicBool,
         callback: TrayEventCallback,
         state: Mutex<TrayMenuState>,
-        balloons: Mutex<VecDeque<(String, String)>>,
+        balloons: Mutex<VecDeque<(String, String, bool)>>,
     }
 
     static CLASS_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -1756,11 +1757,15 @@ mod windows_native_shell {
                     true
                 }
                 WM_APP_BALLOON => {
-                    while let Some((title, body)) =
+                    while let Some((title, body, play_sound)) =
                         shared.balloons.lock().ok().and_then(|mut q| q.pop_front())
                     {
                         let mut nid = NotifyIconDataW::new(hwnd, shared.u_id, NIF_INFO);
-                        nid._dw_info_flags = NIIF_INFO;
+                        nid._dw_info_flags = if play_sound {
+                            NIIF_INFO
+                        } else {
+                            NIIF_INFO | NIIF_NOSOUND
+                        };
                         copy_wide_trunc(&mut nid.sz_info_title, &title);
                         // Win32 treats an empty `szInfo` as "dismiss active balloon".
                         let info_text = if body.is_empty() {
@@ -1847,8 +1852,11 @@ mod windows_native_shell {
         nid._h_icon = unsafe { LoadIconW(ptr::null_mut(), idi_app) };
         copy_wide_trunc(&mut nid.sz_tip, &format_tooltip(&shared, &init_state));
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        if added == 0 || shared.stopping.load(Ordering::SeqCst) {
-            if added != 0 {
+        let cleanup = |delete_icon: bool| {
+            shared.stopping.store(true, Ordering::SeqCst);
+            let _ =
+                ACTIVE_TRAY_HWND.compare_exchange(hwnd_raw, 0, Ordering::SeqCst, Ordering::SeqCst);
+            if delete_icon {
                 let del = NotifyIconDataW::new(hwnd, shared.u_id, 0);
                 unsafe { Shell_NotifyIconW(NIM_DELETE, &del) };
             }
@@ -1859,11 +1867,17 @@ mod windows_native_shell {
                 DestroyWindow(hwnd);
                 UnregisterClassW(class_name.as_ptr(), hinst);
             }
+        };
+        if added == 0 || shared.stopping.load(Ordering::SeqCst) {
+            cleanup(added != 0);
             let _ = ready_tx.send(Err("Win32 Shell_NotifyIconW(NIM_ADD) failed.".into()));
             return;
         }
-        ACTIVE_TRAY_HWND.store(hwnd_raw, Ordering::SeqCst);
-        let _ = ready_tx.send(Ok(hwnd_raw));
+        let _ = ACTIVE_TRAY_HWND.compare_exchange(0, hwnd_raw, Ordering::SeqCst, Ordering::SeqCst);
+        if ready_tx.send(Ok(hwnd_raw)).is_err() || shared.stopping.load(Ordering::SeqCst) {
+            cleanup(true);
+            return;
+        }
 
         let mut msg = Msg {
             _hwnd: ptr::null_mut(),
@@ -1884,16 +1898,7 @@ mod windows_native_shell {
             }
         }
 
-        let _ = ACTIVE_TRAY_HWND.compare_exchange(hwnd_raw, 0, Ordering::SeqCst, Ordering::SeqCst);
-        let del = NotifyIconDataW::new(hwnd, shared.u_id, 0);
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &del) };
-        if let Ok(mut m) = tray_map().lock() {
-            m.remove(&hwnd_raw);
-        }
-        unsafe {
-            DestroyWindow(hwnd);
-            UnregisterClassW(class_name.as_ptr(), hinst);
-        }
+        cleanup(true);
     }
 
     /// Live Win32 `Shell_NotifyIconW` system tray icon with hidden message-only window.
@@ -1933,7 +1938,7 @@ mod windows_native_shell {
                 state: Mutex::new(config.initial_state),
                 balloons: Mutex::new(VecDeque::new()),
             });
-            let (tx, rx) = mpsc::sync_channel(1);
+            let (tx, rx) = mpsc::sync_channel(0);
             let s_worker = Arc::clone(&shared);
             let handle = std::thread::Builder::new()
                 .name("cloak-win32-tray".into())
@@ -1946,9 +1951,11 @@ mod windows_native_shell {
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         timed_out = true;
                         shared.stopping.store(true, Ordering::SeqCst);
+                        drop(rx);
                         Err("Win32 tray initialization timed out.".into())
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        shared.stopping.store(true, Ordering::SeqCst);
                         Err("Win32 tray thread exited before initialization.".into())
                     }
                 }
@@ -2018,23 +2025,32 @@ mod windows_native_shell {
         }
     }
 
-    fn try_post_tray_balloon(title: &str, body: &str) -> bool {
+    fn try_post_tray_balloon(title: &str, body: &str, play_sound: bool) -> bool {
         let hwnd = ACTIVE_TRAY_HWND.load(Ordering::SeqCst);
         if hwnd == 0 {
             return false;
         }
-        let shared = tray_map().lock().ok().and_then(|m| m.get(&hwnd).cloned());
-        let Some(shared) = shared else {
+        // Hold `tray_map` across the stopping check, enqueue, and non-blocking `PostMessageW` so
+        // `cleanup` cannot remove and destroy/recycle `hwnd` mid-post. Lock order is strictly
+        // `tray_map` -> `shared.balloons`; `tray_wnd_proc` drops `tray_map` before taking
+        // `shared.balloons`, and `PostMessageW` never re-enters `tray_wnd_proc` synchronously.
+        let Ok(map) = tray_map().lock() else {
             return false;
         };
-        if let Ok(mut q) = shared.balloons.lock() {
-            if q.len() >= 16 {
-                q.pop_front();
-            }
-            q.push_back((title.to_owned(), body.to_owned()));
-        } else {
+        let Some(shared) = map.get(&hwnd) else {
+            return false;
+        };
+        if shared.stopping.load(Ordering::SeqCst) {
             return false;
         }
+        let Ok(mut q) = shared.balloons.lock() else {
+            return false;
+        };
+        if q.len() >= 16 {
+            q.pop_front();
+        }
+        q.push_back((title.to_owned(), body.to_owned(), play_sound));
+        drop(q);
         unsafe { PostMessageW(hwnd as *mut c_void, WM_APP_BALLOON, 0, 0) != 0 }
     }
 
@@ -2061,8 +2077,9 @@ mod windows_native_shell {
         app_id: &str,
         title: &str,
         body: &str,
+        play_sound: bool,
     ) -> Result<(), PlatformError> {
-        if try_post_tray_balloon(title, body) {
+        if try_post_tray_balloon(title, body, play_sound) {
             return Ok(());
         }
         let safe_id: String = app_id
@@ -2077,6 +2094,11 @@ mod windows_native_shell {
         };
         let xml_title = escape_xml(title);
         let xml_body = escape_xml(body);
+        let audio_xml = if play_sound {
+            ""
+        } else {
+            "<audio silent=\"true\"/>"
+        };
         // Every single quote in title/body is escaped to `&apos;` and `aumid` is strict ASCII.
         let script = format!(
             "$ErrorActionPreference='Stop';\
@@ -2086,7 +2108,7 @@ mod windows_native_shell {
              Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]|Out-Null;\
              $x='<toast><visual><binding template=\"ToastGeneric\">\
              <text>{xml_title}</text><text>{xml_body}</text>\
-             </binding></visual></toast>';\
+             </binding></visual>{audio_xml}</toast>';\
              $d=New-Object Windows.Data.Xml.Dom.XmlDocument;$d.LoadXml($x);\
              $t=[Windows.UI.Notifications.ToastNotification]::new($d);\
              [Windows.UI.Notifications.ToastNotificationManager]::\
@@ -2140,6 +2162,7 @@ pub(crate) fn post_windows_redacted_notification(
     app_id: &str,
     title: &str,
     body: &str,
+    play_sound: bool,
 ) -> Result<(), PlatformError> {
-    windows_native_shell::post_windows_redacted_notification(app_id, title, body)
+    windows_native_shell::post_windows_redacted_notification(app_id, title, body, play_sound)
 }
