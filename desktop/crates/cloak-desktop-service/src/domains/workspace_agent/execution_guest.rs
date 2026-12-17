@@ -988,6 +988,7 @@ fn resolve_host_launcher(data_dir: &Path) -> Result<ResolvedHostLauncher, String
         let _ = data_dir;
         let binary =
             locate_helper_binary("cloak-check-host").ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
+        verify_macos_bundled_helper(&binary, "cloak-check-host")?;
         Ok(ResolvedHostLauncher { binary })
     }
     #[cfg(all(
@@ -1126,6 +1127,7 @@ impl PreparedGuestImage {
                 locate_guest_pack_dir(data_dir).ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
             let service_path = locate_helper_binary("cloak-check-linux-arm64")
                 .ok_or_else(|| MISSING_PACK_MSG.to_owned())?;
+            verify_macos_bundled_helper(&service_path, "cloak-check-linux-arm64")?;
             let notebook_path = (recipe == CheckRecipe::Notebook)
                 .then(|| locate_helper_binary("cloak-notebook-arm64.cpio"))
                 .flatten();
@@ -1485,6 +1487,8 @@ impl PreparedGuestImage {
         if !cancel_rx.is_empty() {
             return Ok(None);
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        verify_macos_bundled_helper(helper_path, "cloak-check-host")?;
         let mut command = Command::new(helper_path);
         command
             .current_dir(self.folder.path())
@@ -1751,18 +1755,34 @@ fn locate_service_binary(manifest_leaf: &str, default_name: &str) -> Option<Path
     .and_then(|p| manifest::resolve_non_symlink_path(&p).ok())
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn verify_macos_bundled_helper(path: &Path, label: &str) -> Result<(), String> {
+    cloak_core::storage::reject_symlink_path(path).map_err(|e| format!("{label} rejected: {e}"))?;
+    let exe = std::env::current_exe().ok();
+    match cloak_core::sidecar_integrity::locate_bundled_manifest(exe.as_deref()) {
+        Some(m) => manifest::verify_helper_binary_strict(path, &m, label),
+        None => {
+            if !cfg!(debug_assertions) {
+                return Err(format!("{label} cannot launch without a bundled manifest."));
+            }
+            cloak_core::verify_sidecar_before_spawn(path)
+                .map_err(|e| format!("{label} integrity check failed: {e}"))
+        }
+    }
+}
+
 /// Locates a bundled helper (`cloak-check-host`, `cloak-check-linux-arm64`, etc.).
 pub fn locate_helper_binary(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let direct = exe.with_file_name(name);
-    if direct.is_file() {
-        return Some(direct);
+    if let Ok(resolved) = manifest::resolve_non_symlink_path(&direct) {
+        return Some(resolved);
     }
     if let Some(contents_dir) = exe.parent().and_then(Path::parent) {
         for sub in ["Helpers", "Resources"] {
             let cand = contents_dir.join(sub).join(name);
-            if cand.is_file() {
-                return Some(cand);
+            if let Ok(resolved) = manifest::resolve_non_symlink_path(&cand) {
+                return Some(resolved);
             }
         }
     }

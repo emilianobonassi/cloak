@@ -1632,7 +1632,9 @@ impl WorkspaceWindow {
                         st.blackthorn_verify_details_open = true;
                     }
                 }
-                st.set_notice(out.report.summary.clone(), now_live);
+                if st.active_tab == CloudTab::Provider(key) {
+                    st.set_notice(out.report.summary.clone(), now_live);
+                }
                 st.provider_health.insert(key, out.report);
                 cx.notify();
                 if refresh_vault {
@@ -1854,7 +1856,9 @@ impl WorkspaceWindow {
                             text: msg.clone(),
                             stamp: now_live,
                         });
-                        st.set_notice(msg, now_live);
+                        if st.active_tab == CloudTab::Provider(CloudProviderKey::Orbio) {
+                            st.set_notice(msg, now_live);
+                        }
                         cx.notify();
                         this.trigger_cloud_vault_scan(true, cx);
                     }
@@ -2160,7 +2164,9 @@ impl WorkspaceWindow {
                             text: msg.clone(),
                             stamp: now_live,
                         });
-                        st.set_notice(msg, now_live);
+                        if st.active_tab == CloudTab::Provider(CloudProviderKey::OpenRouter) {
+                            st.set_notice(msg, now_live);
+                        }
                         cx.notify();
                         this.trigger_cloud_vault_scan(true, cx);
                     }

@@ -745,12 +745,12 @@ impl BundleContext {
                 unsafe { std::env::set_var(var, path) };
             }
         };
-        if let Some(dictate) = self.bundled_helper("cloak-dictate")
-            && verify_sidecar_before_spawn(&dictate).is_ok()
-        {
-            set_if_unset("CLOAK_DICTATION_BIN", &dictate);
-        }
         if cfg!(debug_assertions) {
+            if let Some(dictate) = self.bundled_helper("cloak-dictate")
+                && verify_sidecar_before_spawn(&dictate).is_ok()
+            {
+                set_if_unset("CLOAK_DICTATION_BIN", &dictate);
+            }
             if let Some(agent) = self.bundled_helper("cloak-agent") {
                 set_if_unset("CLOAK_AGENT_WORKER_BIN", &agent);
             }
@@ -1246,6 +1246,40 @@ fn main() {
                 }
             })
             .detach();
+            #[cfg(target_os = "macos")]
+            if allow_reopen {
+                let maybe_reg = cx.update(|cx| {
+                    cx.try_global::<MainWindowRegistry>().map(|g| {
+                        let sub = g.config.service.subscribe(64);
+                        let rx = sub.lock().expect("subscriber lock").wakeup_receiver();
+                        (
+                            g.config.service.clone(),
+                            Arc::clone(&g.config.instance_lock),
+                            sub,
+                            rx,
+                        )
+                    })
+                });
+                if let Some((wake_svc, wake_lock, wake_sub, wake_rx)) = maybe_reg {
+                    cx.spawn(async move |cx| {
+                        while wake_rx.recv().await.is_ok() {
+                            let _ = wake_svc.drain_subscriber(&wake_sub);
+                            if wake_lock.has_pending_activation_signals() {
+                                cx.update(|cx| {
+                                    let has_live = cx
+                                        .try_global::<MainWindowRegistry>()
+                                        .and_then(|g| g.active.as_ref().map(|(h, _)| *h))
+                                        .is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok());
+                                    if !has_live {
+                                        reopen_main_window(cx);
+                                    }
+                                });
+                            }
+                        }
+                    })
+                    .detach();
+                }
+            }
 
             if smoke_path.is_some() || bench_path.is_some() || activation_path.is_some() {
                 for _ in 0..80 {

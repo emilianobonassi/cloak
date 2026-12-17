@@ -866,6 +866,7 @@ impl WorkWorkbenchView {
         let f_dis = self.refresh_busy || s.locked || !eg.allowed;
         let on_tor = |t: &mut Self, cx: &mut Cx| {
             t.local.poidh_via_tor = !t.local.poidh_via_tor;
+            t.invalidate_in_flight();
             cx.notify();
         };
         let bar = wrap_bar()
@@ -1864,6 +1865,7 @@ impl WorkWorkbenchView {
         let tor_l = pick(self.local.imd_via_tor, "IMD: Tor", "IMD: Direct HTTPS");
         let on_tor = |t: &mut Self, cx: &mut Cx| {
             t.local.imd_via_tor = !t.local.imd_via_tor;
+            t.invalidate_in_flight();
             t.load_imd_state(cx);
         };
         let on_f = cx.listener(|t, _, _, cx| t.fetch_imd_public_route(ImdRoute::Workers, cx));

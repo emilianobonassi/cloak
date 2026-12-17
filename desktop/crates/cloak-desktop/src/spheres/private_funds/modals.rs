@@ -1132,10 +1132,11 @@ impl WorkspaceWindow {
         let svc = self.service.clone();
         let sgen = live.service_generation;
         let epoch = live.policy_epoch;
+        let owner_req = owner.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { svc.scan_token_allowances(owner.as_deref()) })
+                .spawn(async move { svc.scan_token_allowances(owner_req.as_deref()) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let Ok(now) = this.service.snapshot() else {
@@ -1160,6 +1161,9 @@ impl WorkspaceWindow {
                         return;
                     }
                     s.allowance_scan_gen = None;
+                    if s.wallet_public_address != owner {
+                        return;
+                    }
                     match res {
                         Ok(entries) => {
                             let pending_pairs: std::collections::BTreeSet<(String, String)> = s

@@ -265,11 +265,8 @@ fn bundled_cloak_web_candidates(bin: &str) -> Vec<PathBuf> {
 /// Locates `cloak-web` across macOS (`Contents/Resources/web-tools/`), Windows
 /// (`$INSTDIR/web-tools/`), and Linux (`usr/lib/regents-cloak/web-tools/`).
 pub(crate) fn find_cloak_web_helper(data_dir: &Path) -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("CLOAK_WEB_HELPER_BIN") {
-        let t = explicit.trim();
-        return (!t.is_empty())
-            .then(|| PathBuf::from(t))
-            .filter(|p| is_regular_non_symlink(p));
+    if let Some(p) = cloak_core::env_override_binary("CLOAK_WEB_HELPER_BIN") {
+        return is_regular_non_symlink(&p).then_some(p);
     }
     let bin = pick(cfg!(windows), "cloak-web.exe", "cloak-web");
     if let Some(found) = bundled_cloak_web_candidates(bin)
@@ -278,13 +275,16 @@ pub(crate) fn find_cloak_web_helper(data_dir: &Path) -> Option<PathBuf> {
     {
         return Some(found);
     }
+    if !cfg!(debug_assertions) {
+        return None;
+    }
     let data_cand = data_dir.join("web-tools").join(bin);
     if is_regular_non_symlink(&data_cand) {
         return Some(data_cand);
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(bin))
-        .find(|c| c.is_file())
+        .find(|c| is_regular_non_symlink(c))
 }
 
 fn is_bundled_helper_path(helper: &Path) -> bool {
@@ -295,18 +295,21 @@ fn is_bundled_helper_path(helper: &Path) -> bool {
 }
 
 fn verify_bundled_web_tools(helper: &Path) -> Result<(), String> {
+    if !is_regular_non_symlink(helper) {
+        return Err("Website capture helper must be a regular, non-symlink file.".to_owned());
+    }
     verify_sidecar_before_spawn(helper)
         .map_err(|e| format!("Website capture helper integrity check failed: {e}"))?;
     let fc_name = pick(cfg!(windows), "firecrawl-local.exe", "firecrawl-local");
-    if let Some(fc) = helper
+    let fc = helper
         .parent()
         .map(|d| d.join(fc_name))
-        .filter(|p| p.is_file())
-    {
-        verify_sidecar_before_spawn(&fc)
-            .map_err(|e| format!("Bundled firecrawl-local integrity check failed: {e}"))?;
+        .ok_or_else(|| "Website capture helper has no parent directory.".to_owned())?;
+    if !is_regular_non_symlink(&fc) {
+        return Err("Bundled firecrawl-local helper is missing or not a regular file.".to_owned());
     }
-    Ok(())
+    verify_sidecar_before_spawn(&fc)
+        .map_err(|e| format!("Bundled firecrawl-local integrity check failed: {e}"))
 }
 
 fn build_cloak_web_command(helper: &Path, args: &[String]) -> Command {
@@ -358,7 +361,10 @@ pub(crate) fn run_cloak_web_import(
         return Ok(None);
     }
     let helper = find_cloak_web_helper(data_dir).ok_or_else(|| HELPER_MISSING_MSG.to_owned())?;
-    if is_bundled_helper_path(&helper) {
+    if !is_regular_non_symlink(&helper) {
+        return Err("Website capture helper must be a regular, non-symlink file.".to_owned());
+    }
+    if !cfg!(debug_assertions) || is_bundled_helper_path(&helper) {
         verify_bundled_web_tools(&helper)?;
     }
     check_dns_ssrf_safe(&parsed)?;

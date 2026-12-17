@@ -75,7 +75,7 @@ pub fn locate_tor_binary() -> Option<PathBuf> {
     crate::sidecar_integrity::locate_installed_sidecar(
         "CLOAK_TOR_BIN",
         &[bin],
-        &["", "tor", "binaries", "../Resources"],
+        &["", "tor", "binaries", "../Resources/tor", "../Resources"],
         &["binaries", "tor", ""],
         &["host/.build/tor", "windows/src-tauri/target/cloud-binaries", "windows/src-tauri/binaries"],
         true,
@@ -303,6 +303,7 @@ impl TorManager {
         let err = if eof {
             TorError::ExitedEarly(last_notice.unwrap_or_else(|| "process exited without reaching 100%".into()))
         } else { TorError::BootstrapTimeout(self.bootstrap_timeout.as_secs()) };
+        self.terminate_child_locked();
         let mut g = self.lock_inner();
         g.state = TorState::Failed;
         g.socks_addr = None;
@@ -311,6 +312,12 @@ impl TorManager {
         Err(err)
     }
     pub fn stop(&self) -> TorStatus {
+        let bootstrap = Arc::clone(&self.lock_inner().bootstrap);
+        {
+            let mut st = bootstrap.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.eof = true;
+            bootstrap.1.notify_all();
+        }
         let _lifecycle = self.lifecycle_lock.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.status();
         if status.state == TorState::Failed { status } else { self.reset() }

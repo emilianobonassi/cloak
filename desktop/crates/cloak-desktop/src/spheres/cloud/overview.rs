@@ -810,6 +810,9 @@ pub(super) fn render_privacy_tag_chip(meta: &PrivacyTagMeta, dark: bool) -> Div 
 
 impl WorkspaceWindow {
     fn trigger_bridge_journal_scan(&self, cx: &mut Context<Self>) {
+        if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            return;
+        }
         let data_dir = self.service.data_dir();
         let gen_id = {
             let st = cx
@@ -825,6 +828,9 @@ impl WorkspaceWindow {
                 .spawn(async move { inspect_arc_bridge_journal_readonly(&data_dir) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if !this.service.snapshot().is_ok_and(|s| !s.locked) {
+                    return;
+                }
                 let st = cx
                     .default_global::<CloudSphereGlobal>()
                     .entry_mut(&this.window_id);

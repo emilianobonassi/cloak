@@ -13,6 +13,7 @@
 use cloak_core::app_platform::{DEFAULT_JOURNAL_MAX_BYTES, read_bounded_json};
 use cloak_core::sidecar_integrity::locate_bundled_manifest;
 #[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
     all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -404,6 +405,7 @@ pub fn validate_kernel_magic(bytes: &[u8], target_arch: &str) -> Result<(), Stri
 /// SHA-256 pin in `manifest_path`, and invokes `verify_sidecar_before_spawn` (which adds
 /// offline-safe `WinVerifyTrust` on signed Windows release builds).
 #[cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
     all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")

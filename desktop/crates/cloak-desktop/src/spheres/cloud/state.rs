@@ -655,6 +655,10 @@ impl CloudUiState {
         self.vault_disk_report = None;
         self.bridge_live_quote = None;
         self.bridge_status_note = None;
+        self.bridge_journal_gen = self.bridge_journal_gen.saturating_add(1);
+        self.bridge_journal_loaded = false;
+        self.bridge_pending_burns_count = 0;
+        self.bridge_journal_note = None;
     }
 
     fn note_slots(&self) -> [&Option<StampedNote>; 6] {

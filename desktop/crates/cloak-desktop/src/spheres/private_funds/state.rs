@@ -1331,6 +1331,7 @@ impl PrivateFundsUiState {
                 }
                 s.railgun_self_link_warning = None;
                 s.ppv2_ens_resolved = None;
+                s.ens_resolve_gen = None;
                 s.invalidate_clear_sign(
                     "Recipient edited — re-stage clear-sign preview before confirming.",
                 );

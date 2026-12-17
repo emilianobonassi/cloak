@@ -26,7 +26,7 @@ use cloak_core::storage::{
     write_owner_only_atomically,
 };
 #[cfg(unix)]
-use cloak_core::tor::default_tor_unix_socket_path;
+use cloak_core::tor::{TorManager, TorState, default_tor_unix_socket_path, locate_tor_binary};
 use cloak_core::{
     CoverLiveState, CoverSessionController, CoverTrafficPolicy, EncryptedCredentialStore,
     FirewallRewriteMode, FirewallRulePatch, ParanoidReadinessInput, ParanoidStatusSnapshot,
@@ -166,6 +166,8 @@ pub(crate) struct DoorGatewayRuntime {
     paranoid_enabled_atomic: AtomicBool,
     zkapi_client_attached: AtomicBool,
     tor_probe_inflight: AtomicBool,
+    tor_start_inflight: AtomicBool,
+    tor_manager: Arc<TorManager>,
     bootstrapped: AtomicBool,
     closed: AtomicBool,
     server_op_lock: Mutex<()>,
@@ -849,6 +851,11 @@ impl DoorGatewayRuntime {
         let (cover_nudge_tx, _) = watch::channel(0u64);
         let (rewriter_stop_tx, _) = watch::channel(0u64);
 
+        #[cfg(unix)]
+        let tor_manager = Arc::new(TorManager::new(&data_dir).with_unix_socket_dir(&data_dir));
+        #[cfg(not(unix))]
+        let tor_manager = Arc::new(TorManager::new(&data_dir));
+
         let rt = Arc::new(Self {
             data_dir,
             readonly_host_dir,
@@ -869,6 +876,8 @@ impl DoorGatewayRuntime {
             paranoid_enabled_atomic: AtomicBool::new(paranoid_enabled),
             zkapi_client_attached: AtomicBool::new(false),
             tor_probe_inflight: AtomicBool::new(false),
+            tor_start_inflight: AtomicBool::new(false),
+            tor_manager,
             bootstrapped: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             server_op_lock: Mutex::new(()),
@@ -1079,8 +1088,7 @@ impl DoorGatewayRuntime {
             });
             return (None, false);
         }
-        let discovered =
-            discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), tor_avail);
+        let discovered = self.discover_tor_proxy(tor_avail);
         let reachable = discovered
             .as_deref()
             .is_some_and(probe_tor_raw_reachable_sync);
@@ -1111,11 +1119,7 @@ impl DoorGatewayRuntime {
             *lock_unpoison(&self.tor_cache) = None;
             return false;
         }
-        let Some(raw) = discover_live_tor_proxy(
-            &self.data_dir,
-            self.readonly_host_dir.as_deref(),
-            tor_available,
-        ) else {
+        let Some(raw) = self.discover_tor_proxy(tor_available) else {
             *lock_unpoison(&self.tor_cache) = None;
             *lock_unpoison(&self.tor_probe) = Some(TorProbeCache {
                 checked_at: Instant::now(),
@@ -1187,7 +1191,7 @@ impl DoorGatewayRuntime {
         let raw = if force {
             self.refresh_tor_probe_sync().0?
         } else {
-            discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), tor_avail)?
+            self.discover_tor_proxy(tor_avail)?
         };
         {
             let cache = lock_unpoison(&self.tor_cache);
@@ -1214,6 +1218,91 @@ impl DoorGatewayRuntime {
                 None
             }
         }
+    }
+
+    fn discover_tor_proxy(&self, tor_avail: bool) -> Option<String> {
+        if !tor_avail {
+            return None;
+        }
+        #[cfg(unix)]
+        if let Some(sock) = self.tor_manager.unix_socks_path()
+            && is_non_symlink_unix_socket(&sock)
+            && let Some(s) = sock.to_str()
+        {
+            return Some(s.to_owned());
+        }
+        if let Some(addr) = self.tor_manager.socks_addr() {
+            return Some(format!("socks5h://{addr}"));
+        }
+        discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), tor_avail)
+    }
+
+    fn should_run_managed_tor(&self) -> bool {
+        if self.fixture_mode
+            || self.has_external_readonly_host
+            || self.closed.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        let st = lock_unpoison(&self.state);
+        !st.offline
+            && !st.suspended_by_lock
+            && !st.paused
+            && st.security_profile.allows_any_cloud()
+            && st.tor_available_flag
+    }
+
+    fn ensure_managed_tor_async(self: &Arc<Self>) {
+        if !self.should_run_managed_tor()
+            || self.tor_manager.status().state == TorState::Bootstrapped
+            || self.discover_tor_proxy(true).is_some()
+            || locate_tor_binary().is_none()
+        {
+            return;
+        }
+        if self.tor_start_inflight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        struct ClearFlag(Arc<DoorGatewayRuntime>);
+        impl Drop for ClearFlag {
+            fn drop(&mut self) {
+                self.0.tor_start_inflight.store(false, Ordering::Release);
+            }
+        }
+        let rt = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            let _guard = ClearFlag(Arc::clone(&rt));
+            let mgr = Arc::clone(&rt.tor_manager);
+            let started = tokio::task::spawn_blocking(move || mgr.start(|_| Ok(())))
+                .await
+                .ok()
+                .is_some_and(|r| r.is_ok());
+            if !rt.should_run_managed_tor() {
+                if started {
+                    let mgr = Arc::clone(&rt.tor_manager);
+                    let _ = tokio::task::spawn_blocking(move || mgr.stop()).await;
+                }
+                return;
+            }
+            if started {
+                rt.invalidate_probes();
+                let rt_probe = Arc::clone(&rt);
+                let _ =
+                    tokio::task::spawn_blocking(move || rt_probe.refresh_tor_probe_sync()).await;
+                rt.sync_door_config_and_readiness();
+                rt.notify_ui();
+            }
+        });
+    }
+
+    fn stop_managed_tor_async(&self) {
+        if self.fixture_mode || self.has_external_readonly_host {
+            return;
+        }
+        let mgr = Arc::clone(&self.tor_manager);
+        self.runtime_handle.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || mgr.stop()).await;
+        });
     }
 
     fn drop_tor_cache(&self) {
@@ -1497,6 +1586,7 @@ impl DoorGatewayRuntime {
         self.server_gen.fetch_add(1, Ordering::SeqCst);
         self.stop_cover_worker(true);
         self.drop_tor_cache();
+        let _ = self.tor_manager.stop();
         self.stop_rewriter_worker();
         let prev = {
             let mut st = lock_unpoison(&self.state);
@@ -2115,6 +2205,7 @@ impl DesktopService {
         let _ = rt.refresh_tor_probe_sync();
         rt.sync_door_config_and_readiness();
         if !paused && !offline && !locked {
+            rt.ensure_managed_tor_async();
             rt.reconcile_server(false);
             rt.reconcile_cover_worker(false);
         }
@@ -2322,6 +2413,7 @@ impl DesktopService {
             rt.reconcile_server(cfg.restart);
         }
         rt.reconcile_cover_worker(false);
+        rt.ensure_managed_tor_async();
         rt.notify_ui();
         self.door_gateway_snapshot()
     }
@@ -2619,6 +2711,9 @@ impl DesktopService {
         let _ = rt.refresh_tor_probe_sync();
         rt.sync_door_config_and_readiness();
         rt.reconcile_cover_worker(false);
+        if enabled {
+            rt.ensure_managed_tor_async();
+        }
         let snap = self.door_gateway_snapshot();
         if enabled {
             let notice = snap
@@ -2652,6 +2747,7 @@ impl DesktopService {
                 }
                 rt.stop_cover_worker(true);
                 rt.drop_tor_cache();
+                rt.stop_managed_tor_async();
                 rt.stop_rewriter_worker();
                 rt.sync_door_config_and_readiness();
                 rt.reconcile_server(false);
@@ -2685,6 +2781,11 @@ impl DesktopService {
                         rt.drop_tor_cache();
                     }
                 }
+                if profile.allows_any_cloud() {
+                    rt.ensure_managed_tor_async();
+                } else {
+                    rt.stop_managed_tor_async();
+                }
                 rt.sync_door_config_and_readiness();
                 rt.reconcile_cover_worker(false);
             }
@@ -2698,10 +2799,12 @@ impl DesktopService {
                 if offline {
                     rt.stop_cover_worker(true);
                     rt.drop_tor_cache();
+                    rt.stop_managed_tor_async();
                     rt.stop_rewriter_worker();
                 } else {
                     rt.invalidate_probes();
                     let _ = rt.refresh_tor_probe_sync();
+                    rt.ensure_managed_tor_async();
                 }
                 rt.sync_door_config_and_readiness();
                 rt.reconcile_server(false);
@@ -2716,9 +2819,11 @@ impl DesktopService {
                 }
                 if !available {
                     rt.drop_tor_cache();
+                    rt.stop_managed_tor_async();
                 } else {
                     rt.invalidate_probes();
                     let _ = rt.refresh_tor_probe_sync();
+                    rt.ensure_managed_tor_async();
                 }
                 rt.sync_door_config_and_readiness();
                 rt.cover_nudge_tx.send_modify(|n| *n = n.wrapping_add(1));
@@ -2740,6 +2845,7 @@ impl DesktopService {
                 if should_resume {
                     rt.invalidate_probes();
                     let _ = rt.refresh_tor_probe_sync();
+                    rt.ensure_managed_tor_async();
                     rt.sync_door_config_and_readiness();
                     rt.reconcile_server(false);
                     rt.reconcile_cover_worker(false);

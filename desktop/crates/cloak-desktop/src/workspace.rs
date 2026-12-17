@@ -382,6 +382,9 @@ pub struct WorkspaceWindow {
     agents_popover_open: bool,
     pub(crate) onboarding: OnboardingState,
     door_action_gen: u64,
+    door_cover_gen: u64,
+    door_rewrite_gen: u64,
+    door_spend_gen: u64,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
 }
@@ -785,6 +788,9 @@ impl WorkspaceWindow {
             agents_popover_open: false,
             onboarding,
             door_action_gen: 0,
+            door_cover_gen: 0,
+            door_rewrite_gen: 0,
+            door_spend_gen: 0,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
         }
@@ -1775,6 +1781,13 @@ impl WorkspaceWindow {
         self.door_action_gen
     }
 
+    pub(crate) fn bump_all_door_field_gens(&mut self) -> u64 {
+        self.door_cover_gen = self.door_cover_gen.saturating_add(1);
+        self.door_rewrite_gen = self.door_rewrite_gen.saturating_add(1);
+        self.door_spend_gen = self.door_spend_gen.saturating_add(1);
+        self.bump_door_action_gen()
+    }
+
     pub(crate) fn finish_door_action_from_ui(
         &mut self,
         my_gen: u64,
@@ -1816,6 +1829,18 @@ impl WorkspaceWindow {
             return;
         }
         let my_gen = self.bump_door_action_gen();
+        let cover_gen = sync_cover.map(|_| {
+            self.door_cover_gen = self.door_cover_gen.saturating_add(1);
+            self.door_cover_gen
+        });
+        let rewrite_gen = sync_rewrite.map(|_| {
+            self.door_rewrite_gen = self.door_rewrite_gen.saturating_add(1);
+            self.door_rewrite_gen
+        });
+        let spend_gen = sync_spend_guard.map(|_| {
+            self.door_spend_gen = self.door_spend_gen.saturating_add(1);
+            self.door_spend_gen
+        });
         let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let snap = cx
@@ -1823,19 +1848,14 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.door_gateway_apply_config(cfg) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.door_action_gen == my_gen
-                    && snap.last_error.is_none()
-                    && snap.policy_error.is_none()
-                    && (sync_cover.is_some()
-                        || sync_rewrite.is_some()
-                        || sync_spend_guard.is_some())
-                {
-                    this.persist_settings_door_toggles(
-                        sync_cover,
-                        sync_rewrite,
-                        sync_spend_guard,
-                        cx,
-                    );
+                if snap.last_error.is_none() && snap.policy_error.is_none() {
+                    let cover = sync_cover.filter(|_| cover_gen == Some(this.door_cover_gen));
+                    let rewrite =
+                        sync_rewrite.filter(|_| rewrite_gen == Some(this.door_rewrite_gen));
+                    let spend = sync_spend_guard.filter(|_| spend_gen == Some(this.door_spend_gen));
+                    if cover.is_some() || rewrite.is_some() || spend.is_some() {
+                        this.persist_settings_door_toggles(cover, rewrite, spend, cx);
+                    }
                 }
                 this.finish_door_action_from_ui(my_gen, snap, success_notice, cx);
             });

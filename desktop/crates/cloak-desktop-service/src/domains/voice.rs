@@ -1011,41 +1011,57 @@ pub fn candidate_bundle_helper_paths(exe_path: &Path, bin_name: &str) -> Vec<Pat
     if let Some(contents_dir) = exe_dir.parent() {
         push_unique(contents_dir.join("Helpers").join(bin_name));
         push_unique(contents_dir.join("MacOS").join(bin_name));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            push_unique(contents_dir.join("lib/regents-cloak").join(bin_name));
+            push_unique(contents_dir.join("lib/Regents Cloak").join(bin_name));
+        }
     }
+    #[cfg(windows)]
+    push_unique(exe_dir.join("binaries").join(bin_name));
     push_unique(exe_dir.join(bin_name));
     out
 }
 
+fn is_non_symlink_executable(path: &Path) -> bool {
+    is_executable_file(path) && cloak_core::storage::reject_symlink_path(path).is_ok()
+}
+
+fn verify_dictation_helper(path: &Path) -> Result<(), String> {
+    cloak_core::storage::reject_symlink_path(path)
+        .map_err(|e| format!("On-device dictation helper rejected: {e}"))?;
+    cloak_core::verify_sidecar_before_spawn(path)
+        .map_err(|e| format!("On-device dictation helper integrity check failed: {e}"))
+}
+
 /// Locates an on-device dictation helper (`cloak-dictate`) using an explicit executable path for
-/// deterministic bundle discovery (env override -> `<data_dir>/bin/` -> `../Helpers/` -> `../MacOS/`).
+/// deterministic bundle discovery (debug env/`<data_dir>/bin/` -> installed bundle dirs).
 pub fn locate_dictation_helper_from(
     exe_path: Option<&Path>,
     data_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Ok(env_bin) = std::env::var("CLOAK_DICTATION_BIN") {
-        let trimmed = env_bin.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if is_executable_file(&p) {
-                return Some(p);
-            }
-        }
+    if let Some(p) = cloak_core::env_override_binary("CLOAK_DICTATION_BIN")
+        && is_non_symlink_executable(&p)
+    {
+        return Some(p);
     }
     let bin_name = if cfg!(windows) {
         "cloak-dictate.exe"
     } else {
         "cloak-dictate"
     };
-    if let Some(dir) = data_dir {
+    if cfg!(debug_assertions)
+        && let Some(dir) = data_dir
+    {
         let in_data = dir.join("bin").join(bin_name);
-        if is_executable_file(&in_data) {
+        if is_non_symlink_executable(&in_data) {
             return Some(in_data);
         }
     }
     let exe = exe_path?;
     candidate_bundle_helper_paths(exe, bin_name)
         .into_iter()
-        .find(|p| is_executable_file(p))
+        .find(|p| is_non_symlink_executable(p))
 }
 
 fn locate_dictation_helper(data_dir: Option<&Path>) -> Option<PathBuf> {
@@ -2264,6 +2280,11 @@ impl DesktopService {
             return Err(reason);
         };
 
+        if let Err(reason) = verify_dictation_helper(&helper_bin) {
+            self.set_dictation_error(&reason);
+            return Err(reason);
+        }
+
         let dict_gen = self.voice_begin_dictation_session(current_draft)?;
         let svc_bg = OffRuntimeServiceHandle::new(self.clone());
         let mgr_bg = Arc::clone(&mgr);
@@ -2696,6 +2717,7 @@ impl DesktopService {
                         .to_owned(),
                 );
             };
+            verify_dictation_helper(&helper_bin)?;
             let mut cmd = Command::new(helper_bin);
             cmd.arg("--wav").arg(wav_path);
             let (status, stdout, stderr) = run_command_bounded(

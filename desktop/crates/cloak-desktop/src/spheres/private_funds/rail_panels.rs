@@ -579,10 +579,11 @@ impl WorkspaceWindow {
         let svc = self.service.clone();
         let sgen = live.service_generation;
         let epoch = live.policy_epoch;
+        let name_req = name.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { svc.resolve_ens_over_tor(&name) })
+                .spawn(async move { svc.resolve_ens_over_tor(&name_req) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let Ok(now) = this.service.snapshot() else {
@@ -607,6 +608,9 @@ impl WorkspaceWindow {
                         return;
                     }
                     s.ens_resolve_gen = None;
+                    if !s.recipient_draft.trim().eq_ignore_ascii_case(&name) {
+                        return;
+                    }
                     match res {
                         Ok(resolved) => {
                             if let Some(ref addr) = resolved.address {

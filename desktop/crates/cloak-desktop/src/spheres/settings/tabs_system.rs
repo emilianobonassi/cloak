@@ -680,7 +680,7 @@ impl WorkspaceWindow {
                                 this.set_kv_cache_persist_from_settings(false, cx);
                             }
                             let svc_reset = this.service.clone();
-                            let win_gen = this.bump_door_action_gen();
+                            let win_gen = this.bump_all_door_field_gens();
                             cx.spawn(async move |weak, cx| {
                                 let snap = cx
                                     .background_executor()

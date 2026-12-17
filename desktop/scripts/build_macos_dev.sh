@@ -283,6 +283,7 @@ STAGED_DICTATE=0
 STAGED_CHECK_HOST=0
 STAGED_CHECK_GUEST=0
 STAGED_WEB_TOOLS=0
+STAGED_TOR=0
 STAGED_WALLET=0
 HANDOFF_STATUS="skipped (--no-helpers)"
 DICTATE_STATUS="skipped (--no-helpers)"
@@ -481,6 +482,20 @@ if [ -n "$WEB_TOOLS_SRC" ]; then
   STAGED_WEB_TOOLS=1
 fi
 
+TOR_SRC=""
+for tor_cand in "${CLOAK_TOR_DIR:-}" "$ROOT/host/.build/tor" "/Applications/Cloak.app/Contents/Resources/tor"; do
+  if [ -n "$tor_cand" ] && [ -f "$tor_cand/tor" ] && [ -f "$tor_cand/libevent-2.1.7.dylib" ]; then
+    TOR_SRC="$tor_cand"
+    break
+  fi
+done
+if [ -n "$TOR_SRC" ]; then
+  mkdir -p "$STAGE_APP/Contents/Resources/tor"
+  install -m 0755 "$TOR_SRC/libevent-2.1.7.dylib" "$STAGE_APP/Contents/Resources/tor/libevent-2.1.7.dylib"
+  install -m 0755 "$TOR_SRC/tor" "$STAGE_APP/Contents/Resources/tor/tor"
+  STAGED_TOR=1
+fi
+
 # Build or stage custody wallet sidecar (`cloak-wallet`) into Contents/Helpers/cloak-wallet.
 # Uses its own target dir and `env -u RUSTUP_TOOLCHAIN` so wallet/rust-toolchain.toml (1.97.1)
 # never mixes artifacts into CARGO_TARGET_DIR (1.100.1).
@@ -629,6 +644,10 @@ if [ "$STAGED_WEB_TOOLS" -eq 1 ]; then
   sign_target "$STAGE_APP/Contents/Resources/web-tools/firecrawl-local"
   sign_target "$STAGE_APP/Contents/Resources/web-tools/cloak-web"
 fi
+if [ "$STAGED_TOR" -eq 1 ]; then
+  sign_target "$STAGE_APP/Contents/Resources/tor/libevent-2.1.7.dylib"
+  sign_target "$STAGE_APP/Contents/Resources/tor/tor"
+fi
 
 # Pin SHA-256 digests AFTER helper/sidecar signing (codesign rewrites Mach-O headers)
 # and BEFORE sealing the outer .app bundle.
@@ -660,6 +679,8 @@ for rel in (
     "Resources/cloak-check-linux-arm64",
     "Resources/web-tools/cloak-web",
     "Resources/web-tools/firecrawl-local",
+    "Resources/tor/tor",
+    "Resources/tor/libevent-2.1.7.dylib",
 ):
     candidate = contents_dir / rel
     if candidate.is_file():

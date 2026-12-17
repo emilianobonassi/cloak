@@ -711,7 +711,7 @@ impl RegentsWorkbenchView {
                 let still_ok = if require_online {
                     this.is_companion_online_unlocked()
                 } else {
-                    !this.service.snapshot().is_ok_and(|s| s.locked)
+                    this.service.snapshot().is_ok_and(|s| !s.locked)
                 };
                 if !still_ok {
                     this.companion.teardown();
@@ -1253,6 +1253,7 @@ impl RegentsWorkbenchView {
     pub(crate) fn invalidate_in_flight(&mut self) -> RegentsAsyncToken {
         self.token.generation = self.token.generation.saturating_add(1);
         self.token.revision = self.token.revision.saturating_add(1);
+        self.defend_picker_gen = self.defend_picker_gen.saturating_add(1);
         if let Some(req_id) = self.active_lookup_request_id.take() {
             regents_work::cancel_request(&req_id);
         }
@@ -1359,10 +1360,12 @@ impl RegentsWorkbenchView {
         }
         self.is_visible = now_visible;
         if !now_visible {
-            self.invalidate_in_flight();
+            self.abort_all_remote_ops();
             self.pending_external_url = None;
+            self.companion.gen_id = self.companion.gen_id.saturating_add(1);
+            self.companion.task = None;
             self.companion.poll_task = None;
-            self.account_poll_task = None;
+            self.companion.busy = None;
         } else {
             self.on_session_changed(sess, cx);
             let now = chrono::Utc::now().timestamp();
@@ -1861,11 +1864,14 @@ impl RegentsWorkbenchView {
                 this.lookup_abort.disarm();
                 this.active_lookup_request_id = None;
                 this.busy_label = None;
-                if !is_local_op
-                    && !this.service.snapshot().is_ok_and(|s| {
-                        regents_online_allowed(s.security_profile, s.offline_session_enforced)
-                    })
-                {
+                if !this.service.snapshot().is_ok_and(|s| {
+                    !s.locked
+                        && (is_local_op
+                            || regents_online_allowed(
+                                s.security_profile,
+                                s.offline_session_enforced,
+                            ))
+                }) {
                     return cx.notify();
                 }
                 match res {

@@ -611,6 +611,7 @@ impl WorkWorkbenchView {
                     self.taskmarket_via_tor,
                     cx.listener(|t, _, _, cx| {
                         t.taskmarket_via_tor = !t.taskmarket_via_tor;
+                        t.invalidate_in_flight();
                         cx.notify();
                     }),
                 );
