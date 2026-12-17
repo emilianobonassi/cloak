@@ -140,7 +140,6 @@ struct MutableDoorState {
     bind_error: Option<String>,
     action_error: Option<String>,
     policy_error: Option<String>,
-    paranoid_notice: Option<String>,
     server: Option<DoorServer>,
 }
 
@@ -900,7 +899,7 @@ impl DoorGatewayRuntime {
             .with_surplus_gate(Arc::clone(&surplus_gate))
             .with_cloak_tor(Arc::new(move || {
                 let rt = lock_unpoison(&tor_ref).upgrade()?;
-                rt.resolve_live_tor_addr(false)
+                rt.resolve_live_tor_addr()
             })),
         );
         let requests_handled = Arc::new(AtomicU64::new(0));
@@ -972,7 +971,6 @@ impl DoorGatewayRuntime {
                 bind_error: None,
                 action_error: None,
                 policy_error,
-                paranoid_notice: None,
                 server: None,
             }),
             cover_ctrl: Mutex::new(CoverSessionController::default()),
@@ -1006,8 +1004,15 @@ impl DoorGatewayRuntime {
         self.door_state.set_reworder(reworder);
     }
 
+    fn rewriter_suspended(&self) -> bool {
+        let st = lock_unpoison(&self.state);
+        self.closed.load(Ordering::Acquire) || st.offline || st.suspended_by_lock || st.paused
+    }
+
     async fn reword_texts_for_door(&self, texts: Vec<String>) -> Result<Vec<String>, DoorFailure> {
-        if self.closed.load(Ordering::Acquire) {
+        // Subscribe before inspecting the model so a stop during discovery is visible too.
+        let mut stop_rx = self.rewriter_stop_tx.subscribe();
+        if self.rewriter_suspended() {
             return Err(RewriteStop::Stopped.into());
         }
         let cfg = self.door_state.config();
@@ -1031,6 +1036,9 @@ impl DoorGatewayRuntime {
             *lock_unpoison(&self.rewriter_probe) = Some(fresh.clone());
             fresh
         };
+        if stop_rx.has_changed().unwrap_or(true) || self.rewriter_suspended() {
+            return Err(RewriteStop::Stopped.into());
+        }
         if !probe.model_installed {
             let mut err = DoorFailure::from(RewriteStop::Stopped);
             err.code = "rewording_model_missing";
@@ -1046,10 +1054,6 @@ impl DoorGatewayRuntime {
             err.message = "Prompt rewriting is on, but llama-server is not available on this device, so nothing was sent."
                 .into();
             return Err(err);
-        }
-        let mut stop_rx = self.rewriter_stop_tx.subscribe();
-        if self.closed.load(Ordering::Acquire) || stop_rx.has_changed().unwrap_or(true) {
-            return Err(RewriteStop::Stopped.into());
         }
         let chars = rewrite::characters(&texts);
         let deadline = rewrite::deadline(chars);
@@ -1075,11 +1079,11 @@ impl DoorGatewayRuntime {
 
     async fn ensure_rewriter_worker(&self, startup: Duration) -> Option<String> {
         let _guard = self.rewriter_start_lock.lock().await;
+        if self.rewriter_suspended() {
+            return None;
+        }
         if let Some(base) = self.rewriter_worker.base_url() {
             return Some(base);
-        }
-        if self.closed.load(Ordering::Acquire) {
-            return None;
         }
         let pin = rewording_model().ok()?;
         let data_dir = self.data_dir.clone();
@@ -1111,6 +1115,9 @@ impl DoorGatewayRuntime {
                 kwargs: pin.chat_template_kwargs,
             });
         }
+        if self.rewriter_suspended() {
+            return None;
+        }
         self.rewriter_worker.start(cfg).await.ok()?.base_url
     }
 
@@ -1137,70 +1144,69 @@ impl DoorGatewayRuntime {
         fresh
     }
 
-    fn cached_tor_reachable(&self, tor_available: bool, offline: bool) -> bool {
-        if offline || !tor_available || self.closed.load(Ordering::Acquire) {
-            return false;
-        }
-        lock_unpoison(&self.tor_probe)
-            .as_ref()
-            .is_some_and(|c| c.checked_at.elapsed() < TOR_PROBE_TTL && c.reachable)
+    fn live_tor_generation(&self, st: &MutableDoorState) -> Option<u64> {
+        (st.tor_available_flag
+            && !st.offline
+            && !st.paused
+            && !st.suspended_by_lock
+            && st.security_profile.allows_any_cloud()
+            && !self.closed.load(Ordering::Acquire))
+        .then(|| self.tor_gen.load(Ordering::Acquire))
     }
 
-    fn refresh_tor_probe_sync(&self) -> (Option<String>, bool) {
-        let (tor_avail, offline) = {
-            let st = lock_unpoison(&self.state);
-            (st.tor_available_flag, st.offline)
-        };
-        if offline || !tor_avail || self.closed.load(Ordering::Acquire) {
-            *lock_unpoison(&self.tor_cache) = None;
-            *lock_unpoison(&self.tor_probe) = Some(TorProbeCache {
-                checked_at: Instant::now(),
-                discovered: None,
-                reachable: false,
-            });
-            return (None, false);
+    fn cached_tor_reachable(&self, st: &MutableDoorState) -> bool {
+        self.live_tor_generation(st).is_some()
+            && lock_unpoison(&self.tor_probe)
+                .as_ref()
+                .is_some_and(|c| c.checked_at.elapsed() < TOR_PROBE_TTL && c.reachable)
+    }
+
+    /// Returns whether readiness changed, or None if this result was superseded.
+    fn record_tor_probe(
+        &self,
+        generation: u64,
+        discovered: Option<String>,
+        reachable: bool,
+    ) -> Option<bool> {
+        let st = lock_unpoison(&self.state);
+        if self.live_tor_generation(&st) != Some(generation) {
+            return None;
         }
-        let discovered = self.discover_tor_proxy(tor_avail);
-        let reachable = discovered
-            .as_deref()
-            .is_some_and(probe_tor_raw_reachable_sync);
         if !reachable {
             *lock_unpoison(&self.tor_cache) = None;
         }
-        *lock_unpoison(&self.tor_probe) = Some(TorProbeCache {
+        let mut cache = lock_unpoison(&self.tor_probe);
+        let was = cache.as_ref().is_some_and(|c| c.reachable);
+        *cache = Some(TorProbeCache {
             checked_at: Instant::now(),
-            discovered: discovered.clone(),
+            discovered,
             reachable,
         });
-        (discovered, reachable)
+        Some(was != reachable)
     }
 
-    fn mark_tor_unreachable(&self, raw: &str) {
-        *lock_unpoison(&self.tor_cache) = None;
-        *lock_unpoison(&self.tor_probe) = Some(TorProbeCache {
-            checked_at: Instant::now(),
-            discovered: Some(raw.to_owned()),
-            reachable: false,
-        });
+    fn refresh_tor_probe_sync(&self) -> Option<(u64, String)> {
+        let generation = self.live_tor_generation(&lock_unpoison(&self.state))?;
+        let raw = self.discover_tor_proxy();
+        let reachable = raw.as_deref().is_some_and(probe_tor_raw_reachable_sync);
+        self.record_tor_probe(generation, raw.clone(), reachable)?;
+        raw.filter(|_| reachable).map(|addr| (generation, addr))
     }
 
-    /// Non-blocking snapshot probe: never calls `connect()` on the caller's thread and never
-    /// reports `true` until a real loopback/Unix socket probe confirms reachability.
-    fn probe_tor_snapshot(self: &Arc<Self>, tor_available: bool, offline: bool) -> bool {
-        if offline || !tor_available || self.closed.load(Ordering::Acquire) {
-            *lock_unpoison(&self.tor_cache) = None;
+    /// Never connect from the UI thread. Read only results for the current session.
+    fn probe_tor_snapshot(self: &Arc<Self>, generation: Option<u64>) -> bool {
+        let Some(generation) = generation else {
             return false;
-        }
-        let Some(raw) = self.discover_tor_proxy(tor_available) else {
-            *lock_unpoison(&self.tor_cache) = None;
-            *lock_unpoison(&self.tor_probe) = Some(TorProbeCache {
-                checked_at: Instant::now(),
-                discovered: None,
-                reachable: false,
-            });
+        };
+        let Some(raw) = self.discover_tor_proxy() else {
+            self.record_tor_probe(generation, None, false);
             return false;
         };
         let prev_reachable = {
+            let st = lock_unpoison(&self.state);
+            if self.live_tor_generation(&st) != Some(generation) {
+                return false;
+            }
             let cache = lock_unpoison(&self.tor_probe);
             if let Some(entry) = cache.as_ref()
                 && entry.discovered.as_deref() == Some(raw.as_str())
@@ -1215,57 +1221,36 @@ impl DoorGatewayRuntime {
         };
         if !self.tor_probe_inflight.swap(true, Ordering::AcqRel) {
             let rt = Arc::clone(self);
-            let raw_c = raw.clone();
-            self.runtime_handle.spawn(async move {
-                let reachable =
-                    tokio::task::spawn_blocking(move || probe_tor_raw_reachable_sync(&raw_c))
-                        .await
-                        .unwrap_or(false);
-                if !rt.closed.load(Ordering::Acquire) {
-                    let (still_avail, still_offline) = {
-                        let st = lock_unpoison(&rt.state);
-                        (st.tor_available_flag, st.offline)
-                    };
-                    let effective = reachable && still_avail && !still_offline;
-                    if !effective {
-                        *lock_unpoison(&rt.tor_cache) = None;
-                    }
-                    let changed = {
-                        let mut cache = lock_unpoison(&rt.tor_probe);
-                        let was = cache.as_ref().is_some_and(|c| c.reachable);
-                        *cache = Some(TorProbeCache {
-                            checked_at: Instant::now(),
-                            discovered: Some(raw),
-                            reachable: effective,
-                        });
-                        was != effective
-                    };
-                    if changed {
-                        rt.sync_door_config_and_readiness();
-                        rt.notify_ui();
-                    }
-                }
+            self.runtime_handle.spawn_blocking(move || {
+                let current = rt.live_tor_generation(&lock_unpoison(&rt.state));
+                let changed = if current == Some(generation) {
+                    let reachable = probe_tor_raw_reachable_sync(&raw);
+                    rt.record_tor_probe(generation, Some(raw), reachable) == Some(true)
+                } else {
+                    false
+                };
                 rt.tor_probe_inflight.store(false, Ordering::Release);
+                if changed {
+                    rt.sync_door_config_and_readiness();
+                    rt.notify_ui();
+                }
             });
         }
         prev_reachable
     }
 
-    fn resolve_live_tor_addr(&self, force: bool) -> Option<SocketAddr> {
-        let (tor_avail, offline) = {
-            let st = lock_unpoison(&self.state);
-            (st.tor_available_flag, st.offline)
-        };
-        if offline || !tor_avail || self.closed.load(Ordering::Acquire) {
-            *lock_unpoison(&self.tor_cache) = None;
-            return None;
-        }
-        let raw = if force {
-            self.refresh_tor_probe_sync().0?
-        } else {
-            self.discover_tor_proxy(tor_avail)?
-        };
+    fn resolve_live_tor_addr(&self) -> Option<SocketAddr> {
+        let generation = self.live_tor_generation(&lock_unpoison(&self.state))?;
+        let raw = self.discover_tor_proxy()?;
+        self.resolve_tor_addr(generation, &raw)
+    }
+
+    fn resolve_tor_addr(&self, generation: u64, raw: &str) -> Option<SocketAddr> {
         {
+            let st = lock_unpoison(&self.state);
+            if self.live_tor_generation(&st) != Some(generation) {
+                return None;
+            }
             let cache = lock_unpoison(&self.tor_cache);
             if let Some(entry) = cache.as_ref()
                 && entry.raw == raw
@@ -1273,29 +1258,23 @@ impl DoorGatewayRuntime {
                 return Some(entry.addr);
             }
         }
-        // Enter the owned Tokio runtime so `UnixTorBridge::start` always spawns on Tokio rather
-        // than leaking an unbounded blocking fallback OS thread.
+        // The bridge must be started on Tokio. Keep socket work outside the state lock.
         let _enter = self.runtime_handle.enter();
-        match resolve_tor_socket_addr(&raw) {
-            Ok((resolver, addr)) => {
-                *lock_unpoison(&self.tor_cache) = Some(CachedTorProxy {
-                    raw,
-                    _resolver: resolver,
-                    addr,
-                });
-                Some(addr)
-            }
-            Err(_) => {
-                *lock_unpoison(&self.tor_cache) = None;
-                None
-            }
-        }
-    }
-
-    fn discover_tor_proxy(&self, tor_avail: bool) -> Option<String> {
-        if !tor_avail {
+        let result = resolve_tor_socket_addr(raw);
+        let st = lock_unpoison(&self.state);
+        if self.live_tor_generation(&st) != Some(generation) {
             return None;
         }
+        let mut cache = lock_unpoison(&self.tor_cache);
+        *cache = result.ok().map(|(resolver, addr)| CachedTorProxy {
+            raw: raw.to_owned(),
+            _resolver: resolver,
+            addr,
+        });
+        cache.as_ref().map(|c| c.addr)
+    }
+
+    fn discover_tor_proxy(&self) -> Option<String> {
         #[cfg(unix)]
         if let Some(sock) = self.tor_manager.unix_socks_path()
             && is_non_symlink_unix_socket(&sock)
@@ -1306,7 +1285,7 @@ impl DoorGatewayRuntime {
         if let Some(addr) = self.tor_manager.socks_addr() {
             return Some(format!("socks5h://{addr}"));
         }
-        discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), tor_avail)
+        discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), true)
     }
 
     fn should_run_managed_tor(&self) -> bool {
@@ -1357,7 +1336,7 @@ impl DoorGatewayRuntime {
         {
             return;
         }
-        let my_gen = self.tor_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let my_gen = self.next_tor_generation();
         if self.tor_start_inflight.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1405,7 +1384,7 @@ impl DoorGatewayRuntime {
     }
 
     fn stop_managed_tor_async(self: &Arc<Self>) {
-        let my_gen = self.tor_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let my_gen = self.next_tor_generation();
         if self.fixture_mode || self.has_external_readonly_host {
             return;
         }
@@ -1419,9 +1398,12 @@ impl DoorGatewayRuntime {
         });
     }
 
-    fn drop_tor_cache(&self) {
+    fn next_tor_generation(&self) -> u64 {
+        // Serialize invalidation with the final posture check and both cache writes.
+        let _state = lock_unpoison(&self.state);
         *lock_unpoison(&self.tor_cache) = None;
         *lock_unpoison(&self.tor_probe) = None;
+        self.tor_gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     fn notify_ui(&self) {
@@ -1442,7 +1424,7 @@ impl DoorGatewayRuntime {
     fn sync_door_config_and_readiness(&self) {
         let (cfg_clone, tor_ready) = {
             let st = lock_unpoison(&self.state);
-            let tor_ready = self.cached_tor_reachable(st.tor_available_flag, st.offline);
+            let tor_ready = self.cached_tor_reachable(&st);
             let updated = self.door_state.update_config(|c| {
                 c.door_port = st.configured_port;
                 c.door_paused = st.paused;
@@ -1698,9 +1680,8 @@ impl DoorGatewayRuntime {
         self.closed.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.server_gen.fetch_add(1, Ordering::SeqCst);
-        self.tor_gen.fetch_add(1, Ordering::SeqCst);
+        self.next_tor_generation();
         self.stop_cover_worker(true);
-        self.drop_tor_cache();
         let _ = self.tor_manager.stop();
         self.stop_rewriter_worker();
         let prev = {
@@ -1758,9 +1739,8 @@ impl DoorGatewayRuntime {
             rewrite_mode,
             last_error,
             policy_error,
-            paranoid_notice,
             offline,
-            tor_available_flag,
+            tor_generation,
             security_profile,
         ) = {
             let st = lock_unpoison(&self.state);
@@ -1776,9 +1756,8 @@ impl DoorGatewayRuntime {
                 st.rewrite_mode,
                 st.action_error.clone().or_else(|| st.bind_error.clone()),
                 st.policy_error.clone(),
-                st.paranoid_notice.clone(),
                 st.offline,
-                st.tor_available_flag,
+                self.live_tor_generation(&st),
                 st.security_profile,
             )
         };
@@ -1789,7 +1768,7 @@ impl DoorGatewayRuntime {
             .paranoid_saved_posture
             .as_ref()
             .map(|p| p.security_profile);
-        let tor_ready = self.probe_tor_snapshot(tor_available_flag, offline);
+        let tor_ready = self.probe_tor_snapshot(tor_generation);
         let ctrl = lock_unpoison(&self.cover_ctrl).clone();
         let effective_cover_state = if !tor_ready && ctrl.state == CoverLiveState::Active {
             CoverLiveState::PausedTorDown
@@ -1986,7 +1965,8 @@ impl DoorGatewayRuntime {
                 tor_ready,
                 rewriter_ready,
                 zkapi_ready,
-                last_notice: paranoid_notice,
+                // Only the toggle result carries a notice. Later snapshots use live readiness.
+                last_notice: None,
                 status: paranoid_status,
             },
             cover_traffic: DoorCoverSnapshot {
@@ -2038,18 +2018,14 @@ async fn run_cover_worker(
         }
         let rt_probe = Arc::clone(&rt);
         let tor_resolved = tokio::task::spawn_blocking(move || {
-            let (raw, reachable) = rt_probe.refresh_tor_probe_sync();
-            if !reachable {
-                return None;
-            }
-            let raw = raw?;
-            let addr = rt_probe.resolve_live_tor_addr(false)?;
-            Some((raw, addr))
+            let (generation, raw) = rt_probe.refresh_tor_probe_sync()?;
+            let addr = rt_probe.resolve_tor_addr(generation, &raw)?;
+            Some((generation, raw, addr))
         })
         .await
         .ok()
         .flatten();
-        let Some((tor_raw, tor_addr)) = tor_resolved else {
+        let Some((tor_generation, tor_raw, tor_addr)) = tor_resolved else {
             pages.clear();
             let next = {
                 let mut ctrl = lock_unpoison(&rt.cover_ctrl);
@@ -2135,7 +2111,7 @@ async fn run_cover_worker(
             }
         };
         if entry.error.as_deref() == Some("unreachable") {
-            rt.mark_tor_unreachable(&tor_raw);
+            rt.record_tor_probe(tor_generation, Some(tor_raw), false);
         }
         rt.sync_door_config_and_readiness();
         if !rt.has_external_readonly_host {
@@ -2190,7 +2166,7 @@ impl DesktopService {
             )
         };
         match rt {
-            Some(rt) => rt.discover_tor_proxy(tor_available),
+            Some(rt) => rt.discover_tor_proxy(),
             None => discover_live_tor_proxy(&data_dir, ro.as_deref(), tor_available),
         }
     }
@@ -2752,14 +2728,10 @@ impl DesktopService {
         if enabled {
             let _ = self.refresh_local_models_off_lock();
             // Re-check lock & posture after off-lock model discovery to close lock-transition races.
-            let (locked_now, cur_offline, cur_save_history) = {
+            let (locked_now, cur_save_history) = {
                 let g = self.inner.lock().expect("service lock");
                 cur_profile = wire_to_profile(&g.meta.security_profile);
-                (
-                    g.meta.locked,
-                    g.meta.offline_session_enforced,
-                    g.workspace_agent.save_history_enabled,
-                )
+                (g.meta.locked, g.workspace_agent.save_history_enabled)
             };
             if locked_now || rt.closed.load(Ordering::Acquire) {
                 lock_unpoison(&rt.state).action_error = Some(if locked_now {
@@ -2770,44 +2742,47 @@ impl DesktopService {
                 rt.notify_ui();
                 return self.door_gateway_snapshot();
             }
-            let prev_cfg = rt.door_state.config();
-            let updated_cfg = rt.door_state.update_config(|c| {
+            // Save the proposed posture without publishing it to other windows before the write succeeds.
+            let enable = |c: &mut CloakConfig| {
                 c.firewall_snapshot.security_profile = cur_profile;
-                c.offline_session_enforced = cur_offline;
                 c.firewall_snapshot.cover = prev_cover;
                 c.firewall_snapshot.rewrite_mode = prev_rewrite_mode;
                 c.set_paranoid_mode(true);
-            });
+            };
+            let mut proposed = rt.door_state.config();
+            enable(&mut proposed);
             let persisted = ParanoidPersistedState {
                 version: PARANOID_STATE_VERSION,
                 enabled: true,
-                saved_posture: updated_cfg.paranoid_saved_posture.clone(),
+                saved_posture: proposed.paranoid_saved_posture,
                 saved_save_history: Some(cur_save_history),
             };
-            {
+            let result = {
                 let _io = lock_unpoison(&rt.policy_io_lock);
-                if let Err(err) = persist_paranoid_state(&rt.data_dir, &persisted) {
-                    rt.door_state.update_config(|c| *c = prev_cfg);
-                    let mut st = lock_unpoison(&rt.state);
-                    st.policy_error = Some(err.clone());
-                    st.action_error = Some(err);
-                    drop(st);
-                    rt.notify_ui();
-                    return self.door_gateway_snapshot();
-                }
-            }
-            rt.paranoid_enabled_atomic.store(true, Ordering::Release);
-            {
+                persist_paranoid_state(&rt.data_dir, &persisted)
+            };
+            if let Err(err) = result {
                 let mut st = lock_unpoison(&rt.state);
+                st.policy_error = Some(err.clone());
+                st.action_error = Some(err);
+                drop(st);
+                rt.notify_ui();
+                return self.door_gateway_snapshot();
+            }
+            let (prev_cfg, applied_route) = {
+                let mut st = lock_unpoison(&rt.state);
+                let prev_cfg = rt.door_state.config();
+                let applied = rt.door_state.update_config(enable);
+                rt.paranoid_enabled_atomic.store(true, Ordering::Release);
                 st.saved_save_history = Some(cur_save_history);
                 st.security_profile = SecurityProfile::AnonCloud;
                 st.rewrite_mode = FirewallRewriteMode::Review;
                 st.policy.cover_traffic = true;
                 st.policy.rewrite_enabled = true;
                 st.action_error = None;
-                st.paranoid_notice = None;
                 rt.generation.fetch_add(1, Ordering::SeqCst);
-            }
+                (prev_cfg, applied.default_route)
+            };
             if cur_profile != SecurityProfile::AnonCloud
                 && let Err(err) = self.handle_lifecycle_event(
                     crate::domains::types::LifecycleEvent::SecurityProfileChanged(
@@ -2815,20 +2790,37 @@ impl DesktopService {
                     ),
                 )
             {
-                rt.door_state.update_config(|c| *c = prev_cfg);
-                rt.paranoid_enabled_atomic.store(false, Ordering::Release);
-                {
-                    let _io = lock_unpoison(&rt.policy_io_lock);
-                    let _ = clear_paranoid_state(&rt.data_dir);
-                }
                 let mut st = lock_unpoison(&rt.state);
+                // Restore only Paranoid Mode's fields. Offline, pause and spend can change independently.
+                rt.door_state.update_config(|c| {
+                    c.paranoid_mode_enabled = prev_cfg.paranoid_mode_enabled;
+                    c.paranoid_saved_posture = prev_cfg.paranoid_saved_posture;
+                    if c.default_route == applied_route {
+                        c.default_route = prev_cfg.default_route;
+                    }
+                    let before = prev_cfg.firewall_snapshot;
+                    let fw = &mut c.firewall_snapshot;
+                    fw.security_profile = before.security_profile;
+                    fw.token_tor = before.token_tor;
+                    fw.cover = before.cover;
+                    fw.rewrite_mode = before.rewrite_mode;
+                    fw.boundless_attribution = before.boundless_attribution;
+                });
+                rt.paranoid_enabled_atomic.store(false, Ordering::Release);
                 st.saved_save_history = None;
                 st.security_profile = cur_profile;
                 st.rewrite_mode = prev_rewrite_mode;
                 st.policy.cover_traffic = prev_cover;
                 st.policy.rewrite_enabled = prev_rewrite_enabled;
                 st.action_error = Some(err.to_string());
+                rt.generation.fetch_add(1, Ordering::SeqCst);
                 drop(st);
+                {
+                    let _io = lock_unpoison(&rt.policy_io_lock);
+                    if let Err(cleanup_error) = clear_paranoid_state(&rt.data_dir) {
+                        lock_unpoison(&rt.state).policy_error = Some(cleanup_error);
+                    }
+                }
                 rt.notify_ui();
                 return self.door_gateway_snapshot();
             }
@@ -2906,10 +2898,6 @@ impl DesktopService {
                 st.policy.cover_traffic = restored_cover;
                 st.policy.rewrite_enabled = restored_rewrite_enabled;
                 st.action_error = None;
-                st.paranoid_notice = Some(format!(
-                    "Paranoid Mode turned off; restored {} posture.",
-                    saved_profile.short_title()
-                ));
                 rt.generation.fetch_add(1, Ordering::SeqCst);
                 st.saved_save_history.take()
             };
@@ -2961,18 +2949,23 @@ impl DesktopService {
         if enabled {
             rt.ensure_managed_tor_async();
         }
-        let snap = self.door_gateway_snapshot();
-        if enabled {
-            let notice = snap
-                .paranoid
-                .status
-                .missing_prerequisite
-                .clone()
-                .unwrap_or_else(|| snap.paranoid.status.live_readiness.clone());
-            lock_unpoison(&rt.state).paranoid_notice = Some(notice);
+        let mut snap = self.door_gateway_snapshot();
+        if snap.last_error.is_none() && snap.policy_error.is_none() {
+            snap.paranoid.last_notice = Some(if enabled {
+                let status = &snap.paranoid.status;
+                status
+                    .missing_prerequisite
+                    .clone()
+                    .unwrap_or_else(|| status.live_readiness.clone())
+            } else {
+                format!(
+                    "Paranoid Mode is off. Restored {}.",
+                    snap.security_profile.short_title()
+                )
+            });
         }
         rt.notify_ui();
-        self.door_gateway_snapshot()
+        snap
     }
 
     /// Explicitly shuts down the persistent `CloakDoor` listener, cover-traffic worker, and rewriter worker.
@@ -2993,7 +2986,6 @@ impl DesktopService {
                     rt.server_gen.fetch_add(1, Ordering::SeqCst);
                 }
                 rt.stop_cover_worker(true);
-                rt.drop_tor_cache();
                 rt.stop_managed_tor_async();
                 rt.stop_rewriter_worker();
                 rt.sync_door_config_and_readiness();
@@ -3008,7 +3000,6 @@ impl DesktopService {
                 }
                 if paused {
                     rt.stop_cover_worker(false);
-                    rt.drop_tor_cache();
                     rt.stop_managed_tor_async();
                     rt.stop_rewriter_worker();
                 } else {
@@ -3024,9 +3015,6 @@ impl DesktopService {
                 {
                     let mut st = lock_unpoison(&rt.state);
                     st.security_profile = profile;
-                    if !profile.allows_any_cloud() {
-                        rt.drop_tor_cache();
-                    }
                 }
                 if profile.allows_any_cloud() {
                     rt.ensure_managed_tor_async();
@@ -3046,7 +3034,6 @@ impl DesktopService {
                 }
                 if offline {
                     rt.stop_cover_worker(true);
-                    rt.drop_tor_cache();
                     rt.stop_managed_tor_async();
                     rt.stop_rewriter_worker();
                 } else {
@@ -3066,7 +3053,6 @@ impl DesktopService {
                     st.tor_available_flag = available;
                 }
                 if !available {
-                    rt.drop_tor_cache();
                     rt.stop_managed_tor_async();
                 } else {
                     rt.invalidate_probes();
