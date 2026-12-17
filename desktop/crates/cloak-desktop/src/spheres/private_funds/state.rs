@@ -215,14 +215,17 @@ pub enum StagedConfirmEffect {
     },
 }
 
-pub fn wipe_secret_string(secret: &mut String) {
-    // SAFETY: writing zero bytes produces valid UTF-8 before clearing the length to zero.
-    let bytes = unsafe { secret.as_bytes_mut() };
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` points to an initialized mutable byte inside `secret`.
-        unsafe { std::ptr::write_volatile(b, 0) };
+fn wipe_bytes<'a>(bytes: impl IntoIterator<Item = &'a mut u8>) {
+    for byte in bytes {
+        // SAFETY: each byte belongs to an exclusively borrowed buffer.
+        unsafe { std::ptr::write_volatile(byte, 0) };
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+pub fn wipe_secret_string(secret: &mut String) {
+    // SAFETY: writing zero bytes produces valid UTF-8 before clearing the length to zero.
+    wipe_bytes(unsafe { secret.as_bytes_mut() });
     secret.clear();
 }
 
@@ -273,11 +276,7 @@ pub fn copy_owned_secret_to_clipboard(
 }
 
 fn wipe_clipboard_digest((salt, digest): &mut ([u8; 16], [u8; 32])) {
-    for b in salt.iter_mut().chain(digest.iter_mut()) {
-        // SAFETY: each byte belongs to an exclusively borrowed array.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    wipe_bytes(salt.iter_mut().chain(digest));
 }
 
 fn scrub_clipboard_digest(cx: &mut App, mut target: ([u8; 16], [u8; 32])) {
@@ -339,26 +338,23 @@ pub fn parse_nonzero_evm_addr(raw: &str) -> Result<String, String> {
     Ok(eip55_checksum(&bytes))
 }
 
-fn is_regular_non_symlink(path: &Path) -> bool {
+fn regular_file(path: &Path) -> Option<fs::Metadata> {
     fs::symlink_metadata(path)
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file() && m.len() > 0)
+        .ok()
+        .filter(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
 }
 
 fn is_valid_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    let is_regular = !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode();
-        is_regular && (mode & 0o002) == 0 && (mode & 0o111) != 0
+        regular_file(path).is_some_and(|meta| {
+            let mode = meta.permissions().mode();
+            (mode & 0o002) == 0 && (mode & 0o111) != 0
+        })
     }
     #[cfg(not(unix))]
-    {
-        is_regular
-    }
+    regular_file(path).is_some()
 }
 
 fn find_regular_in_dirs(data_dir: &Path, subdirs: &[&str], names: &[&str]) -> Option<PathBuf> {
@@ -367,7 +363,7 @@ fn find_regular_in_dirs(data_dir: &Path, subdirs: &[&str], names: &[&str]) -> Op
         names
             .iter()
             .map(|n| dir.join(n))
-            .find(|p| is_regular_non_symlink(p))
+            .find(|p| regular_file(p).is_some())
     })
 }
 
@@ -378,7 +374,7 @@ fn find_sidecar(
     data_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     locate_installed_sidecar(env, names, dirs, dirs, &[], false)
-        .filter(|p| is_regular_non_symlink(p))
+        .filter(|p| regular_file(p).is_some())
         .or_else(|| find_regular_in_dirs(data_dir?, dirs, names))
 }
 
@@ -393,32 +389,25 @@ pub fn locate_and_verify_sidecar_binary(
         .ok()
         .and_then(|exe| locate_bundled_manifest(Some(&exe)));
     let installed_dir = manifest.as_ref().map(|_| data_dir);
-    let found = find_sidecar(env_var, names, subdirs, installed_dir);
-    let Some(path) = found else {
+    let Some(path) = find_sidecar(env_var, names, subdirs, installed_dir) else {
         return Err(format!(
             "{label} not installed (checked signed install dirs and {env_var})."
         ));
     };
+    let display = path.display();
     if !is_valid_executable_file(&path) {
         return Err(format!(
-            "{label} at {} is not a non-empty, owner-safe executable file.",
-            path.display()
+            "{label} at {display} is not a non-empty, owner-safe executable file."
         ));
     }
     let Some(manifest_path) = manifest else {
         return Err(format!(
-            "{label} found at {}, but no bundled manifest.json SHA-256 pin is available to verify it.",
-            path.display()
+            "{label} found at {display}, but no bundled manifest.json SHA-256 pin is available to verify it."
         ));
     };
     verify_sidecar_against_manifest(&path, &manifest_path)
         .and_then(|()| verify_sidecar_before_spawn(&path))
-        .map_err(|e| {
-            format!(
-                "Sidecar SHA-256 verification failed for {}: {e}",
-                path.display()
-            )
-        })?;
+        .map_err(|e| format!("Sidecar SHA-256 verification failed for {display}: {e}"))?;
     Ok(path)
 }
 
@@ -734,10 +723,7 @@ impl PrivateFundsUiState {
             self.overview_tab = tab;
             self.activity = ActivityView::default();
             self.rail_list_scroll = UniformListScrollHandle::new();
-            self.filter_query.clear();
-            self.amount_draft.clear();
-            self.recipient_draft.clear();
-            self.pending_input_sync = Some(self.active_rail);
+            self.clear_overview_drafts();
             self.invalidate_clear_sign("Review the new request.");
         }
     }
@@ -827,14 +813,10 @@ impl PrivateFundsUiState {
             ) {
                 self.gnosis_selected_dest.clear();
             }
-            self.clear_sign_plan = None;
-            self.clear_sign_acks.clear();
+            self.dismiss_clear_sign();
             self.clear_sign_mutated_banner = None;
             self.clear_sign_dry_run_confirmed = false;
             self.staged_effect = None;
-            if self.active_modal == ActivePrivateModal::ClearSign {
-                self.active_modal = ActivePrivateModal::None;
-            }
         }
     }
 
@@ -987,7 +969,7 @@ impl PrivateFundsUiState {
             "" => find_regular_in_dirs(data_dir, BKP_DIRS, BKP_NAMES),
             raw => {
                 let path = PathBuf::from(raw);
-                if !is_regular_non_symlink(&path) {
+                if regular_file(&path).is_none() {
                     return self.set_error(format!(
                         "Refused CLOAK_SEAL_BACKUP_PATH ({}): must be a non-empty regular non-symlink file.",
                         path.display()
@@ -1103,17 +1085,21 @@ impl PrivateFundsUiState {
             .filter(|p| p.rail == PrivateFundsRailId::Overview)
     }
 
+    fn dismiss_clear_sign(&mut self) {
+        self.clear_sign_plan = None;
+        self.clear_sign_acks.clear();
+        if self.active_modal == ActivePrivateModal::ClearSign {
+            self.active_modal = ActivePrivateModal::None;
+        }
+    }
+
     pub fn discard_quote(&mut self) {
         self.wallet_views.quote = None;
         if matches!(self.wallet_views.pending, Some((WalletRead::Quote, _))) {
             self.wallet_views.pending = None;
         }
         if self.overview_plan().is_some() {
-            self.clear_sign_plan = None;
-            self.clear_sign_acks.clear();
-            if self.active_modal == ActivePrivateModal::ClearSign {
-                self.active_modal = ActivePrivateModal::None;
-            }
+            self.dismiss_clear_sign();
         }
     }
 
@@ -1140,12 +1126,11 @@ impl PrivateFundsUiState {
                 self.wallet_views.pending = None;
             }
         }
-        if self.active_modal != ActivePrivateModal::ClearSign {
-            self.discard_quote();
-        }
         if self.privacy_shield_hidden {
             self.activity.load = ActivityLoad::Idle;
             self.wallet_views = WalletViews::default();
+        }
+        if self.privacy_shield_hidden || self.active_modal != ActivePrivateModal::ClearSign {
             self.discard_quote();
         } else if self
             .overview_plan()
@@ -1271,12 +1256,9 @@ impl PrivateFundsUiState {
         self.gnosis_connected = false;
         self.monerium_oauth_connected = false;
         self.monerium_prod_opted_in = false;
-        self.clear_sign_plan = None;
+        self.dismiss_clear_sign();
         self.clear_sign_mutated_banner = None;
-        if matches!(
-            self.active_modal,
-            ActivePrivateModal::ClearSign | ActivePrivateModal::SeedRecovery
-        ) {
+        if self.active_modal == ActivePrivateModal::SeedRecovery {
             self.active_modal = ActivePrivateModal::None;
         }
     }
@@ -1299,7 +1281,7 @@ impl PrivateFundsUiState {
         if hard_disconnect {
             self.disconnect_rails();
             self.overview_tab = OverviewTab::Balances;
-            self.filter_query.clear();
+            self.clear_overview_drafts();
             self.tacit_vanity_gen = 0;
             self.tacit_vanity_iterations = 0;
             self.tacit_vanity_best = None;
@@ -1330,21 +1312,25 @@ impl PrivateFundsUiState {
             self.zcash_synced_height = 0;
             self.zcash_tip_height = 0;
             self.zcash_unknown_outcome_txs.clear();
-            self.amount_draft.clear();
-            self.recipient_draft.clear();
             self.memo_draft.clear();
             self.safe_address_draft.clear();
             self.monerium_iban_draft.clear();
             self.monerium_eur_draft.clear();
             self.aztec_revtag.clear();
             self.vault_restore_path_draft.clear();
-            self.pending_input_sync = Some(self.active_rail);
         } else {
             self.flag_stale_plan(self.last_service_generation, self.last_policy_epoch);
         }
         if let Some(msg) = notice {
             self.set_status(msg);
         }
+    }
+
+    fn clear_overview_drafts(&mut self) {
+        self.filter_query.clear();
+        self.amount_draft.clear();
+        self.recipient_draft.clear();
+        self.pending_input_sync = Some(self.active_rail);
     }
 
     fn rail_drafts(&self, rail: PrivateFundsRailId) -> (&str, &str) {

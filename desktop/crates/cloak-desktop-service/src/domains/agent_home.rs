@@ -23,13 +23,13 @@ use cloak_core::siwa_identity::{
     SiwaAgentRecord, SiwaEndpointConfig, SiwaGrantProposal, SiwaIdentityManager,
 };
 use cloak_core::storage;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::domains::types::{PresenceEvidence, ServiceEvent, ServiceEventKind};
-use crate::service::{DesktopService, broadcast_event, wire_to_profile};
+use crate::service::{DesktopService, ServiceInner, broadcast_event, wire_to_profile};
 
 pub const AGENT_TURN_OP_ID: &str = "cloak_agent_turn";
 
@@ -182,6 +182,15 @@ pub(super) fn reconcile_agent_jobs_on_startup(data_dir: &Path) -> Result<(), Str
     Ok(())
 }
 
+fn read_snapshot_file<T: DeserializeOwned + Default>(
+    path: &Path,
+    label: &str,
+) -> Result<T, String> {
+    read_bounded_json(path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map(Option::unwrap_or_default)
+        .map_err(|e| format!("Could not read {label} safely: {e}"))
+}
+
 fn snapshot_section<T: Default>(result: Result<T, String>) -> (T, Option<String>) {
     match result {
         Ok(data) => (data, None),
@@ -199,46 +208,9 @@ fn check_siwa_store_safe(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_posture_to_dimensions(
-    dims: &mut PolicyDimensions,
-    effective_profile: SecurityProfile,
-    offline: bool,
-    apps_paused: bool,
-) {
-    dims.security_profile = effective_profile;
-    dims.offline_session_enforced = offline;
-    dims.apps_paused = apps_paused;
-    if offline || effective_profile == SecurityProfile::LocalOnly {
-        dims.cover_traffic_enabled = false;
-    }
-    dims.allow_https_provisioning = check_model_transfer_allowed(
-        effective_profile,
-        offline,
-        ModelTransferSource::HttpsProvisioning,
-        "policy",
-    )
-    .is_ok();
-    dims.allow_p2p_download = check_model_transfer_allowed(
-        effective_profile,
-        offline,
-        ModelTransferSource::P2pDownload,
-        "policy",
-    )
-    .is_ok();
-    dims.allow_p2p_seeding = check_model_transfer_allowed(
-        effective_profile,
-        offline,
-        ModelTransferSource::P2pSeeding,
-        "policy",
-    )
-    .is_ok();
-}
-
 fn resolve_live_policy_for_mutation(
     data_dir: &Path,
-    effective_profile: SecurityProfile,
-    offline: bool,
-    apps_paused: bool,
+    live: AgentHomePosture,
     now: DateTime<Utc>,
 ) -> Result<PolicySnapshot, String> {
     let epoch_path = data_dir.join("agent-home").join("policy-epoch.json");
@@ -246,20 +218,30 @@ fn resolve_live_policy_for_mutation(
     let _ = read_bounded_json::<PolicyEpochFileView>(&epoch_path, DEFAULT_JOURNAL_MAX_BYTES)
         .map_err(|e| format!("policy-epoch.json is unreadable or corrupt (left intact): {e}"))?;
     let mut store = PolicyEpochStore::open(data_dir);
-    if let Some(existing) = store.current(now).map_err(|e| e.to_string())? {
-        if existing.verify_hash()
-            && existing.dimensions.security_profile == effective_profile
-            && existing.dimensions.offline_session_enforced == offline
-            && existing.dimensions.apps_paused == apps_paused
+    let mut dims = match store.current(now).map_err(|e| e.to_string())? {
+        Some(existing)
+            if existing.verify_hash()
+                && existing.dimensions.security_profile == live.effective_profile
+                && existing.dimensions.offline_session_enforced == live.offline
+                && existing.dimensions.apps_paused == live.apps_paused =>
         {
             return Ok(existing);
         }
-        let mut next = existing.dimensions;
-        apply_posture_to_dimensions(&mut next, effective_profile, offline, apps_paused);
-        return store.observe(next, now).map_err(|e| e.to_string());
+        Some(existing) => existing.dimensions,
+        None => PolicyDimensions::default(),
+    };
+    dims.security_profile = live.effective_profile;
+    dims.offline_session_enforced = live.offline;
+    dims.apps_paused = live.apps_paused;
+    if live.offline || live.effective_profile == SecurityProfile::LocalOnly {
+        dims.cover_traffic_enabled = false;
     }
-    let mut dims = PolicyDimensions::default();
-    apply_posture_to_dimensions(&mut dims, effective_profile, offline, apps_paused);
+    let allowed = |source| {
+        check_model_transfer_allowed(live.effective_profile, live.offline, source, "policy").is_ok()
+    };
+    dims.allow_https_provisioning = allowed(ModelTransferSource::HttpsProvisioning);
+    dims.allow_p2p_download = allowed(ModelTransferSource::P2pDownload);
+    dims.allow_p2p_seeding = allowed(ModelTransferSource::P2pSeeding);
     store.observe(dims, now).map_err(|e| e.to_string())
 }
 
@@ -289,6 +271,27 @@ fn live_posture_from_meta(meta: &crate::ledger::ServiceMeta) -> AgentHomePosture
     }
 }
 
+fn mutation_context(
+    g: &ServiceInner,
+    locked_message: &str,
+) -> Result<(PathBuf, AgentHomePosture), String> {
+    if g.meta.locked {
+        return Err(locked_message.into());
+    }
+    if g.os_auth_in_progress {
+        return Err("Owner authentication is already in progress.".into());
+    }
+    let dir = g
+        .db_path
+        .parent()
+        .unwrap_or(&g.workspace_agent.workspace_root);
+    Ok((dir.to_path_buf(), live_posture_from_meta(&g.meta)))
+}
+
+fn short_id(id: Uuid) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
 impl DesktopService {
     /// Runs `f` while holding the shared Agent Home serialization gate so concurrent readers
     /// never observe half-applied multi-file mutations. Never hold this across OS prompts.
@@ -304,13 +307,11 @@ impl DesktopService {
             let live =
                 self.with_inner(|g| (!g.meta.locked).then(|| live_posture_from_meta(&g.meta)))?;
             let (epoch, policy_epoch_error) = snapshot_section(
-                read_bounded_json::<PolicyEpochFileView>(
+                read_snapshot_file::<PolicyEpochFileView>(
                     &dir.join("agent-home/policy-epoch.json"),
-                    DEFAULT_JOURNAL_MAX_BYTES,
+                    "policy-epoch.json",
                 )
-                .map_err(|e| format!("Could not read policy-epoch.json safely: {e}"))
-                .and_then(|view| {
-                    let epoch = view.unwrap_or_default();
+                .and_then(|epoch| {
                     if epoch.policy_epoch > 0
                         && !epoch.last_dimensions.as_ref().is_some_and(|d| {
                             d.canonical_hash().ok().as_deref()
@@ -334,22 +335,14 @@ impl DesktopService {
             } else {
                 Vec::new()
             };
-            let (context, packs_error) = snapshot_section(
-                read_bounded_json::<PacksFileSnapshot>(
-                    &dir.join("agent-home/packs.json"),
-                    DEFAULT_JOURNAL_MAX_BYTES,
-                )
-                .map(Option::unwrap_or_default)
-                .map_err(|e| format!("Could not read Project Context Packs safely: {e}")),
-            );
-            let (siwa, siwa_error) = snapshot_section(
-                read_bounded_json::<SiwaStateSnapshot>(
-                    &dir.join("siwa/state.json"),
-                    DEFAULT_JOURNAL_MAX_BYTES,
-                )
-                .map(Option::unwrap_or_default)
-                .map_err(|e| format!("Could not read SIWA grants safely: {e}")),
-            );
+            let (context, packs_error) = snapshot_section(read_snapshot_file(
+                &dir.join("agent-home/packs.json"),
+                "Project Context Packs",
+            ));
+            let (siwa, siwa_error) = snapshot_section(read_snapshot_file::<SiwaStateSnapshot>(
+                &dir.join("siwa/state.json"),
+                "SIWA grants",
+            ));
             let (jobs, jobs_error) = snapshot_section(read_jobs(dir));
             let (receipts, receipts_error) = snapshot_section(
                 storage::reject_symlink_path(&dir.join("job-records"))
@@ -474,15 +467,9 @@ impl DesktopService {
                 "Approval requires a non-zero live PolicyEpoch. Re-stage and review again.".into(),
             );
         }
-        let (data_dir, live, owner_id, expected_gen) = {
+        let (data_dir, live, owner_id) = {
             let mut g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err("Cloak is locked; action was not executed.".into());
-            }
-            if g.os_auth_in_progress {
-                return Err("Owner authentication is already in progress.".into());
-            }
-            let live = live_posture_from_meta(&g.meta);
+            let (dir, live) = mutation_context(&g, "Cloak is locked; action was not executed.")?;
             if live != expected {
                 return Err("Session or security posture changed before commit; \
                             action was not executed."
@@ -507,17 +494,20 @@ impl DesktopService {
                     .unwrap_or("Fresh OS owner presence is required.")
                     .to_owned());
             }
-            let dir = g
-                .db_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
-            let sgen = g.meta.service_generation;
-            (dir, live, presence.owner_principal_id(), sgen)
+            (dir, live, presence.owner_principal_id())
         };
 
         let now = Utc::now();
         let owner = owner_principal(owner_id);
+        match &op {
+            VerifiedAgentHomeOp::ApproveSiwaGrant { .. } => check_siwa_store_safe(&data_dir)?,
+            VerifiedAgentHomeOp::ApproveHandoff { .. }
+            | VerifiedAgentHomeOp::RecoverHandoff { .. } => {
+                check_packs_store_safe(&data_dir)?;
+                read_jobs(&data_dir)?;
+            }
+        }
+        let snap = resolve_live_policy_for_mutation(&data_dir, live, now)?;
         let msg = match op {
             VerifiedAgentHomeOp::ApproveHandoff {
                 proposal_id,
@@ -525,15 +515,6 @@ impl DesktopService {
                 expected_policy_epoch,
                 ..
             } => {
-                check_packs_store_safe(&data_dir)?;
-                read_jobs(&data_dir)?;
-                let snap = resolve_live_policy_for_mutation(
-                    &data_dir,
-                    live.effective_profile,
-                    live.offline,
-                    live.apps_paused,
-                    now,
-                )?;
                 if expected_policy_epoch == 0 || snap.policy_epoch != expected_policy_epoch {
                     return Err(format!(
                         "Security posture changed before commit (expected Epoch \
@@ -560,14 +541,7 @@ impl DesktopService {
                             e.to_string()
                         }
                     })?;
-                let short_rcpt: String = out
-                    .receipt
-                    .payload
-                    .receipt_id
-                    .to_string()
-                    .chars()
-                    .take(8)
-                    .collect();
+                let short_rcpt = short_id(out.receipt.payload.receipt_id);
                 format!(
                     "Approved and saved handoff '{}' (receipt {short_rcpt} sealed).",
                     out.artifact.file_name
@@ -579,14 +553,6 @@ impl DesktopService {
                 expected_policy_epoch,
                 agent_name,
             } => {
-                check_siwa_store_safe(&data_dir)?;
-                let snap = resolve_live_policy_for_mutation(
-                    &data_dir,
-                    live.effective_profile,
-                    live.offline,
-                    live.apps_paused,
-                    now,
-                )?;
                 if expected_policy_epoch == 0 || snap.policy_epoch != expected_policy_epoch {
                     return Err(format!(
                         "SIWA grant requires matching live PolicyEpoch (expected \
@@ -598,61 +564,32 @@ impl DesktopService {
                 let (_, grant) = mgr
                     .approve_grant_proposal(proposal_id, &expected_proposal_hash, snap.policy_epoch)
                     .map_err(|e| e.to_string())?;
-                let short_gid: String = grant.grant_id.to_string().chars().take(8).collect();
+                let short_gid = short_id(grant.grant_id);
                 format!("Approved SIWA access grant {short_gid} for {agent_name}.")
             }
             VerifiedAgentHomeOp::RecoverHandoff { proposal_id, .. } => {
-                check_packs_store_safe(&data_dir)?;
-                read_jobs(&data_dir)?;
-                let snap = resolve_live_policy_for_mutation(
-                    &data_dir,
-                    live.effective_profile,
-                    live.offline,
-                    live.apps_paused,
-                    now,
-                )?;
                 let mut store =
                     ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
                 let out = store
                     .recover_handoff_commit_authorized(proposal_id, &owner, &snap, now)
                     .map_err(|e| e.to_string())?;
-                let short_rcpt: String = out
-                    .receipt
-                    .payload
-                    .receipt_id
-                    .to_string()
-                    .chars()
-                    .take(8)
-                    .collect();
+                let short_rcpt = short_id(out.receipt.payload.receipt_id);
                 format!(
                     "Recovered handoff '{}' and verified Ed25519 receipt {short_rcpt}.",
                     out.artifact.file_name
                 )
             }
         };
-        self.emit_agent_home_updated(expected_gen, msg.clone());
+        self.emit_agent_home_updated(live.service_generation, msg.clone());
         Ok(msg)
     }
 
     /// Executes a non-approval Agent Home mutation serialized under `agent_home_gate`.
     pub fn execute_agent_home_op(&self, op: AgentHomeOp) -> Result<String, String> {
         let _gate = self.agent_home_gate.lock().expect("agent_home_gate");
-        let (data_dir, live, expected_gen) = {
-            let g = self.inner.lock().expect("service lock");
-            if g.meta.locked {
-                return Err("Unlock Cloak before modifying Agent Home items.".into());
-            }
-            if g.os_auth_in_progress {
-                return Err("Owner authentication is already in progress.".into());
-            }
-            let dir = g
-                .db_path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
-            let sgen = g.meta.service_generation;
-            (dir, live_posture_from_meta(&g.meta), sgen)
-        };
+        let (data_dir, live) = self.with_inner(|g| {
+            mutation_context(g, "Unlock Cloak before modifying Agent Home items.")
+        })?;
         let now = Utc::now();
         let msg = match op {
             AgentHomeOp::RequestJobStop { job_id } => {
@@ -673,19 +610,13 @@ impl DesktopService {
             }
             AgentHomeOp::UpgradeLegacyHandoff { proposal_id } => {
                 check_packs_store_safe(&data_dir)?;
-                let snap = resolve_live_policy_for_mutation(
-                    &data_dir,
-                    live.effective_profile,
-                    live.offline,
-                    live.apps_paused,
-                    now,
-                )?;
+                let snap = resolve_live_policy_for_mutation(&data_dir, live, now)?;
                 let mut store =
                     ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
                 let fresh = store
                     .upgrade_legacy_handoff_proposal(proposal_id, &snap, now)
                     .map_err(|e| e.to_string())?;
-                let fid: String = fresh.proposal_id.to_string().chars().take(8).collect();
+                let fid = short_id(fresh.proposal_id);
                 format!(
                     "Re-rehearsed legacy draft with ApprovalBindingV3 (proposal {fid}). \
                      Review and approve it."
@@ -709,7 +640,7 @@ impl DesktopService {
                 "Declined SIWA grant proposal.".into()
             }
         };
-        self.emit_agent_home_updated(expected_gen, msg.clone());
+        self.emit_agent_home_updated(live.service_generation, msg.clone());
         Ok(msg)
     }
 }

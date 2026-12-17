@@ -26,6 +26,7 @@ pub use cloak_core::yukon_ops::{
 
 use chrono::Utc;
 use cloak_core::PrivacyShieldPolicy;
+use cloak_core::agent_home::PolicySnapshot;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::{
     make_owner_only_dir, read_bounded_regular_file_if_present, reject_symlink_path,
@@ -219,68 +220,59 @@ fn cache_file_path(data_dir: &Path) -> PathBuf {
     yukon_dir_path(data_dir).join(YUKON_CACHE_FILENAME)
 }
 
-fn ledger_file_path(data_dir: &Path) -> PathBuf {
-    yukon_dir_path(data_dir).join("ledger.json")
+fn ledger_present(data_dir: &Path) -> Result<bool, YukonError> {
+    let path = yukon_dir_path(data_dir).join("ledger.json");
+    regular_file_present(&path, "yukon_ledger_error", "shared ledger")
 }
 
-fn ops_file_path(data_dir: &Path) -> PathBuf {
-    yukon_dir_path(data_dir).join("ops.json")
+fn ops_present(data_dir: &Path) -> Result<bool, YukonError> {
+    let path = yukon_dir_path(data_dir).join("ops.json");
+    regular_file_present(&path, "yukon_ops_storage", "ops journal")
 }
 
-fn reject_non_regular_or_symlink_if_present(
-    path: &Path,
-    code: &'static str,
-    label: &str,
-) -> Result<bool, YukonError> {
-    if let Some(parent) = path.parent() {
-        match fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(YukonError::new(
-                        code,
-                        format!("Yukon data directory for {label} cannot be a symlink."),
-                    ));
-                }
-                reject_symlink_path(parent).map_err(|_| {
-                    YukonError::new(
-                        code,
-                        format!("Yukon data directory for {label} cannot contain a symlink."),
-                    )
-                })?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => {
-                return Err(YukonError::new(
-                    code,
-                    format!("Could not inspect Yukon directory for {label}: {e}"),
-                ));
-            }
-        }
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(YukonError::new(
-                    code,
-                    format!("Yukon {label} path must be a regular file (symlinks refused)."),
-                ));
-            }
-            reject_symlink_path(path).map_err(|_| {
-                YukonError::new(code, format!("Yukon {label} path cannot be a symlink."))
-            })?;
-            Ok(true)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+fn regular_file_present(path: &Path, code: &'static str, label: &str) -> Result<bool, YukonError> {
+    let inspect = |path: &Path, item: &str| match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta.file_type())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(YukonError::new(
             code,
-            format!("Could not inspect Yukon {label}: {e}"),
+            format!("Could not inspect Yukon {item}: {e}"),
         )),
+    };
+    if let Some(parent) = path.parent() {
+        let Some(kind) = inspect(parent, &format!("directory for {label}"))? else {
+            return Ok(false);
+        };
+        if kind.is_symlink() || !kind.is_dir() {
+            return Err(YukonError::new(
+                code,
+                format!("Yukon data directory for {label} cannot be a symlink."),
+            ));
+        }
+        reject_symlink_path(parent).map_err(|_| {
+            YukonError::new(
+                code,
+                format!("Yukon data directory for {label} cannot contain a symlink."),
+            )
+        })?;
     }
+    let Some(kind) = inspect(path, label)? else {
+        return Ok(false);
+    };
+    if kind.is_symlink() || !kind.is_file() {
+        return Err(YukonError::new(
+            code,
+            format!("Yukon {label} path must be a regular file (symlinks refused)."),
+        ));
+    }
+    reject_symlink_path(path)
+        .map_err(|_| YukonError::new(code, format!("Yukon {label} path cannot be a symlink.")))?;
+    Ok(true)
 }
 
 fn load_cache_readonly(data_dir: &Path) -> Result<YukonOfflineCache, YukonError> {
     let path = cache_file_path(data_dir);
-    if !reject_non_regular_or_symlink_if_present(&path, "yukon_cache_symlink", "offline cache")? {
+    if !regular_file_present(&path, "yukon_cache_symlink", "offline cache")? {
         return Ok(YukonOfflineCache::default());
     }
     let Some(bytes) =
@@ -313,28 +305,26 @@ pub fn load_offline_state_in(
     data_dir: &Path,
     selected_track_id: Option<Uuid>,
 ) -> YukonOfflineState {
-    let (cache, cache_err) = match load_cache_readonly(data_dir) {
-        Ok(c) => (c, None),
-        Err(e) => (YukonOfflineCache::default(), Some(e.message)),
-    };
-    let (ledger, ledger_err) = match list_shared_ledger_readonly_in(data_dir, None) {
-        Ok(l) => (l, None),
-        Err(e) => (Vec::new(), Some(e.message)),
-    };
-    let (ops, ops_err) = match list_ops_readonly_in(data_dir, None) {
-        Ok(o) => (o, None),
-        Err(e) => (Vec::new(), Some(e.message)),
-    };
-    let combined_err = cache_err.or(ledger_err).or(ops_err);
-    let load_state =
-        classify_yukon_load_state(&cache, selected_track_id, combined_err.as_deref(), None);
+    let mut error = None;
+    let cache = offline_section(load_cache_readonly(data_dir), &mut error);
+    let ledger = offline_section(list_shared_ledger_readonly_in(data_dir, None), &mut error);
+    let ops = offline_section(list_ops_readonly_in(data_dir, None), &mut error);
+    let load_state = classify_yukon_load_state(&cache, selected_track_id, error.as_deref(), None);
     YukonOfflineState {
         cache,
         ledger,
         ops,
         load_state,
-        error: combined_err,
+        error,
     }
+}
+
+// Read every section even after an error, keeping the first failure for the load state.
+fn offline_section<T: Default>(result: Result<T, YukonError>, error: &mut Option<String>) -> T {
+    result.unwrap_or_else(|e| {
+        error.get_or_insert(e.message);
+        T::default()
+    })
 }
 
 /// Strictly side-effect-free shared ledger read (never creates `yukon/` on blank profiles).
@@ -342,8 +332,7 @@ pub fn list_shared_ledger_readonly_in(
     data_dir: &Path,
     track_id: Option<&str>,
 ) -> Result<Vec<YukonLedgerEntry>, YukonError> {
-    let path = ledger_file_path(data_dir);
-    if !reject_non_regular_or_symlink_if_present(&path, "yukon_ledger_error", "shared ledger")? {
+    if !ledger_present(data_dir)? {
         return Ok(Vec::new());
     }
     list_shared_ledger(data_dir, track_id)
@@ -354,8 +343,7 @@ pub fn list_ops_readonly_in(
     data_dir: &Path,
     track_id: Option<Uuid>,
 ) -> Result<Vec<YukonSubmissionOp>, YukonError> {
-    let path = ops_file_path(data_dir);
-    if !reject_non_regular_or_symlink_if_present(&path, "yukon_ops_storage", "ops journal")? {
+    if !ops_present(data_dir)? {
         return Ok(Vec::new());
     }
     list_ops(data_dir, track_id)
@@ -384,27 +372,19 @@ pub fn save_offline_cache_in(data_dir: &Path, cache: &YukonOfflineCache) -> Resu
 /// while preserving any dispatched/reconciling recovery locks.
 pub fn clear_offline_data_in(data_dir: &Path, clear_ledger: bool) -> Result<usize, YukonError> {
     let path = cache_file_path(data_dir);
-    if reject_non_regular_or_symlink_if_present(&path, "yukon_cache_symlink", "offline cache")? {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(YukonError::new(
-                    "yukon_cache_io",
-                    format!("Could not clear cache: {e}"),
-                ));
-            }
-        }
+    if regular_file_present(&path, "yukon_cache_symlink", "offline cache")?
+        && let Err(e) = fs::remove_file(&path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(YukonError::new(
+            "yukon_cache_io",
+            format!("Could not clear cache: {e}"),
+        ));
     }
-    if clear_ledger {
-        let lpath = ledger_file_path(data_dir);
-        if reject_non_regular_or_symlink_if_present(&lpath, "yukon_ledger_error", "shared ledger")?
-        {
-            clear_shared_ledger(data_dir)?;
-        }
+    if clear_ledger && ledger_present(data_dir)? {
+        clear_shared_ledger(data_dir)?;
     }
-    let ops_path = ops_file_path(data_dir);
-    if reject_non_regular_or_symlink_if_present(&ops_path, "yukon_ops_storage", "ops journal")? {
+    if ops_present(data_dir)? {
         clear_local_ops(data_dir)
     } else {
         Ok(0)
@@ -441,10 +421,7 @@ pub fn ingest_history_into_cache(
         },
     );
     while cache.histories.len() > YUKON_CACHE_MAX_TRACKS {
-        let Some(oldest) = cache.histories.keys().next().cloned() else {
-            break;
-        };
-        cache.histories.remove(&oldest);
+        cache.histories.pop_first();
     }
 }
 
@@ -522,19 +499,16 @@ pub fn start_yukon_fetch_with_base_in(
             "Start managed Tor to read public Yukon data over Tor, or switch Yukon reads to direct HTTPS.",
         ));
     }
-    let request_id = format!("yukon-desktop-{generation}-{}", Uuid::new_v4().simple());
+    let id = format!("yukon-desktop-{generation}-{}", Uuid::new_v4().simple());
+    let request_id = Some(id.clone());
     let req = match kind {
-        YukonFetchKind::Catalog => YukonRequest::Catalog {
-            request_id: Some(request_id.clone()),
-        },
+        YukonFetchKind::Catalog => YukonRequest::Catalog { request_id },
         YukonFetchKind::History { track_id, eval_key } => YukonRequest::History {
             track_id,
             eval_key,
-            request_id: Some(request_id.clone()),
+            request_id,
         },
-        YukonFetchKind::Guidance => YukonRequest::Guidance {
-            request_id: Some(request_id.clone()),
-        },
+        YukonFetchKind::Guidance => YukonRequest::Guidance { request_id },
     };
     let (tx, rx) = smol::channel::bounded(1);
     let join = bridge.spawn(async move {
@@ -565,7 +539,7 @@ pub fn start_yukon_fetch_with_base_in(
     Ok((
         ActiveYukonFetch {
             generation,
-            request_id,
+            request_id: id,
             abort: Some(Box::new(move || abort_handle.abort())),
         },
         rx,
@@ -574,14 +548,34 @@ pub fn start_yukon_fetch_with_base_in(
 
 impl DesktopService {
     fn require_yukon_unlocked(&self, action: &str) -> Result<(), YukonError> {
-        let locked = self.inner.lock().expect("service lock").meta.locked;
-        if locked {
-            return Err(YukonError::new(
-                "yukon_locked",
-                format!("Unlock Cloak before {action}."),
-            ));
-        }
-        Ok(())
+        self.yukon_posture(Some(action)).map(|_| ())
+    }
+
+    // Capture lock, profile, offline state and epoch under the same service lock.
+    fn yukon_posture(
+        &self,
+        require_unlock_for: Option<&str>,
+    ) -> Result<(SecurityProfile, bool, u64), YukonError> {
+        self.with_inner(|g| {
+            if g.meta.locked
+                && let Some(action) = require_unlock_for
+            {
+                return Err(YukonError::new(
+                    "yukon_locked",
+                    format!("Unlock Cloak before {action}."),
+                ));
+            }
+            Ok((
+                wire_to_profile(&g.meta.security_profile),
+                g.meta.offline_session_enforced,
+                g.meta.policy_epoch,
+            ))
+        })
+    }
+
+    fn yukon_submission_policy(&self, action: &str) -> Result<PolicySnapshot, YukonError> {
+        let (profile, offline, epoch) = self.yukon_posture(Some(action))?;
+        policy_snapshot_from_posture(profile, offline, epoch, Utc::now())
     }
 
     pub fn yukon_load_offline_state(&self, selected_track_id: Option<Uuid>) -> YukonOfflineState {
@@ -624,20 +618,7 @@ impl DesktopService {
         via_tor: bool,
         tor_socks_proxy: Option<String>,
     ) -> Result<(ActiveYukonFetch, smol::channel::Receiver<YukonFetchEvent>), YukonError> {
-        let (profile, offline, locked) = {
-            let g = self.inner.lock().expect("service lock");
-            (
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.offline_session_enforced,
-                g.meta.locked,
-            )
-        };
-        if locked {
-            return Err(YukonError::new(
-                "yukon_locked",
-                "Unlock Cloak before fetching live Yukon data.",
-            ));
-        }
+        let (profile, offline, _) = self.yukon_posture(Some("fetching live Yukon data"))?;
         start_yukon_fetch_with_base_in(
             self.runtime_bridge(),
             YukonFetchConfig {
@@ -661,7 +642,7 @@ impl DesktopService {
         inspect_checkout(req)
     }
 
-    fn yukon_configured_private_terms(&self) -> Vec<String> {
+    fn extend_yukon_private_terms(&self, terms: &mut Vec<String>) {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct PartialPrivateWordsConfig {
@@ -669,15 +650,8 @@ impl DesktopService {
             private_words: String,
         }
         let data_dir = self.data_dir();
-        let ro_dir = {
-            let g = self.inner.lock().expect("service lock");
-            g.readonly_host_dir.clone()
-        };
-        let mut terms = Vec::new();
-        for dir in [Some(data_dir.as_path()), ro_dir.as_deref()]
-            .into_iter()
-            .flatten()
-        {
+        let ro_dir = self.with_inner(|g| g.readonly_host_dir.clone());
+        for dir in std::iter::once(data_dir).chain(ro_dir) {
             let cfg_path = dir.join("config.json");
             let Ok(Some(bytes)) =
                 read_bounded_regular_file_if_present(&cfg_path, 2 * 1024 * 1024, "config.json")
@@ -688,12 +662,11 @@ impl DesktopService {
                 continue;
             };
             for term in PrivacyShieldPolicy::parse_private_terms(&cfg.private_words) {
-                if !terms.iter().any(|t: &String| t.eq_ignore_ascii_case(&term)) {
+                if !terms.iter().any(|t| t.eq_ignore_ascii_case(&term)) {
                     terms.push(term);
                 }
             }
         }
-        terms
     }
 
     pub fn yukon_preflight_scan(
@@ -701,15 +674,7 @@ impl DesktopService {
         mut req: YukonPreflightRequest,
     ) -> Result<YukonPreflightReply, YukonError> {
         self.require_yukon_unlocked("running a Yukon preflight scan")?;
-        for term in self.yukon_configured_private_terms() {
-            if !req
-                .private_terms
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(&term))
-            {
-                req.private_terms.push(term);
-            }
-        }
+        self.extend_yukon_private_terms(&mut req.private_terms);
         preflight_scan(req)
     }
 
@@ -757,11 +722,7 @@ impl DesktopService {
     ) -> Result<YukonSubmissionOp, YukonError> {
         self.require_yukon_unlocked("proposing a Yukon submission")?;
         let mut merged = private_terms.to_vec();
-        for term in self.yukon_configured_private_terms() {
-            if !merged.iter().any(|t| t.eq_ignore_ascii_case(&term)) {
-                merged.push(term);
-            }
-        }
+        self.extend_yukon_private_terms(&mut merged);
         propose_submission(&self.data_dir(), req, &merged, &[], proposed_by)
     }
 
@@ -772,23 +733,7 @@ impl DesktopService {
         approving_device_id: &str,
         ttl_secs: i64,
     ) -> Result<YukonSubmissionOp, YukonError> {
-        let (profile, offline, policy_epoch, locked) = {
-            let g = self.inner.lock().expect("service lock");
-            (
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.offline_session_enforced,
-                g.meta.policy_epoch,
-                g.meta.locked,
-            )
-        };
-        if locked {
-            return Err(YukonError::new(
-                "yukon_locked",
-                "Unlock Cloak before approving a Yukon submission proposal.",
-            ));
-        }
-        let now = Utc::now();
-        let policy = policy_snapshot_from_posture(profile, offline, policy_epoch, now)?;
+        let policy = self.yukon_submission_policy("approving a Yukon submission proposal")?;
         approve_proposal(
             &self.data_dir(),
             op_id,
@@ -796,7 +741,7 @@ impl DesktopService {
             approving_principal_id,
             approving_device_id,
             ttl_secs,
-            now,
+            policy.captured_at,
         )
     }
 
@@ -806,30 +751,14 @@ impl DesktopService {
         live_candidate_sha256: &str,
         trace_policy: Option<&YukonTracePolicyVerdict>,
     ) -> Result<YukonSubmissionOp, YukonError> {
-        let (profile, offline, policy_epoch, locked) = {
-            let g = self.inner.lock().expect("service lock");
-            (
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.offline_session_enforced,
-                g.meta.policy_epoch,
-                g.meta.locked,
-            )
-        };
-        if locked {
-            return Err(YukonError::new(
-                "yukon_locked",
-                "Unlock Cloak before dispatching a Yukon submission.",
-            ));
-        }
-        let now = Utc::now();
-        let policy = policy_snapshot_from_posture(profile, offline, policy_epoch, now)?;
+        let policy = self.yukon_submission_policy("dispatching a Yukon submission")?;
         begin_single_dispatch(
             &self.data_dir(),
             op_id,
             &policy,
             live_candidate_sha256,
             trace_policy,
-            now,
+            policy.captured_at,
         )
     }
 
@@ -877,27 +806,12 @@ impl DesktopService {
         params: Value,
         private_terms: &[String],
     ) -> Result<Value, YukonError> {
-        let (profile, offline, policy_epoch, locked) = {
-            let g = self.inner.lock().expect("service lock");
-            (
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.offline_session_enforced,
-                g.meta.policy_epoch,
-                g.meta.locked,
-            )
-        };
-        if locked && !action.trim().eq_ignore_ascii_case("list") {
-            return Err(YukonError::new(
-                "yukon_locked",
-                "Unlock Cloak before modifying or approving Yukon submission operations.",
-            ));
-        }
+        let listing = action.trim().eq_ignore_ascii_case("list");
+        let (profile, offline, policy_epoch) = self.yukon_posture(
+            (!listing).then_some("modifying or approving Yukon submission operations"),
+        )?;
         let mut merged = private_terms.to_vec();
-        for term in self.yukon_configured_private_terms() {
-            if !merged.iter().any(|t| t.eq_ignore_ascii_case(&term)) {
-                merged.push(term);
-            }
-        }
+        self.extend_yukon_private_terms(&mut merged);
         dispatch_yukon_ops_action(
             &self.data_dir(),
             action,
