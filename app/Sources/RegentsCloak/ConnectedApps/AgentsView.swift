@@ -405,6 +405,7 @@ struct AgentsView: View {
                     appHealthChecks.removeValue(forKey: priorExisting.id)
                 }
                 wiredTools[tool.id] = WiredTool(registeredID: createdID)
+                if AgentAutoWirer.isContextMCPWired(toolID: tool.id, contextMCPURL: door.contextMCPURL) { wiredContextMCP.insert(tool.id) }
                 if let createdID, let app = door.apps.first(where: { $0.id == createdID }) { probeSingleApp(app, tool: tool) }
             } catch {
                 if let createdID { door.remove(createdID) }

@@ -99,8 +99,6 @@ struct Asked: Sendable {
         default:
             throw .invalid("Each user message needs its content: text, or a list of parts.")
         }
-        let characters = Rewrite.characters(draft.texts)
-        guard characters <= Rewrite.maxCharacters else { throw .tooLong(characters) }
         return draft
     }
 
@@ -174,6 +172,8 @@ struct Memory: Sendable {
             if continues, index < transcript.count, let replay = transcript[index].user {
                 user = replay
             } else if let draft = message.draft {
+                let characters = Rewrite.characters(draft.texts)
+                guard characters <= Rewrite.maxCharacters else { throw .tooLong(characters) }
                 do { user = draft.message(try await reword(draft.texts), in: asked.bytes) }
                 catch { throw Failure(error) }
             } else {

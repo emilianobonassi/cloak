@@ -311,11 +311,11 @@
           "core/crates/cloak-core/src/memory_governor.rs",
           "core/crates/cloak-ffi/src/handles.rs"
         ],
-        "liveFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
+        "liveFilesSha256": "sha256:afe0cda4c2130e36ab3fe8741e979c3fd09c52f631c4c515232ff8a365201a95",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
+            "expectedFilesSha256": "sha256:afe0cda4c2130e36ab3fe8741e979c3fd09c52f631c4c515232ff8a365201a95",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -323,7 +323,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:1b0de6845da7ca35b432674cf0574fd914b53b5c855bdd4fecd6a3d5295e9977",
+            "expectedFilesSha256": "sha256:afe0cda4c2130e36ab3fe8741e979c3fd09c52f631c4c515232ff8a365201a95",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -565,11 +565,11 @@
           "core/crates/cloak-door/src/server.rs",
           "windows/src/views/ChatView.tsx"
         ],
-        "liveFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+        "liveFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
         "platforms": {
           "rust_core": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -577,7 +577,7 @@
           },
           "macos": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -585,7 +585,7 @@
           },
           "windows": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
             "command": null,
             "suite": null,
             "configuration": null,
@@ -593,7 +593,7 @@
           },
           "linux": {
             "status": "awaiting_behavioral_verification",
-            "expectedFilesSha256": "sha256:ff442166a17fce9c2073f7f36024d0226bd7b46540cf5f13c2bfa817edf35759",
+            "expectedFilesSha256": "sha256:9f0317d10878b96134d3ead0367ba0a21a81e411b352414105ce3191b90b21ba",
             "command": null,
             "suite": null,
             "configuration": null,

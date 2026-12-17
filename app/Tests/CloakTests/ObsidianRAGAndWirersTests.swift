@@ -173,4 +173,13 @@ struct ObsidianRAGAndWirersTests {
         #expect(hits.count == 1)
         #expect(hits.first?.relativePath.hasSuffix("live-note.md") == true)
     }
+    @Test("LocalMemoryStore.clamped preserves Hermes entry boundaries without slicing mid-entry")
+    func clampsHermesEntriesCleanly() {
+        let sep = LocalMemoryStore.hermesEntrySeparator
+        let e1 = "Prefers Swift 6 strict concurrency", e2 = "Keep responses concise", e3 = "Third entry that would exceed limit"
+        let full = [e1, e2, e3].joined(separator: sep)
+        let lim = e1.count + sep.count + e2.count + 10
+        #expect(LocalMemoryStore.clamped(full, limit: lim) == [e1, e2].joined(separator: sep))
+        #expect(LocalMemoryStore.clamped(full, limit: 12) == String(e1.prefix(12)))
+    }
 }
