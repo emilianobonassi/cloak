@@ -3,6 +3,7 @@
 //! Each durable host step commits related host rows in a single local SQLite transaction.
 //! Custody worker storage lives in a separate database and is coordinated via durable attempt IDs.
 
+use crate::domains::wallet_review::custody_bridge::OWNED_CLIPBOARD_MARKER;
 use chrono::Utc;
 use cloak_preferences::PreferencesDocument;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -232,7 +233,13 @@ impl HostLedger {
             )
             .optional()?;
         match json {
-            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            Some(s) => {
+                let mut meta: ServiceMeta = serde_json::from_str(&s)?;
+                if meta.owned_clipboard_token.is_some() {
+                    meta.owned_clipboard_token = Some(OWNED_CLIPBOARD_MARKER.to_owned());
+                }
+                Ok(Some(meta))
+            }
             None => Ok(None),
         }
     }
@@ -241,8 +248,17 @@ impl HostLedger {
         Ok(self.load_meta_raw()?.unwrap_or_default())
     }
 
+    fn encode_meta_json(meta: &ServiceMeta) -> Result<String, LedgerError> {
+        let mut sanitized = meta.clone();
+        sanitized.owned_clipboard_token = sanitized
+            .owned_clipboard_token
+            .is_some()
+            .then(|| OWNED_CLIPBOARD_MARKER.to_owned());
+        Ok(serde_json::to_string(&sanitized)?)
+    }
+
     pub fn save_meta(&self, meta: &ServiceMeta) -> Result<(), LedgerError> {
-        let json = serde_json::to_string(meta)?;
+        let json = Self::encode_meta_json(meta)?;
         self.conn.execute(
             "INSERT INTO service_meta (key, value) VALUES ('meta_v1', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -533,7 +549,7 @@ impl HostLedger {
         for pos in commit.updated_positions {
             upsert_position_tx(&tx, pos)?;
         }
-        let meta_json = serde_json::to_string(commit.updated_meta)?;
+        let meta_json = Self::encode_meta_json(commit.updated_meta)?;
         tx.execute(
             "INSERT INTO service_meta (key, value) VALUES ('meta_v1', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",

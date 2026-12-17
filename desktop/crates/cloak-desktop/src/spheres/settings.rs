@@ -301,18 +301,25 @@ impl WorkspaceWindow {
         let save_error = st.d.save_error.clone();
         let inputs = st.inputs.clone();
         let show_tooltips = prefs.show_agent_tooltips;
-        let door_port = prefs.door_port;
+        let door = self.service.door_gateway_snapshot();
+        let active_port = door.bound_port.unwrap_or(door.configured_port);
 
-        let engine_subtitle = if sess.offline_session_enforced {
+        let engine_subtitle = if sess.offline_session_enforced || door.offline_session_enforced {
             "Offline Session".to_owned()
-        } else {
+        } else if door.suspended {
+            "Suspended · Locked".to_owned()
+        } else if door.paused || sess.apps_paused {
+            "Apps paused".to_owned()
+        } else if door.last_error.is_some() && !door.running {
+            "Error · Stopped".to_owned()
+        } else if door.running {
             match sess.security_profile {
-                SecurityProfile::LocalOnly => "Local only".to_owned(),
-                SecurityProfile::AnonCloud if sess.apps_paused => "Tor · Apps paused".to_owned(),
-                SecurityProfile::AnonCloud => "Anonymous cloud · Tor".to_owned(),
-                SecurityProfile::PrivateCloud if sess.apps_paused => "Apps paused".to_owned(),
-                SecurityProfile::PrivateCloud => format!("Running · localhost:{door_port}"),
+                SecurityProfile::LocalOnly => format!("Local only · localhost:{active_port}"),
+                SecurityProfile::AnonCloud => format!("Tor · localhost:{active_port}"),
+                SecurityProfile::PrivateCloud => format!("Running · localhost:{active_port}"),
             }
+        } else {
+            format!("Stopped · localhost:{active_port}")
         };
 
         let search_box = self.render_search_box(&search_query, inputs.as_ref(), cx);

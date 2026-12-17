@@ -1148,7 +1148,7 @@ impl WorkspaceWindow {
                 .entry_mut(&self.window_id);
             st.agent_home_busy
                 .is_none()
-                .then(|| st.next_agent_home_gen())
+                .then(|| st.next_agent_home_inspect_gen())
         }) else {
             return;
         };

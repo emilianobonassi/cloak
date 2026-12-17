@@ -142,16 +142,21 @@ struct MutableDoorState {
 /// Lock ordering (strictly outer -> inner):
 /// `paranoid_op_lock` -> `server_op_lock` -> `policy_io_lock` -> `state` ->
 /// (`door_state`, `tor_cache`, `tor_probe`, `cover_task` -> `cover_ctrl`, `rewriter_probe`,
-/// `paranoid_status_cache`, `fallback_local_url`).
-/// Callers must never hold `ServiceInner` while acquiring `paranoid_op_lock` or `server_op_lock`.
+/// `paranoid_status_cache`, `fallback_local_url`); `cred_reload_lock` -> `credentials` is
+/// independent and strictly leaf-only (never acquires `ServiceInner` or `state`).
+/// Callers must never hold `ServiceInner` while acquiring `paranoid_op_lock`, `server_op_lock`,
+/// or `cred_reload_lock`.
 pub(crate) struct DoorGatewayRuntime {
     data_dir: PathBuf,
     readonly_host_dir: Option<PathBuf>,
     has_external_readonly_host: bool,
+    fixture_mode: bool,
     runtime_handle: Handle,
     inner_weak: Weak<Mutex<ServiceInner>>,
     local_adapter: Arc<LoopbackUpstreamAdapter>,
     fallback_local_url: Arc<Mutex<Option<String>>>,
+    credentials: Arc<Mutex<EncryptedCredentialStore>>,
+    cred_reload_lock: Mutex<()>,
     composite: Arc<CompositeUpstreamAdapter>,
     door_state: DoorState,
     requests_handled: Arc<AtomicU64>,
@@ -517,9 +522,10 @@ fn open_credentials_non_mutating(data_dir: &Path, fixture_mode: bool) -> Encrypt
             "Fixture pilot isolates host cloud credentials.",
         );
     }
-    let is_regular = fs::symlink_metadata(&cred_path)
-        .ok()
-        .is_some_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
+    let is_regular = reject_symlink_path(&cred_path).is_ok()
+        && fs::symlink_metadata(&cred_path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_file() && !m.file_type().is_symlink());
     if !is_regular {
         return EncryptedCredentialStore::open_locked(
             &cred_path,
@@ -814,12 +820,16 @@ impl DoorGatewayRuntime {
         let composite_tor_holder: Arc<Mutex<Weak<Self>>> = Arc::new(Mutex::new(Weak::new()));
         let tor_ref = Arc::clone(&composite_tor_holder);
         let composite = Arc::new(
-            CompositeUpstreamAdapter::new(Arc::clone(&local_adapter), creds, route_settings)
-                .with_data_dir(data_dir.clone())
-                .with_cloak_tor(Arc::new(move || {
-                    let rt = lock_unpoison(&tor_ref).upgrade()?;
-                    rt.resolve_live_tor_addr(false)
-                })),
+            CompositeUpstreamAdapter::new(
+                Arc::clone(&local_adapter),
+                Arc::clone(&creds),
+                route_settings,
+            )
+            .with_data_dir(data_dir.clone())
+            .with_cloak_tor(Arc::new(move || {
+                let rt = lock_unpoison(&tor_ref).upgrade()?;
+                rt.resolve_live_tor_addr(false)
+            })),
         );
         let requests_handled = Arc::new(AtomicU64::new(0));
         let upstream = Arc::new(CountingDoorUpstream {
@@ -843,10 +853,13 @@ impl DoorGatewayRuntime {
             data_dir,
             readonly_host_dir,
             has_external_readonly_host,
+            fixture_mode,
             runtime_handle,
             inner_weak,
             local_adapter,
             fallback_local_url,
+            credentials: creds,
+            cred_reload_lock: Mutex::new(()),
             composite,
             door_state,
             requests_handled,
@@ -2329,27 +2342,65 @@ impl DesktopService {
         })
     }
 
+    /// Reopens `credentials.enc` off-lock and swaps it into `CloakDoor`'s shared
+    /// `CompositeUpstreamAdapter` credential handle without restarting the active port bind.
+    pub fn door_gateway_reload_credentials(&self) {
+        let Some(rt) = self.inner.lock().expect("service lock").door_gateway.get() else {
+            return;
+        };
+        if rt.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let _reload_guard = lock_unpoison(&rt.cred_reload_lock);
+        if rt.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let fresh = open_credentials_non_mutating(&rt.data_dir, rt.fixture_mode);
+        *lock_unpoison(&rt.credentials) = fresh;
+        rt.generation.fetch_add(1, Ordering::SeqCst);
+        rt.notify_ui();
+    }
+
     /// Enables or disables 1-click Paranoid Mode via `CloakConfig::set_paranoid_mode` and
     /// `cloak_core::evaluate_paranoid_status`, saving the prior non-paranoid posture on enable
     /// and restoring it cleanly on disable.
     pub fn door_gateway_set_paranoid_mode(&self, enabled: bool) -> DoorGatewaySnapshot {
         let rt = self.door_rt();
-        let _paranoid_guard = lock_unpoison(&rt.paranoid_op_lock);
-        let already = rt.paranoid_enabled_atomic.load(Ordering::Acquire);
-        if already == enabled {
-            rt.invalidate_probes();
-            let _ = rt.refresh_tor_probe_sync();
-            rt.sync_door_config_and_readiness();
+        if rt.closed.load(Ordering::Acquire) {
+            lock_unpoison(&rt.state).action_error =
+                Some("CloakDoor gateway has been shut down.".to_owned());
+            rt.notify_ui();
             return self.door_gateway_snapshot();
         }
-        let (cur_profile, cur_offline, cur_save_history) = {
+        let _paranoid_guard = lock_unpoison(&rt.paranoid_op_lock);
+        if rt.closed.load(Ordering::Acquire) {
+            lock_unpoison(&rt.state).action_error =
+                Some("CloakDoor gateway has been shut down.".to_owned());
+            rt.notify_ui();
+            return self.door_gateway_snapshot();
+        }
+        let already = rt.paranoid_enabled_atomic.load(Ordering::Acquire);
+        let (session_locked, mut cur_profile) = {
             let g = self.inner.lock().expect("service lock");
-            (
-                wire_to_profile(&g.meta.security_profile),
-                g.meta.offline_session_enforced,
-                g.workspace_agent.save_history_enabled,
-            )
+            (g.meta.locked, wire_to_profile(&g.meta.security_profile))
         };
+        if already == enabled {
+            if !session_locked {
+                rt.invalidate_probes();
+                let _ = rt.refresh_tor_probe_sync();
+                rt.sync_door_config_and_readiness();
+            }
+            return self.door_gateway_snapshot();
+        }
+        if session_locked {
+            lock_unpoison(&rt.state).action_error = Some(if enabled {
+                "Unlock Cloak before turning on Paranoid Mode.".to_owned()
+            } else {
+                "Unlock Cloak before turning off Paranoid Mode.".to_owned()
+            });
+            rt.notify_ui();
+            return self.door_gateway_snapshot();
+        }
         let (prev_cover, prev_rewrite_mode, prev_rewrite_enabled) = {
             let st = lock_unpoison(&rt.state);
             (
@@ -2361,6 +2412,25 @@ impl DesktopService {
 
         if enabled {
             let _ = self.refresh_local_models_off_lock();
+            // Re-check lock & posture after off-lock model discovery to close lock-transition races.
+            let (locked_now, cur_offline, cur_save_history) = {
+                let g = self.inner.lock().expect("service lock");
+                cur_profile = wire_to_profile(&g.meta.security_profile);
+                (
+                    g.meta.locked,
+                    g.meta.offline_session_enforced,
+                    g.workspace_agent.save_history_enabled,
+                )
+            };
+            if locked_now || rt.closed.load(Ordering::Acquire) {
+                lock_unpoison(&rt.state).action_error = Some(if locked_now {
+                    "Unlock Cloak before turning on Paranoid Mode.".to_owned()
+                } else {
+                    "CloakDoor gateway has been shut down.".to_owned()
+                });
+                rt.notify_ui();
+                return self.door_gateway_snapshot();
+            }
             let prev_cfg = rt.door_state.config();
             let updated_cfg = rt.door_state.update_config(|c| {
                 c.firewall_snapshot.security_profile = cur_profile;

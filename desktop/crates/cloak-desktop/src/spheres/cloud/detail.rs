@@ -26,9 +26,7 @@ use cloak_core::opengradient::{
 };
 use cloak_core::orbio::broker::OrbioNetworkBroker;
 use cloak_core::orbio::oauth::OrbioOAuthManager;
-use cloak_core::orbio::{
-    ORBIO_API_V1_BASE, ORBIO_ISSUER, ORBIO_MAC_REDIRECT_URI, OrbioConnectionState,
-};
+use cloak_core::orbio::{ORBIO_API_V1_BASE, ORBIO_MAC_REDIRECT_URI, OrbioConnectionState};
 use cloak_core::pearl::{PearlResidency, StorePromptsPosture, validate_custom_base_url};
 use cloak_core::provider_registry::{
     EvaluatedPrivacyTaxonomy, PaymentVisibility, ProviderAuthType, ProviderDefinition,
@@ -1353,6 +1351,7 @@ impl WorkspaceWindow {
             });
         }
         let data_dir = self.service.data_dir();
+        let svc = self.service.clone();
         let profile = self.session.read(cx).security_profile;
         let op_gen = {
             let st = cx
@@ -1368,6 +1367,7 @@ impl WorkspaceWindow {
                 .background_executor()
                 .spawn(async move {
                     let masked = save_provider_api_key_in(&data_dir, route_id, raw_key)?;
+                    svc.door_gateway_reload_credentials();
                     let snap = inspect_credentials_vault_readonly(&data_dir, profile);
                     Ok::<(String, ProviderVaultSnapshot), String>((masked, snap))
                 })
@@ -1422,6 +1422,7 @@ impl WorkspaceWindow {
             });
         }
         let data_dir = self.service.data_dir();
+        let svc = self.service.clone();
         let profile = self.session.read(cx).security_profile;
         let op_gen = {
             let st = cx
@@ -1437,6 +1438,7 @@ impl WorkspaceWindow {
                 .background_executor()
                 .spawn(async move {
                     clear_provider_api_key_in(&data_dir, route_id)?;
+                    svc.door_gateway_reload_credentials();
                     Ok::<ProviderVaultSnapshot, String>(inspect_credentials_vault_readonly(
                         &data_dir, profile,
                     ))
@@ -1753,6 +1755,7 @@ impl WorkspaceWindow {
                 });
             });
         };
+        let iss = cb.iss().map(str::to_owned);
         let via_tor = snap_ui.orbio_tor;
         let data_dir = self.service.data_dir();
         let tor_proxy = discover_live_tor_proxy_in(&data_dir, live.tor_available);
@@ -1775,18 +1778,17 @@ impl WorkspaceWindow {
         };
         cx.notify();
 
+        let reload_tx = self.spawn_deferred_credential_reload(cx);
         let (tx, rx) = smol::channel::bounded(1);
         let join = self.service.runtime_bridge().spawn(async move {
             let oauth =
                 OrbioOAuthManager::with_broker(data_dir, OrbioNetworkBroker::new(tor_proxy));
-            // Note: unowned host_readonly::OAuthCallbackParams does not expose RFC 9207 `iss`;
-            // OrbioOAuthManager pins issuer_base to ORBIO_ISSUER (single issuer, no mix-up).
             let res = oauth
                 .complete_oauth(
                     SecurityProfile::PrivateCloud,
                     &state,
                     &code,
-                    Some(ORBIO_ISSUER),
+                    iss.as_deref(),
                     via_tor,
                     chrono::Utc::now(),
                 )
@@ -1798,6 +1800,9 @@ impl WorkspaceWindow {
                     )
                 })
                 .map_err(|e| redact_diagnostic_text(&e.to_string()));
+            if res.is_ok() {
+                let _ = reload_tx.try_send(());
+            }
             let _ = tx.send(res).await;
         });
         let ah = join.abort_handle();
@@ -1861,6 +1866,7 @@ impl WorkspaceWindow {
         };
         cx.notify();
 
+        let reload_tx = self.spawn_deferred_credential_reload(cx);
         let (tx, rx) = smol::channel::bounded(1);
         let join = self.service.runtime_bridge().spawn(async move {
             let oauth = OrbioOAuthManager::new(data_dir);
@@ -1868,6 +1874,9 @@ impl WorkspaceWindow {
                 .disconnect_local()
                 .await
                 .map_err(|e| redact_diagnostic_text(&e.to_string()));
+            if res.is_ok() {
+                let _ = reload_tx.try_send(());
+            }
             let _ = tx.send(res).await;
         });
         let ah = join.abort_handle();
@@ -1944,6 +1953,21 @@ impl WorkspaceWindow {
         });
     }
 
+    /// Detached off-Tokio listener so `door_gateway_reload_credentials` still runs if the window
+    /// entity drops after a Tokio OAuth/PKCE task commits credentials to disk.
+    fn spawn_deferred_credential_reload(&self, cx: &Context<Self>) -> smol::channel::Sender<()> {
+        let (tx, rx) = smol::channel::bounded(1);
+        let svc = self.service.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if rx.recv().await.is_ok() {
+                    svc.door_gateway_reload_credentials();
+                }
+            })
+            .detach();
+        tx
+    }
+
     fn complete_openrouter_pkce_action(&self, cx: &mut Context<Self>) {
         let (snap_ui, live) = self.live_cloud_ctx(cx);
         if self.session.read(cx).locked
@@ -2002,6 +2026,19 @@ impl WorkspaceWindow {
                 });
             });
         }
+        let data_dir = self.service.data_dir();
+        let via_tor =
+            snap_ui.provider_uses_tor(CloudProviderKey::OpenRouter, live.effective_profile);
+        let tor_proxy = discover_live_tor_proxy_in(&data_dir, live.tor_available);
+        if via_tor && tor_proxy.is_none() {
+            return self.update_cloud_ui(cx, |st| {
+                st.openrouter_pkce_status = Some(StampedNote {
+                    text: "Tor routing is required for OpenRouter, but Tor is stopped; callback exchange blocked."
+                        .into(),
+                    stamp: live,
+                });
+            });
+        }
         let Some(verifier) = pending.take_verifier() else {
             return self.update_cloud_ui(cx, |st| {
                 st.openrouter_pending_pkce = None;
@@ -2012,7 +2049,7 @@ impl WorkspaceWindow {
             });
         };
 
-        let data_dir = self.service.data_dir();
+        let reload_tx = self.spawn_deferred_credential_reload(cx);
         let (op_gen, abort_slot) = {
             let st = cx
                 .default_global::<CloudSphereGlobal>()
@@ -2027,13 +2064,13 @@ impl WorkspaceWindow {
 
         let (tx, rx) = smol::channel::bounded(1);
         let join = self.service.runtime_bridge().spawn(async move {
-            let tor = TorSocksResolver::new(None);
+            let tor = TorSocksResolver::new(tor_proxy);
             let res: Result<String, String> = async {
                 let client = tor.build_http_client(
-                    false,
+                    via_tor,
                     Duration::from_secs(12),
                     Some("Regents-Cloak-Desktop/1.0"),
-                    "Tor unavailable",
+                    "Start Tor before completing OpenRouter sign-in over Tor.",
                     |e| e,
                     |e| redact_diagnostic_text(&e),
                 )?;
@@ -2067,6 +2104,9 @@ impl WorkspaceWindow {
                 save_provider_api_key_in(&data_dir, "openrouter", api_key)
             }
             .await;
+            if res.is_ok() {
+                let _ = reload_tx.try_send(());
+            }
             let _ = tx.send(res).await;
         });
         let ah = join.abort_handle();

@@ -1247,11 +1247,16 @@ impl WorkspaceWindow {
                                     ),
                             )
                             .when(proj.can_execute, |el| {
+                                let confirm_label = if self.service.is_fixture_mode() {
+                                    "Confirm test transfer"
+                                } else {
+                                    "Confirm transfer"
+                                };
                                 el.child(
                                     Button::new("wallet-review-confirm")
                                         .small()
                                         .primary()
-                                        .label("Confirm test transfer")
+                                        .label(confirm_label)
                                         .disabled(!confirm_enabled)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.confirm_active_review(cx)

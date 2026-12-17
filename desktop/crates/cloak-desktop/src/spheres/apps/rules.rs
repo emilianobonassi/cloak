@@ -36,7 +36,7 @@ use cloak_core::state::{
     CloakConfig, ConnectedAppPolicy, ConnectedAppRecord, generate_app_api_key,
 };
 use cloak_core::storage;
-use cloak_desktop_service::LifecycleEvent;
+use cloak_desktop_service::{DesktopService, LifecycleEvent};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, btn, btn_pair, choice_btn,
     empty_group, end_truncate, grouped_rows, header_bar, human_plural, labeled_checkbox,
@@ -51,6 +51,29 @@ use gpui_kit::*;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
+
+fn apply_firewall_to_gateway(
+    svc: &DesktopService,
+    policy: &DoorGatewayPolicy,
+) -> Result<(), String> {
+    let gw_snap = svc.door_gateway_set_firewall(
+        policy.block_secrets,
+        policy.mask_entities,
+        policy.neural_pii_enabled,
+    );
+    if let Some(err) = gw_snap.policy_error {
+        return Err(err);
+    }
+    let applied = gw_snap.active_policy.block_secrets == policy.block_secrets
+        && gw_snap.active_policy.mask_entities == policy.mask_entities
+        && gw_snap.active_policy.neural_pii_enabled == policy.neural_pii_enabled;
+    if !applied {
+        return Err(gw_snap
+            .last_error
+            .unwrap_or_else(|| "CloakDoor rejected the updated firewall policy.".into()));
+    }
+    Ok(())
+}
 
 const LEASE_TTL_CHOICES: &[(u32, &str)] = &[(15, "15m"), (60, "1h"), (240, "4h"), (480, "8h")];
 
@@ -1083,11 +1106,12 @@ impl WorkspaceWindow {
         }
         cx.notify();
         let data_dir = self.service.data_dir();
+        let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let res: Result<(DoorGatewayPolicy, Option<NeuralPiiDiskSnapshot>), String> = cx
                 .background_executor()
                 .spawn(async move {
-                    if neural_pii_enabled == Some(true) {
+                    let updated = if neural_pii_enabled == Some(true) {
                         inspect_neural_pii_readonly(&data_dir).and_then(|snap| {
                             if !snap.is_installed_on_disk {
                                 Err("Download the Neural PII model before enabling it.".into())
@@ -1109,7 +1133,9 @@ impl WorkspaceWindow {
                             neural_pii_enabled,
                         )
                         .map(|p| (p, None))
-                    }
+                    }?;
+                    apply_firewall_to_gateway(&svc, &updated.0)?;
+                    Ok(updated)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -1324,6 +1350,7 @@ impl WorkspaceWindow {
         }
         cx.notify();
         let data_dir = self.service.data_dir();
+        let svc = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
@@ -1342,7 +1369,9 @@ impl WorkspaceWindow {
                         return Err("Model files could not be removed from disk.".into());
                     }
                     let policy_res =
-                        update_firewall_policy_fields(&data_dir, None, None, Some(false));
+                        update_firewall_policy_fields(&data_dir, None, None, Some(false)).and_then(
+                            |policy| apply_firewall_to_gateway(&svc, &policy).map(|()| policy),
+                        );
                     Ok::<_, String>((disk, policy_res))
                 })
                 .await;

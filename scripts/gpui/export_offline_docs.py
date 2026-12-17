@@ -68,8 +68,10 @@ Cloak runs project build and test commands inside an **execution-only networkles
 
 If Cloak reports **Linux checks unavailable**:
 
-- **macOS (Apple Silicon):** Confirm macOS 26+ and install the signed **Execution-Only Linux Guest Pack** in [Local → Offline Packs](cloak://local/offline), or verify an already-placed pack on disk with **Rescan Disk**.
-- **Intel macOS, Windows 11, and Linux:** Isolated Linux checks are **not yet implemented** on these hosts in this desktop build. Enabling Windows Hyper-V / Virtual Machine Platform or `/dev/kvm` does not currently enable isolated checks.
+- **macOS (Apple Silicon):** Confirm macOS 26+ and install the signed **Execution-Only Linux Guest Pack** in [Local → Offline Packs](cloak://local/offline), or click **Rescan Disk** to detect already-placed files (runtime packs appear as **Installed (Unverified)**) and then click **Verify Disk** on the pack to check its SHA-256 checksums offline with zero network requests.
+- **Linux (`x86_64`/`aarch64`):** Uses the KVM (`/dev/kvm`) + pinned Firecracker backend, available once a matching-architecture pinned guest pack and staged Firecracker/check-service binaries are published and installed.
+- **Windows 11 (`x64`):** Uses the Hyper-V HCS backend (`computecore.dll` + `AF_HYPERV` `cloak-check-host.exe` helper, leaving WSL2 untouched), available once a matching-architecture pinned guest pack and helper binary are published and installed.
+- **Intel macOS / unsupported architectures:** Isolated Linux checks are not supported.
 - **Continue without checks:** Reading project files, reviewing exact diffs, and applying reviewed edits stay fully available on every OS even while isolated checks are unavailable.
 
 ## Delete a conversation & saved history {#delete-a-conversation}
@@ -85,7 +87,7 @@ To delete a conversation:
 
 - Manage standing preferences and optional writing/coding guides in [Local → AI Profile](cloak://local/profile). Cloak imports selected Onefold folders read-only and never modifies external dotfiles unless you explicitly approve a share plan in [Connected Apps](cloak://apps).
 - Turning off or revoking preferences immediately cancels affected runs and invalidates stale patch approvals; changes apply to new conversations.
-- On an air-gapped machine, import local `.gguf` or MLX model weights offline in Chat or [Local → Models](cloak://local/local-models). For offline knowledge packs and optional runtime packs, copy the verified source files into Cloak's local `offline-data/` folder (knowledge datasets), `runtimes/guest/` folder (the **Execution-Only Linux Guest Pack** on Apple Silicon macOS: `Image` and `initrd.gz`), or `runtime-packs/` folder (directory runtime packs), then click **Rescan Disk** in [Local → Offline Packs](cloak://local/offline) to detect and verify SHA-256 checksums with zero network requests.
+- On an air-gapped machine, import local `.gguf` or MLX model weights offline in Chat or [Local → Models](cloak://local/local-models). For offline knowledge packs and optional runtime packs, copy the verified source files into Cloak's local `offline-data/` folder (knowledge datasets), `runtimes/guest/` folder (the **Execution-Only Linux Guest Pack**: `vmlinux` or manifest-pinned `Image` + `initrd.gz` on Linux `x86_64`; `Image` + `initrd.gz` on Apple Silicon macOS, Linux `aarch64`, and Windows `x64`), or `runtime-packs/` folder (directory runtime packs), then open [Local → Offline Packs](cloak://local/offline): click **Rescan Disk** to detect already-placed files (runtime packs appear as **Installed (Unverified)**), then click **Verify Disk** on the pack to check its SHA-256 checksums offline with zero network requests.
 - If startup fails or memory is tight, unload unused models in [Local → Models](cloak://local/local-models) and check [Settings → Status & Proofs](cloak://settings/status).
 """
 
@@ -180,10 +182,82 @@ def plain_excerpt(markdown: str, limit: int = 1200) -> str:
     return joined[:limit]
 
 
+def build_supplement_records() -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+    supp_rel = "pages/desktop-workflow.md"
+    supp_md = DESKTOP_SUPPLEMENT_MD.strip() + "\n"
+    supp_digest = hashlib.sha256(supp_md.encode("utf-8")).hexdigest()
+    supp_headings = extract_headings(supp_md)
+    supp_aliases = [
+        "/docs/cloak/desktop-workflow",
+        "cloak/desktop-workflow",
+        "turn off cloud",
+        "where did my files go",
+        "my changes disappeared",
+        "linux checks unavailable",
+        "delete a conversation",
+        "ask vs agent",
+        "onefold",
+        "offline pack transfer",
+    ]
+    manifest_entry = {
+        "key": "cloak/desktop-workflow",
+        "group": "Start",
+        "title": "Desktop Workspace, Project Agent & Offline Recovery",
+        "description": "Offline guide for Ask vs Agent, folder access, review/undo, isolated Linux checks, turning off cloud, deleting conversations, and Onefold preferences.",
+        "path": "/docs/cloak/desktop-workflow",
+        "canonicalUrl": "https://regents.sh/docs/cloak/desktop-workflow",
+        "relativeFile": supp_rel,
+        "sha256": supp_digest,
+        "sourceCommit": "desktop-supplement-rev1",
+        "language": "en",
+        "applicableVersion": "0.11.4+",
+        "supplement": True,
+        "aliases": supp_aliases,
+        "headings": supp_headings,
+    }
+    search_entry = {
+        "key": "cloak/desktop-workflow",
+        "group": "Start",
+        "title": "Desktop Workspace, Project Agent & Offline Recovery",
+        "path": "/docs/cloak/desktop-workflow",
+        "aliases": supp_aliases,
+        "headings": [h["title"] for h in supp_headings],
+        "bodyExcerpt": plain_excerpt(supp_md, limit=3000),
+    }
+    return supp_rel, supp_md, manifest_entry, search_entry
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export bundled offline Cloak Guide snapshot.")
-    parser.add_argument("--regents-root", type=Path, required=True, help="Pinned regents checkout root")
+    parser.add_argument("--regents-root", type=Path, help="Pinned regents checkout root")
+    parser.add_argument(
+        "--supplement-only",
+        action="store_true",
+        help="Regenerate only the desktop supplement page and its manifest/search-index entry.",
+    )
     args = parser.parse_args()
+
+    if args.supplement_only:
+        if args.regents_root is not None:
+            parser.error("--supplement-only cannot be combined with --regents-root")
+        supp_rel, supp_md, supp_manifest, supp_search = build_supplement_records()
+        manifest_path = OFFLINE_DIR / "manifest.json"
+        index_path = OFFLINE_DIR / "search-index.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        PAGES_DIR.mkdir(parents=True, exist_ok=True)
+        (OFFLINE_DIR / supp_rel).write_text(supp_md, encoding="utf-8")
+        manifest["pages"] = [p for p in manifest["pages"] if p.get("key") != supp_manifest["key"]] + [supp_manifest]
+        manifest["pageCount"] = len(manifest["pages"])
+        index["entries"] = [e for e in index["entries"] if e.get("key") != supp_search["key"]] + [supp_search]
+        index["pageCount"] = len(index["entries"])
+        manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        index_path.write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
+        print(f"EXPORT_OFFLINE_DOCS_OK: updated desktop supplement ({supp_manifest['sha256'][:12]})")
+        return 0
+
+    if args.regents_root is None:
+        parser.error("one of --regents-root or --supplement-only is required")
 
     regents_root = args.regents_root
     regents_sha = subprocess.check_output(
@@ -247,53 +321,10 @@ def main() -> int:
         )
 
     # Add Desktop Supplements page (PRD Rev 1 §12.1)
-    supp_rel = "pages/desktop-workflow.md"
-    supp_path = OFFLINE_DIR / supp_rel
-    supp_md = DESKTOP_SUPPLEMENT_MD.strip() + "\n"
-    supp_path.write_text(supp_md, encoding="utf-8")
-    supp_digest = hashlib.sha256(supp_md.encode("utf-8")).hexdigest()
-    supp_headings = extract_headings(supp_md)
-    supp_aliases = [
-        "/docs/cloak/desktop-workflow",
-        "cloak/desktop-workflow",
-        "turn off cloud",
-        "where did my files go",
-        "my changes disappeared",
-        "linux checks unavailable",
-        "delete a conversation",
-        "ask vs agent",
-        "onefold",
-        "offline pack transfer",
-    ]
-    manifest_pages.append(
-        {
-            "key": "cloak/desktop-workflow",
-            "group": "Start",
-            "title": "Desktop Workspace, Project Agent & Offline Recovery",
-            "description": "Offline guide for Ask vs Agent, folder access, review/undo, isolated Linux checks, turning off cloud, deleting conversations, and Onefold preferences.",
-            "path": "/docs/cloak/desktop-workflow",
-            "canonicalUrl": "https://regents.sh/docs/cloak/desktop-workflow",
-            "relativeFile": supp_rel,
-            "sha256": supp_digest,
-            "sourceCommit": "desktop-supplement-rev1",
-            "language": "en",
-            "applicableVersion": "0.11.4+",
-            "supplement": True,
-            "aliases": supp_aliases,
-            "headings": supp_headings,
-        }
-    )
-    search_entries.append(
-        {
-            "key": "cloak/desktop-workflow",
-            "group": "Start",
-            "title": "Desktop Workspace, Project Agent & Offline Recovery",
-            "path": "/docs/cloak/desktop-workflow",
-            "aliases": supp_aliases,
-            "headings": [h["title"] for h in supp_headings],
-            "bodyExcerpt": plain_excerpt(supp_md, limit=3000),
-        }
-    )
+    supp_rel, supp_md, supp_manifest, supp_search = build_supplement_records()
+    (OFFLINE_DIR / supp_rel).write_text(supp_md, encoding="utf-8")
+    manifest_pages.append(supp_manifest)
+    search_entries.append(supp_search)
 
     manifest = {
         "schema": "cloak.offline-guide.manifest.v1",

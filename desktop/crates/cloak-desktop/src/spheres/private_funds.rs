@@ -22,7 +22,7 @@ use cloak_ui_kit::{
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wallet_clear_sign_core::{ReviewPlanV1, SafeTxInputCore, TxStatus};
+use wallet_clear_sign_core::{ReviewPlanV1, SafeTxInputCore, TxStatus, parse_checked_decimal};
 
 use crate::workspace::WorkspaceWindow;
 
@@ -42,6 +42,7 @@ pub(super) struct RailClearSignSpec {
     pub is_mainnet: bool,
     pub production_opted_in: bool,
     pub target_address: String,
+    pub value_wei_dec: Option<String>,
     pub calldata_hex: String,
     pub token: Option<(String, u8)>,
     pub amount_display: String,
@@ -68,6 +69,7 @@ impl RailClearSignSpec {
             is_mainnet: chain.1,
             production_opted_in: !chain.1,
             target_address: target_address.into(),
+            value_wei_dec: None,
             calldata_hex: "0x".into(),
             token: None,
             amount_display: amount_display.into(),
@@ -666,6 +668,7 @@ impl WorkspaceWindow {
             s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
             s.clear_sign_revision
         });
+        let value_wei_dec = resolve_rail_value_wei_dec(&spec);
         let (token_symbol, token_decimals) = match spec.token {
             Some((sym, dec)) => (Some(sym), Some(dec)),
             None => (None, None),
@@ -678,7 +681,7 @@ impl WorkspaceWindow {
             is_mainnet: spec.is_mainnet,
             production_opted_in: spec.production_opted_in,
             target_address: spec.target_address,
-            value_wei_dec: "0".into(),
+            value_wei_dec,
             calldata_hex: spec.calldata_hex,
             token_symbol,
             token_decimals,
@@ -748,6 +751,52 @@ impl WorkspaceWindow {
                 });
             }
         }
+    }
+}
+
+fn resolve_rail_value_wei_dec(spec: &RailClearSignSpec) -> String {
+    if let Some(raw) = spec.value_wei_dec.as_deref().map(str::trim)
+        && !raw.is_empty()
+    {
+        return raw.to_owned();
+    }
+    if let Some(stx) = spec.safe_tx.as_ref() {
+        let raw = stx.value_wei.trim();
+        if !raw.is_empty() {
+            return raw.to_owned();
+        }
+    }
+    if spec.token.is_none()
+        && let Some(wei) = parse_native_wei_from_display(&spec.amount_display)
+    {
+        return wei;
+    }
+    "0".to_owned()
+}
+
+fn parse_native_wei_from_display(display: &str) -> Option<String> {
+    let mut parts = display.split_whitespace();
+    let raw_num = parts.next()?;
+    let unit = parts
+        .next()?
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let decimals = match unit.to_ascii_uppercase().as_str() {
+        "ETH" | "XDAI" | "POL" | "MATIC" => 18,
+        "GWEI" => 9,
+        "WEI" => 0,
+        _ => return None,
+    };
+    let num = raw_num.strip_prefix('+').unwrap_or(raw_num);
+    let looks_numeric = num
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || c == '-' || c == '+' || (c == '.' && num.len() > 1));
+    if !looks_numeric {
+        return None;
+    }
+    match parse_checked_decimal(num, decimals) {
+        Ok(u) => Some(u.to_dec_string()),
+        Err(_) => Some(format!("invalid-amount:{raw_num}")),
     }
 }
 

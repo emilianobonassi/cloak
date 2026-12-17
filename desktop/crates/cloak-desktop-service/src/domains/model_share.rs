@@ -52,7 +52,9 @@ pub use cloak_model_share::storage_interop::{
     export_install_to_ollama, scan_and_dedupe_local_weights, scan_local_dirs_for_cross_seed,
 };
 
-use crate::domains::workspace_agent::runtime::{imported_model_labels, inspect_imported_model};
+use crate::domains::workspace_agent::runtime::{
+    OffRuntimeServiceHandle, imported_model_labels, inspect_imported_model,
+};
 use crate::domains::workspace_agent::{WorkspaceAgentSnapshot, sha256_hex};
 use crate::service::{DesktopService, ServiceInner, wire_to_profile};
 
@@ -924,9 +926,9 @@ impl DesktopService {
         _profile: SecurityProfile,
         _offline_session_enforced: bool,
     ) {
-        let svc = self.clone();
+        let svc = OffRuntimeServiceHandle::new(self.clone());
         drop(self.runtime_bridge().spawn(async move {
-            let _ = svc.model_share_sync_live_policy().await;
+            let _ = svc.get().model_share_sync_live_policy().await;
         }));
     }
 

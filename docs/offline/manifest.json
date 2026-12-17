@@ -3212,7 +3212,7 @@
       "path": "/docs/cloak/desktop-workflow",
       "canonicalUrl": "https://regents.sh/docs/cloak/desktop-workflow",
       "relativeFile": "pages/desktop-workflow.md",
-      "sha256": "c9bee6acc710c8ea832dc2c5b0c324abf74cd2c69a2adffe83ffc402bbf1fed8",
+      "sha256": "6315c5e1c6b0f7fdc6dc841bd8f65482ae3be395f138d20ee68870f87d5ff809",
       "sourceCommit": "desktop-supplement-rev1",
       "language": "en",
       "applicableVersion": "0.11.4+",

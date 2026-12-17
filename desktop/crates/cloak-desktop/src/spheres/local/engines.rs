@@ -1938,7 +1938,7 @@ mod mlx_arm64 {
         model_dir: &str,
         tmp_dir: &str,
         home_dir: &str,
-        data_dir: Option<&str>,
+        data_dir: &str,
         port: u16,
     ) -> String {
         let mut blocked = vec![
@@ -1950,10 +1950,8 @@ mod mlx_arm64 {
             format!("{home_dir}/.kube"),
             format!("{home_dir}/.netrc"),
         ];
-        if let Some(dd) = data_dir
-            && !blocked.iter().any(|b| b == dd)
-        {
-            blocked.push(dd.to_owned());
+        if !blocked.iter().any(|b| b == data_dir) {
+            blocked.push(data_dir.to_owned());
         }
         let mut p = format!(
             "(version 1)(allow default)(deny network*)\
@@ -2070,10 +2068,20 @@ mod mlx_arm64 {
             Ok(s) => s,
             Err(e) => return Err(cleanup_on_err(e, &tmp_dir)),
         };
-        let data_canon = canonical_safe_seatbelt_path(data_dir).ok();
-        let home_canon = user_home_dir()
-            .and_then(|h| canonical_safe_seatbelt_path(&h).ok())
-            .unwrap_or_else(|| tmp_canon.clone());
+        let data_canon = match canonical_safe_seatbelt_path(data_dir) {
+            Ok(s) => s,
+            Err(e) => return Err(cleanup_on_err(e, &tmp_dir)),
+        };
+        let Some(home_dir) = user_home_dir() else {
+            return Err(cleanup_on_err(
+                "Could not resolve user home directory for Seatbelt confinement.".into(),
+                &tmp_dir,
+            ));
+        };
+        let home_canon = match canonical_safe_seatbelt_path(&home_dir) {
+            Ok(s) => s,
+            Err(e) => return Err(cleanup_on_err(e, &tmp_dir)),
+        };
         let ram_gib = detect_system_memory_gib().unwrap_or(16);
         let ceiling_gib = ((ram_gib as f64) * 0.75).round().clamp(4.0, 4096.0) as u32;
         let runtime_args: Vec<String> = match bin.kind {
@@ -2110,7 +2118,7 @@ mod mlx_arm64 {
             &model_canon,
             &tmp_canon,
             &home_canon,
-            data_canon.as_deref(),
+            &data_canon,
             port,
         );
         let mut cmd = Command::new(sandbox_exec);
@@ -2305,18 +2313,16 @@ fn is_usable_python_exe(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(&resolved) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = meta.permissions().mode();
-        if mode & 0o111 == 0 || mode & 0o002 != 0 {
-            return false;
-        }
+        meta.is_file() && mode & 0o111 != 0 && mode & 0o002 == 0
     }
-    true
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }
 
 fn locate_python_interpreters(data_dir: &Path) -> Vec<PathBuf> {
@@ -2415,6 +2421,7 @@ fn probe_single_python(
     cmd.arg("-c")
         .arg(script)
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONSAFEPATH", "1")
         .env("HF_HUB_OFFLINE", "1")
         .env("TRANSFORMERS_OFFLINE", "1")
         .env("HF_DATASETS_OFFLINE", "1")
@@ -4793,6 +4800,7 @@ impl WorkspaceWindow {
                     };
                     cmd.env("PYTHONUNBUFFERED", "1")
                         .env("PYTHONDONTWRITEBYTECODE", "1")
+                        .env("PYTHONSAFEPATH", "1")
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped());
@@ -5259,8 +5267,9 @@ impl WorkspaceWindow {
             server_rows.push(row_sub(
                 format!("Approved External Endpoint · {kind_lbl}"),
                 format!(
-                    "{approved} · Saved in local-engines.json (opt-in preference {}; chat dispatch \
-                     does not auto-route to this endpoint yet).",
+                    "{approved} · Saved in local-engines.json (routing {} — when enabled with \
+                     Offline Session off, local and External Local chat dispatch prefer this \
+                     numeric loopback endpoint).",
                     pick(routing_on, "enabled", "paused")
                 ),
                 row_wrap()
@@ -5276,11 +5285,13 @@ impl WorkspaceWindow {
                                     c.routing_enabled = next;
                                     Ok(pick(
                                         next,
-                                        "Saved external loopback routing preference (enabled in \
-                                         local-engines.json; active chat dispatch does not yet \
-                                         auto-route to it).",
-                                        "Paused external loopback routing preference in \
-                                         local-engines.json.",
+                                        "Enabled external loopback routing in local-engines.json. \
+                                         Local and External Local chat dispatch now prefer this \
+                                         approved numeric loopback endpoint whenever Offline \
+                                         Session is off.",
+                                        "Paused external loopback routing in local-engines.json. \
+                                         Local chat dispatch uses built-in or configured \
+                                         endpoints.",
                                     )
                                     .into())
                                 },
