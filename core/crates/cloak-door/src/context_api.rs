@@ -715,6 +715,7 @@ async fn dispatch_mcp_tool_call(
                 | "cloak_yukon_propose_submission"
                 | "cloak_zama_propose_payment"
                 | "cloak_monerium_draft_sepa_order"
+                | "cloak_gnosis_vpn_propose_switch"
                 | "cloak_darkbloom_switch_model"
                 | "cloak_darkbloom_autopilot"
                 | "cloak_antseed_propose_action"

@@ -108,6 +108,15 @@ struct ShieldedWalletView: View {
                 isVisible: rail == .monerium,
                 onSwitchRail: { rail = $0 }
             )
+        case .gnosisVpn:
+            GnosisVpnWorkspaceView(
+                isVisible: rail == .gnosisVpn,
+                onOpenSafeVault: {
+                    requestedEVMTab = .walletAndNodes
+                    rail = .privacyPools
+                },
+                onExternalURL: { confirmExternalURL = $0 }
+            )
         }
     }
 
@@ -176,10 +185,12 @@ private struct PrivateRailIcon: View {
         case .seal: .seal
         case .zama: nil
         case .monerium: .monerium
+        case .gnosisVpn: nil
         }
     }
     private var fallbackSymbol: String {
         if rail == .zama { return "lock.doc" }
+        if rail == .gnosisVpn { return "network.badge.shield.half.filled" }
         if rail == .pqaiEthereum { return "atom" }
         return "square.grid.2x2"
     }
@@ -214,6 +225,7 @@ struct PrivateFundsSidebar: View {
                 sidebarButton(.aztec)
                 sidebarButton(.zama)
                 sidebarButton(.monerium)
+                sidebarButton(.gnosisVpn)
             }
             .padding(10)
         }
@@ -347,6 +359,13 @@ struct PrivateFundsOverviewView: View {
                 subtitle: "Self-custody SEPA Instant IBAN bridged to EURe on Gnosis, Base, "
                     + "Ethereum, and Polygon with local ERC-7730 clear-signing.",
                 websiteURL: URL(string: "https://monerium.com")
+            ),
+            PrivateRailCatalogItem(
+                rail: .gnosisVpn,
+                badge: "HOPR Mixnet · Machine Tunnel",
+                badgeColor: .teal,
+                subtitle: "Decentralized HOPR mixnet VPN with verified SHA-256 pinning, Safe funding readiness, and Tor separation.",
+                websiteURL: URL(string: "https://genesis.vpn.gnosis.eth.limo/")
             ),
         ]
         return items

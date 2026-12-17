@@ -14,6 +14,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
     case seal = "SEAL (Sepolia)"
     case zama = "Zama"
     case monerium = "Monerium"
+    case gnosisVpn = "Gnosis VPN"
 
     static let defaultRail: Self = .overview
     var id: Self { self }
@@ -33,6 +34,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .seal: "seal"
         case .zama: "zama"
         case .monerium: "monerium"
+        case .gnosisVpn: "gnosisVpn"
         }
     }
 
@@ -48,6 +50,7 @@ enum PrivateFundsRail: String, CaseIterable, Identifiable, Sendable {
         case .seal: "private.seal"
         case .zama: "private.zama"
         case .monerium: "private.monerium"
+        case .gnosisVpn: "private.gnosisVpn"
         }
     }
 }
@@ -156,6 +159,26 @@ enum PrivateFundsLifecycle {
             },
             stopForQuit: {
                 MoneriumStore.ifInitialized?.stopForQuit()
+            }
+        ))
+        coordinator.registerAdapter(.init(
+            id: "gnosisVpn",
+            deactivate: { reason in
+                if let session = GnosisVpnSession.ifInitialized {
+                    session.deactivate(reason: reason)
+                } else {
+                    GnosisVpnSession.teardownDetachedIfNeeded(reason: reason)
+                }
+            },
+            profileChanged: { reason in
+                if let session = GnosisVpnSession.ifInitialized {
+                    session.profileChanged(reason: reason)
+                } else {
+                    GnosisVpnSession.teardownDetachedIfNeeded(reason: reason)
+                }
+            },
+            stopForQuit: {
+                GnosisVpnSession.ifInitialized?.stopForQuit()
             }
         ))
         return coordinator

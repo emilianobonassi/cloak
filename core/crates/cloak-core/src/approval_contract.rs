@@ -40,6 +40,9 @@ pub const V3_REQUIRED_OPERATION_IDS: &[&str] = &[
     "tacit.erc8810.backup_register",
     "tacit.prover.local_launch",
     "tacit.prover.pool_mining_launch",
+    "cloak_gnosis_vpn_propose_switch",
+    "gnosis_vpn.start_worker",
+    "gnosis_vpn.connect",
 ];
 
 /// Authoritative check for whether an operation requires `ApprovalBindingV3`.

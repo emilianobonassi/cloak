@@ -105,12 +105,22 @@ function MainShell() {
   const tourOpen = activeOverlay?.kind === "tour", bugReportOpen = activeOverlay?.kind === "bugReport";
   const [trustProofsRequestSeq, setTrustProofsRequestSeq] = useState(0), [phonePairRequestSeq, setPhonePairRequestSeq] = useState(0), [chatRequest, setChatRequest] = useState<ChatOpenRequest | null>(null);
   const [tabReqs, setTabReqs] = useState<TabReqs>({ apps: null, local: null, cloud: null, localWork: null, regents: null, settings: null });
-  const [privateFundsRail, setPrivateFundsRail] = useState<"evm" | "zcash" | "aztec" | "monerium" | "tacit" | null>(() => {
+  const [privateFundsRail, setPrivateFundsRail] = useState<
+    "evm" | "zcash" | "aztec" | "monerium" | "tacit" | "gnosisVpn" | null
+  >(() => {
     if (!import.meta.env.DEV || typeof window === "undefined") return null;
     const param = new URLSearchParams(window.location.search).get("rail");
-    return param === "zcash" || param === "aztec" || param === "monerium" || param === "tacit" ? param : null;
+    return param === "zcash"
+      || param === "aztec"
+      || param === "monerium"
+      || param === "tacit"
+      || param === "gnosisVpn"
+      ? param
+      : null;
   });
-  const selectPrivateFundsRail = (rail?: "evm" | "zcash" | "aztec" | "monerium" | "tacit") => {
+  const selectPrivateFundsRail = (
+    rail?: "evm" | "zcash" | "aztec" | "monerium" | "tacit" | "gnosisVpn",
+  ) => {
     setPrivateFundsRail(document.hidden ? null : rail ?? null);
   };
   useEffect(() => {
@@ -466,8 +476,6 @@ function MainShell() {
             {sphere === "privateFunds" && (
               <ShieldedWalletView
                 platform={state.platform}
-                securityProfile={state.securityProfile}
-                offlineSessionEnforced={Boolean(state.offlineSessionEnforced)}
                 torRunning={phase3Status?.torState === "running"}
                 secretBacking={state.secretBacking}
                 termsAccepted={Boolean(state.anonFundsTermsAccepted)}
@@ -475,6 +483,9 @@ function MainShell() {
                 rail={privateFundsRail}
                 onSelectRail={selectPrivateFundsRail}
                 onStateUpdated={setState}
+                isVisible={sphere === "privateFunds"}
+                securityProfile={state.securityProfile}
+                offlineSessionEnforced={Boolean(state.offlineSessionEnforced)}
                 onOpenPrivateCloud={() =>
                   navigateTo("cloud", {
                     cloudTab: "zkapi",

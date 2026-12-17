@@ -47,6 +47,7 @@ pub mod firewall;
 pub mod firewall_demo;
 pub mod gguf;
 pub mod gguf_scan;
+pub mod gnosis_vpn;
 pub mod hardware_policy;
 pub mod hermes;
 pub mod hyperv_guest;
@@ -142,6 +143,17 @@ pub use approval_contract::{
     ApprovalSignatureScheme, ApprovalStage, ExecutionRevalidationInput,
     NormalizedApprovalSignature, V3_REQUIRED_OPERATION_IDS, normalize_approval_signature_encoding,
     requires_approval_binding_v3, verify_approval_binding_for_execution,
+};
+pub use gnosis_vpn::{
+    BinaryPinState, GNOSIS_VPN_CHAIN_ID, GNOSIS_VPN_GENESIS_URL, GNOSIS_VPN_MCP_PROPOSE_TOOLS,
+    GNOSIS_VPN_MCP_READ_TOOLS, GnosisVpnActionKind, GnosisVpnActionOutcome, GnosisVpnActionRequest,
+    GnosisVpnApprovalPrepareRequest, GnosisVpnApprovalReview, GnosisVpnBinaryReport,
+    GnosisVpnBinaryRole, GnosisVpnConnectionPhase, GnosisVpnDaemonSnapshot, GnosisVpnDestination,
+    GnosisVpnError, GnosisVpnFundingReadiness, GnosisVpnFundingSummary, GnosisVpnJournal,
+    GnosisVpnPostureDecision, GnosisVpnPostureInput, GnosisVpnProposal, GnosisVpnProposalStatus,
+    GnosisVpnReachability, GnosisVpnRuntimeEnv, GnosisVpnTeardownOutcome,
+    GnosisVpnWorkspaceSnapshot, collect_gnosis_vpn_pending_proposals,
+    dispatch_gnosis_vpn_mcp_tool, gnosis_vpn_mcp_tool_definitions,
 };
 pub use zama::{
     ZAMA_MAINNET_AUDITED, ZAMA_MCP_PROPOSE_TOOLS, ZAMA_MCP_READ_TOOLS, ZamaAgentBalanceGrant,

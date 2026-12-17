@@ -480,6 +480,19 @@ enum LocalContextAPI {
                     pc: pc,
                     snapshot: snapshot
                 )
+            case let gvpnTool where gvpnTool.hasPrefix("cloak_gnosis_vpn_")
+                && remoteLease == nil && allowedTools == nil:
+                outcome = await domainToolData(
+                    op: "gnosis_vpn.mcp_call",
+                    name: gvpnTool,
+                    args: args,
+                    isRemote: false,
+                    purpose: purpose,
+                    endpoint: endpoint,
+                    app: app,
+                    pc: pc,
+                    snapshot: snapshot
+                )
             case let tm where tm.hasPrefix("cloak_tm_"):
                 outcome = await taskmarketToolData(name: tm, args: args, isRemote: remoteLease != nil, purpose: purpose, endpoint: endpoint, app: app, pc: pc, snapshot: snapshot)
             case let sci where sci.hasPrefix("cloak_bio_")
@@ -873,7 +886,8 @@ enum LocalContextAPI {
             || name.hasPrefix("cloak_darkbloom_")
             || name.hasPrefix("cloak_swarm_")
             || name.hasPrefix("cloak_visa_")
-            || name.hasPrefix("cloak_siwa_")) {
+            || name.hasPrefix("cloak_siwa_")
+            || name.hasPrefix("cloak_gnosis_vpn_")) {
             return .failure(APIError(status: 403, code: "remote_mcp_tool_forbidden", message: "Tool '\(name)' is not permitted over Remote MCP Bridge."))
         }
         let scopes: [AgentPermissionScope] = switch name {
@@ -890,7 +904,8 @@ enum LocalContextAPI {
              "cloak_swarm_propose_download", "cloak_swarm_export_hf_cache",
              "cloak_visa_draft_save", "cloak_visa_propose_submission",
              "cloak_siwa_propose_grant": [.writeDrafts]
-        case "cloak_zama_propose_payment", "cloak_monerium_draft_sepa_order": [.writeDrafts]
+        case "cloak_zama_propose_payment", "cloak_monerium_draft_sepa_order",
+             "cloak_gnosis_vpn_propose_switch": [.writeDrafts]
         case let n where n.hasPrefix("cloak_notebook_") && !["cloak_notebook_list", "cloak_notebook_get", "cloak_notebook_get_cells", "cloak_notebook_get_outputs"].contains(n): [.writeDrafts]
         default: [.readProjects]
         }
@@ -986,6 +1001,9 @@ enum LocalContextAPI {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"
                 } else if name == "cloak_zama_propose_payment" {
+                    probe = (args["rationale"] as? String) ?? ""
+                } else if name == "cloak_gnosis_vpn_propose_switch" {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = (args["rationale"] as? String) ?? ""
                 } else if name == "cloak_visa_draft_save"
                     || name == "cloak_visa_propose_submission"

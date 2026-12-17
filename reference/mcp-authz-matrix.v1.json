@@ -207,6 +207,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "monerium-private-rail"
+    },
+    {
+      "domainId": "gnosis_vpn",
+      "prefixes": ["cloak_gnosis_vpn_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "gnosis-vpn-private-rail"
     }
   ]
 }

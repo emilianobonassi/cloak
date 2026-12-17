@@ -62,6 +62,7 @@ use crate::{FfiError, FfiResult, b64_decode, b64_encode, parse_params, parse_tim
 
 #[path = "dispatch/agent.rs"]
 mod agent;
+mod gnosis_vpn;
 
 fn ffi_runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -585,6 +586,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "poidh" => dispatch_poidh(op, params),
         "zama" => dispatch_zama(op, params),
         "monerium" => monerium::dispatch(op, params, ffi_runtime, effective_science_policy),
+        "gnosis_vpn" => gnosis_vpn::dispatch(op, params),
         "pqc" => crate::pqc::dispatch(op, params, effective_science_policy),
         "arkhai" => dispatch_arkhai(op, params),
         "benchmarks" => dispatch_benchmarks(op, params),

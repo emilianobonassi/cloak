@@ -102,6 +102,9 @@
         { "url": "https://docs.monerium.com" },
         { "url": "https://api.monerium.dev/*" },
         { "url": "https://api.monerium.app/*" },
+        { "url": "https://genesis.vpn.gnosis.eth.limo/" },
+        { "url": "https://github.com/gnosis/gnosis_vpn/releases/latest" },
+        { "url": "https://github.com/gnosis/gnosis_vpn-client" },
         { "url": "mailto:build@regents.sh?subject=*" }
       ]
     },

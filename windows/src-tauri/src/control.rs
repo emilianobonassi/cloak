@@ -198,6 +198,11 @@ impl Control {
             sb.on_profile_changed(false);
         }
         self.runtime.regents_account.clear_pending();
+        crate::gnosis_vpn::teardown_for_posture_async(
+            self.runtime.data_dir.clone(),
+            "local_only",
+        )
+        .await;
         crate::stop_all_wallet_sessions(&self.app).await;
         self.runtime.door_nudge.notify_one();
         crate::emit_snapshot(&self.app, &self.runtime);
