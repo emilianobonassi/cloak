@@ -7,25 +7,59 @@ enum VeniceAccountLinks {
     static let diemCalculator = URL(string: "https://diem-calculator.venice.ai/")!
 }
 
-struct VeniceAccountCreditSection: View {
-    let venice: VeniceMode; let running: Bool; var compact = false; var activeModelID: String? = nil; var onManage: (() -> Void)? = nil; var embeddedInForm = true
-    @State private var showAllRateLimits = false; @State private var showOnChainHoldings = false; @State private var watchAddressInput = ""
-    @State private var rateLimitsLimit = 50
+struct VeniceExternalLinksBar: View {
+    @Binding var confirmURL: URL?
+    var keyActionTitle = "Manage API key"
 
     var body: some View {
-        TimelineView(.everyMinute) { ctx in
-            if embeddedInForm {
-                Section { creditBody(now: ctx.date) } header: { sectionHeader } footer: { sectionFooter }
+        TMFlowLayout(spacing: 12) {
+            Button("Manage staking") { confirmURL = VeniceAccountLinks.staking }
+            Button(keyActionTitle) { confirmURL = VeniceAccountLinks.apiKeys }
+            Button("DIEM calculator") { confirmURL = VeniceAccountLinks.diemCalculator }
+        }
+        .buttonStyle(.link)
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct VeniceAccountCreditSection: View {
+    let venice: VeniceMode
+    let running: Bool
+    var compact = false
+    var activeModelID: String? = nil
+    var onManage: (() -> Void)? = nil
+    var embeddedInForm = true
+    var isVisible = true
+    @State private var showAllRateLimits = false
+    @State private var showOnChainHoldings = false
+    @State private var watchAddressInput = ""
+    @State private var rateLimitsFilter = ""
+    @State private var confirmExternalURL: URL?
+
+    var body: some View {
+        Group {
+            if isVisible {
+                TimelineView(.everyMinute) { ctx in sectionContainer(now: ctx.date) }
             } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    sectionHeader.font(.subheadline.weight(.semibold))
-                    creditBody(now: ctx.date)
-                    sectionFooter.font(.caption).foregroundStyle(.secondary)
-                }
-                .padding(14)
-                .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
+                sectionContainer(now: .now)
             }
+        }
+        .cloakExternalBrowserSheet($confirmExternalURL)
+    }
+
+    @ViewBuilder private func sectionContainer(now: Date) -> some View {
+        if embeddedInForm {
+            Section { creditBody(now: now) } header: { sectionHeader } footer: { sectionFooter }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                sectionHeader.font(.subheadline.weight(.semibold))
+                creditBody(now: now)
+                sectionFooter.font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75))
         }
     }
 
@@ -109,22 +143,48 @@ struct VeniceAccountCreditSection: View {
                 }
                 .opacity(staleKeychainState ? 0.55 : 1)
                 if !compact, let limits = account?.rateLimits, !limits.isEmpty {
-                    let sortedLimits = limits.sorted { $0.model < $1.model }
-                    let shown = Array(sortedLimits.prefix(rateLimitsLimit))
+                    let query = rateLimitsFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let filteredLimits = limits
+                        .filter { query.isEmpty || $0.model.lowercased().contains(query) }
+                        .sorted { $0.model < $1.model }
                     VStack(alignment: .leading, spacing: 0) {
                         DisclosureHeader("Model rate limits (\(limits.count.formatted()))", isExpanded: $showAllRateLimits, secondaryTitle: true)
                         if showAllRateLimits {
                             VStack(alignment: .leading, spacing: 6) {
-                                ForEach(Array(shown.enumerated()), id: \.offset) { _, e in
-                                    if let t = Self.formatRateLimit(e) {
-                                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                            Text(verbatim: e.model).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle).help(e.model)
-                                            Spacer(minLength: 8)
-                                            Text(t).font(.caption.monospacedDigit()).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false)
+                                if limits.count > 6 {
+                                    TextField("Filter models…", text: $rateLimitsFilter, prompt: Text("Filter models…"))
+                                        .labelsHidden()
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.caption)
+                                        .accessibilityLabel("Filter Venice model rate limits")
+                                }
+                                ScrollView {
+                                    LazyVStack(alignment: .leading, spacing: 6) {
+                                        ForEach(filteredLimits, id: \.model) { e in
+                                            if let t = Self.formatRateLimit(e) {
+                                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                                    Text(verbatim: e.model)
+                                                        .font(.caption.monospaced())
+                                                        .lineLimit(1)
+                                                        .truncationMode(.middle)
+                                                        .help(e.model)
+                                                    Spacer(minLength: 8)
+                                                    Text(t)
+                                                        .font(.caption.monospacedDigit())
+                                                        .foregroundStyle(.secondary)
+                                                        .fixedSize(horizontal: true, vertical: false)
+                                                }
+                                            }
                                         }
                                     }
+                                    .padding(.vertical, 2)
                                 }
-                                PagedListFooter(total: sortedLimits.count, visible: $rateLimitsLimit, style: .pushFullWidth)
+                                .frame(maxHeight: 220)
+                                if filteredLimits.isEmpty {
+                                    Text("No matching models.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }.padding(.top, 6)
                         }
                     }.font(.callout)
@@ -134,11 +194,7 @@ struct VeniceAccountCreditSection: View {
                         .symbolRenderingMode(.multicolor).font(.callout).fixedSize(horizontal: false, vertical: true)
                 }
                 if !compact { onChainHoldingsDisclosure(now: now) }
-                TMFlowLayout(spacing: 12) {
-                    Link("Manage staking", destination: VeniceAccountLinks.staking)
-                    Link("Manage API key", destination: VeniceAccountLinks.apiKeys)
-                    Link("DIEM calculator", destination: VeniceAccountLinks.diemCalculator)
-                }.font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                VeniceExternalLinksBar(confirmURL: $confirmExternalURL)
     }
 
     private func onChainHoldingsDisclosure(now: Date) -> some View {
@@ -184,7 +240,7 @@ struct VeniceAccountCreditSection: View {
         }
     }
 
-    static func formatDIEM(_ value: Decimal) -> String { value.formatted(.number.precision(.fractionLength(2...4))) }
+    static func formatDIEM(_ value: Decimal) -> String { VeniceCost.formatDIEM(value) }
     static func formatRateLimit(_ limit: VeniceAccount.ModelRateLimit) -> String? {
         let p = [limit.requestsPerMinute.map { "\(formatCompactCount($0)) RPM" }, limit.requestsPerDay.map { "\(formatCompactCount($0)) RPD" },
                  limit.tokensPerMinute.map { "\(formatCompactCount($0)) TPM" }, limit.tokensPerDay.map { "\(formatCompactCount($0)) TPD" }].compactMap { $0 }

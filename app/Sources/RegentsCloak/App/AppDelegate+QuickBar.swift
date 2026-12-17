@@ -138,12 +138,22 @@ extension AppDelegate {
                     do {
                         (responseData, usageReceipt) = try await self.completeQuickBarCloud(provider: provider, payload: payload, settings: settings, surplusMaxTurnCapMicroUSD: surplusCap, spendPolicy: spendPolicy)
                     } catch {
-                        let preCharge = (error as? NearStop).map { !$0.sent } ?? (error as? VeniceStop).map { !$0.sent } ?? (error as? SurplusStop).map { !$0.sent } ?? false
+                        let preCharge = (error as? NearStop).map { !$0.sent }
+                            ?? (error as? VeniceStop).map(\.isDefinitePreCharge)
+                            ?? (error as? SurplusStop).map { !$0.sent }
+                            ?? (error as? CloakDoor.Failure).map(Door.isDefinitePreChargeFailure)
+                            ?? (error is Keychain.Failure)
                         if preCharge { await spendLedger.release(reservationID: reservationID, failed: true) } else { await spendLedger.markAmbiguous(reservationID: reservationID) }
                         await self.door.refreshSpendSnapshot(); throw error
                     }
                     if let actual = usageReceipt?.computeValueMicroUSD {
-                        await spendLedger.settle(reservationID: reservationID, actualMicroUSD: actual, costSource: usageReceipt?.costSource == .reported ? .reported : .estimated)
+                        await spendLedger.settle(
+                            reservationID: reservationID,
+                            actualMicroUSD: actual,
+                            costSource: usageReceipt?.costSource == .reported ? .reported : .estimated,
+                            diemCreditsMicroUSD: usageReceipt?.diemCreditsMicroUSD,
+                            usdCreditsMicroUSD: usageReceipt?.usdCreditsMicroUSD
+                        )
                     } else { await spendLedger.markAmbiguous(reservationID: reservationID) }
                     await self.door.refreshSpendSnapshot()
                     let restoredData = redactionMap.isEmpty ? responseData : PrivacyShield.restoreCompletionJSON(responseData, map: redactionMap).data
@@ -249,23 +259,12 @@ extension AppDelegate {
             return (surplusResult.data, receipt)
         }
 
-        let transport = Remote.veniceTransport(identity: identity) {
-            useTor ? try await self.supervisor.venice($0) : try await self.supervisor.veniceDirect($0)
-        }
-        let auth: VeniceAuth
-        switch settings.venicePays {
-        case .key: auth = .key(try ProviderKeychain.venice.key())
-        case .wallet:
-            guard let address = try await VeniceWalletKeychain.address() else {
-                throw LocalServerDiscovery.DiscoveryError.unreachable("Create and fund your Venice Base USDC wallet in Funds first.")
-            }
-            auth = .wallet(Remote.veniceSigner(address: address, key: { try VeniceWalletKeychain.key() }, exchange: exchange))
-        }
+        let veniceClient = try await Self.makeVeniceClient(identity: identity, supervisor: self.supervisor)
         var veniceBody = payload
         let preferredModelID = settings.veniceModel?.id.trimmingCharacters(in: .whitespacesAndNewlines)
         if let preferred = preferredModelID, !preferred.isEmpty { veniceBody["model"] = preferred }
         let veniceData = try JSONSerialization.data(withJSONObject: veniceBody, options: [.withoutEscapingSlashes])
-        let responseData = try await Venice(auth: auth, transport: transport).complete(body: veniceData)
+        let responseData = try await veniceClient.complete(body: veniceData)
         let tokens = Remote.parseTokens(from: responseData)
         let matchedModel = preferredModelID.flatMap { id in madeChat?.veniceMode.models?.first { $0.id == id } }
         let usage = CloudUsageReceipt.forVeniceCompletion(

@@ -11,6 +11,8 @@ public struct SurplusDoorSSEFilter: Sendable {
     private var eventLines: [String] = []
     private var contentUnscrubber: StreamingUnscrubber?
     private var reasoningUnscrubber: StreamingUnscrubber?
+    private var latestUsageData: Data?
+    private var latestCostData: Data?
 
     public private(set) var restoredCount = 0
     public private(set) var sawDone = false
@@ -18,6 +20,7 @@ public struct SurplusDoorSSEFilter: Sendable {
     public private(set) var finishReason: String?
     public private(set) var observedModel: String?
     public private(set) var usageJSON: Data?
+    public private(set) var veniceCost: VeniceCost?
     public private(set) var inlineBuyerCostMicro: UInt64?
     public private(set) var inlineListCostMicro: UInt64?
 
@@ -91,38 +94,54 @@ public struct SurplusDoorSSEFilter: Sendable {
         }
         if let m = root["model"] as? String, !m.isEmpty { observedModel = m }
         if let usage = root["usage"] as? [String: Any] {
-            if let uData = try? JSONSerialization.data(withJSONObject: ["usage": usage], options: [.withoutEscapingSlashes]) {
-                usageJSON = uData
+            if let uData = try? JSONSerialization.data(withJSONObject: usage, options: [.withoutEscapingSlashes]) {
+                latestUsageData = uData
             }
             if let b = Self.uint64Value(usage["buyer_cost_micro"]) { inlineBuyerCostMicro = b }
             if let l = Self.uint64Value(usage["list_cost_micro"]) { inlineListCostMicro = l }
         }
+        if let cost = root["cost"] as? [String: Any] {
+            if let cData = try? JSONSerialization.data(withJSONObject: cost, options: [.withoutEscapingSlashes]) {
+                latestCostData = cData
+                var wrap = Data(#"{"cost":"#.utf8)
+                wrap.append(cData)
+                wrap.append(contentsOf: "}".utf8)
+                if let parsed = VeniceCost.parse(fromCompletionJSON: wrap) { veniceCost = parsed }
+            }
+        }
+        if root["usage"] != nil || root["cost"] != nil {
+            var parts: [Data] = []
+            if let u = latestUsageData {
+                var p = Data(#""usage":"#.utf8)
+                p.append(u)
+                parts.append(p)
+            }
+            if let c = latestCostData {
+                var p = Data(#""cost":"#.utf8)
+                p.append(c)
+                parts.append(p)
+            }
+            if !parts.isEmpty {
+                var merged = Data("{".utf8)
+                for (idx, part) in parts.enumerated() {
+                    if idx > 0 { merged.append(contentsOf: ",".utf8) }
+                    merged.append(part)
+                }
+                merged.append(contentsOf: "}".utf8)
+                usageJSON = merged
+            }
+        }
         if let b = Self.uint64Value(root["buyer_cost_micro"]) { inlineBuyerCostMicro = b }
         if let l = Self.uint64Value(root["list_cost_micro"]) { inlineListCostMicro = l }
 
-        let unscrubActive = contentUnscrubber != nil || reasoningUnscrubber != nil
         var mutated = false
         if var choices = root["choices"] as? [[String: Any]] {
             for i in choices.indices {
                 if let r = choices[i]["finish_reason"] as? String, !r.isEmpty { finishReason = r }
                 guard var delta = choices[i]["delta"] as? [String: Any] else { continue }
                 if let tc = delta["tool_calls"] as? [[String: Any]], !tc.isEmpty { sawOutput = true }
-                if let content = delta["content"] as? String, !content.isEmpty {
-                    sawOutput = true
-                    if unscrubActive, var u = contentUnscrubber {
-                        let (restored, count) = u.pushCounting(content)
-                        contentUnscrubber = u; restoredCount += count
-                        if restored != content { delta["content"] = restored; mutated = true }
-                    }
-                }
-                if let reasoning = delta["reasoning_content"] as? String, !reasoning.isEmpty {
-                    sawOutput = true
-                    if unscrubActive, var u = reasoningUnscrubber {
-                        let (restored, count) = u.pushCounting(reasoning)
-                        reasoningUnscrubber = u; restoredCount += count
-                        if restored != reasoning { delta["reasoning_content"] = restored; mutated = true }
-                    }
-                }
+                if restoreField("content", reasoning: false, in: &delta) { mutated = true }
+                if restoreField("reasoning_content", reasoning: true, in: &delta) { mutated = true }
                 choices[i]["delta"] = delta
             }
             if mutated { root["choices"] = choices }
@@ -133,6 +152,18 @@ public struct SurplusDoorSSEFilter: Sendable {
         } else {
             out.append(contentsOf: "data: \(payload)\n\n".utf8)
         }
+    }
+
+    private mutating func restoreField(_ key: String, reasoning: Bool, in delta: inout [String: Any]) -> Bool {
+        guard let raw = delta[key] as? String, !raw.isEmpty else { return false }
+        sawOutput = true
+        guard var u = reasoning ? reasoningUnscrubber : contentUnscrubber else { return false }
+        let (restored, count) = u.pushCounting(raw)
+        if reasoning { reasoningUnscrubber = u } else { contentUnscrubber = u }
+        restoredCount += count
+        guard restored != raw else { return false }
+        delta[key] = restored
+        return true
     }
 
     private mutating func flushTails(into out: inout Data) {
@@ -205,13 +236,14 @@ public struct SurplusDoorSSEFilter: Sendable {
     }
 }
 
-internal actor SurplusStreamSink {
-    struct Summary: Sendable {
-        let receipt: SurplusTurnReceipt?
+private actor DoorSSEWriter {
+    struct State: Sendable {
         let usageJSON: Data?
         let restoredCount: Int
         let inlineBuyerCostMicro: UInt64?
-        let fallbackResponse: HTTPResponse?
+        let inlineListCostMicro: UInt64?
+        let isJSONFallback: Bool
+        let headersSent: Bool
     }
 
     private var filter: SurplusDoorSSEFilter
@@ -221,7 +253,6 @@ internal actor SurplusStreamSink {
     private var headersSent = false
     private var isJSONFallback = false
     private var jsonBuffer = Data()
-    private var initialReceipt: SurplusTurnReceipt?
 
     init(redactionMap: RedactionMap?, extraHeaders: [(String, String)], connection: any Link) {
         self.filter = SurplusDoorSSEFilter(redactionMap: redactionMap)
@@ -230,62 +261,125 @@ internal actor SurplusStreamSink {
         self.redactionMap = redactionMap
     }
 
-    func acceptHeaders(_ receipt: SurplusTurnReceipt, isJSON: Bool) async {
-        initialReceipt = receipt
+    var didSendHeaders: Bool { headersSent }
+
+    func state() -> State {
+        State(
+            usageJSON: filter.usageJSON, restoredCount: filter.restoredCount,
+            inlineBuyerCostMicro: filter.inlineBuyerCostMicro, inlineListCostMicro: filter.inlineListCostMicro,
+            isJSONFallback: isJSONFallback, headersSent: headersSent
+        )
+    }
+
+    func begin(isJSON: Bool, extra: [(String, String)] = []) async {
         isJSONFallback = isJSON
-        guard !isJSON else { return }
-        var hdrs = extraHeaders
-        if let rid = receipt.requestID, !rid.isEmpty { hdrs.append(("X-Request-Id", rid)) }
-        if let by = receipt.servedBy, !by.isEmpty { hdrs.append(("X-SI-Served-By", by)) }
-        if let priv = receipt.privacyLevel, !priv.isEmpty { hdrs.append(("X-SI-Privacy-Level", priv)) }
-        await connection.write(SurplusDoorSSEFilter.sseResponseHead(headers: hdrs), final: false)
+        guard !isJSON, !headersSent else { return }
+        await connection.write(SurplusDoorSSEFilter.sseResponseHead(headers: extraHeaders + extra), final: false)
         headersSent = true
     }
 
-    func acceptChunk(_ data: Data) async throws {
+    func accept(_ data: Data, provider: String, failCode: String) async throws {
         if isJSONFallback {
             guard jsonBuffer.count + data.count <= (4 << 20) else {
-                throw Failure(502, "invalid_upstream_response", "Surplus response exceeded 4 MiB.")
+                throw Failure(502, "invalid_upstream_response", "\(provider) response exceeded 4 MiB.")
             }
             jsonBuffer.append(data)
             return
         }
         let transformed: Data
-        do {
-            transformed = try filter.push(data)
-        } catch {
-            throw Failure(502, "surplus_stream_failed", "Surplus stream line exceeded safety limit.")
+        do { transformed = try filter.push(data) }
+        catch { throw Failure(502, failCode, "\(provider) stream line exceeded safety limit.") }
+        if !transformed.isEmpty { await connection.write(SurplusDoorSSEFilter.chunkedFrame(transformed), final: false) }
+    }
+
+    func flushEOF(provider: String, failCode: String) async throws {
+        guard !isJSONFallback else { return }
+        let tail = filter.finishEOF()
+        if !tail.isEmpty { await connection.write(SurplusDoorSSEFilter.chunkedFrame(tail), final: false) }
+        guard filter.sawDone else { throw Failure(502, failCode, "\(provider) stream ended before completion.") }
+    }
+
+    func finishJSONFallback() throws -> (usageJSON: Data, restoredCount: Int, response: HTTPResponse) {
+        var body = jsonBuffer
+        var restored = 0
+        if let map = redactionMap, !map.isEmpty {
+            let (r, c) = PrivacyShield.restoreCompletionJSON(body, map: map)
+            body = r
+            restored = c
         }
-        if !transformed.isEmpty {
-            await connection.write(SurplusDoorSSEFilter.chunkedFrame(transformed), final: false)
+        var response = try Asked.answer(body, streaming: true)
+        response.headers.append(contentsOf: extraHeaders)
+        return (body, restored, response)
+    }
+
+    func pushDoneAndFinish() async throws -> State {
+        guard headersSent else { throw Failure(502, "near_empty_reply", "NEAR returned an empty stream.") }
+        let done = (try? filter.push(Data("data: [DONE]\n\n".utf8))) ?? Data("data: [DONE]\n\n".utf8)
+        if !done.isEmpty { await connection.write(SurplusDoorSSEFilter.chunkedFrame(done), final: false) }
+        await finishChunked()
+        return state()
+    }
+
+    func finishChunked() async {
+        await connection.write(SurplusDoorSSEFilter.chunkedEnd, final: true)
+        connection.cancel()
+    }
+
+    func finishFailure(_ error: Failure) async -> Bool {
+        if headersSent {
+            let tail = filter.finishEOF()
+            if !tail.isEmpty { await connection.write(SurplusDoorSSEFilter.chunkedFrame(tail), final: false) }
+            let frame = SurplusDoorSSEFilter.errorSSEFrame(code: error.code, message: error.message)
+            await connection.write(SurplusDoorSSEFilter.chunkedFrame(frame), final: false)
+            await finishChunked()
         }
+        return headersSent
+    }
+}
+
+internal actor SurplusStreamSink {
+    struct Summary: Sendable {
+        let receipt: SurplusTurnReceipt?
+        let usageJSON: Data?
+        let restoredCount: Int
+        let inlineBuyerCostMicro: UInt64?
+        let fallbackResponse: HTTPResponse?
+    }
+
+    private let writer: DoorSSEWriter
+    private var initialReceipt: SurplusTurnReceipt?
+
+    init(redactionMap: RedactionMap?, extraHeaders: [(String, String)], connection: any Link) {
+        self.writer = DoorSSEWriter(redactionMap: redactionMap, extraHeaders: extraHeaders, connection: connection)
+    }
+
+    func acceptHeaders(_ receipt: SurplusTurnReceipt, isJSON: Bool) async {
+        initialReceipt = receipt
+        var hdrs: [(String, String)] = []
+        if let rid = receipt.requestID, !rid.isEmpty { hdrs.append(("X-Request-Id", rid)) }
+        if let by = receipt.servedBy, !by.isEmpty { hdrs.append(("X-SI-Served-By", by)) }
+        if let priv = receipt.privacyLevel, !priv.isEmpty { hdrs.append(("X-SI-Privacy-Level", priv)) }
+        await writer.begin(isJSON: isJSON, extra: hdrs)
+    }
+
+    func acceptChunk(_ data: Data) async throws {
+        try await writer.accept(data, provider: "Surplus", failCode: "surplus_stream_failed")
     }
 
     func validateEOF() async throws {
-        if isJSONFallback { return }
-        let tail = filter.finishEOF()
-        if !tail.isEmpty {
-            await connection.write(SurplusDoorSSEFilter.chunkedFrame(tail), final: false)
-        }
-        guard filter.sawDone else {
-            throw Failure(502, "surplus_stream_failed", "Surplus stream ended before completion.")
-        }
+        try await writer.flushEOF(provider: "Surplus", failCode: "surplus_stream_failed")
     }
 
     func finishSuccess(finalReceipt: SurplusTurnReceipt) async throws -> Summary {
-        if isJSONFallback {
-            var body = jsonBuffer
-            var restored = 0
-            if let map = redactionMap, !map.isEmpty {
-                let (r, c) = PrivacyShield.restoreCompletionJSON(body, map: map)
-                body = r; restored = c
-            }
-            var response = try Asked.answer(body, streaming: true)
-            response.headers.append(contentsOf: extraHeaders)
-            return Summary(receipt: finalReceipt, usageJSON: body, restoredCount: restored, inlineBuyerCostMicro: finalReceipt.buyerCostMicro, fallbackResponse: response)
+        let st = await writer.state()
+        if st.isJSONFallback {
+            let fb = try await writer.finishJSONFallback()
+            return Summary(
+                receipt: finalReceipt, usageJSON: fb.usageJSON, restoredCount: fb.restoredCount,
+                inlineBuyerCostMicro: finalReceipt.buyerCostMicro, fallbackResponse: fb.response
+            )
         }
-        await connection.write(SurplusDoorSSEFilter.chunkedEnd, final: true)
-        connection.cancel()
+        await writer.finishChunked()
         let merged = SurplusTurnReceipt(
             requestID: finalReceipt.requestID ?? initialReceipt?.requestID,
             servedBy: finalReceipt.servedBy ?? initialReceipt?.servedBy,
@@ -293,95 +387,90 @@ internal actor SurplusStreamSink {
             privacyLevel: finalReceipt.privacyLevel ?? initialReceipt?.privacyLevel,
             attempts: finalReceipt.attempts ?? initialReceipt?.attempts,
             routingDecisionMs: finalReceipt.routingDecisionMs ?? initialReceipt?.routingDecisionMs,
-            buyerCostMicro: filter.inlineBuyerCostMicro ?? finalReceipt.buyerCostMicro ?? initialReceipt?.buyerCostMicro,
-            listCostMicro: filter.inlineListCostMicro ?? finalReceipt.listCostMicro ?? initialReceipt?.listCostMicro,
+            buyerCostMicro: st.inlineBuyerCostMicro ?? finalReceipt.buyerCostMicro ?? initialReceipt?.buyerCostMicro,
+            listCostMicro: st.inlineListCostMicro ?? finalReceipt.listCostMicro ?? initialReceipt?.listCostMicro,
             adaptedParams: finalReceipt.adaptedParams ?? initialReceipt?.adaptedParams,
             paymentTxHash: finalReceipt.paymentTxHash ?? initialReceipt?.paymentTxHash,
             modelRequested: finalReceipt.modelRequested,
             timestamp: finalReceipt.timestamp
         )
-        return Summary(receipt: merged, usageJSON: filter.usageJSON, restoredCount: filter.restoredCount, inlineBuyerCostMicro: merged.buyerCostMicro, fallbackResponse: nil)
+        return Summary(
+            receipt: merged, usageJSON: st.usageJSON, restoredCount: st.restoredCount,
+            inlineBuyerCostMicro: merged.buyerCostMicro, fallbackResponse: nil
+        )
     }
 
-    func finishFailure(_ error: Failure) async -> Bool {
-        if headersSent {
-            let tail = filter.finishEOF()
-            if !tail.isEmpty {
-                await connection.write(SurplusDoorSSEFilter.chunkedFrame(tail), final: false)
-            }
-            await connection.write(SurplusDoorSSEFilter.chunkedFrame(SurplusDoorSSEFilter.errorSSEFrame(code: error.code, message: error.message)), final: false)
-            await connection.write(SurplusDoorSSEFilter.chunkedEnd, final: true)
-            connection.cancel()
-        }
-        return headersSent
+    func finishFailure(_ error: Failure) async -> Bool { await writer.finishFailure(error) }
+}
+
+internal actor VeniceStreamSink {
+    struct Summary: Sendable {
+        let usageJSON: Data?
+        let restoredCount: Int
+        let fallbackResponse: HTTPResponse?
     }
+
+    private let writer: DoorSSEWriter
+
+    init(redactionMap: RedactionMap?, extraHeaders: [(String, String)], connection: any Link) {
+        self.writer = DoorSSEWriter(redactionMap: redactionMap, extraHeaders: extraHeaders, connection: connection)
+    }
+
+    var didSendHeaders: Bool { get async { await writer.didSendHeaders } }
+
+    func acceptHeaders(_ headers: [String: String], isJSON: Bool) async {
+        var extra: [(String, String)] = []
+        if let bal = headers.first(where: { $0.key.lowercased() == "x-balance-remaining" })?.value, !bal.isEmpty {
+            extra.append(("X-Venice-Balance-Remaining", bal))
+        }
+        await writer.begin(isJSON: isJSON, extra: extra)
+    }
+
+    func acceptChunk(_ data: Data) async throws {
+        try await writer.accept(data, provider: "Venice", failCode: "venice_stream_failed")
+    }
+
+    func finishSuccess() async throws -> Summary {
+        if await writer.state().isJSONFallback {
+            let fb = try await writer.finishJSONFallback()
+            return Summary(usageJSON: fb.usageJSON, restoredCount: fb.restoredCount, fallbackResponse: fb.response)
+        }
+        try await writer.flushEOF(provider: "Venice", failCode: "venice_stream_failed")
+        await writer.finishChunked()
+        let st = await writer.state()
+        return Summary(usageJSON: st.usageJSON, restoredCount: st.restoredCount, fallbackResponse: nil)
+    }
+
+    func finishFailure(_ error: Failure) async -> Bool { await writer.finishFailure(error) }
 }
 
 /// Incremental SSE sink for NEAR AI E2EE v4 authenticated streaming over CloakDoor.
-/// Lazily writes HTTP 200 SSE headers on the first authenticated chunk so pre-send errors
-/// still return exact HTTP JSON status codes, and emits `[DONE]` only after `encrypted_end`
-/// and `/v1/signature/{id}` pass.
 internal actor NearStreamSink {
     struct Summary: Sendable {
         let usageJSON: Data?
         let restoredCount: Int
     }
 
-    private var filter: SurplusDoorSSEFilter
-    private let extraHeaders: [(String, String)]
-    private let connection: any Link
-    private var headersSent = false
+    private let writer: DoorSSEWriter
 
     init(redactionMap: RedactionMap?, extraHeaders: [(String, String)], connection: any Link) {
-        self.filter = SurplusDoorSSEFilter(redactionMap: redactionMap)
-        self.extraHeaders = extraHeaders
-        self.connection = connection
+        self.writer = DoorSSEWriter(redactionMap: redactionMap, extraHeaders: extraHeaders, connection: connection)
     }
 
+    var didSendHeaders: Bool { get async { await writer.didSendHeaders } }
+
     func acceptChunkJSON(_ chunkJSON: Data) async throws {
-        if !headersSent {
-            await connection.write(SurplusDoorSSEFilter.sseResponseHead(headers: extraHeaders), final: false)
-            headersSent = true
-        }
+        await writer.begin(isJSON: false)
         var line = Data("data: ".utf8)
         line.append(chunkJSON)
         line.append(contentsOf: "\n\n".utf8)
-        let transformed: Data
-        do {
-            transformed = try filter.push(line)
-        } catch {
-            throw Failure(502, "near_stream_failed", "NEAR stream chunk exceeded safety limit.")
-        }
-        if !transformed.isEmpty {
-            await connection.write(SurplusDoorSSEFilter.chunkedFrame(transformed), final: false)
-        }
+        try await writer.accept(line, provider: "NEAR", failCode: "near_stream_failed")
     }
-
-    var didSendHeaders: Bool { headersSent }
 
     func finishSuccess() async throws -> Summary {
-        guard headersSent else {
-            throw Failure(502, "near_empty_reply", "NEAR returned an empty stream.")
-        }
-        let doneFrame = (try? filter.push(Data("data: [DONE]\n\n".utf8))) ?? Data("data: [DONE]\n\n".utf8)
-        if !doneFrame.isEmpty {
-            await connection.write(SurplusDoorSSEFilter.chunkedFrame(doneFrame), final: false)
-        }
-        await connection.write(SurplusDoorSSEFilter.chunkedEnd, final: true)
-        connection.cancel()
-        return Summary(usageJSON: filter.usageJSON, restoredCount: filter.restoredCount)
+        let st = try await writer.pushDoneAndFinish()
+        return Summary(usageJSON: st.usageJSON, restoredCount: st.restoredCount)
     }
 
-    func finishFailure(_ error: Failure) async -> Bool {
-        if headersSent {
-            let tail = filter.finishEOF()
-            if !tail.isEmpty {
-                await connection.write(SurplusDoorSSEFilter.chunkedFrame(tail), final: false)
-            }
-            await connection.write(SurplusDoorSSEFilter.chunkedFrame(SurplusDoorSSEFilter.errorSSEFrame(code: error.code, message: error.message)), final: false)
-            await connection.write(SurplusDoorSSEFilter.chunkedEnd, final: true)
-            connection.cancel()
-        }
-        return headersSent
-    }
+    func finishFailure(_ error: Failure) async -> Bool { await writer.finishFailure(error) }
 }

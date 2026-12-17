@@ -533,7 +533,7 @@ async fn rewording_tor_identities_streaming_and_guest_door() {
         .body(r#"{"model":"cloak-local","stream":true,"messages":[{"role":"user","content":"Meet me at the north gate"}]}"#)
         .send().await.unwrap();
     assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+    assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream; charset=utf-8");
     let id1 = mock.identities.lock().unwrap().last().cloned().unwrap();
     assert_eq!(id1.len(), 64);
     *mock.failure.lock().unwrap() = Some(DoorFailure::new(

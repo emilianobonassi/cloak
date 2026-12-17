@@ -391,11 +391,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var server: ControlServer?
     let logger = Logger(subsystem: "sh.regents.cloak.app", category: "app")
 
+    static func makeVeniceClient(identity: String, supervisor: Supervisor) async throws -> Venice {
+        let (useTor, pays, termsOK, spendPolicy, pendingTopUp) = await MainActor.run {
+            let s = AppSettings.standard
+            return (s.tokenTor, s.venicePays, s.walletTermsAccepted, AppSettings.spendPolicy(in: .standard), s.veniceUncertainTopUp)
+        }
+        let transport = Remote.veniceTransport(identity: identity) {
+            useTor ? try await supervisor.venice($0) : try await supervisor.veniceDirect($0)
+        }
+        let auth: VeniceAuth
+        switch pays {
+        case .key:
+            auth = .key(try ProviderKeychain.venice.key())
+        case .wallet:
+            guard termsOK else {
+                let msg = "Accept Beta Wallet Terms in Settings → Cloud before using Venice Base USDC."
+                throw CloakDoor.Failure(403, "wallet_terms_required", msg)
+            }
+            if spendPolicy.enabled && !spendPolicy.allowedNetworks.contains(.base) {
+                let msg = "Blocked by Cloak Spend Guardrails: Base is disabled in Allowed networks."
+                throw CloakDoor.Failure(403, "network_not_allowed", msg)
+            }
+            if let pendingTopUp,
+               pendingTopUp.expiresAt > .now || (pendingTopUp.beforeUsdc == nil && pendingTopUp.beforeCredit == nil) {
+                let msg = "An earlier Venice Base USDC top-up is still pending confirmation."
+                throw CloakDoor.Failure(402, "venice_topup_pending", msg)
+            }
+            guard let address = try await VeniceWalletKeychain.address() else {
+                let msg = "Create and fund your Venice Base USDC wallet in Settings → Cloud → Venice first."
+                throw CloakDoor.Failure(402, "no_wallet", msg)
+            }
+            let exchange = supervisor.tokenExchange(useTor: useTor)
+            auth = .wallet(Remote.veniceSigner(address: address, key: { try VeniceWalletKeychain.key() }, exchange: exchange))
+        }
+        return Venice(auth: auth, transport: transport)
+    }
+
     func unloadLocalModels() { supervisor.unloadLocalModels() }
 
     private func makeDoor() -> Door {
         let supervisor = Launch.supervisor, conversations = Launch.layout.conversations, manifest = Launch.manifest, near = self.near, nearMode = self.nearMode
-        let makeExchange: @Sendable (Bool) -> Exchange = { supervisor.tokenExchange(useTor: $0) }
         let makeVeniceTransport: @Sendable (Bool, String) -> VeniceTransport = { useTor, id in
             Remote.veniceTransport(identity: id) { useTor ? try await supervisor.venice($0) : try await supervisor.veniceDirect($0) }
         }
@@ -623,35 +658,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 },
                 veniceModels: {
-                    let (useTor, allTiers, id) = await MainActor.run { (AppSettings.standard.tokenTor, AppSettings.standard.veniceAllTiers, Chat.newIdentity()) }
-                    let models = try await Venice.models(transport: makeVeniceTransport(useTor, id)).filter { !$0.remapped && !$0.offline && ($0.tier.isVenicePrivate || allTiers) }
-                    let items: [[String: Any]] = models.map { ["id": $0.id, "object": "model", "owned_by": "venice-ai", "pricing": ["input": $0.input, "output": $0.output]] }
+                    let (useTor, allTiers, id) = await MainActor.run {
+                        (AppSettings.standard.tokenTor, AppSettings.standard.veniceAllTiers, Chat.newIdentity())
+                    }
+                    let models = try await Venice.models(transport: makeVeniceTransport(useTor, id)).filter {
+                        !$0.remapped && !$0.offline && ($0.tier.isVenicePrivate || allTiers)
+                    }
+                    let items: [[String: Any]] = models.map {
+                        [
+                            "id": $0.id, "object": "model", "owned_by": "venice-ai", "tier": $0.tier.rawValue,
+                            "pricing": ["input": $0.input, "output": $0.output],
+                            "capabilities": [
+                                "tee": $0.tier == .tee, "tools": $0.capabilities.functionCalling,
+                                "reasoning": $0.capabilities.reasoning, "vision": $0.capabilities.vision, "code": $0.capabilities.code,
+                            ],
+                        ]
+                    }
                     let payload: [String: Any] = ["object": "list", "data": items]
                     return try JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes])
                 },
                 veniceComplete: { body, identity in
-                    let (useTor, pays, termsOK, spendPolicy, pendingTopUp) = await MainActor.run {
-                        let s = AppSettings.standard
-                        return (s.tokenTor, s.venicePays, s.walletTermsAccepted, AppSettings.spendPolicy(in: .standard), s.veniceUncertainTopUp)
-                    }
-                    let auth: VeniceAuth
-                    switch pays {
-                    case .key: auth = .key(try ProviderKeychain.venice.key())
-                    case .wallet:
-                        guard termsOK else { throw CloakDoor.Failure(403, "wallet_terms_required", "Accept Beta Wallet Terms in Settings → Cloud before using Venice Base USDC.") }
-                        if spendPolicy.enabled && !spendPolicy.allowedNetworks.contains(.base) {
-                            throw CloakDoor.Failure(403, "network_not_allowed", "Blocked by Cloak Spend Guardrails: Base is disabled in Allowed networks.")
-                        }
-                        if let pendingTopUp,
-                           pendingTopUp.expiresAt > .now || (pendingTopUp.beforeUsdc == nil && pendingTopUp.beforeCredit == nil) {
-                            throw CloakDoor.Failure(402, "venice_topup_pending", "An earlier Venice Base USDC top-up is still pending confirmation.")
-                        }
-                        guard let address = try await VeniceWalletKeychain.address() else {
-                            throw CloakDoor.Failure(402, "no_wallet", "Create and fund your Venice Base USDC wallet in Settings → Cloud → Venice first.")
-                        }
-                        auth = .wallet(Remote.veniceSigner(address: address, key: { try VeniceWalletKeychain.key() }, exchange: makeExchange(useTor)))
-                    }
-                    return try await Venice(auth: auth, transport: makeVeniceTransport(useTor, identity)).complete(body: body)
+                    try await Self.makeVeniceClient(identity: identity, supervisor: supervisor).complete(body: body)
+                },
+                veniceStream: { body, identity, onHeaders, onChunk in
+                    try await Self.makeVeniceClient(identity: identity, supervisor: supervisor).stream(
+                        body: body, onHeaders: onHeaders, onChunk: onChunk
+                    )
                 },
                 venicePays: { UserDefaults.standard.string(forKey: AppSettings.Key.venicePays.rawValue).flatMap(VeniceChat.Pays.init) ?? .wallet },
                 preferredVeniceModel: {
