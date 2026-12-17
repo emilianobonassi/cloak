@@ -84,23 +84,22 @@ const TOKEN_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 
 type ClipboardDigest = ([u8; 16], [u8; 32]);
 
-fn wipe_secret_string(secret: &mut String) {
-    // SAFETY: writing zero bytes preserves valid UTF-8 before clearing the length to zero.
-    let bytes = unsafe { secret.as_bytes_mut() };
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` points to an initialized mutable byte inside `secret`.
-        unsafe { std::ptr::write_volatile(b, 0) };
+fn wipe_bytes<'a>(bytes: impl IntoIterator<Item = &'a mut u8>) {
+    for byte in bytes {
+        // SAFETY: each mutable reference points to an initialized, writable byte.
+        unsafe { std::ptr::write_volatile(byte, 0) };
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+fn wipe_secret_string(secret: &mut String) {
+    // SAFETY: writing zero bytes preserves valid UTF-8 before clearing the length to zero.
+    wipe_bytes(unsafe { secret.as_bytes_mut() });
     secret.clear();
 }
 
 fn wipe_clipboard_digest(digest: &mut ClipboardDigest) {
-    for b in digest.0.iter_mut().chain(digest.1.iter_mut()) {
-        // SAFETY: `b` points to an initialized byte inside a local stack array.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    wipe_bytes(digest.0.iter_mut().chain(&mut digest.1));
 }
 
 fn scrub_clipboard_if_matching(
@@ -115,11 +114,7 @@ fn scrub_clipboard_if_matching(
     if let Some(mut cur) = cx.read_from_clipboard().and_then(|item| item.text()) {
         let mut actual = salted_clipboard_digest(&target.0, &cur);
         let matches = constant_time_eq(&actual, &target.1);
-        for b in &mut actual {
-            // SAFETY: `b` points to an initialized byte inside a local stack array.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        compiler_fence(Ordering::SeqCst);
+        wipe_bytes(&mut actual);
         wipe_secret_string(&mut cur);
         if matches {
             cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
@@ -342,14 +337,18 @@ impl NotebookRuntimeState {
         (document == doc_id).then_some(cell.as_str())
     }
 
+    fn editor_text(&self, cx: &App) -> Option<String> {
+        self.edit_cell_textarea
+            .as_ref()
+            .map(|ta| ta.read(cx).value().to_string())
+    }
+
     fn stash_active_editor_draft(&mut self, cx: &App) {
         let Some(key) = self.edit_key.clone() else {
             return;
         };
         let prev_text = self
-            .edit_cell_textarea
-            .as_ref()
-            .map(|ta| ta.read(cx).value().to_string())
+            .editor_text(cx)
             .or_else(|| self.edit_pending_sync.clone());
         if let Some(mut text) = prev_text {
             if self.edit_saved_code.as_deref() == Some(text.as_str()) {
@@ -376,8 +375,7 @@ impl NotebookRuntimeState {
         self.edit_status = None;
         self.edit_save_gen = self.edit_save_gen.saturating_add(1);
         if let Some(guard) = &self.edit_cell_cap_guard {
-            let mut prev = guard.sync("");
-            wipe_secret_string(&mut prev);
+            wipe_secret_string(&mut guard.sync(""));
         }
         if let Some(mut old) = self.edit_pending_sync.replace(String::new()) {
             wipe_secret_string(&mut old);
@@ -459,24 +457,32 @@ impl NotebookRuntimeState {
         (p || s || wiped, stopped_doc, digest)
     }
 
-    fn active_doc_id(&self) -> Option<&str> {
+    fn active_session(&self) -> Option<(&str, u16, &NotebookNetworkPolicy)> {
         match &self.session_phase {
-            MarimoSessionPhase::Running { doc_id, .. }
-            | MarimoSessionPhase::Starting { doc_id, .. } => Some(doc_id.as_str()),
+            MarimoSessionPhase::Running {
+                doc_id,
+                port,
+                network_policy,
+                ..
+            }
+            | MarimoSessionPhase::Starting {
+                doc_id,
+                port,
+                network_policy,
+                ..
+            } => Some((doc_id, *port, network_policy)),
             _ => None,
         }
     }
 
+    fn active_doc_id(&self) -> Option<&str> {
+        self.active_session().map(|(id, _, _)| id)
+    }
+
     fn active_port(&self) -> Option<u16> {
-        match &self.session_phase {
-            MarimoSessionPhase::Running { port, .. }
-            | MarimoSessionPhase::Starting { port, .. }
-                if *port > 0 =>
-            {
-                Some(*port)
-            }
-            _ => None,
-        }
+        self.active_session()
+            .map(|(_, port, _)| port)
+            .filter(|&port| port > 0)
     }
 
     fn exit_failure(&self, when: &str, status: std::process::ExitStatus) -> MarimoSessionPhase {
@@ -517,13 +523,9 @@ fn notebook_rt_entity(window_id: &str, cx: &mut App) -> Entity<NotebookRuntimeSt
     if !cx.has_global::<NotebookRuntimeGlobal>() {
         cx.set_global(NotebookRuntimeGlobal::default());
     }
-    if let Some(existing) = cx
-        .global::<NotebookRuntimeGlobal>()
-        .windows
-        .get(window_id)
-        .cloned()
-    {
-        return existing;
+    let runtime = cx.global::<NotebookRuntimeGlobal>();
+    if let Some(existing) = runtime.windows.get(window_id) {
+        return existing.clone();
     }
     let created = cx.new(|_| NotebookRuntimeState::new());
     cx.global_mut::<NotebookRuntimeGlobal>()
@@ -546,8 +548,7 @@ fn sync_cell_textarea(ent: &Entity<NotebookRuntimeState>, window: &mut Window, c
     });
     if let Some((ta, guard, text)) = pending {
         if let Some(guard) = guard {
-            let mut prev = guard.set_value(&ta, text, window, cx);
-            wipe_secret_string(&mut prev);
+            wipe_secret_string(&mut guard.set_value(&ta, text, window, cx));
         } else {
             ta.update(cx, |s, cx| s.set_value(text, window, cx));
         }
@@ -744,11 +745,7 @@ pub(crate) fn import_local_notebook_file(
     if !path.is_absolute() {
         return Err("Enter an absolute local path to a .ipynb or .py file.".into());
     }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
+    let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
     if ext != "ipynb" && ext != "py" {
         return Err("Only .ipynb and .py files can be imported as local notebooks.".into());
     }
@@ -833,24 +830,21 @@ fn is_executable_file(path: &Path, strict_no_symlink: bool) -> bool {
     }
 }
 
-fn marimo_bin_names() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["marimo.exe", "marimo.cmd"]
-    } else {
-        &["marimo"]
-    }
-}
+const MARIMO_BIN_NAMES: &[&str] = if cfg!(windows) {
+    &["marimo.exe", "marimo.cmd"]
+} else {
+    &["marimo"]
+};
+const PYTHON_BIN_NAMES: &[&str] = if cfg!(windows) {
+    &["python.exe", "python3.exe"]
+} else {
+    &["python3", "python"]
+};
+const UV_BIN_NAMES: &[&str] = if cfg!(windows) { &["uv.exe"] } else { &["uv"] };
 
-fn python_bin_names() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["python.exe", "python3.exe"]
-    } else {
-        &["python3", "python"]
-    }
-}
-
-fn uv_bin_names() -> &'static [&'static str] {
-    if cfg!(windows) { &["uv.exe"] } else { &["uv"] }
+fn marimo_install_command(has_uv: bool, has_python: bool) -> String {
+    let installer = pick(has_uv || !has_python, "uv tool", "python3 -m pip");
+    format!("{installer} install marimo=={PINNED_MARIMO_VERSION}")
 }
 
 fn find_local_executable(bin_names: &[&str], data_dir: &Path) -> Option<PathBuf> {
@@ -875,23 +869,22 @@ fn find_local_executable(bin_names: &[&str], data_dir: &Path) -> Option<PathBuf>
             return Some(f);
         }
     }
-    let mut user_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(venv) = std::env::var_os("VIRTUAL_ENV") {
-        let root = PathBuf::from(venv);
-        if root.is_absolute() {
-            user_dirs.push(root.join(if cfg!(windows) { "Scripts" } else { "bin" }));
-        }
+    let mut user_dirs = Vec::new();
+    let sub = if cfg!(windows) { "Scripts" } else { "bin" };
+    let absolute_dir = |key: &str| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    };
+    if let Some(root) = absolute_dir("VIRTUAL_ENV") {
+        user_dirs.push(root.join(sub));
     }
     if cfg!(windows)
-        && let Some(appdata) = std::env::var_os("APPDATA")
+        && let Some(root) = absolute_dir("APPDATA")
     {
-        let root = PathBuf::from(appdata);
-        if root.is_absolute() {
-            user_dirs.push(root.join("uv").join("tools").join("marimo").join("Scripts"));
-        }
+        user_dirs.push(root.join("uv").join("tools").join("marimo").join("Scripts"));
     }
     if let Some(home) = user_home_dir() {
-        let sub = if cfg!(windows) { "Scripts" } else { "bin" };
         user_dirs.push(home.join(".local/share/uv/tools/marimo").join(sub));
         user_dirs.push(home.join(".local/bin"));
     }
@@ -990,9 +983,9 @@ fn run_runtime_probe_blocking(
     if cancel.load(Ordering::Acquire) {
         return probe;
     }
-    probe.marimo_bin = find_local_executable(marimo_bin_names(), data_dir);
-    probe.python_bin = find_local_executable(python_bin_names(), data_dir);
-    probe.uv_bin = find_local_executable(uv_bin_names(), data_dir);
+    probe.marimo_bin = find_local_executable(MARIMO_BIN_NAMES, data_dir);
+    probe.python_bin = find_local_executable(PYTHON_BIN_NAMES, data_dir);
+    probe.uv_bin = find_local_executable(UV_BIN_NAMES, data_dir);
     if !cancel.load(Ordering::Acquire) {
         probe.external_port_ready = skip_port != Some(probe.configured_port)
             && probe_loopback_marimo_ready(probe.configured_port);
@@ -1028,30 +1021,15 @@ fn validate_loopback_host_args(spec: &MarimoServerLaunchSpec) -> bool {
         return false;
     }
     let mut saw_host = false;
-    let mut i = 0usize;
-    while i < spec.args.len() {
-        let arg = &spec.args[i];
-        if matches!(arg.as_str(), "0.0.0.0" | "::" | "[::]" | "0:0:0:0:0:0:0:0") {
-            return false;
+    let mut args = spec.args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
+            "0.0.0.0" | "::" | "[::]" | "0:0:0:0:0:0:0:0" => return false,
+            "--host" if args.next() != Some("127.0.0.1") => return false,
+            "--host" | "--host=127.0.0.1" => saw_host = true,
+            _ if arg.starts_with("--host=") => return false,
+            _ => {}
         }
-        if arg == "--host" {
-            let Some(next) = spec.args.get(i + 1) else {
-                return false;
-            };
-            if next != "127.0.0.1" {
-                return false;
-            }
-            saw_host = true;
-            i += 2;
-            continue;
-        }
-        if let Some(val) = arg.strip_prefix("--host=") {
-            if val != "127.0.0.1" {
-                return false;
-            }
-            saw_host = true;
-        }
-        i += 1;
     }
     saw_host
 }
@@ -1128,19 +1106,15 @@ fn build_marimo_command(
             .filter(|v| {
                 let mut has_ip = false;
                 let mut has_lh = false;
-                let only_loopback = v.split(',').all(|raw| {
-                    let tok = raw.trim();
-                    if tok == "127.0.0.1" {
-                        has_ip = true;
-                        true
-                    } else if tok.eq_ignore_ascii_case("localhost") {
-                        has_lh = true;
-                        true
-                    } else {
-                        tok == "::1"
+                for host in v.split(',').map(str::trim) {
+                    match host {
+                        "127.0.0.1" => has_ip = true,
+                        "::1" => {}
+                        _ if host.eq_ignore_ascii_case("localhost") => has_lh = true,
+                        _ => return false,
                     }
-                });
-                only_loopback && has_ip && has_lh
+                }
+                has_ip && has_lh
             })
             .unwrap_or("127.0.0.1,localhost");
         cmd.env("HF_HUB_OFFLINE", "1")
@@ -1171,48 +1145,45 @@ fn is_query_secret_delim(c: char) -> bool {
     c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ')' | ']' | ',' | ';')
 }
 
+fn secret_value_end(value: &str, delimiter: u8) -> Option<usize> {
+    if delimiter == 0 {
+        value.find(is_query_secret_delim)
+    } else {
+        value.find(delimiter as char)
+    }
+}
+
 fn redact_query_secret(input: &str, key: &str, require_delim_before: bool) -> (String, Option<u8>) {
     const MARKER: &str = "[REDACTED]";
     let key_low = key.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    let mut rest_low = input.to_ascii_lowercase();
-    let mut prev_byte: Option<u8> = None;
+    let input_low = input.to_ascii_lowercase();
     let mut unterminated: Option<u8> = None;
-    while let Some(pos) = rest_low.find(&key_low) {
-        let before_byte = if pos > 0 {
-            Some(rest.as_bytes()[pos - 1])
-        } else {
-            prev_byte
-        };
-        out.push_str(&rest[..pos + key.len()]);
+    // ASCII case folding preserves byte offsets, so only the original slice needs advancing.
+    while let Some(pos) = input_low[input.len() - rest.len()..].find(&key_low) {
+        out.push_str(&rest[..pos]);
+        let before_byte = out.as_bytes().last().copied();
+        out.push_str(&rest[pos..pos + key.len()]);
         let boundary_ok = !require_delim_before
             || before_byte.is_none_or(|b| {
                 b.is_ascii_whitespace() || matches!(b, b'?' | b'&' | b';' | b'(' | b'[' | b',')
             });
         let after = &rest[pos + key.len()..];
-        let after_low = &rest_low[pos + key.len()..];
         if !boundary_ok {
-            prev_byte = rest
-                .as_bytes()
-                .get(pos + key.len().saturating_sub(1))
-                .copied();
             rest = after;
-            rest_low = after_low.to_owned();
             continue;
         }
         let quote = after.bytes().next().filter(|&b| b == b'"' || b == b'\'');
-        let (val_slice, val_low_slice) = if let Some(q) = quote {
+        let val_slice = if let Some(q) = quote {
             out.push(q as char);
-            (&after[1..], &after_low[1..])
+            &after[1..]
         } else {
-            (after, after_low)
+            after
         };
         if let Some(tail) = val_slice.strip_prefix(MARKER) {
             out.push_str(MARKER);
-            prev_byte = Some(b']');
             rest = tail;
-            rest_low = val_low_slice[MARKER.len()..].to_owned();
             continue;
         }
         if quote.is_none() && val_slice.is_empty() {
@@ -1220,18 +1191,11 @@ fn redact_query_secret(input: &str, key: &str, require_delim_before: bool) -> (S
             rest = "";
             break;
         }
-        let val_end = if let Some(q) = quote {
-            val_slice.find(q as char).unwrap_or(val_slice.len())
-        } else {
-            val_slice
-                .find(is_query_secret_delim)
-                .unwrap_or(val_slice.len())
-        };
+        let delimiter = quote.unwrap_or(0);
+        let val_end = secret_value_end(val_slice, delimiter).unwrap_or(val_slice.len());
         out.push_str(MARKER);
-        unterminated = (val_end == val_slice.len()).then(|| quote.unwrap_or(0));
-        prev_byte = Some(b']');
+        unterminated = (val_end == val_slice.len()).then_some(delimiter);
         rest = &val_slice[val_end..];
-        rest_low = val_low_slice[val_end..].to_owned();
     }
     out.push_str(rest);
     (out, unterminated)
@@ -1301,12 +1265,11 @@ fn spawn_log_reader(
                 if chunk.is_empty() {
                     return;
                 }
-                let msg = if prefix.is_empty() {
+                let _ = tx.try_send(if prefix.is_empty() {
                     chunk
                 } else {
                     format!("{prefix}{chunk}")
-                };
-                let _ = tx.try_send(msg);
+                });
             };
             loop {
                 if cancel.load(Ordering::Acquire) {
@@ -1333,12 +1296,7 @@ fn spawn_log_reader(
                         let mut chunk = String::from_utf8_lossy(&buf).into_owned();
                         let mut slice: &str = &chunk;
                         if let Some(delim) = unterminated_delim {
-                            let found = if delim != 0 {
-                                slice.find(delim as char)
-                            } else {
-                                slice.find(is_query_secret_delim)
-                            };
-                            if let Some(pos) = found {
+                            if let Some(pos) = secret_value_end(slice, delim) {
                                 slice = &slice[pos..];
                                 unterminated_delim = None;
                             } else {
@@ -1380,6 +1338,16 @@ fn spawn_log_reader(
         });
 }
 
+fn check_notebook_source(path: &Path) -> Result<(), String> {
+    if !is_regular_non_symlink(path) {
+        return Err(format!(
+            "Notebook source file is missing or not a regular file ({}).",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Checks real trust policy, runtime pack/binary presence, disk source integrity, and live
 /// 127.0.0.1 HTTP 2xx/3xx readiness before allowing an external browser launch.
 pub(crate) fn check_notebook_external_launch_readiness(
@@ -1413,12 +1381,7 @@ pub(crate) fn check_notebook_external_launch_readiness(
             doc.title
         )
     })?;
-    if !is_regular_non_symlink(&live.source_path) {
-        return Err(format!(
-            "Notebook source file is missing or not a regular file ({}).",
-            live.source_path.display()
-        ));
-    }
+    check_notebook_source(&live.source_path)?;
     let port = configured_marimo_loopback_port();
     let local_bin = match doc.runtime_kind {
         NotebookRuntimeKind::SealedVm | NotebookRuntimeKind::Wasm => {
@@ -1435,9 +1398,9 @@ pub(crate) fn check_notebook_external_launch_readiness(
             None
         }
         NotebookRuntimeKind::LocalPython => {
-            let Some(bin) = find_local_executable(marimo_bin_names(), data_dir) else {
-                let has_py = find_local_executable(python_bin_names(), data_dir).is_some()
-                    || find_local_executable(uv_bin_names(), data_dir).is_some();
+            let Some(bin) = find_local_executable(MARIMO_BIN_NAMES, data_dir) else {
+                let has_py = find_local_executable(PYTHON_BIN_NAMES, data_dir).is_some()
+                    || find_local_executable(UV_BIN_NAMES, data_dir).is_some();
                 let note = pick(
                     has_py,
                     "Local Python/uv is present, but marimo is not installed",
@@ -1506,17 +1469,14 @@ fn spawn_managed_marimo_blocking(
     if cancel.load(Ordering::Acquire) {
         return Err("Session launch cancelled.".into());
     }
-    let Some(marimo_bin) = find_local_executable(marimo_bin_names(), data_dir) else {
-        let has_uv = find_local_executable(uv_bin_names(), data_dir).is_some();
-        let has_py = find_local_executable(python_bin_names(), data_dir).is_some();
-        let hint = if has_uv {
-            format!("uv tool install marimo=={PINNED_MARIMO_VERSION}")
-        } else if has_py {
-            format!("python3 -m pip install marimo=={PINNED_MARIMO_VERSION}")
+    let Some(marimo_bin) = find_local_executable(MARIMO_BIN_NAMES, data_dir) else {
+        let has_uv = find_local_executable(UV_BIN_NAMES, data_dir).is_some();
+        let has_py = find_local_executable(PYTHON_BIN_NAMES, data_dir).is_some();
+        let command = marimo_install_command(has_uv, has_py);
+        let hint = if has_uv || has_py {
+            command
         } else {
-            format!(
-                "Install Python {PINNED_PYTHON_VERSION} or uv, then `uv tool install marimo=={PINNED_MARIMO_VERSION}`"
-            )
+            format!("Install Python {PINNED_PYTHON_VERSION} or uv, then `{command}`")
         };
         return Err(format!(
             "marimo is not installed on this machine (checked Cloak packs, venv, and PATH). \
@@ -1556,12 +1516,7 @@ fn spawn_managed_marimo_blocking(
         &live.source_path,
         "Refused launch: notebook source path contains a reparse point.",
     )?;
-    if !is_regular_non_symlink(&live.source_path) {
-        return Err(format!(
-            "Notebook source file is missing or not a regular file ({}).",
-            live.source_path.display()
-        ));
-    }
+    check_notebook_source(&live.source_path)?;
     if cancel.load(Ordering::Acquire) {
         return Err("Session launch cancelled.".into());
     }
@@ -1619,6 +1574,24 @@ fn spawn_managed_marimo_blocking(
     drop(stderr);
     terminate_child_blocking(Some(child), job);
     Err("Session launch cancelled.".into())
+}
+
+/// Apply a change only to the session that scheduled it and notify on a real update.
+fn update_marimo_session(
+    runtime: &WeakEntity<NotebookRuntimeState>,
+    generation: u64,
+    cx: &mut AsyncApp,
+    update: impl FnOnce(&mut NotebookRuntimeState) -> bool,
+) -> bool {
+    runtime
+        .update(cx, |state, cx| {
+            if state.session_gen != generation || !update(state) {
+                return false;
+            }
+            cx.notify();
+            true
+        })
+        .unwrap_or(false)
 }
 
 fn drain_log_rx(rt: &mut NotebookRuntimeState, rx: &smol::channel::Receiver<String>) -> bool {
@@ -1712,20 +1685,16 @@ impl WorkspaceWindow {
                 let (changed, _, digest) = st.stop_all(true, None);
                 return (changed, None, digest);
             }
-            if epoch_changed {
-                let incompatible = match &st.session_phase {
-                    MarimoSessionPhase::Running { network_policy, .. }
-                    | MarimoSessionPhase::Starting { network_policy, .. } => network_policy
-                        .validate_for_profile(live.security_profile, live.offline_session_enforced)
-                        .is_err(),
-                    _ => false,
-                };
-                if incompatible {
-                    return st.stop_all(
-                        false,
-                        Some("Stopped marimo session due to privacy policy change.".into()),
-                    );
-                }
+            if epoch_changed
+                && let Some((_, _, policy)) = st.active_session()
+                && policy
+                    .validate_for_profile(live.security_profile, live.offline_session_enforced)
+                    .is_err()
+            {
+                return st.stop_all(
+                    false,
+                    Some("Stopped marimo session due to privacy policy change.".into()),
+                );
             }
             (false, None, None)
         });
@@ -1766,17 +1735,14 @@ impl WorkspaceWindow {
         let cancel_bg = Arc::clone(&cancel);
         let task = cx.spawn(async move |weak, cx| {
             let snap = cx
-                .background_executor()
-                .spawn(async move { run_runtime_probe_blocking(&data_dir, skip_port, &cancel_bg) })
+                .background_spawn(async move {
+                    run_runtime_probe_blocking(&data_dir, skip_port, &cancel_bg)
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let live = this.session.read(cx);
+                let current = this.notebook_session_current(expected_svc_gen, cx);
                 let normal = !this.is_any_break_ui_active(cx) && weak_ui.upgrade().is_some();
-                if live.locked
-                    || live.service_generation != expected_svc_gen
-                    || !normal
-                    || cancel.load(Ordering::Acquire)
-                {
+                if !current || !normal || cancel.load(Ordering::Acquire) {
                     return;
                 }
                 let _ = weak_rt.update(cx, |st, rt_cx| {
@@ -1950,6 +1916,11 @@ impl WorkspaceWindow {
         self.import_notebook_path(PathBuf::from(raw), cx);
     }
 
+    fn notebook_session_current(&self, generation: u64, cx: &App) -> bool {
+        let live = self.session.read(cx);
+        !live.locked && live.service_generation == generation
+    }
+
     fn browse_notebook_file(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (locked, expected_svc_gen) = {
             let sess = self.session.read(cx);
@@ -1969,21 +1940,16 @@ impl WorkspaceWindow {
         });
         let weak_ui = ui_ent.downgrade();
         cx.spawn(async move |weak, cx| {
-            let Some(path) = rx
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten()
-                .and_then(|mut v| v.pop())
-            else {
+            let Ok(Ok(Some(mut paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
                 return;
             };
             let display = path.to_string_lossy().into_owned();
             let valid = weak
                 .read_with(cx, |this, cx| {
-                    let live = this.session.read(cx);
-                    !live.locked
-                        && live.service_generation == expected_svc_gen
+                    this.notebook_session_current(expected_svc_gen, cx)
                         && !this.is_any_break_ui_active(cx)
                 })
                 .unwrap_or(false)
@@ -2133,11 +2099,7 @@ impl WorkspaceWindow {
             let Some(cid) = st.editing_cell(&doc_id) else {
                 return;
             };
-            let code = st
-                .edit_cell_textarea
-                .as_ref()
-                .map(|ta| ta.read(cx).value().to_string())
-                .unwrap_or_default();
+            let code = st.editor_text(cx).unwrap_or_default();
             (cid.to_owned(), code, st.running_port_for(&doc_id).is_some())
         };
         let rt_done = rt_ent.downgrade();
@@ -2161,8 +2123,7 @@ impl WorkspaceWindow {
         let data_dir = self.service.data_dir();
         cx.spawn(async move |weak, cx| {
             let res = cx
-                .background_executor()
-                .spawn(async move {
+                .background_spawn(async move {
                     let mut svc = open_checked_notebook(
                         &data_dir,
                         &doc_id,
@@ -2210,8 +2171,7 @@ impl WorkspaceWindow {
             let save_ok = res.is_ok();
             let same_session = weak
                 .read_with(cx, |this, cx| {
-                    let live = this.session.read(cx);
-                    !live.locked && live.service_generation == expected_svc_gen
+                    this.notebook_session_current(expected_svc_gen, cx)
                 })
                 .unwrap_or(false);
             let _ = rt_done.update(cx, |st, rt_cx| {
@@ -2233,8 +2193,7 @@ impl WorkspaceWindow {
                 }
             });
             let _ = weak.update(cx, |this, cx| {
-                let live = this.session.read(cx);
-                if live.locked || live.service_generation != expected_svc_gen {
+                if !this.notebook_session_current(expected_svc_gen, cx) {
                     return;
                 }
                 let in_break = this.is_any_break_ui_active(cx);
@@ -2306,12 +2265,10 @@ impl WorkspaceWindow {
         let data_dir = self.service.data_dir();
         let svc_clip = self.service.clone();
         let doc_id = doc.document_id.clone();
-        let (profile, offline, expected_svc_gen, expected_policy_epoch) = (
-            sess.security_profile,
-            sess.offline_session_enforced,
-            sess.service_generation,
-            sess.policy_epoch,
-        );
+        let profile = sess.security_profile;
+        let offline = sess.offline_session_enforced;
+        let expected_svc_gen = sess.service_generation;
+        let expected_policy_epoch = sess.policy_epoch;
         let weak_rt = rt_ent.downgrade();
         let weak_ui = ui_ent.downgrade();
         let spawn_slots = Arc::clone(&slots);
@@ -2319,23 +2276,16 @@ impl WorkspaceWindow {
 
         let task = cx.spawn(async move |weak, cx| {
             let finish_startup = |phase, cx: &mut AsyncApp| {
-                weak_rt
-                    .update(cx, |state, cx| {
-                        if state.session_gen != captured_gen {
-                            return false;
-                        }
-                        state.session_handle = None;
-                        state.session_token = None;
-                        state.session_phase = phase;
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false)
+                update_marimo_session(&weak_rt, captured_gen, cx, |st| {
+                    st.session_handle = None;
+                    st.session_token = None;
+                    st.session_phase = phase;
+                    true
+                })
             };
             let doc_id_bg = doc_id.clone();
             let spawned = cx
-                .background_executor()
-                .spawn(async move {
+                .background_spawn(async move {
                     spawn_managed_marimo_blocking(
                         &data_dir_spawn,
                         &doc_id_bg,
@@ -2392,24 +2342,21 @@ impl WorkspaceWindow {
             };
 
             let still_ok = posture_ok(&net_policy, cx)
-                && weak_rt
-                    .update(cx, |st, rt_cx| {
-                        if st.session_gen != captured_gen || st.session_handle.is_none() {
-                            return false;
-                        }
-                        st.session_token = Some(token);
-                        st.session_phase = MarimoSessionPhase::Starting {
-                            doc_id: doc_id.clone(),
-                            doc_title: doc_title.clone(),
-                            port,
-                            read_only,
-                            network_policy: net_policy.clone(),
-                            stage: format!("Waiting for http://127.0.0.1:{port}/health…"),
-                        };
-                        rt_cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
+                && update_marimo_session(&weak_rt, captured_gen, cx, |st| {
+                    if st.session_handle.is_none() {
+                        return false;
+                    }
+                    st.session_token = Some(token);
+                    st.session_phase = MarimoSessionPhase::Starting {
+                        doc_id: doc_id.clone(),
+                        doc_title: doc_title.clone(),
+                        port,
+                        read_only,
+                        network_policy: net_policy.clone(),
+                        stage: format!("Waiting for http://127.0.0.1:{port}/health…"),
+                    };
+                    true
+                });
 
             if !still_ok {
                 abort_spawned(cx);
@@ -2424,21 +2371,27 @@ impl WorkspaceWindow {
                 spawn_log_reader(Box::new(err), "[err] ", tok_err, cancel.clone(), log_tx);
             }
 
-            let poll_session = |check_health: bool, cx: &mut AsyncApp| {
+            let poll_session = async |check_health: bool, cx: &mut AsyncApp| {
+                if cancel.load(Ordering::Acquire) {
+                    return None;
+                }
                 let slots = Arc::clone(&slots);
-                cx.background_executor().spawn(async move {
-                    let exited = {
-                        let mut guard = slots.child.lock().unwrap_or_else(|e| e.into_inner());
-                        let status = guard.as_mut().and_then(|c| c.try_wait().ok().flatten());
-                        if status.is_some() {
-                            *guard = None;
-                        }
-                        status
-                    };
-                    let healthy =
-                        check_health && exited.is_none() && probe_loopback_marimo_ready(port);
-                    (exited, healthy)
-                })
+                let result = cx
+                    .background_spawn(async move {
+                        let exited = {
+                            let mut guard = slots.child.lock().unwrap_or_else(|e| e.into_inner());
+                            let status = guard.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                            if status.is_some() {
+                                *guard = None;
+                            }
+                            status
+                        };
+                        let healthy =
+                            check_health && exited.is_none() && probe_loopback_marimo_ready(port);
+                        (exited, healthy)
+                    })
+                    .await;
+                (!cancel.load(Ordering::Acquire)).then_some(result)
             };
             let wait_for_logs = async |attempts: usize, cx: &mut AsyncApp| {
                 for _ in 0..attempts {
@@ -2460,28 +2413,18 @@ impl WorkspaceWindow {
                     finish_startup(MarimoSessionPhase::Failed { reason }, cx);
                     return;
                 }
-                if cancel.load(Ordering::Acquire) {
+                let Some((exited, healthy)) = poll_session(true, cx).await else {
                     return;
-                }
-                let (exited, healthy) = poll_session(true, cx).await;
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let _ = weak_rt.update(cx, |st, rt_cx| {
-                    if st.session_gen == captured_gen && drain_log_rx(st, &log_rx) {
-                        rt_cx.notify();
-                    }
-                });
+                };
+                update_marimo_session(&weak_rt, captured_gen, cx, |st| drain_log_rx(st, &log_rx));
                 if let Some(code) = exited {
                     wait_for_logs(10, cx).await;
-                    let _ = weak_rt.update(cx, |st, rt_cx| {
-                        if st.session_gen == captured_gen {
-                            drain_log_rx(st, &log_rx);
-                            st.session_handle = None;
-                            st.session_token = None;
-                            st.session_phase = st.exit_failure("before becoming ready", code);
-                            rt_cx.notify();
-                        }
+                    update_marimo_session(&weak_rt, captured_gen, cx, |st| {
+                        drain_log_rx(st, &log_rx);
+                        st.session_handle = None;
+                        st.session_token = None;
+                        st.session_phase = st.exit_failure("before becoming ready", code);
+                        true
                     });
                     return;
                 }
@@ -2498,45 +2441,40 @@ impl WorkspaceWindow {
             let dd_rec = data_dir.clone();
             let did_rec = doc_id.clone();
             let cancel_rec = Arc::clone(&cancel);
-            let _ = cx
-                .background_executor()
-                .spawn(async move {
-                    if !cancel_rec.load(Ordering::Acquire)
-                        && let Ok(mut svc) = NotebookService::open_live(&dd_rec)
-                    {
-                        let _ = svc.record_local_session_started(&did_rec, profile, offline);
-                    }
-                })
-                .await;
+            cx.background_spawn(async move {
+                if !cancel_rec.load(Ordering::Acquire)
+                    && let Ok(mut svc) = NotebookService::open_live(&dd_rec)
+                {
+                    let _ = svc.record_local_session_started(&did_rec, profile, offline);
+                }
+            })
+            .await;
             if cancel.load(Ordering::Acquire) {
                 return;
             }
             let started_at = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
             let became_running = posture_ok(&net_policy, cx)
-                && weak_rt
-                    .update(cx, |st, rt_cx| {
-                        if st.session_gen != captured_gen || st.session_handle.is_none() {
-                            return false;
-                        }
-                        drain_log_rx(st, &log_rx);
-                        st.session_phase = MarimoSessionPhase::Running {
-                            doc_id: doc_id.clone(),
-                            doc_title: doc_title.clone(),
-                            port,
-                            pid,
-                            read_only,
-                            network_policy: net_policy,
-                            started_at,
-                            binary_label,
-                        };
-                        st.session_notice = Some(format!(
-                            "Managed marimo session verified healthy at http://127.0.0.1:{port}/. \
+                && update_marimo_session(&weak_rt, captured_gen, cx, |st| {
+                    if st.session_handle.is_none() {
+                        return false;
+                    }
+                    drain_log_rx(st, &log_rx);
+                    st.session_phase = MarimoSessionPhase::Running {
+                        doc_id: doc_id.clone(),
+                        doc_title: doc_title.clone(),
+                        port,
+                        pid,
+                        read_only,
+                        network_policy: net_policy,
+                        started_at,
+                        binary_label,
+                    };
+                    st.session_notice = Some(format!(
+                        "Managed marimo session verified healthy at http://127.0.0.1:{port}/. \
                              Session token is kept strictly in memory."
-                        ));
-                        rt_cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
+                    ));
+                    true
+                });
             let interrupt_session = async |cx: &mut AsyncApp| {
                 if session_gen_atomic.load(Ordering::Acquire) != captured_gen {
                     return;
@@ -2544,15 +2482,14 @@ impl WorkspaceWindow {
                 let dir = data_dir.clone();
                 let id = doc_id.clone();
                 let generation = Arc::clone(&session_gen_atomic);
-                cx.background_executor()
-                    .spawn(async move {
-                        if generation.load(Ordering::Acquire) == captured_gen
-                            && let Ok(mut svc) = NotebookService::open_live(&dir)
-                        {
-                            let _ = svc.interrupt(&id);
-                        }
-                    })
-                    .await;
+                cx.background_spawn(async move {
+                    if generation.load(Ordering::Acquire) == captured_gen
+                        && let Ok(mut svc) = NotebookService::open_live(&dir)
+                    {
+                        let _ = svc.interrupt(&id);
+                    }
+                })
+                .await;
             };
             if !became_running {
                 let was_cancelled = cancel.load(Ordering::Acquire);
@@ -2567,13 +2504,9 @@ impl WorkspaceWindow {
                 cx.background_executor()
                     .timer(MARIMO_MONITOR_INTERVAL)
                     .await;
-                if cancel.load(Ordering::Acquire) {
+                let Some((exited, _)) = poll_session(false, cx).await else {
                     return;
-                }
-                let (exited, _) = poll_session(false, cx).await;
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
+                };
                 if exited.is_some() {
                     wait_for_logs(8, cx).await;
                 }
@@ -2629,13 +2562,12 @@ impl WorkspaceWindow {
             return;
         }
         let data_dir = self.service.data_dir();
-        cx.background_executor()
-            .spawn(async move {
-                if let Ok(mut svc) = NotebookService::open_live(&data_dir) {
-                    let _ = svc.interrupt(&doc_id);
-                }
-            })
-            .detach();
+        cx.background_spawn(async move {
+            if let Ok(mut svc) = NotebookService::open_live(&data_dir) {
+                let _ = svc.interrupt(&doc_id);
+            }
+        })
+        .detach();
     }
 
     fn stop_managed_marimo_session(&self, notice: &str, cx: &mut Context<Self>) {
@@ -2673,13 +2605,10 @@ impl WorkspaceWindow {
         let expected_svc_gen = self.session.read(cx).service_generation;
         let weak_rt = rt_ent.downgrade();
         cx.spawn(async move |weak, cx| {
-            let healthy = cx
-                .background_executor()
-                .spawn(async move { probe_loopback_marimo_ready(port) })
+            let healthy = cx.background_spawn(async move { probe_loopback_marimo_ready(port) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let live = this.session.read(cx);
-                if live.locked || live.service_generation != expected_svc_gen {
+                if !this.notebook_session_current(expected_svc_gen, cx) {
                     return;
                 }
                 let url = format!("http://127.0.0.1:{port}/");
@@ -2764,36 +2693,34 @@ impl WorkspaceWindow {
         if self.is_any_break_ui_active(cx) {
             return;
         }
-        let Some(doc) = ui_ent.read(cx).selected_notebook_doc().cloned() else {
-            return self.update_local_ui(cx, |s| {
+        let launch_error = |message, cx: &mut Context<Self>| {
+            self.update_local_ui(cx, |s| {
                 s.notebook_launch_notice = None;
-                s.notebook_error_notice = Some(
-                    "Templates are unsaved read-only previews. Create or select a saved local \
-                     notebook first."
-                        .into(),
-                );
-            });
+                s.notebook_error_notice = Some(message);
+            })
         };
-        let (same_running, active_port) = {
-            let rt_ref = notebook_rt_entity(&self.window_id, cx);
-            let st = rt_ref.read(cx);
-            (
-                st.running_port_for(&doc.document_id).is_some(),
-                st.active_port(),
-            )
+        let Some(doc) = ui_ent.read(cx).selected_notebook_doc().cloned() else {
+            return launch_error(
+                "Templates are unsaved read-only previews. Create or select a saved local \
+                 notebook first."
+                    .into(),
+                cx,
+            );
         };
-        if same_running {
+        let rt_ent = notebook_rt_entity(&self.window_id, cx);
+        let rt = rt_ent.read(cx);
+        if rt.running_port_for(&doc.document_id).is_some() {
             return self.open_managed_marimo_session(cx);
         }
         let cfg_port = configured_marimo_loopback_port();
-        if active_port == Some(cfg_port) {
-            return self.update_local_ui(cx, |s| {
-                s.notebook_launch_notice = None;
-                s.notebook_error_notice = Some(format!(
+        if rt.active_port() == Some(cfg_port) {
+            return launch_error(
+                format!(
                     "Port 127.0.0.1:{cfg_port} is currently serving a different managed notebook \
-                     session. Stop that session first or click Open Session on it."
-                ));
-            });
+                 session. Stop that session first or click Open Session on it."
+                ),
+                cx,
+            );
         }
         let s = self.session.read(cx);
         let (profile, offline) = (s.security_profile, s.offline_session_enforced);
@@ -2863,17 +2790,16 @@ impl WorkspaceWindow {
                 rt.probe.checked_at_utc
             )
         } else if rt.probe_loaded {
-            let helper = match (rt.probe.uv_bin.is_some(), rt.probe.python_bin.is_some()) {
-                (true, _) => format!(
-                    "uv found, marimo not installed — run `uv tool install marimo=={PINNED_MARIMO_VERSION}`"
-                ),
-                (false, true) => format!(
-                    "Python found, marimo not installed — run `python3 -m pip install marimo=={PINNED_MARIMO_VERSION}`"
-                ),
-                (false, false) => format!(
-                    "marimo not installed — install Python {PINNED_PYTHON_VERSION}/uv then \
-                     `uv tool install marimo=={PINNED_MARIMO_VERSION}`"
-                ),
+            let has_uv = rt.probe.uv_bin.is_some();
+            let has_python = rt.probe.python_bin.is_some();
+            let command = marimo_install_command(has_uv, has_python);
+            let helper = if has_uv || has_python {
+                let tool = pick(has_uv, "uv", "Python");
+                format!("{tool} found, marimo not installed — run `{command}`")
+            } else {
+                format!(
+                    "marimo not installed — install Python {PINNED_PYTHON_VERSION}/uv then `{command}`"
+                )
             };
             format!("{helper} (checked {})", rt.probe.checked_at_utc)
         } else {
@@ -2923,9 +2849,8 @@ impl WorkspaceWindow {
             }
         };
 
-        let is_starting = matches!(rt.session_phase, MarimoSessionPhase::Starting { .. });
         let is_running = matches!(rt.session_phase, MarimoSessionPhase::Running { .. });
-        let mode_locked = is_starting || is_running;
+        let mode_locked = rt.active_session().is_some();
         let can_start = !locked && !fixture && is_normal && !mode_locked && sel_doc.is_some();
         let modes = [
             ("nb-session-mode-edit", "Edit", false),
@@ -2934,15 +2859,11 @@ impl WorkspaceWindow {
         let mode_toggle = h_flex()
             .gap_1()
             .children(modes.map(|(id, label, read_only)| {
-                let kind = if rt.session_read_only == read_only {
-                    Btn::Primary
-                } else {
-                    Btn::Ghost
-                };
+                let active = rt.session_read_only == read_only;
                 btn(
                     id,
                     label,
-                    kind,
+                    if active { Btn::Primary } else { Btn::Ghost },
                     mode_locked,
                     cx.listener(move |this, _, _, cx| {
                         notebook_rt_entity(&this.window_id, cx).update(cx, |s, cx| {
@@ -3000,36 +2921,23 @@ impl WorkspaceWindow {
                 cx.listener(|this, _, _, cx| this.refresh_notebook_runtime_probe(true, cx)),
             ));
 
+        let heading = row_wrap()
+            .gap_2()
+            .child(section_heading_xs(
+                "Managed Loopback marimo Session (127.0.0.1)",
+            ))
+            .child(status_pill(pill_lbl, pill_tone, cx));
         let mut card = card_box("notebooks-managed-session-card", cx)
-            .child(
-                wrap_bar()
-                    .justify_between()
-                    .child(
-                        row_wrap()
-                            .min_w_0()
-                            .gap_2()
-                            .child(section_heading_xs(
-                                "Managed Loopback marimo Session (127.0.0.1)",
-                            ))
-                            .child(status_pill(pill_lbl, pill_tone, cx)),
-                    )
-                    .child(actions),
-            )
+            .child(wrap_bar().justify_between().child(heading).child(actions))
             .child(quiet_value(detail_line, cx))
             .child(selectable_mono(
                 "nb-runtime-probe-summary",
                 runtime_summary,
                 cx,
-            ));
-
-        if let Some(note) = &rt.session_notice {
-            card = card.child(banner(
-                NoticeTone::InfoBlue,
-                "Session Status",
-                note.clone(),
-                cx,
-            ));
-        }
+            ))
+            .when_some(rt.session_notice.clone(), |card, note| {
+                card.child(banner(NoticeTone::InfoBlue, "Session Status", note, cx))
+            });
 
         if !rt.session_logs.is_empty() && !locked {
             let tail = rt
