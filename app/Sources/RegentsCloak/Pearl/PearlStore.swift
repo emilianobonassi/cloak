@@ -710,12 +710,13 @@ final class PearlStore {
             return
         }
         let ctx = SendTurnContext(
-            modelID: modelRecord.id, residency: profile.residency,
+            modelID: modelRecord.id,
             host: URL(string: profile.resolvedEndpointDisplay)?.host() ?? profile.resolvedEndpointDisplay,
-            posture: profile.storePrompts, viaTor: profile.viaTor, maskedCount: protected.maskedCount,
-            effectiveSys: effectiveSys, userPrompt: prompt, schemaText: schema, controls: controls,
-            outputMode: activeMode, privacyPolicy: policy, neuralDetector: neural,
-            autoRepair: autoRepairValidatedJSON, gen: myGen
+            effectiveSys: effectiveSys, userPrompt: prompt, schemaText: schema,
+            residency: profile.residency, posture: profile.storePrompts,
+            viaTor: profile.viaTor, autoRepair: autoRepairValidatedJSON,
+            maskedCount: protected.maskedCount, controls: controls, outputMode: activeMode,
+            privacyPolicy: policy, neuralDetector: neural, gen: myGen
         )
         activeSendTask = Task { [weak self] in
             defer { if let self, self.generations.isCurrentSend(myGen) { self.activeSendTask = nil } }

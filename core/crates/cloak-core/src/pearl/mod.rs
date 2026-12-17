@@ -629,7 +629,7 @@ pub fn preview_pearl_egress(
             Err(PrivacyShieldError::SecretBlocked { kinds, .. }) => (false, kinds, 0, redact_diagnostic_text(user_prompt)),
             Err(_) => (false, vec!["Privacy Shield error".into()], 0, String::new()),
         };
-    let est_prompt = ((system_prompt.len() + user_prompt.len() + 3) / 4).max(1) as u64;
+    let est_prompt = (system_prompt.len() + user_prompt.len()).div_ceil(4).max(1) as u64;
     let model = state.cached_catalog.as_ref().and_then(|c| c.models.iter().find(|m| m.id == selected_id));
     let estimated_micro_usd = model.and_then(|m| estimate_model_micro_usd(m, est_prompt, 512));
     let estimated_cached_savings_pct = model.and_then(|m| {

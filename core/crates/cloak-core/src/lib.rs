@@ -709,7 +709,7 @@ pub use pearl::{
     clear_pearl_receipts_preserving_spend, commit_pearl_catalog_if_matching,
     dispatch_pearl_mcp_tool, enforce_pearl_profile, estimate_pearl_turn_micro_usd,
     evaluate_pearl_readiness, has_stored_pearl_api_key, key_fingerprint_prefix, load_pearl_state,
-    mutate_pearl_state, parse_models_response, pearl_active_spend_summary,
+    map_http_status_error, mutate_pearl_state, parse_models_response, pearl_active_spend_summary,
     pearl_mcp_tool_definitions, pearl_reserve_turn, pearl_reset_session_spend, pearl_settle_turn,
     pearl_state_path, pearl_utc_day, preview_pearl_egress, record_pearl_receipt_durable,
     resolve_model_strict, sanitize_pearl_chat_body, save_pearl_state, summarize_pearl_telemetry,
