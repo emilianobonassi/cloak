@@ -1373,11 +1373,14 @@ mod linux_native_shell {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::JoinHandle;
+    use std::time::Duration;
 
     const RTLD_LAZY: c_int = 1;
     const RTLD_LOCAL: c_int = 0;
     const DBUS_BUS_SESSION: c_int = 0;
     const DBUS_NAME_FLAG_DO_NOT_QUEUE: c_uint = 0x4;
+    const DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER: c_int = 1;
+    const DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER: c_int = 4;
     const DBUS_HANDLER_RESULT_HANDLED: c_int = 0;
     const DBUS_HANDLER_RESULT_NOT_YET_HANDLED: c_int = 1;
     const DBUS_DISPATCH_DATA_REMAINS: c_int = 0;
@@ -1390,6 +1393,12 @@ mod linux_native_shell {
     const DBUS_TYPE_VARIANT: c_int = b'v' as c_int;
     const DBUS_TYPE_STRUCT: c_int = b'r' as c_int;
     const DBUS_TYPE_DICT_ENTRY: c_int = b'e' as c_int;
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const F_SETFL: c_int = 4;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const O_NONBLOCK: c_int = 0o4000;
     const POLLIN: i16 = 0x0001;
     const POLL_FATAL: i16 = 0x0008 | 0x0010 | 0x0020;
 
@@ -1483,6 +1492,7 @@ mod linux_native_shell {
 
     unsafe extern "C" {
         fn pipe(fds: *mut c_int) -> c_int;
+        fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         fn close(fd: c_int) -> c_int;
@@ -1774,6 +1784,16 @@ mod linux_native_shell {
         }
     }
 
+    unsafe fn append_kv_u32(d: &LibDbus, dict: &mut DBusMessageIter, k: &str, v: u32) {
+        let mut entry = zero_iter();
+        unsafe {
+            (d.iter_open)(dict, DBUS_TYPE_DICT_ENTRY, ptr::null(), &mut entry);
+            append_str(d, &mut entry, DBUS_TYPE_STRING, k);
+            append_var_u32(d, &mut entry, v);
+            (d.iter_close)(dict, &mut entry);
+        }
+    }
+
     unsafe fn read_str_arg(d: &LibDbus, it: &mut DBusMessageIter) -> Option<String> {
         if unsafe { (d.iter_arg_type)(it) } != DBUS_TYPE_STRING {
             return None;
@@ -1803,6 +1823,7 @@ mod linux_native_shell {
         revision: Arc<AtomicU32>,
         callback: TrayEventCallback,
         bundle_id: String,
+        display_name: String,
     }
 
     impl KsniCtx<'_> {
@@ -1810,13 +1831,16 @@ mod linux_native_shell {
             let st = self.state.lock().map(|g| g.clone()).unwrap_or_default();
             let mut m = LinuxKsniTrayModel::build(
                 &st.profile_label,
-                st.door_paused,
+                st.door_paused || st.offline_session,
                 st.door_port,
                 st.locked,
                 st.update_allowed,
             );
             if !self.bundle_id.trim().is_empty() {
                 m.id = self.bundle_id.clone();
+            }
+            if !self.display_name.trim().is_empty() {
+                m.title = format!("{} ({})", self.display_name.trim(), st.profile_label);
             }
             (st, m)
         }
@@ -2042,13 +2066,22 @@ mod linux_native_shell {
             } {
                 let (st, _) = ctx.model();
                 let rev = ctx.revision.load(Ordering::SeqCst);
+                let mut parent_id: i32 = 0;
+                let mut req_it = zero_iter();
+                if unsafe {
+                    (d.iter_init)(msg, &mut req_it) != 0
+                        && (d.iter_arg_type)(&mut req_it) == DBUS_TYPE_INT32
+                } {
+                    unsafe {
+                        (d.iter_get_basic)(&mut req_it, ptr::from_mut(&mut parent_id).cast())
+                    };
+                }
                 let rep = unsafe { (d.new_return)(msg) };
                 if !rep.is_null() {
                     let mut out = zero_iter();
                     let mut root = zero_iter();
                     let mut rprops = zero_iter();
                     let mut children = zero_iter();
-                    let root_id: i32 = 0;
                     unsafe {
                         (d.iter_append_init)(rep, &mut out);
                         (d.iter_append_basic)(
@@ -2060,49 +2093,64 @@ mod linux_native_shell {
                         (d.iter_append_basic)(
                             &mut root,
                             DBUS_TYPE_INT32,
-                            ptr::from_ref(&root_id).cast(),
+                            ptr::from_ref(&parent_id).cast(),
                         );
                         (d.iter_open)(&mut root, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut rprops);
-                        append_kv_str(d, &mut rprops, "children-display", "submenu");
+                        if parent_id == 0 {
+                            append_kv_str(d, &mut rprops, "children-display", "submenu");
+                        }
                         (d.iter_close)(&mut root, &mut rprops);
                         (d.iter_open)(&mut root, DBUS_TYPE_ARRAY, c"v".as_ptr(), &mut children);
-                        for (idx, item) in
-                            build_native_tray_menu(&st, false).into_iter().enumerate()
-                        {
-                            let mut var = zero_iter();
-                            let mut node = zero_iter();
-                            let mut props = zero_iter();
-                            let mut grand = zero_iter();
-                            let item_id = if item.is_separator {
-                                1000 + idx as i32
-                            } else {
-                                item.tag
-                            };
-                            (d.iter_open)(
-                                &mut children,
-                                DBUS_TYPE_VARIANT,
-                                c"(ia{sv}av)".as_ptr(),
-                                &mut var,
-                            );
-                            (d.iter_open)(&mut var, DBUS_TYPE_STRUCT, ptr::null(), &mut node);
-                            (d.iter_append_basic)(
-                                &mut node,
-                                DBUS_TYPE_INT32,
-                                ptr::from_ref(&item_id).cast(),
-                            );
-                            (d.iter_open)(&mut node, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut props);
-                            if item.is_separator {
-                                append_kv_str(d, &mut props, "type", "separator");
-                            } else {
-                                append_kv_str(d, &mut props, "label", &item.label);
-                                append_kv_bool(d, &mut props, "enabled", item.enabled);
-                                append_kv_bool(d, &mut props, "visible", true);
+                        if parent_id == 0 {
+                            for (idx, item) in
+                                build_native_tray_menu(&st, false).into_iter().enumerate()
+                            {
+                                let mut var = zero_iter();
+                                let mut node = zero_iter();
+                                let mut props = zero_iter();
+                                let mut grand = zero_iter();
+                                let item_id = if item.is_separator {
+                                    1000 + idx as i32
+                                } else {
+                                    item.tag
+                                };
+                                (d.iter_open)(
+                                    &mut children,
+                                    DBUS_TYPE_VARIANT,
+                                    c"(ia{sv}av)".as_ptr(),
+                                    &mut var,
+                                );
+                                (d.iter_open)(&mut var, DBUS_TYPE_STRUCT, ptr::null(), &mut node);
+                                (d.iter_append_basic)(
+                                    &mut node,
+                                    DBUS_TYPE_INT32,
+                                    ptr::from_ref(&item_id).cast(),
+                                );
+                                (d.iter_open)(
+                                    &mut node,
+                                    DBUS_TYPE_ARRAY,
+                                    c"{sv}".as_ptr(),
+                                    &mut props,
+                                );
+                                if item.is_separator {
+                                    append_kv_str(d, &mut props, "type", "separator");
+                                } else {
+                                    let escaped = item.label.replace('_', "__");
+                                    append_kv_str(d, &mut props, "label", &escaped);
+                                    append_kv_bool(d, &mut props, "enabled", item.enabled);
+                                    append_kv_bool(d, &mut props, "visible", true);
+                                }
+                                (d.iter_close)(&mut node, &mut props);
+                                (d.iter_open)(
+                                    &mut node,
+                                    DBUS_TYPE_ARRAY,
+                                    c"v".as_ptr(),
+                                    &mut grand,
+                                );
+                                (d.iter_close)(&mut node, &mut grand);
+                                (d.iter_close)(&mut var, &mut node);
+                                (d.iter_close)(&mut children, &mut var);
                             }
-                            (d.iter_close)(&mut node, &mut props);
-                            (d.iter_open)(&mut node, DBUS_TYPE_ARRAY, c"v".as_ptr(), &mut grand);
-                            (d.iter_close)(&mut node, &mut grand);
-                            (d.iter_close)(&mut var, &mut node);
-                            (d.iter_close)(&mut children, &mut var);
                         }
                         (d.iter_close)(&mut root, &mut children);
                         (d.iter_close)(&mut out, &mut root);
@@ -2185,6 +2233,10 @@ mod linux_native_shell {
                             append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, "normal");
                             send_and_unref(d, conn, rep);
                         },
+                        Some("TextDirection") => unsafe {
+                            append_var_str(d, &mut out, c"s", DBUS_TYPE_STRING, "ltr");
+                            send_and_unref(d, conn, rep);
+                        },
                         _ => unsafe {
                             (d.msg_unref)(rep);
                             let err = (d.new_error)(
@@ -2194,6 +2246,29 @@ mod linux_native_shell {
                             );
                             send_and_unref(d, conn, err);
                         },
+                    }
+                }
+                return DBUS_HANDLER_RESULT_HANDLED;
+            }
+            if unsafe {
+                (d.is_call)(
+                    msg,
+                    c"org.freedesktop.DBus.Properties".as_ptr(),
+                    c"GetAll".as_ptr(),
+                ) != 0
+            } {
+                let rep = unsafe { (d.new_return)(msg) };
+                if !rep.is_null() {
+                    let mut out = zero_iter();
+                    let mut dict = zero_iter();
+                    unsafe {
+                        (d.iter_append_init)(rep, &mut out);
+                        (d.iter_open)(&mut out, DBUS_TYPE_ARRAY, c"{sv}".as_ptr(), &mut dict);
+                        append_kv_u32(d, &mut dict, "Version", 3);
+                        append_kv_str(d, &mut dict, "Status", "normal");
+                        append_kv_str(d, &mut dict, "TextDirection", "ltr");
+                        (d.iter_close)(&mut out, &mut dict);
+                        send_and_unref(d, conn, rep);
                     }
                 }
                 return DBUS_HANDLER_RESULT_HANDLED;
@@ -2216,6 +2291,7 @@ mod linux_native_shell {
         revision: Arc<AtomicU32>,
         callback: TrayEventCallback,
         bundle_id: String,
+        display_name: String,
         ready_tx: mpsc::SyncSender<Result<String, String>>,
     }
 
@@ -2228,6 +2304,7 @@ mod linux_native_shell {
             revision,
             callback,
             bundle_id,
+            display_name,
             ready_tx,
         } = args;
         let Some(dbus) = LibDbus::load() else {
@@ -2240,7 +2317,13 @@ mod linux_native_shell {
         unsafe { (dbus.err_init)(&mut err) };
         let conn = unsafe { (dbus.bus_get_private)(DBUS_BUS_SESSION, &mut err) };
         if conn.is_null() || unsafe { (dbus.err_is_set)(&err) != 0 } {
-            unsafe { (dbus.err_free)(&mut err) };
+            unsafe {
+                (dbus.err_free)(&mut err);
+                if !conn.is_null() {
+                    (dbus.conn_close)(conn);
+                    (dbus.conn_unref)(conn);
+                }
+            }
             let _ = ready_tx.send(Err("Failed to connect to D-Bus session bus.".into()));
             return;
         }
@@ -2272,7 +2355,11 @@ mod linux_native_shell {
         let req_res = unsafe {
             (dbus.bus_request_name)(conn, svc_c.as_ptr(), DBUS_NAME_FLAG_DO_NOT_QUEUE, &mut err)
         };
-        if req_res < 0 || unsafe { (dbus.err_is_set)(&err) != 0 } {
+        if !matches!(
+            req_res,
+            DBUS_REQUEST_NAME_REPLY_PRIMARY_OWNER | DBUS_REQUEST_NAME_REPLY_ALREADY_OWNER
+        ) || unsafe { (dbus.err_is_set)(&err) != 0 }
+        {
             unsafe {
                 (dbus.err_free)(&mut err);
                 (dbus.conn_close)(conn);
@@ -2287,6 +2374,7 @@ mod linux_native_shell {
             revision,
             callback,
             bundle_id,
+            display_name,
         };
         let sni_vt = DBusObjectPathVTable {
             _unregister: None,
@@ -2305,9 +2393,25 @@ mod linux_native_shell {
             _pad4: None,
         };
         let ctx_ptr = ptr::from_ref(&ctx).cast_mut().cast::<c_void>();
-        unsafe {
-            (dbus.register_path)(conn, c"/StatusNotifierItem".as_ptr(), &sni_vt, ctx_ptr);
-            (dbus.register_path)(conn, c"/StatusNotifierMenu".as_ptr(), &menu_vt, ctx_ptr);
+        let reg_sni = unsafe {
+            (dbus.register_path)(conn, c"/StatusNotifierItem".as_ptr(), &sni_vt, ctx_ptr) != 0
+        };
+        let reg_menu = reg_sni
+            && unsafe {
+                (dbus.register_path)(conn, c"/StatusNotifierMenu".as_ptr(), &menu_vt, ctx_ptr) != 0
+            };
+        if !reg_menu {
+            unsafe {
+                if reg_sni {
+                    (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
+                }
+                (dbus.conn_close)(conn);
+                (dbus.conn_unref)(conn);
+            }
+            let _ = ready_tx.send(Err(
+                "Failed to register StatusNotifierItem object paths.".into()
+            ));
+            return;
         }
         let reg = unsafe {
             (dbus.new_call)(
@@ -2334,7 +2438,7 @@ mod linux_native_shell {
             }
             unsafe { (dbus.err_free)(&mut err) };
         }
-        if !registered {
+        if !registered || stop.load(Ordering::SeqCst) {
             unsafe {
                 (dbus.unregister_path)(conn, c"/StatusNotifierMenu".as_ptr());
                 (dbus.unregister_path)(conn, c"/StatusNotifierItem".as_ptr());
@@ -2503,6 +2607,13 @@ mod linux_native_shell {
                 return unavailable("Failed to allocate Linux tray wake pipe.".into());
             }
             let (rx_fd, tx_fd) = (fds[0], fds[1]);
+            for fd in [rx_fd, tx_fd] {
+                unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) };
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                unsafe {
+                    fcntl(fd, F_SETFL, O_NONBLOCK);
+                }
+            }
             let stop = Arc::new(AtomicBool::new(false));
             let dirty = Arc::new(AtomicBool::new(false));
             let state = Arc::new(Mutex::new(config.initial_state));
@@ -2510,6 +2621,7 @@ mod linux_native_shell {
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let (s_w, d_w, st_w) = (Arc::clone(&stop), Arc::clone(&dirty), Arc::clone(&state));
             let bid = config.bundle_id;
+            let dname = config.display_name;
             let handle = std::thread::Builder::new()
                 .name("cloak-linux-ksni-tray".into())
                 .spawn(move || {
@@ -2521,15 +2633,25 @@ mod linux_native_shell {
                         revision,
                         callback,
                         bundle_id: bid,
+                        display_name: dname,
                         ready_tx,
                     });
                     unsafe { close(rx_fd) };
                 })
                 .ok();
+            let mut timed_out = false;
             let res = if handle.is_some() {
-                ready_rx
-                    .recv()
-                    .unwrap_or_else(|_| Err("Linux tray worker exited before registration.".into()))
+                match ready_rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(r) => r,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        timed_out = true;
+                        stop.store(true, Ordering::SeqCst);
+                        Err("Linux tray D-Bus registration timed out.".into())
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err("Linux tray worker exited before registration.".into())
+                    }
+                }
             } else {
                 Err("Failed to spawn Linux tray thread.".into())
             };
@@ -2550,7 +2672,9 @@ mod linux_native_shell {
                 Err(reason) => {
                     unsafe { close(tx_fd) };
                     if let Some(h) = handle {
-                        let _ = h.join();
+                        if !timed_out {
+                            let _ = h.join();
+                        }
                     } else {
                         unsafe { close(rx_fd) };
                     }
@@ -2568,6 +2692,9 @@ mod linux_native_shell {
                 return;
             };
             if let Ok(mut g) = w.state.lock() {
+                if *g == *state {
+                    return;
+                }
                 *g = state.clone();
             }
             w.dirty.store(true, Ordering::SeqCst);
@@ -2607,17 +2734,16 @@ mod linux_native_shell {
                 "Linux desktop notification bus or display is unavailable.".into(),
             ));
         }
-        if let Some(bin) = find_binary("notify-send") {
-            let status = Command::new(bin)
+        if let Some(bin) = find_binary("notify-send")
+            && Command::new(bin)
                 .args(["--app-name", app_name, "--", title, body])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
-                .map_err(|e| PlatformError::Unavailable(format!("notify-send failed: {e}")))?;
-            if status.success() {
-                return Ok(());
-            }
+                .is_ok_and(|s| s.success())
+        {
+            return Ok(());
         }
         if let Some(bin) = find_binary("gdbus") {
             let gvariant_str =
@@ -2636,13 +2762,13 @@ mod linux_native_shell {
                     "--method",
                     "org.freedesktop.Notifications.Notify",
                     &gv_app,
-                    "0",
+                    "uint32 0",
                     "'regents-cloak'",
                     &gv_title,
                     &gv_body,
-                    "[]",
-                    "{}",
-                    "5000",
+                    "@as []",
+                    "@a{sv} {}",
+                    "int32 5000",
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

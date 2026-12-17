@@ -1610,11 +1610,12 @@ mod macos_native_shell {
     const NS_VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
     const NS_NO_IMAGE: isize = 0;
     const NS_IMAGE_ONLY: isize = 1;
-    const NS_IMAGE_LEADING: isize = 2;
+    const NS_IMAGE_LEADING: isize = 7;
     const RTLD_LAZY: c_int = 1;
     const RTLD_LOCAL: c_int = 0;
     const UN_AUTH_OPTION_ALERT: usize = 1 << 2;
     const BLOCK_IS_GLOBAL: c_int = 1 << 28;
+    const BLOCK_HAS_SIGNATURE: c_int = 1 << 30;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -1661,6 +1662,12 @@ mod macos_native_shell {
 
     unsafe extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+        static _dispatch_main_q: [usize; 16];
         static _NSConcreteGlobalBlock: [usize; 32];
     }
 
@@ -1772,6 +1779,26 @@ mod macos_native_shell {
             >(objc_msgSend)
         };
         unsafe { f(obj, s) }
+    }
+
+    unsafe fn msg_ptr_isize(obj: *mut c_void, s: *mut c_void, val: isize) -> *mut c_void {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> *mut c_void = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> *mut c_void,
+            >(objc_msgSend)
+        };
+        unsafe { f(obj, s, val) }
+    }
+
+    unsafe fn msg_bool_ptr(obj: *mut c_void, s: *mut c_void, arg: *const c_void) -> bool {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> i8 = unsafe {
+            std::mem::transmute::<
+                unsafe extern "C" fn(),
+                unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> i8,
+            >(objc_msgSend)
+        };
+        unsafe { f(obj, s, arg) != 0 }
     }
 
     unsafe fn msg_ptr_f64(obj: *mut c_void, s: *mut c_void, val: f64) -> *mut c_void {
@@ -1916,53 +1943,78 @@ mod macos_native_shell {
         display_name: String,
         dev_badge: Option<String>,
         is_dev: bool,
+        menu_populated: bool,
+        last_state: Option<TrayMenuState>,
     }
 
     unsafe impl Send for MacOsTrayInner {}
 
     impl MacOsTrayInner {
-        unsafe fn apply_state(&self, state: &TrayMenuState) {
-            unsafe { msg_void(self.menu, sel(c"removeAllItems")) };
-            let item_cls = unsafe { objc_getClass(c"NSMenuItem".as_ptr()) };
-            if !item_cls.is_null() {
-                let action_sel = sel(c"cloakTrayAction:");
-                let sel_alloc = sel(c"alloc");
-                let sel_init = sel(c"initWithTitle:action:keyEquivalent:");
-                let sel_sep = sel(c"separatorItem");
-                let sel_add = sel(c"addItem:");
-                let sel_target = sel(c"setTarget:");
-                let sel_tag = sel(c"setTag:");
-                let sel_enabled = sel(c"setEnabled:");
-                for entry in build_native_tray_menu(state, true) {
-                    if entry.is_separator {
-                        let sep = unsafe { msg_ptr(item_cls, sel_sep) };
-                        if !sep.is_null() {
-                            unsafe { msg_void_ptr(self.menu, sel_add, sep) };
-                        }
-                        continue;
-                    }
-                    let (Some(title), Some(key)) =
-                        (CfStr::new(&entry.label), CfStr::new(entry.key_equivalent))
-                    else {
-                        continue;
-                    };
-                    let alloc = unsafe { msg_ptr(item_cls, sel_alloc) };
-                    if alloc.is_null() {
-                        continue;
-                    }
-                    let mi = unsafe {
-                        msg_ptr_3(alloc, sel_init, title.as_ptr(), action_sel, key.as_ptr())
-                    };
+        unsafe fn apply_state(&mut self, state: &TrayMenuState) {
+            if self.last_state.as_ref() == Some(state) {
+                return;
+            }
+            let entries = build_native_tray_menu(state, true);
+            let sel_title = sel(c"setTitle:");
+            let sel_enabled = sel(c"setEnabled:");
+            let mut updated_in_place = self.menu_populated;
+            if updated_in_place {
+                let sel_by_tag = sel(c"itemWithTag:");
+                for entry in entries.iter().filter(|e| !e.is_separator) {
+                    let mi = unsafe { msg_ptr_isize(self.menu, sel_by_tag, entry.tag as isize) };
                     if mi.is_null() {
-                        continue;
+                        updated_in_place = false;
+                        break;
                     }
-                    unsafe {
-                        msg_void_ptr(mi, sel_target, self.target);
-                        msg_void_isize(mi, sel_tag, entry.tag as isize);
-                        msg_void_bool(mi, sel_enabled, entry.enabled);
-                        msg_void_ptr(self.menu, sel_add, mi);
-                        objc_release(mi);
+                    if let Some(title) = CfStr::new(&entry.label) {
+                        unsafe { msg_void_ptr(mi, sel_title, title.as_ptr()) };
                     }
+                    unsafe { msg_void_bool(mi, sel_enabled, entry.enabled) };
+                }
+            }
+            if !updated_in_place {
+                unsafe { msg_void(self.menu, sel(c"removeAllItems")) };
+                let item_cls = unsafe { objc_getClass(c"NSMenuItem".as_ptr()) };
+                if !item_cls.is_null() {
+                    let action_sel = sel(c"cloakTrayAction:");
+                    let sel_alloc = sel(c"alloc");
+                    let sel_init = sel(c"initWithTitle:action:keyEquivalent:");
+                    let sel_sep = sel(c"separatorItem");
+                    let sel_add = sel(c"addItem:");
+                    let sel_target = sel(c"setTarget:");
+                    let sel_tag = sel(c"setTag:");
+                    for entry in entries {
+                        if entry.is_separator {
+                            let sep = unsafe { msg_ptr(item_cls, sel_sep) };
+                            if !sep.is_null() {
+                                unsafe { msg_void_ptr(self.menu, sel_add, sep) };
+                            }
+                            continue;
+                        }
+                        let (Some(title), Some(key)) =
+                            (CfStr::new(&entry.label), CfStr::new(entry.key_equivalent))
+                        else {
+                            continue;
+                        };
+                        let alloc = unsafe { msg_ptr(item_cls, sel_alloc) };
+                        if alloc.is_null() {
+                            continue;
+                        }
+                        let mi = unsafe {
+                            msg_ptr_3(alloc, sel_init, title.as_ptr(), action_sel, key.as_ptr())
+                        };
+                        if mi.is_null() {
+                            continue;
+                        }
+                        unsafe {
+                            msg_void_ptr(mi, sel_target, self.target);
+                            msg_void_isize(mi, sel_tag, entry.tag as isize);
+                            msg_void_bool(mi, sel_enabled, entry.enabled);
+                            msg_void_ptr(self.menu, sel_add, mi);
+                            objc_release(mi);
+                        }
+                    }
+                    self.menu_populated = true;
                 }
             }
             let button = unsafe { msg_ptr(self.status_item, sel(c"button")) };
@@ -2046,6 +2098,7 @@ mod macos_native_shell {
             if let Some(tip) = CfStr::new(&tooltip) {
                 unsafe { msg_void_ptr(button, sel(c"setToolTip:"), tip.as_ptr()) };
             }
+            self.last_state = Some(state.clone());
         }
     }
 
@@ -2132,13 +2185,15 @@ mod macos_native_shell {
             if let Ok(mut map) = tray_dispatch_map().lock() {
                 map.insert(target as usize, callback);
             }
-            let inner = MacOsTrayInner {
+            let mut inner = MacOsTrayInner {
                 status_item: item,
                 menu,
                 target,
                 display_name: config.display_name,
                 dev_badge: adapter.dev_badge_title(),
                 is_dev: config.is_dev || adapter.dev_letter.is_some(),
+                menu_populated: false,
+                last_state: None,
             };
             unsafe {
                 inner.apply_state(&config.initial_state);
@@ -2163,12 +2218,38 @@ mod macos_native_shell {
                 return;
             }
             let _pool = PoolGuard::push();
-            if let Ok(guard) = self.inner.lock()
-                && let Some(ref inner) = *guard
+            if let Ok(mut guard) = self.inner.lock()
+                && let Some(ref mut inner) = *guard
             {
                 unsafe { inner.apply_state(state) };
             }
         }
+    }
+
+    fn release_tray_inner(inner: MacOsTrayInner) {
+        let _pool = PoolGuard::push();
+        unsafe {
+            msg_void_ptr(inner.status_item, sel(c"setMenu:"), ptr::null());
+            let bar_cls = objc_getClass(c"NSStatusBar".as_ptr());
+            if !bar_cls.is_null() {
+                let bar = msg_ptr(bar_cls, sel(c"systemStatusBar"));
+                if !bar.is_null() {
+                    msg_void_ptr(bar, sel(c"removeStatusItem:"), inner.status_item);
+                }
+            }
+            objc_release(inner.menu);
+            objc_release(inner.target);
+            objc_release(inner.status_item);
+        }
+    }
+
+    unsafe extern "C" fn release_tray_inner_on_main(ctx: *mut c_void) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !ctx.is_null() {
+                let inner = unsafe { Box::from_raw(ctx.cast::<MacOsTrayInner>()) };
+                release_tray_inner(*inner);
+            }
+        }));
     }
 
     impl Drop for MacOsNativeTray {
@@ -2180,22 +2261,17 @@ mod macos_native_shell {
             if let Ok(mut map) = tray_dispatch_map().lock() {
                 map.remove(&(inner.target as usize));
             }
-            if !is_main_thread() {
-                return;
-            }
-            let _pool = PoolGuard::push();
-            unsafe {
-                msg_void_ptr(inner.status_item, sel(c"setMenu:"), ptr::null());
-                let bar_cls = objc_getClass(c"NSStatusBar".as_ptr());
-                if !bar_cls.is_null() {
-                    let bar = msg_ptr(bar_cls, sel(c"systemStatusBar"));
-                    if !bar.is_null() {
-                        msg_void_ptr(bar, sel(c"removeStatusItem:"), inner.status_item);
-                    }
+            if is_main_thread() {
+                release_tray_inner(inner);
+            } else {
+                let raw = Box::into_raw(Box::new(inner)).cast::<c_void>();
+                unsafe {
+                    dispatch_async_f(
+                        (&raw const _dispatch_main_q).cast::<c_void>(),
+                        raw,
+                        release_tray_inner_on_main,
+                    );
                 }
-                objc_release(inner.menu);
-                objc_release(inner.target);
-                objc_release(inner.status_item);
             }
         }
     }
@@ -2204,7 +2280,11 @@ mod macos_native_shell {
     struct GlobalBlockDesc {
         _reserved: c_ulong,
         _size: c_ulong,
+        _signature: *const c_char,
+        _layout: *const c_void,
     }
+
+    unsafe impl Sync for GlobalBlockDesc {}
 
     #[repr(C)]
     struct GlobalAuthBlock {
@@ -2231,24 +2311,34 @@ mod macos_native_shell {
     unsafe extern "C" fn noop_auth_completion(_block: *mut c_void, _ok: i8, _err: *mut c_void) {}
     unsafe extern "C" fn noop_err_completion(_block: *mut c_void, _err: *mut c_void) {}
 
+    #[cfg(target_arch = "aarch64")]
+    const AUTH_BLOCK_SIG: &CStr = c"v20@?0B8@\"NSError\"12";
+    #[cfg(not(target_arch = "aarch64"))]
+    const AUTH_BLOCK_SIG: &CStr = c"v20@?0c8@\"NSError\"12";
+    const ERR_BLOCK_SIG: &CStr = c"v16@?0@\"NSError\"8";
+
     static AUTH_DESC: GlobalBlockDesc = GlobalBlockDesc {
         _reserved: 0,
         _size: std::mem::size_of::<GlobalAuthBlock>() as c_ulong,
+        _signature: AUTH_BLOCK_SIG.as_ptr(),
+        _layout: ptr::null(),
     };
     static ERR_DESC: GlobalBlockDesc = GlobalBlockDesc {
         _reserved: 0,
         _size: std::mem::size_of::<GlobalErrBlock>() as c_ulong,
+        _signature: ERR_BLOCK_SIG.as_ptr(),
+        _layout: ptr::null(),
     };
     static AUTH_BLOCK: GlobalAuthBlock = GlobalAuthBlock {
         _isa: (&raw const _NSConcreteGlobalBlock).cast::<c_void>(),
-        _flags: BLOCK_IS_GLOBAL,
+        _flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
         _reserved: 0,
         _invoke: noop_auth_completion,
         _descriptor: &raw const AUTH_DESC,
     };
     static ERR_BLOCK: GlobalErrBlock = GlobalErrBlock {
         _isa: (&raw const _NSConcreteGlobalBlock).cast::<c_void>(),
-        _flags: BLOCK_IS_GLOBAL,
+        _flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
         _reserved: 0,
         _invoke: noop_err_completion,
         _descriptor: &raw const ERR_DESC,
@@ -2264,7 +2354,18 @@ mod macos_native_shell {
         if bundle.is_null() {
             return false;
         }
-        !unsafe { msg_ptr(bundle, sel(c"bundleIdentifier")) }.is_null()
+        let bid = unsafe { msg_ptr(bundle, sel(c"bundleIdentifier")) };
+        if bid.is_null() || unsafe { msg_isize(bid, sel(c"length")) } <= 0 {
+            return false;
+        }
+        let path = unsafe { msg_ptr(bundle, sel(c"bundlePath")) };
+        if path.is_null() {
+            return false;
+        }
+        let Some(suffix) = CfStr::new(".app") else {
+            return false;
+        };
+        unsafe { msg_bool_ptr(path, sel(c"hasSuffix:"), suffix.as_ptr()) }
     }
 
     fn try_post_user_notification(id: &str, title: &str, body: &str) -> bool {

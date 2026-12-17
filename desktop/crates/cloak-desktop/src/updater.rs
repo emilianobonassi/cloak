@@ -307,6 +307,30 @@ pub fn cancel_active_update(reason: Option<String>, cx: &mut App) -> bool {
     cx.update_global::<UpdaterGlobal, bool>(|g, _| g.cancel_active_locked(reason))
 }
 
+/// Cancels only when a check/download/verification is actively running; never clobbers idle
+/// notices or local verified-installer re-verification on routine `refresh_all_stores` calls.
+/// When `fence_pending_install` is true (e.g. session locked), bumps `op_gen` even while idle.
+pub fn cancel_active_update_if_busy(
+    reason: String,
+    fence_pending_install: bool,
+    cx: &mut App,
+) -> bool {
+    if !cx.has_global::<UpdaterGlobal>() {
+        return false;
+    }
+    cx.update_global::<UpdaterGlobal, bool>(|g, _| {
+        let busy = g.state.is_busy() || g.active_cancel.is_some() || g.active_abort.is_some();
+        if busy {
+            g.cancel_active_locked(Some(reason))
+        } else {
+            if fence_pending_install {
+                g.op_gen = g.op_gen.saturating_add(1);
+            }
+            false
+        }
+    })
+}
+
 fn profile_wire(profile: SecurityProfile) -> &'static str {
     match profile {
         SecurityProfile::LocalOnly => "localOnly",
@@ -363,7 +387,7 @@ impl WorkspaceWindow {
                 gate.paused_reason
                     .unwrap_or_else(|| "Cancelled update due to privacy profile change.".into())
             };
-            if cancel_active_update(Some(reason), cx) {
+            if cancel_active_update_if_busy(reason, sess.locked, cx) {
                 self.sync_native_tray_state(cx);
                 cx.notify();
             }
@@ -404,7 +428,7 @@ impl WorkspaceWindow {
                 .recv()
                 .await
                 .unwrap_or_else(|_| Err("Update check stopped before completing.".into()));
-            let _ = weak.update(cx, |this, cx| {
+            cx.update(|cx| {
                 let current_gen = cx
                     .try_global::<UpdaterGlobal>()
                     .map(|g| g.op_gen)
@@ -412,22 +436,31 @@ impl WorkspaceWindow {
                 if current_gen != op_gen {
                     return;
                 }
-                if let Some(reason) = this.updater_policy_block_reason(cx) {
+                let Some(host) = weak
+                    .upgrade()
+                    .or_else(|| crate::workspace::any_workspace_entity(cx))
+                else {
+                    cancel_active_update(None, cx);
+                    return;
+                };
+                let block_reason = host.update(cx, |this, cx| this.updater_policy_block_reason(cx));
+                if let Some(reason) = block_reason {
                     cancel_active_update(Some(reason), cx);
-                    cx.notify();
+                    cx.refresh_windows();
                     return;
                 }
-                let mut should_notify_version: Option<String> = None;
+                let mut should_notify = false;
                 cx.update_global::<UpdaterGlobal, _>(|g, _| {
                     g.active_cancel = None;
                     g.active_abort = None;
                     match outcome {
                         Ok(next_state) => {
-                            if let UpdaterState::UpdateAvailable(ref rel) = next_state
-                                && g.last_notified_version.as_deref() != Some(rel.version.as_str())
-                            {
-                                g.last_notified_version = Some(rel.version.clone());
-                                should_notify_version = Some(rel.version.clone());
+                            if let UpdaterState::UpdateAvailable(ref rel) = next_state {
+                                let key = rel.display_version();
+                                if g.last_notified_version.as_deref() != Some(key.as_str()) {
+                                    g.last_notified_version = Some(key);
+                                    should_notify = true;
+                                }
                             }
                             g.status_notice = match &next_state {
                                 UpdaterState::UpToDate { latest, .. } => Some(format!(
@@ -449,18 +482,20 @@ impl WorkspaceWindow {
                         }
                     }
                 });
-                if should_notify_version.is_some() {
-                    this.post_redacted_os_notification(
-                        "sh.regents.cloak.update",
-                        "updates",
-                        "Cloak",
-                        "Update available",
-                        false,
-                        cx,
-                    );
-                }
-                this.sync_native_tray_state(cx);
-                cx.notify();
+                host.update(cx, |this, cx| {
+                    if should_notify {
+                        this.post_redacted_os_notification(
+                            "sh.regents.cloak.update",
+                            "updates",
+                            "Cloak",
+                            "Update available",
+                            false,
+                            cx,
+                        );
+                    }
+                    this.sync_native_tray_state(cx);
+                });
+                cx.refresh_windows();
             });
         })
         .detach();
@@ -520,7 +555,7 @@ impl WorkspaceWindow {
             let mut finished = false;
             while let Ok(ev) = rx.recv().await {
                 let mut done = false;
-                let updated = weak.update(cx, |this, cx| {
+                cx.update(|cx| {
                     let cur = cx
                         .try_global::<UpdaterGlobal>()
                         .map(|g| g.op_gen)
@@ -530,9 +565,20 @@ impl WorkspaceWindow {
                         finished = true;
                         return;
                     }
-                    if let Some(reason) = this.updater_policy_block_reason(cx) {
+                    let Some(host) = weak
+                        .upgrade()
+                        .or_else(|| crate::workspace::any_workspace_entity(cx))
+                    else {
+                        cancel_active_update(None, cx);
+                        done = true;
+                        finished = true;
+                        return;
+                    };
+                    let block_reason =
+                        host.update(cx, |this, cx| this.updater_policy_block_reason(cx));
+                    if let Some(reason) = block_reason {
                         cancel_active_update(Some(reason), cx);
-                        cx.notify();
+                        cx.refresh_windows();
                         done = true;
                         finished = true;
                         return;
@@ -553,7 +599,7 @@ impl WorkspaceWindow {
                                     *tb = total_bytes;
                                 }
                             });
-                            cx.notify();
+                            cx.refresh_windows();
                         }
                         DownloadEvent::Verifying => {
                             let rel_c = release.clone();
@@ -562,7 +608,7 @@ impl WorkspaceWindow {
                                 g.status_notice =
                                     Some("Verifying cryptographic signature and SHA-256…".into());
                             });
-                            cx.notify();
+                            cx.refresh_windows();
                         }
                         DownloadEvent::Finished(res) => {
                             done = true;
@@ -591,17 +637,17 @@ impl WorkspaceWindow {
                                     }
                                 }
                             });
-                            this.sync_native_tray_state(cx);
-                            cx.notify();
+                            host.update(cx, |this, cx| this.sync_native_tray_state(cx));
+                            cx.refresh_windows();
                         }
                     }
                 });
-                if done || updated.is_err() {
+                if done {
                     break;
                 }
             }
             if !finished {
-                let _ = weak.update(cx, |this, cx| {
+                cx.update(|cx| {
                     let cur = cx
                         .try_global::<UpdaterGlobal>()
                         .map(|g| g.op_gen)
@@ -611,8 +657,13 @@ impl WorkspaceWindow {
                             Some("Update download stopped unexpectedly.".into()),
                             cx,
                         );
-                        this.sync_native_tray_state(cx);
-                        cx.notify();
+                        if let Some(host) = weak
+                            .upgrade()
+                            .or_else(|| crate::workspace::any_workspace_entity(cx))
+                        {
+                            host.update(cx, |this, cx| this.sync_native_tray_state(cx));
+                        }
+                        cx.refresh_windows();
                     }
                 });
             }
@@ -672,8 +723,11 @@ impl WorkspaceWindow {
                     let meta = fs::symlink_metadata(&path).map_err(|_| {
                         "Staged update file is missing; download again.".to_owned()
                     })?;
-                    if !meta.is_file() {
-                        return Err("Refused to open non-regular staged update file.".to_owned());
+                    if !meta.is_file() || meta.len() > MAX_UPDATE_ARCHIVE_BYTES {
+                        return Err(
+                            "Refused to open non-regular or oversized staged update file."
+                                .to_owned(),
+                        );
                     }
                     let actual = sha256_file_hex(&path)
                         .map(|h| h.to_ascii_lowercase())
@@ -1110,8 +1164,16 @@ async fn download_and_verify_release(
                 }
                 reject_symlink_path(&part_c)
                     .map_err(|e| format!("Refused symlink during verification: {e}"))?;
+                let meta = fs::symlink_metadata(&part_c)
+                    .map_err(|e| format!("Could not stat downloaded archive: {e}"))?;
+                if !meta.is_file() {
+                    return Err("Refused non-regular file during verification.".into());
+                }
                 let f = File::open(&part_c)
                     .map_err(|e| format!("Could not reopen downloaded archive: {e}"))?;
+                if !f.metadata().is_ok_and(|m| m.is_file()) {
+                    return Err("Refused non-regular file during verification.".into());
+                }
                 let Some(bytes) = read_capped(f, MAX_UPDATE_ARCHIVE_BYTES)
                     .map_err(|e| format!("Could not read downloaded archive: {e}"))?
                 else {
@@ -1148,7 +1210,9 @@ async fn download_and_verify_release(
         return Err("Update cancelled before staging.".into());
     }
     reject_symlink_path(&final_path).map_err(|e| format!("Refused symlink target path: {e}"))?;
-    if final_path.exists() {
+    // On Unix `fs::rename` replaces `final_path` atomically; only remove upfront on Windows.
+    #[cfg(windows)]
+    if fs::symlink_metadata(&final_path).is_ok() {
         let _ = fs::remove_file(&final_path);
     }
     fs::rename(&part_path, &final_path)
@@ -1235,11 +1299,19 @@ pub fn validate_https_url(
     }
     let path_and_more = &rest[authority_end..];
     let path_only = path_and_more.split(['?', '#']).next().unwrap_or("");
-    if path_only.split('/').any(|seg| seg == "..") {
+    let lower_path = path_only.to_ascii_lowercase();
+    if path_only.split('/').any(|seg| seg == "..")
+        || lower_path.contains("%2e%2e")
+        || lower_path.contains("%5c")
+    {
         return Err("Blocked update URL containing parent path traversal.".into());
     }
     if let Some(prefix) = required_prefix
-        && !trimmed.starts_with(prefix)
+        && (!trimmed.starts_with(prefix)
+            || path_and_more.contains(['?', '#'])
+            || path_only.split('/').any(|seg| seg == ".")
+            || lower_path.contains("%2e")
+            || lower_path.contains("%2f"))
     {
         return Err("Blocked update download URL outside regents-ai/cloak releases.".into());
     }
@@ -1282,11 +1354,13 @@ fn safe_release_filename(url: &str) -> Result<String, String> {
 /// Parses a Sparkle 2 appcast XML document (no external entities) and returns the newest
 /// full enclosure matching `channel`.
 pub fn parse_appcast_xml(xml: &str, channel: UpdateChannel) -> Result<UpdateRelease, String> {
-    if xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY") {
+    let upper = xml.to_ascii_uppercase();
+    if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
         return Err("Rejected appcast XML containing DOCTYPE or ENTITY declarations.".into());
     }
+    let cleaned = sanitize_xml_comments_and_cdata(xml);
     let mut best: Option<UpdateRelease> = None;
-    let mut rest = xml;
+    let mut rest = cleaned.as_str();
     while let Some(start) = rest.find("<item") {
         let after_tag = &rest[start + 5..];
         let Some(first_ch) = after_tag.chars().next() else {
@@ -1306,7 +1380,8 @@ pub fn parse_appcast_xml(xml: &str, channel: UpdateChannel) -> Result<UpdateRele
         let item_raw = &body_start[..close_idx];
         rest = &body_start[close_idx + 7..];
 
-        let item = strip_xml_block(item_raw, "sparkle:deltas");
+        let item_no_deltas = strip_xml_block(item_raw, "sparkle:deltas");
+        let item = strip_xml_block(&item_no_deltas, "description");
         let item_channel = xml_tag_text(&item, "sparkle:channel").unwrap_or_default();
         if channel == UpdateChannel::Stable && !item_channel.is_empty() {
             continue;
@@ -1348,7 +1423,7 @@ pub fn parse_appcast_xml(xml: &str, channel: UpdateChannel) -> Result<UpdateRele
         };
         let notes_url = xml_tag_text(&item, "sparkle:fullReleaseNotesLink")
             .or_else(|| xml_tag_text(&item, "link"))
-            .filter(|u| u.starts_with("https://"));
+            .filter(|u| validate_https_url(u, &["github.com", "regents.sh"], None).is_ok());
         let expected_bytes = xml_attr(enc_tag, "length").and_then(|s| s.parse::<u64>().ok());
         let candidate = UpdateRelease {
             version,
@@ -1441,8 +1516,12 @@ pub fn parse_tauri_update_json(raw: &str, os: &str, arch: &str) -> Result<Update
     if signature.is_empty() {
         return Err("Update manifest entry is missing a Minisign signature.".into());
     }
+    let version = manifest.version.trim().to_owned();
+    if version.is_empty() {
+        return Err("Update manifest is missing a version string.".into());
+    }
     Ok(UpdateRelease {
-        version: manifest.version.trim().to_owned(),
+        version,
         build: None,
         notes_url: Some(RELEASES_PAGE_URL.into()),
         download_url,
@@ -1483,7 +1562,7 @@ pub fn is_newer_release(
     match (&cur_pre, &cand_pre) {
         (Some(_), None) => return true,
         (None, Some(_)) => return false,
-        (Some(a), Some(b)) if a != b => return b > a,
+        (Some(a), Some(b)) if a != b => return compare_prerelease(b, a) == CmpOrdering::Greater,
         _ => {}
     }
     if let Some(cb) = cand_build.and_then(|s| s.trim().parse::<u64>().ok())
@@ -1492,6 +1571,75 @@ pub fn is_newer_release(
         return cb > cur_b;
     }
     false
+}
+
+fn compare_prerelease(a: &str, b: &str) -> CmpOrdering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return CmpOrdering::Equal,
+            (None, Some(_)) => return CmpOrdering::Less,
+            (Some(_), None) => return CmpOrdering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => CmpOrdering::Less,
+                    (Err(_), Ok(_)) => CmpOrdering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != CmpOrdering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+fn sanitize_xml_comments_and_cdata(xml: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while !rest.is_empty() {
+        let next_comment = rest.find("<!--");
+        let next_cdata = rest.find("<![CDATA[");
+        match (next_comment, next_cdata) {
+            (Some(ci), Some(di)) if ci <= di => {
+                out.push_str(&rest[..ci]);
+                rest = match rest[ci + 4..].find("-->") {
+                    Some(end) => &rest[ci + 4 + end + 3..],
+                    None => "",
+                };
+            }
+            (Some(ci), None) => {
+                out.push_str(&rest[..ci]);
+                rest = match rest[ci + 4..].find("-->") {
+                    Some(end) => &rest[ci + 4 + end + 3..],
+                    None => "",
+                };
+            }
+            (_, Some(di)) => {
+                out.push_str(&rest[..di]);
+                let body = &rest[di + 9..];
+                let (inner, after) = match body.find("]]>") {
+                    Some(end) => (&body[..end], &body[end + 3..]),
+                    None => (body, ""),
+                };
+                for ch in inner.chars() {
+                    match ch {
+                        '<' => out.push_str("&lt;"),
+                        '>' => out.push_str("&gt;"),
+                        _ => out.push(ch),
+                    }
+                }
+                rest = after;
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
 }
 
 fn strip_xml_block(xml: &str, tag: &str) -> String {
@@ -1521,8 +1669,17 @@ fn find_opening_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
             .next()
             .is_some_and(|c| c.is_ascii_whitespace() || c == '>' || c == '/')
         {
-            let end = after.find('>')?;
-            return Some(&rest[idx..idx + needle.len() + end + 1]);
+            let mut quote: Option<u8> = None;
+            for (pos, b) in after.bytes().enumerate() {
+                match quote {
+                    Some(q) if b == q => quote = None,
+                    Some(_) => {}
+                    None if b == b'"' || b == b'\'' => quote = Some(b),
+                    None if b == b'>' => return Some(&rest[idx..idx + needle.len() + pos + 1]),
+                    None => {}
+                }
+            }
+            return None;
         }
         rest = after;
     }

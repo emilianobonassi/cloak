@@ -1443,13 +1443,16 @@ mod windows_native_shell {
     use std::collections::{BTreeMap, VecDeque};
     use std::ffi::c_void;
     use std::os::windows::process::CommandExt as _;
+    use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::ptr;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, mpsc};
     use std::thread::JoinHandle;
+    use std::time::Duration;
 
     const WM_NULL: u32 = 0x0000;
+    const WM_CANCELMODE: u32 = 0x001F;
     const WM_CONTEXTMENU: u32 = 0x007B;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_RBUTTONUP: u32 = 0x0205;
@@ -1588,6 +1591,7 @@ mod windows_native_shell {
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostMessageW(h_wnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn PostQuitMessage(n_exit_code: i32);
         fn LoadIconW(h_instance: *mut c_void, lp_icon_name: *const u16) -> *mut c_void;
         fn CreatePopupMenu() -> *mut c_void;
         fn AppendMenuW(
@@ -1623,6 +1627,7 @@ mod windows_native_shell {
         u_id: u32,
         adapter_tooltip: String,
         is_dev: bool,
+        stopping: AtomicBool,
         callback: TrayEventCallback,
         state: Mutex<TrayMenuState>,
         balloons: Mutex<VecDeque<(String, String)>>,
@@ -1734,6 +1739,7 @@ mod windows_native_shell {
                                 DestroyMenu(hmenu);
                             }
                             if cmd > 0
+                                && !shared.stopping.load(Ordering::SeqCst)
                                 && let Some(action) = TrayAction::from_tag(cmd as isize)
                             {
                                 (shared.callback)(action);
@@ -1756,9 +1762,23 @@ mod windows_native_shell {
                         let mut nid = NotifyIconDataW::new(hwnd, shared.u_id, NIF_INFO);
                         nid._dw_info_flags = NIIF_INFO;
                         copy_wide_trunc(&mut nid.sz_info_title, &title);
-                        copy_wide_trunc(&mut nid.sz_info, &body);
+                        // Win32 treats an empty `szInfo` as "dismiss active balloon".
+                        let info_text = if body.is_empty() {
+                            if title.is_empty() {
+                                " "
+                            } else {
+                                title.as_str()
+                            }
+                        } else {
+                            body.as_str()
+                        };
+                        copy_wide_trunc(&mut nid.sz_info, info_text);
                         unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) };
                     }
+                    true
+                }
+                WM_APP_QUIT => {
+                    unsafe { PostQuitMessage(0) };
                     true
                 }
                 _ => false,
@@ -1827,7 +1847,11 @@ mod windows_native_shell {
         nid._h_icon = unsafe { LoadIconW(ptr::null_mut(), idi_app) };
         copy_wide_trunc(&mut nid.sz_tip, &format_tooltip(&shared, &init_state));
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-        if added == 0 {
+        if added == 0 || shared.stopping.load(Ordering::SeqCst) {
+            if added != 0 {
+                let del = NotifyIconDataW::new(hwnd, shared.u_id, 0);
+                unsafe { Shell_NotifyIconW(NIM_DELETE, &del) };
+            }
             if let Ok(mut m) = tray_map().lock() {
                 m.remove(&hwnd_raw);
             }
@@ -1904,6 +1928,7 @@ mod windows_native_shell {
                 },
                 adapter_tooltip: adapter.tooltip,
                 is_dev: config.is_dev,
+                stopping: AtomicBool::new(false),
                 callback,
                 state: Mutex::new(config.initial_state),
                 balloons: Mutex::new(VecDeque::new()),
@@ -1914,10 +1939,19 @@ mod windows_native_shell {
                 .name("cloak-win32-tray".into())
                 .spawn(move || run_win32_tray_pump(s_worker, tx))
                 .ok();
+            let mut timed_out = false;
             let result = if handle.is_some() {
-                rx.recv().unwrap_or_else(|_| {
-                    Err("Win32 tray thread exited before initialization.".into())
-                })
+                match rx.recv_timeout(Duration::from_secs(3)) {
+                    Ok(res) => res,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        timed_out = true;
+                        shared.stopping.store(true, Ordering::SeqCst);
+                        Err("Win32 tray initialization timed out.".into())
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err("Win32 tray thread exited before initialization.".into())
+                    }
+                }
             } else {
                 Err("Failed to spawn Win32 tray thread.".into())
             };
@@ -1932,7 +1966,7 @@ mod windows_native_shell {
                     },
                 },
                 Err(reason) => {
-                    if let Some(h) = handle {
+                    if !timed_out && let Some(h) = handle {
                         let _ = h.join();
                     }
                     Self {
@@ -1954,6 +1988,9 @@ mod windows_native_shell {
                 return;
             };
             if let Ok(mut g) = shared.state.lock() {
+                if *g == *state {
+                    return;
+                }
                 *g = state.clone();
             }
             if self.hwnd != 0 {
@@ -1964,8 +2001,14 @@ mod windows_native_shell {
 
     impl Drop for WindowsNativeTray {
         fn drop(&mut self) {
+            if let Some(ref shared) = self.shared {
+                shared.stopping.store(true, Ordering::SeqCst);
+            }
             if self.hwnd != 0 {
-                unsafe { PostMessageW(self.hwnd as *mut c_void, WM_APP_QUIT, 0, 0) };
+                unsafe {
+                    PostMessageW(self.hwnd as *mut c_void, WM_CANCELMODE, 0, 0);
+                    PostMessageW(self.hwnd as *mut c_void, WM_APP_QUIT, 0, 0);
+                }
             }
             if let Ok(mut g) = self.worker.lock()
                 && let Some(h) = g.take()
@@ -2005,6 +2048,9 @@ mod windows_native_shell {
                 '"' => out.push_str("&quot;"),
                 '\'' => out.push_str("&apos;"),
                 c if c.is_control() => out.push(' '),
+                // Encode non-ASCII as numeric XML entities so PowerShell 5.1 smart quotes cannot
+                // terminate the single-quoted `$x='...'` literal.
+                c if !c.is_ascii() => out.push_str(&format!("&#x{:X};", c as u32)),
                 c => out.push(c),
             }
         }
@@ -2051,7 +2097,16 @@ mod windows_native_shell {
             utf16_le.extend_from_slice(&unit.to_le_bytes());
         }
         let encoded = crate::base64_encode(&utf16_le);
-        let status = Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
+        let sys_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let ps_exe = sys_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        let status = Command::new(ps_exe)
             .args([
                 "-NoProfile",
                 "-NonInteractive",

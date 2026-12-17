@@ -290,7 +290,7 @@ impl BundleContext {
     }
 
     fn to_app_identity(&self) -> AppBundleIdentity {
-        let is_dev = self.is_dev_channel();
+        let is_dev = self.is_dev_channel() || cfg!(debug_assertions);
         let dev_letter = self.dev_letter();
         let default_id = match (is_dev, dev_letter) {
             (true, Some(ch)) => format!("sh.regents.cloak.dev.{}", ch.to_ascii_lowercase()),

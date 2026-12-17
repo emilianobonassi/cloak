@@ -2465,7 +2465,8 @@ fn render_unified_composer(
                     .child(
                         Input::new(&folder_inp)
                             .id("chat-folder-path-input")
-                            .flex_1(),
+                            .flex_1()
+                            .min_w_0(),
                     )
                     .child(
                         Button::new("chat-folder-browse-btn")

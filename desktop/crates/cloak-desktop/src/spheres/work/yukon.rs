@@ -1925,8 +1925,13 @@ impl YukonPanelView {
                     .child(quiet_value("Checkout root directory (O_NOFOLLOW enforced; symlinks, .env, .git refused)", cx))
                     .child({
                         let dir_inp = inputs.checkout_dir.clone();
+                        let global_break = self
+                            .workspace
+                            .update(cx, |w, cx| w.is_any_break_ui_active(cx))
+                            .unwrap_or(false);
                         let browse_disabled = self.session.read(cx).locked
-                            || self.break_ui_mode != BreakUiMode::Normal;
+                            || self.break_ui_mode != BreakUiMode::Normal
+                            || global_break;
                         h_flex()
                             .w_full()
                             .min_w_0()
@@ -1944,8 +1949,13 @@ impl YukonPanelView {
                                 Btn::Ghost,
                                 browse_disabled,
                                 cx.listener(move |this, _, window, cx| {
+                                    let any_break = this
+                                        .workspace
+                                        .update(cx, |w, cx| w.is_any_break_ui_active(cx))
+                                        .unwrap_or(false);
                                     if this.session.read(cx).locked
                                         || this.break_ui_mode != BreakUiMode::Normal
+                                        || any_break
                                     {
                                         return;
                                     }
@@ -1967,9 +1977,16 @@ impl YukonPanelView {
                                         let display = path.to_string_lossy().into_owned();
                                         let _ = cx.update_window(win_handle, |_, window, cx| {
                                             let allowed = weak
-                                                .read_with(cx, |v, cx| {
+                                                .update(cx, |v, cx| {
+                                                    let ws_break = v
+                                                        .workspace
+                                                        .update(cx, |w, cx| {
+                                                            w.is_any_break_ui_active(cx)
+                                                        })
+                                                        .unwrap_or(false);
                                                     !v.session.read(cx).locked
                                                         && v.break_ui_mode == BreakUiMode::Normal
+                                                        && !ws_break
                                                 })
                                                 .unwrap_or(false);
                                             if allowed {

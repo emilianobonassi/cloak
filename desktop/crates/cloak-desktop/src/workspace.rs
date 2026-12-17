@@ -16,8 +16,8 @@ use cloak_platform::chrome::{
     AppsSubRoute, CloakDestination, RegentsSubRoute, SettingsSubRoute, ShellCommand,
 };
 use cloak_platform::{
-    NativeNotificationSink, NativeTrayConfig, NativeTrayHandle, NotificationSink as _, TrayAction,
-    TrayMenuState, TrayStatus, evaluate_signed_updater_gate,
+    NativeNotificationSink, NativeTrayConfig, NativeTrayHandle, NotificationSink as _,
+    PlatformError, TrayAction, TrayMenuState, TrayStatus, evaluate_signed_updater_gate,
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{BreakUiMode, LucideIcon, lucide_icon, regents_crown_mark};
@@ -61,6 +61,20 @@ struct StartupNativeHotkeysGlobal {
 }
 
 impl Global for StartupNativeHotkeysGlobal {}
+
+#[derive(Default)]
+struct NotificationDedupeGlobal {
+    last_reply_seq: u64,
+}
+
+impl Global for NotificationDedupeGlobal {}
+
+/// Returns any currently alive `WorkspaceWindow` entity so app-global async tasks (such as an
+/// in-flight update download) continue completing after the initiating window closes.
+pub(crate) fn any_workspace_entity(cx: &App) -> Option<Entity<WorkspaceWindow>> {
+    cx.try_global::<StartupNativeHotkeysGlobal>()
+        .and_then(|g| g.targets.values().find_map(|(_, weak)| weak.upgrade()))
+}
 
 struct NativeTrayGlobal {
     handle: Option<Arc<NativeTrayHandle>>,
@@ -716,7 +730,15 @@ impl WorkspaceWindow {
             TrayAction::CheckUpdates => {
                 activate_window(window, cx);
                 self.execute_tray_action(TrayMenuAction::CheckUpdates, window, cx);
-                self.trigger_live_update_check(cx);
+                let state = crate::updater::updater_snapshot(cx).state;
+                if matches!(
+                    state,
+                    crate::updater::UpdaterState::Idle
+                        | crate::updater::UpdaterState::UpToDate { .. }
+                        | crate::updater::UpdaterState::Error(_)
+                ) {
+                    self.trigger_live_update_check(cx);
+                }
             }
             TrayAction::OpenSettings => {
                 activate_window(window, cx);
@@ -738,8 +760,42 @@ impl WorkspaceWindow {
         self.sync_native_tray_state(cx);
     }
 
-    /// Posts a strictly redacted OS notification off the UI thread when permitted by posture,
+    /// Spawns a strictly redacted OS notification off the UI thread when permitted by posture,
     /// lock state, BreakUI mode, probe/fixture guards, and user category preferences.
+    pub(crate) fn spawn_redacted_os_notification(
+        &self,
+        id: &str,
+        category: &str,
+        title: &str,
+        body: &str,
+        ignore_category_toggle: bool,
+        cx: &mut App,
+    ) -> Option<Task<Result<(), PlatformError>>> {
+        if cfg!(test)
+            || self.service.is_fixture_mode()
+            || is_headless_cli_probe()
+            || self.service.has_external_readonly_host()
+            || self.session.read(cx).locked
+            || self.is_any_break_ui_active(cx)
+        {
+            return None;
+        }
+        if !self.settings_notification_allowed(category, ignore_category_toggle, cx) {
+            return None;
+        }
+        let ident = crate::updater::current_bundle_identity(cx);
+        let sink = NativeNotificationSink {
+            app_id: ident.bundle_id,
+            app_name: ident.display_name,
+        };
+        let (id, title, body) = (id.to_owned(), title.to_owned(), body.to_owned());
+        Some(
+            cx.background_executor()
+                .spawn(async move { sink.post_redacted(&id, &title, &body) }),
+        )
+    }
+
+    /// Posts a strictly redacted OS notification off the UI thread (fire-and-forget wrapper).
     pub(crate) fn post_redacted_os_notification(
         &self,
         id: &str,
@@ -749,30 +805,19 @@ impl WorkspaceWindow {
         ignore_category_toggle: bool,
         cx: &mut App,
     ) -> bool {
-        if cfg!(test)
-            || self.service.is_fixture_mode()
-            || is_headless_cli_probe()
-            || self.service.has_external_readonly_host()
-            || self.session.read(cx).locked
-            || self.is_any_break_ui_active(cx)
-        {
-            return false;
+        if let Some(task) = self.spawn_redacted_os_notification(
+            id,
+            category,
+            title,
+            body,
+            ignore_category_toggle,
+            cx,
+        ) {
+            task.detach();
+            true
+        } else {
+            false
         }
-        if !self.settings_notification_allowed(category, ignore_category_toggle, cx) {
-            return false;
-        }
-        let ident = crate::updater::current_bundle_identity(cx);
-        let sink = NativeNotificationSink {
-            app_id: ident.bundle_id,
-            app_name: ident.display_name,
-        };
-        let (id, title, body) = (id.to_owned(), title.to_owned(), body.to_owned());
-        cx.background_executor()
-            .spawn(async move {
-                let _ = sink.post_redacted(&id, &title, &body);
-            })
-            .detach();
-        true
     }
 
     fn maybe_notify_background_reply(
@@ -785,7 +830,35 @@ impl WorkspaceWindow {
             return;
         }
         self.last_notified_reply_seq = reply_seq;
-        if self.last_window_active || self.session.read(cx).locked {
+        if !cx.has_global::<NotificationDedupeGlobal>() {
+            cx.set_global(NotificationDedupeGlobal::default());
+        }
+        let already_notified = cx.update_global::<NotificationDedupeGlobal, bool>(|g, _| {
+            if reply_seq <= g.last_reply_seq {
+                true
+            } else {
+                g.last_reply_seq = reply_seq;
+                false
+            }
+        });
+        if already_notified || self.last_window_active || self.session.read(cx).locked {
+            return;
+        }
+        let my_id = cx.entity_id();
+        let other_handles: Vec<AnyWindowHandle> = cx
+            .try_global::<StartupNativeHotkeysGlobal>()
+            .map(|g| {
+                g.targets
+                    .values()
+                    .filter(|(_, weak)| weak.entity_id() != my_id)
+                    .map(|(h, _)| *h)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if other_handles.into_iter().any(|h| {
+            cx.update_window(h, |_, w, _| w.is_window_active())
+                .unwrap_or(false)
+        }) {
             return;
         }
         let target_tid = event_thread_id.or(last_reply_tid.as_deref());

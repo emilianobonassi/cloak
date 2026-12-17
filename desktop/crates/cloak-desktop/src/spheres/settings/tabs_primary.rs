@@ -676,7 +676,7 @@ impl WorkspaceWindow {
             .map(|(ch, id, lbl)| {
                 let mut b = Button::new(id)
                     .xsmall()
-                    .disabled(in_break_ui || upd_snap.state.is_busy())
+                    .disabled(sess.locked || in_break_ui || upd_snap.state.is_busy())
                     .label(lbl)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         set_updater_channel(ch, cx);
@@ -770,7 +770,7 @@ impl WorkspaceWindow {
                             "updater-release-notes",
                             "Release Notes",
                             BtnStyle::Ghost,
-                            false,
+                            sess.locked || in_break_ui,
                             move |this, window, cx| {
                                 let off = this.session.read(cx).offline_session_enforced;
                                 let _ = this.open_shared_external_browser_confirm(
@@ -853,18 +853,28 @@ impl WorkspaceWindow {
                         "Verified v{} (sha256:{prefix}…) · staged as {fname}",
                         release.display_version()
                     ),
-                    row_wrap().gap_1().child(self.action_btn(
-                        "updater-install-verified",
-                        if identity.is_dev {
-                            "Show Verified Installer Path"
-                        } else {
-                            "Install / Open Verified Installer"
-                        },
-                        BtnStyle::Primary,
-                        sess.locked || in_break_ui || self.service.is_fixture_mode(),
-                        |this, _, cx| this.install_verified_update(cx),
-                        cx,
-                    )),
+                    row_wrap()
+                        .gap_1()
+                        .child(self.action_btn(
+                            "updater-install-verified",
+                            if identity.is_dev {
+                                "Show Verified Installer Path"
+                            } else {
+                                "Install / Open Verified Installer"
+                            },
+                            BtnStyle::Primary,
+                            sess.locked || in_break_ui || self.service.is_fixture_mode(),
+                            |this, _, cx| this.install_verified_update(cx),
+                            cx,
+                        ))
+                        .child(self.action_btn(
+                            "updater-check-again",
+                            "Check Again",
+                            BtnStyle::Ghost,
+                            upd_blocked,
+                            |this, _, cx| this.trigger_live_update_check(cx),
+                            cx,
+                        )),
                 )
             }
             UpdaterState::Error(msg) => (
@@ -882,6 +892,12 @@ impl WorkspaceWindow {
         let native_tray_note = match native_tray_status(cx) {
             Some(TrayStatus::Attached { detail, .. }) => format!("OS tray: {detail}"),
             Some(TrayStatus::Unavailable { reason }) => format!("OS tray unavailable: {reason}"),
+            None if self.service.has_external_readonly_host() => {
+                "OS tray: inactive (read-only host mode)".into()
+            }
+            None if std::env::var_os("CLOAK_DISABLE_NATIVE_TRAY").is_some() => {
+                "OS tray: inactive (disabled via CLOAK_DISABLE_NATIVE_TRAY)".into()
+            }
             None => "OS tray: inactive (probe/fixture mode)".into(),
         };
         let mut host_rows = vec![
@@ -2200,7 +2216,7 @@ impl WorkspaceWindow {
                         &format!("Alerts are configured on {label}."),
                         false,
                     );
-                    let dispatched = this.post_redacted_os_notification(
+                    let task = this.spawn_redacted_os_notification(
                         "sh.regents.cloak.test",
                         "general",
                         "Cloak",
@@ -2212,14 +2228,48 @@ impl WorkspaceWindow {
                         h.last_notification = Some(note);
                         cx.notify();
                     });
-                    this.update_settings_ui(cx, |s| {
-                        s.d.last_notification_test = Some(if dispatched {
-                            "Redacted test notification sent to OS and recorded.".into()
-                        } else {
-                            "Redacted test banner recorded (OS delivery suppressed in current mode)."
-                                .into()
+                    if let Some(task) = task {
+                        static TEST_NOTIF_SEQ: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
+                        let seq = TEST_NOTIF_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            + 1;
+                        this.update_settings_ui(cx, |s| {
+                            s.d.last_notification_test =
+                                Some("Sending redacted test notification to OS…".into());
                         });
-                    });
+                        cx.spawn(async move |weak, cx| {
+                            let res = task.await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if TEST_NOTIF_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq {
+                                    return;
+                                }
+                                let msg = match res {
+                                    Ok(()) => "Redacted test notification sent to OS and recorded."
+                                        .into(),
+                                    Err(err) => {
+                                        let safe = cloak_core::diagnostics::redact_diagnostic_text(
+                                            &err.to_string(),
+                                        );
+                                        format!(
+                                            "Redacted test banner recorded (OS delivery failed: {safe})."
+                                        )
+                                    }
+                                };
+                                this.update_settings_ui(cx, |s| {
+                                    s.d.last_notification_test = Some(msg);
+                                });
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    } else {
+                        this.update_settings_ui(cx, |s| {
+                            s.d.last_notification_test = Some(
+                                "Redacted test banner recorded (OS delivery suppressed in current mode)."
+                                    .into(),
+                            );
+                        });
+                    }
                 },
                 cx,
             ),
