@@ -1,4 +1,4 @@
-//! Cloak 0.11.6 appearance. The sample tiles and the live theme share the same swatches.
+//! Cloak 0.11.6–0.11.7 appearance. The sample tiles and the live theme share the same swatches.
 use super::schema::{ColorSchemePref, InterfaceStylePref, PersistedSettings, SurfaceTheme};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::{App, Hsla, WindowAppearance, rgb};
@@ -176,7 +176,7 @@ impl Appearance {
             c.button_secondary_hover = hover;
             c.button_secondary_active = pressed;
             c.button_secondary_foreground = fg;
-            c.group_box = layer(if dark { 0.055 } else { 0.032 });
+            c.group_box = layer(0.032);
             c.group_box_foreground = fg;
             c.muted = hover;
             c.muted_foreground = quiet;

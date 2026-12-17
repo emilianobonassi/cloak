@@ -372,7 +372,7 @@ impl WorkspaceWindow {
         } else {
             match active_tab {
                 SettingsTab::General => self.render_tab_general(narrow, cx),
-                SettingsTab::RemoteHosts => self.render_tab_remote_hosts(narrow, cx),
+                SettingsTab::RemoteHosts => self.render_tab_remote_hosts(narrow, window, cx),
                 SettingsTab::Interface => self.render_tab_interface(narrow, cx),
                 SettingsTab::Themes => self.render_tab_themes(cx),
                 SettingsTab::Shortcuts => {
@@ -398,6 +398,8 @@ impl WorkspaceWindow {
         let tab_meta = active_tab.meta();
         let detail_inner = v_flex()
             .w_full()
+            .max_w(px(704.))
+            .mx_auto()
             .min_w_0()
             .flex_shrink_0()
             .gap_3()
@@ -599,7 +601,17 @@ impl WorkspaceWindow {
         let top = if detached { 60. } else { 12. };
         let gap = ((f32::from(window.viewport_size().height) - top - 84. - 320. - 10.) / 3.)
             .clamp(12., 32.);
-        let nav_items = self.render_tab_nav(active_tab, &search_query, narrow, gap, cx);
+        let (nav_items, index) = self.render_tab_nav(active_tab, &search_query, narrow, gap, cx);
+        let nav = window.use_keyed_state("settings-tab-position", cx, |_, _| {
+            (ScrollHandle::new(), std::cell::Cell::new(None))
+        });
+        let (tabs, last) = nav.read(cx);
+        // Reveal a new destination once. A manual scroll must survive ordinary redraws.
+        let position = Some((index, narrow, window.viewport_size()));
+        if last.replace(position) != position {
+            tabs.scroll_to_item(index);
+        }
+        let tabs = tabs.clone();
         let root = div()
             .id("settings-sphere-surface")
             .track_focus(&focus_handle)
@@ -662,6 +674,7 @@ impl WorkspaceWindow {
                                 .min_w_0()
                                 .gap_1()
                                 .overflow_x_scroll()
+                                .track_scroll(&tabs)
                                 .children(nav_items),
                         ),
                 )
@@ -739,7 +752,11 @@ impl WorkspaceWindow {
                         .bg(cx
                             .theme()
                             .background
-                            .blend(cx.theme().foreground.opacity(0.025)))
+                            .blend(black().opacity(if cx.theme().is_dark() {
+                                0.067
+                            } else {
+                                0.016
+                            })))
                         .child(div().px(px(2.)).mb(px(10.)).child(search_box))
                         .child(engine)
                         .child(
@@ -751,6 +768,7 @@ impl WorkspaceWindow {
                                 .mt(px(6.))
                                 .pb(px(10.))
                                 .overflow_y_scroll()
+                                .track_scroll(&tabs)
                                 .children(nav_items),
                         ),
                 )
@@ -801,13 +819,17 @@ impl WorkspaceWindow {
         compact: bool,
         gap: f32,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> (Vec<AnyElement>, usize) {
         let mut items = Vec::new();
+        let mut index = 0;
         for (g_idx, group) in SettingsTab::SIDEBAR_GROUPS.iter().enumerate() {
             if !compact && g_idx > 0 {
                 items.push(div().h(px(gap)).flex_shrink_0().into_any_element());
             }
             for &tab in *group {
+                if active_tab == tab {
+                    index = items.len();
+                }
                 let meta = tab.meta();
                 let selected = search_query.trim().is_empty() && active_tab == tab;
                 let (icon, top, bottom) = settings_squircle_spec(meta.id);
@@ -849,7 +871,7 @@ impl WorkspaceWindow {
                 items.push(btn.into_any_element());
             }
         }
-        items
+        (items, index)
     }
 
     fn render_settings_search_results(

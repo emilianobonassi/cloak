@@ -899,6 +899,7 @@ pub struct SettingsTransient {
     pub drafts: [String; INPUT_SPECS.len()],
     pub narrow_preview_320: bool,
     pub host_form_error: Option<String>,
+    pub(super) live_host_filter: Option<String>,
     pub recording_shortcut_id: Option<String>,
     pub shortcut_error: Option<String>,
     pub last_notification_test: Option<String>,
@@ -2320,6 +2321,7 @@ impl SettingsGlobal {
                     ui.d.restore_confirm_open = false;
                     ui.d.test_notif_seq = ui.d.test_notif_seq.saturating_add(1);
                     ui.d.drafts = Default::default();
+                    ui.d.live_host_filter = None;
                     ui.d.sync_inputs_mask = 0;
                     ui.inputs = None;
                     ui.d.feedback = Default::default();

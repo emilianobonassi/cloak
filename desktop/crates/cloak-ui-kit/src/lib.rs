@@ -143,10 +143,10 @@ impl NoticeTone {
             (Self::InfoBlue, false) => 0x007AFF,
             (Self::LiveGreen, true) => 0x30D158,
             (Self::LiveGreen, false) => 0x34C759,
-            (Self::SecurityOrange, true) => 0xFF9F0A,
-            (Self::SecurityOrange, false) => 0xFF9500,
-            (Self::ErrorRed, true) => 0xFF453A,
-            (Self::ErrorRed, false) => 0xFF3B30,
+            (Self::SecurityOrange, true) => 0xFF9230,
+            (Self::SecurityOrange, false) => 0xFF8D28,
+            (Self::ErrorRed, true) => 0xFF4245,
+            (Self::ErrorRed, false) => 0xFF383C,
         }
     }
 }
@@ -235,10 +235,14 @@ pub fn privacy_pill(label: impl Into<SharedString>, tone: PrivacyBadgeTone, cx: 
         .py_0p5()
         .gap_1()
         .items_center()
-        .rounded_sm()
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(rgb(tone.accent_hex()))
+        .rounded_full()
+        .bg(
+            Hsla::from(rgb(tone.accent_hex())).opacity(if cx.theme().is_dark() {
+                0.22
+            } else {
+                0.14
+            }),
+        )
         .text_xs()
         .text_color(cx.theme().foreground)
         .whitespace_nowrap()

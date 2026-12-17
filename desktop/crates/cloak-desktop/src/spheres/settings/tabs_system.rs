@@ -2,7 +2,7 @@
 
 use super::SettingsAnchor;
 use super::schema::{
-    RuntimePackGroup, SettingsGlobal, SettingsInputField, SettingsTab, effective_formal_spec_rows,
+    RuntimePackGroup, SettingsGlobal, SettingsInputField, effective_formal_spec_rows,
     profile_wire_str, receipt_schema_version_label,
 };
 use super::tabs_primary::{door_gateway_short_status, settings_section};
@@ -350,13 +350,13 @@ impl WorkspaceWindow {
             snap.offline_packs.len(),
             snap.catalog_revision
         ));
-        window.open_dialog(cx, move |dialog, w, cx| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let text = report.clone();
             dialog
                 .entrance(DialogEntrance::None)
                 .title("Diagnostic Report")
                 .centered()
-                .w((w.viewport_size().width - px(24.)).min(px(472.)))
+                .w(px(472.))
                 .child(
                     div()
                         .text_xs()
@@ -368,8 +368,7 @@ impl WorkspaceWindow {
                 .child(
                     div()
                         .id("settings-report-text")
-                        .max_h(w.viewport_size().height * 0.5)
-                        .overflow_y_scroll()
+                        .flex_shrink_0()
                         .rounded(px(8.))
                         .bg(cx.theme().secondary)
                         .p_3()
@@ -664,25 +663,23 @@ impl WorkspaceWindow {
                         BtnStyle::Default,
                         false,
                         |_, w, cx| {
-                            w.open_dialog(cx, |dialog, w, _| {
+                            w.open_dialog(cx, |dialog, _, _| {
                                 dialog
                                     .entrance(DialogEntrance::None)
                                     .centered()
                                     .title("Credits")
-                                    .w((w.viewport_size().width - px(24.)).min(px(580.)))
+                                    .w(px(580.))
                                     .child(
-                                        div()
-                                            .id("settings-credits-scroll")
-                                            .max_h(w.viewport_size().height * 0.6)
-                                            .overflow_y_scroll()
-                                            .child(md_preview_row(
+                                        div().id("settings-credits-scroll").flex_shrink_0().child(
+                                            md_preview_row(
                                                 "settings-attribution",
                                                 include_str!(concat!(
                                                     env!("CARGO_MANIFEST_DIR"),
                                                     "/../../../THIRD_PARTY_NOTICES.md"
                                                 ))
                                                 .into(),
-                                            )),
+                                            ),
+                                        ),
                                     )
                             });
                         },
@@ -2362,7 +2359,9 @@ impl WorkspaceWindow {
                 "Open Feedback…",
                 BtnStyle::Default,
                 false,
-                |this, _, cx| this.update_settings_ui(cx, |s| s.select_tab(SettingsTab::Feedback)),
+                |this, window, cx| {
+                    this.open_settings_at(SettingsAnchor::Feedback, window, cx);
+                },
                 cx,
             ),
             cx,

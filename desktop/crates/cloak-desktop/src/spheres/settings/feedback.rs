@@ -352,7 +352,7 @@ impl WorkspaceWindow {
         sub.detach();
         let owner = cx.weak_entity();
         let focus = input.focus_handle(cx);
-        window.open_dialog(cx,move|dialog,w,cx|{
+        window.open_dialog(cx,move|dialog,_,cx|{
             let Some(owner)=owner.upgrade() else{return dialog;};
             owner.update(cx,|ws,cx|{
                 let preview=mode!=BreakUiMode::Normal || ws.is_any_break_ui_active(cx);
@@ -363,9 +363,9 @@ impl WorkspaceWindow {
                 }else{ SettingsGlobal::ensure(&ws.window_id,&ws.service.db_path(),cx).0.d.feedback.clone() };
                 let empty=draft.preview.trim().is_empty();
                 let mut panel=v_flex().id("settings-report-scroll").min_w_0().w_full().gap_2()
-                    .max_h((w.viewport_size().height-px(145.)).min(px(440.))).overflow_y_scroll()
+                    .flex_shrink_0()
                     .child(div().id("settings-feedback-input").w_full().flex_shrink_0().child(
-                        Textarea::new(&input).aria_label("Feedback & Bug Report").h(px(98.)).readonly(preview)))
+                        Textarea::new(&input).aria_label("Feedback & Bug Report").readonly(preview)))
                     .child(h_flex().w_full().gap_2().flex_wrap().items_center()
                         .child(ws.action_btn("settings-feedback-attach","Attach Images…",BtnStyle::Default,preview,
                             |this,_,cx|this.pick_feedback_files(false,cx),cx))
@@ -405,7 +405,7 @@ impl WorkspaceWindow {
                         preview||(empty&&draft.images.is_empty()),|this,_,cx|this.pick_feedback_files(true,cx),cx))
                     .child(Button::new("settings-feedback-done").small().primary().label("Done").on_click(|_,w,cx|w.close_dialog(cx)));
                 dialog.entrance(DialogEntrance::None).title("Feedback & Bug Report").centered()
-                    .w((w.viewport_size().width-px(24.)).min(px(532.))).child(panel).footer(actions)
+                    .w(px(532.)).child(panel).footer(actions)
             })
         });
         window.defer(cx, move |w, cx| w.focus(&focus, cx));

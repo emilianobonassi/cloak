@@ -35,13 +35,13 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
+    scroll::ScrollableElement as _,
     switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeSet;
-use std::rc::Rc;
 use wallet_clear_sign_core::DisplayLocale;
 
 /// Cross-sphere search entry matching Cloak Stable's `SettingsSearchIndex`.
@@ -335,14 +335,34 @@ pub(super) fn settings_section(
 #[derive(IntoElement)]
 struct RemoteHostList {
     list: UniformList,
+    host_count: usize,
     row_height: f32,
 }
 
 impl RenderOnce for RemoteHostList {
-    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let available = (f32::from(window.viewport_size().height) - 300.).max(self.row_height);
-        let rows = (available / self.row_height).floor().min(6.);
-        self.list.h(px(rows * self.row_height))
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let state =
+            window.use_keyed_state(("settings-host-scroll", self.host_count), cx, |_, _| {
+                UniformListScrollHandle::new()
+            });
+        let list = state.read(cx);
+        let scroll = list.0.borrow().base_handle.clone();
+        let top = -scroll.offset().y;
+        // Size in whole rows, leaving the filter and Add Host within reach on short windows.
+        let rows = (f32::from(window.viewport_size().height) / 3. / self.row_height)
+            .floor()
+            .clamp(1., self.host_count.min(6) as f32);
+        settings_group("settings-group-remote-hosts", cx)
+            .flex_shrink_0()
+            .child(self.list.track_scroll(list).h(px(rows * self.row_height)))
+            .vertical_scrollbar(&scroll)
+            .on_scroll(move |event, window, cx| {
+                // Hand scrolling back to the pane at either edge.
+                let dy = event.delta.pixel_delta(window.line_height()).y;
+                if (dy < px(0.) && top < scroll.max_offset().y) || (dy > px(0.) && top > px(0.)) {
+                    cx.stop_propagation();
+                }
+            })
     }
 }
 
@@ -385,11 +405,21 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn on_settings_break_ui_mode_changed(&self, cx: &mut App) {
-        if SettingsGlobal::is_recording_shortcut(&self.window_id, cx) {
-            SettingsGlobal::mutate_ui(&self.window_id, &self.service.db_path(), cx, |ui| {
-                ui.d.recording_shortcut_id = None;
-            });
-        }
+        let preview = self.is_any_break_ui_active(cx);
+        SettingsGlobal::mutate_ui(&self.window_id, &self.service.db_path(), cx, |ui| {
+            ui.d.recording_shortcut_id = None;
+            let field = SettingsInputField::RemoteHostFilter;
+            let query = &mut ui.d.drafts[field.idx()];
+            if preview {
+                ui.d.live_host_filter.get_or_insert(std::mem::take(query));
+            } else {
+                *query = ui.d.live_host_filter.take().unwrap_or_default();
+            }
+            ui.d.sync_inputs_mask |= field.bit();
+            if ui.active_tab == SettingsTab::RemoteHosts {
+                ui.d.sections.scroll.set_offset(Default::default());
+            }
+        });
     }
 
     pub(super) fn primary_settings_action_allowed(&self, cx: &App) -> bool {
@@ -1851,7 +1881,15 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let host_count = hosts.len();
-        let max_chars = if narrow { 24 } else { 52 };
+        let max_chars = if narrow { 21 } else { 52 };
+        let address = move |host: &RemoteHostEntry| {
+            // The protocol has its own label. Keep both the host and port visible.
+            let addr = host
+                .address
+                .split_once("://")
+                .map_or(host.address.as_str(), |(_, addr)| addr);
+            middle_truncate(addr, if narrow { 30 } else { max_chars })
+        };
         if host_count == 0 {
             return div()
                 .px(px(10.))
@@ -1861,72 +1899,101 @@ impl WorkspaceWindow {
                 .child("No matching hosts")
                 .into_any_element();
         }
-        if host_count > 25 {
-            let row_height = (f32::from(cx.theme().font_size) * 3.4).max(54.);
-            let list_data = Rc::new(hosts);
-            return settings_group("settings-group-remote-hosts", cx)
-                .flex_shrink_0()
-                .child(RemoteHostList {
-                    row_height,
-                    list: uniform_list(
-                        "settings-remote-hosts-virtual",
-                        host_count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            range
-                                .map(|ix| {
-                                    let h = &list_data[ix];
-                                    let host_id = h.id.clone();
-                                    let models_txt = h
-                                        .detected_models
-                                        .map(|n| human_plural(n, "model", "models"))
-                                        .unwrap_or_else(|| "Unchecked".into());
-                                    let status = if !h.is_loopback() && !non_loopback_ok {
-                                        pick(offline, "Offline", "Requires All modes")
-                                    } else {
-                                        ""
-                                    };
-                                    let address = if status.is_empty() {
-                                        h.address.clone()
-                                    } else {
-                                        format!("{status} · {}", h.address)
-                                    };
-                                    let detail = format!(
-                                        "{}\n{address}\n{} · {models_txt}",
-                                        h.name,
-                                        h.protocol.label()
-                                    );
-                                    virtual_two_line_row(
-                                        ("remote-host-vrow", ix),
-                                        row_height,
-                                        h.name.clone(),
-                                        address,
+        if host_count > 25 || (narrow && host_count > 5) {
+            let font = f32::from(cx.theme().font_size);
+            let row_height = if narrow {
+                (font * 4.6).max(72.)
+            } else {
+                (font * 3.4).max(54.)
+            };
+            let list = uniform_list(
+                "settings-remote-hosts-virtual",
+                host_count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|ix| {
+                            let h = &hosts[ix];
+                            let models = h
+                                .detected_models
+                                .map(|n| human_plural(n, "model", "models"))
+                                .unwrap_or_else(|| "Unchecked".into());
+                            let blocked = !h.is_loopback() && !non_loopback_ok;
+                            let status = if blocked {
+                                pick(offline, " · Offline", " · Blocked")
+                            } else {
+                                ""
+                            };
+                            let meta = format!("{} · {models}{status}", h.protocol.label());
+                            let mut detail = format!("{}\n{}\n{meta}", h.name, h.address);
+                            if blocked && !offline {
+                                detail.push_str("\nChoose All modes in General to connect.");
+                            }
+                            let remove = live_removable.then(|| {
+                                this.remove_host_btn(
+                                    format!("host-vremove-{}", h.id),
+                                    h.id.clone(),
+                                    false,
+                                    cx,
+                                )
+                            });
+                            let id = ("remote-host-vrow", ix);
+                            let row = if narrow {
+                                v_flex()
+                                    .id(id)
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(row_height))
+                                    .justify_center()
+                                    .px(px(10.))
+                                    .border_b_1()
+                                    .border_color(cx.theme().border)
+                                    .child(
                                         h_flex()
-                                            .gap_2()
+                                            .w_full()
+                                            .min_w_0()
                                             .items_center()
-                                            .child(quiet_value(
-                                                format!("{} · {models_txt}", h.protocol.label()),
-                                                cx,
-                                            ))
-                                            .when(live_removable, |el| {
-                                                el.child(this.remove_host_btn(
-                                                    format!("host-vremove-{host_id}"),
-                                                    host_id,
-                                                    false,
-                                                    cx,
-                                                ))
-                                            }),
-                                        cx,
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_semibold()
+                                                    .text_sm()
+                                                    .child(middle_truncate(&h.name, max_chars)),
+                                            )
+                                            .children(remove),
                                     )
-                                    .tooltip(move |w, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(detail.clone())
-                                            .build(w, cx)
-                                    })
-                                })
-                                .collect()
-                        }),
-                    ),
-                })
-                .into_any_element();
+                                    .child(quiet_value(address(h), cx).truncate())
+                                    .child(quiet_value(meta, cx).truncate())
+                            } else {
+                                virtual_two_line_row(
+                                    id,
+                                    row_height,
+                                    h.name.clone(),
+                                    h.address.clone(),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(quiet_value(meta, cx))
+                                        .children(remove),
+                                    cx,
+                                )
+                            };
+                            row.tooltip(move |w, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(detail.clone())
+                                    .build(w, cx)
+                            })
+                        })
+                        .collect()
+                }),
+            );
+            return RemoteHostList {
+                row_height,
+                list,
+                host_count,
+            }
+            .into_any_element();
         }
         let rows: Vec<AnyElement> = hosts
             .iter()
@@ -1940,7 +2007,7 @@ impl WorkspaceWindow {
                 let base = format!(
                     "{} · {}{}",
                     host.protocol.label(),
-                    middle_truncate(&host.address, max_chars),
+                    address(host),
                     host.detected_models
                         .map(|n| format!(" · {}", human_plural(n, "model", "models")))
                         .unwrap_or_default()
@@ -1987,7 +2054,7 @@ impl WorkspaceWindow {
             s.clear_draft(SettingsInputField::RemoteHostName);
         });
         let owner = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, w, cx| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let Some(ws) = owner.upgrade() else {
                 return dialog;
             };
@@ -2035,7 +2102,7 @@ impl WorkspaceWindow {
                         .py(px(7.))
                         .gap(px(6.))
                         .justify_between()
-                        .child(div().text_size(px(13.)).child(title))
+                        .child(div().flex_shrink_0().text_size(px(13.)).child(title))
                         .child(ctrl)
                         .into_any_element()
                 };
@@ -2083,7 +2150,7 @@ impl WorkspaceWindow {
                     .title("Add Remote Host")
                     .centered()
                     .close_button(false)
-                    .w((w.viewport_size().width - px(24.)).min(px(440.)))
+                    .w(px(440.))
                     .child(
                         div()
                             .text_size(px(10.))
@@ -2121,6 +2188,7 @@ impl WorkspaceWindow {
     pub(super) fn render_tab_remote_hosts(
         &self,
         narrow: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let sess = self.session.read(cx).clone();
@@ -2182,7 +2250,10 @@ impl WorkspaceWindow {
                 })
                 .child(self.render_remote_hosts_panel(
                     hosts,
-                    narrow,
+                    // A visible sidebar and the two pane insets also consume horizontal space.
+                    narrow
+                        || window.viewport_size().width - px(214. + 40.)
+                            < cx.theme().font_size * 30.,
                     sess.offline_session_enforced,
                     !local_only,
                     editable,

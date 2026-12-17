@@ -49,9 +49,14 @@ fn tile(label: &'static str, selected: bool, preview: Div, cx: &App) -> Div {
         )
 }
 
-fn mini_window(mode: ColorSchemePref) -> Div {
+fn mini_window(mode: ColorSchemePref, cx: &App) -> Div {
     let light = rgb(0xffffff);
     let dark = rgb(0x1f1f1f);
+    let lights = if cx.theme().is_dark() {
+        [0xff4245, 0xffd600, 0x30d158]
+    } else {
+        [0xff383c, 0xffcc00, 0x34c759]
+    };
     h_flex()
         .relative()
         .w(px(46.))
@@ -80,10 +85,7 @@ fn mini_window(mode: ColorSchemePref) -> Div {
                 .left(px(4.))
                 .top(px(4.))
                 .gap(px(2.))
-                .children(
-                    [0xff5f57, 0xffbd2e, 0x28c840]
-                        .map(|c| div().size(px(3.5)).rounded_full().bg(rgb(c))),
-                ),
+                .children(lights.map(|c| div().size(px(3.5)).rounded_full().bg(rgb(c)))),
         )
         .border(px(0.5))
         .border_color(rgba(0x00000033))
@@ -109,6 +111,11 @@ fn material(style: InterfaceStylePref) -> Div {
 
 fn thumbnail(selected: bool, sample: Div, cx: &App) -> Div {
     let (stroke, color) = outline(selected, cx);
+    let blue = if cx.theme().is_dark() {
+        0x0091ff
+    } else {
+        0x0088ff
+    };
     h_flex()
         .w(px(68.))
         .h(px(50.))
@@ -118,7 +125,7 @@ fn thumbnail(selected: bool, sample: Div, cx: &App) -> Div {
         .bg(linear_gradient(
             135.,
             linear_color_stop(cx.theme().primary.opacity(0.45), 0.),
-            linear_color_stop(rgb(0x0088ff).opacity(0.25), 1.),
+            linear_color_stop(rgb(blue).opacity(0.25), 1.),
         ))
         .border(stroke)
         .border_color(color)
@@ -416,7 +423,12 @@ impl WorkspaceWindow {
             .copied()
             .map(|mode| {
                 let on = scheme == mode;
-                let sample = tile(mode.label(), on, thumbnail(on, mini_window(mode), cx), cx);
+                let sample = tile(
+                    mode.label(),
+                    on,
+                    thumbnail(on, mini_window(mode, cx), cx),
+                    cx,
+                );
                 choice(
                     format!("iface-scheme-{}", mode.label()),
                     mode.label(),
@@ -424,7 +436,7 @@ impl WorkspaceWindow {
                     disabled,
                     sample,
                     68.,
-                    71.,
+                    68.,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.update_settings_prefs(cx, |p| p.color_scheme = mode);
@@ -444,7 +456,7 @@ impl WorkspaceWindow {
                     disabled,
                     sample,
                     68.,
-                    71.,
+                    68.,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.update_settings_prefs(cx, |p| p.interface_style = mode);
@@ -462,13 +474,7 @@ impl WorkspaceWindow {
                         .text_color(cx.theme().muted_foreground)
                         .child(heading),
                 )
-                .child(
-                    h_flex()
-                        .gap(px(10.))
-                        .flex_wrap()
-                        .when(!narrow, |row| row.py(px(18.)))
-                        .children(buttons),
-                )
+                .child(h_flex().gap(px(10.)).flex_wrap().children(buttons))
         };
         let thumbs = h_flex()
             .w_full()
@@ -480,7 +486,7 @@ impl WorkspaceWindow {
             .when(narrow, |r| r.flex_col())
             .child(samples("Color scheme", scheme_buttons))
             .when(!narrow, |el| {
-                el.child(div().mt(px(36.)).w(px(1.)).h(px(68.)).bg(cx.theme().border))
+                el.child(div().mt(px(18.)).w(px(1.)).h(px(68.)).bg(cx.theme().border))
             })
             .child(samples("Interface style", style_buttons))
             .into_any_element();
@@ -537,7 +543,7 @@ impl WorkspaceWindow {
         let customize = Button::new("iface-customize-sidebar")
             .ghost()
             .w_full()
-            .h(px(38.))
+            .h(px(36.))
             .px(px(10.))
             .disabled(disabled)
             .accessibility_label("Customize sidebar")
@@ -612,7 +618,7 @@ impl WorkspaceWindow {
             h_flex()
                 .w_full()
                 .px(px(10.))
-                .py(px(9.))
+                .py(px(8.))
                 .gap(px(6.))
                 .items_center()
                 .justify_between()
@@ -622,7 +628,7 @@ impl WorkspaceWindow {
                 .into_any_element()
         };
         settings_pane("settings-pane-interface")
-            .gap(px(28.))
+            .gap(px(30.))
             .child(sections.mark(
                 SettingsAnchor::Appearance,
                 section(
@@ -660,7 +666,7 @@ impl WorkspaceWindow {
 
     fn customize_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        window.open_dialog(cx, move |dialog, _, cx| {
             let Some(ws) = owner.upgrade() else {
                 return dialog;
             };
@@ -675,8 +681,7 @@ impl WorkspaceWindow {
             let mut choices = v_flex()
                 .id("iface-sidebar-choices")
                 .w_full()
-                .max_h((window.viewport_size().height - px(216.)).max(px(92.)))
-                .overflow_y_scroll();
+                .flex_shrink_0();
             for sphere in workspaces() {
                 let pinned = sphere == CloakSphere::Chat;
                 let owner = owner.clone();
@@ -745,7 +750,7 @@ impl WorkspaceWindow {
                 .entrance(gpui_kit::component::dialog::DialogEntrance::None)
                 .title("Customize Sidebar")
                 .centered()
-                .w((window.viewport_size().width - px(24.)).min(px(420.)))
+                .w(px(420.))
                 .child(
                     div()
                         .text_xs()

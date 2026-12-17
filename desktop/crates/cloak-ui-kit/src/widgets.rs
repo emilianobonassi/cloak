@@ -957,23 +957,31 @@ pub fn vlist_row(
         )
 }
 
+/// Compact inline status, following Cloak's CalmStatusLabel.
 pub fn status_pill(label: impl Into<SharedString>, tone: NoticeTone, cx: &App) -> Div {
-    div()
-        .flex_shrink_0()
+    let ink = match tone {
+        NoticeTone::Neutral | NoticeTone::LiveGreen => cx.theme().muted_foreground,
+        NoticeTone::InfoBlue => cx.theme().link,
+        NoticeTone::SecurityOrange => cx.theme().warning,
+        NoticeTone::ErrorRed => cx.theme().danger,
+    };
+    h_flex()
         .max_w_full()
         .min_w_0()
-        .px_2()
-        .py_0p5()
-        .rounded_sm()
-        .border_1()
-        .border_color(rgb(tone.border_hex(cx.theme().is_dark())))
-        .bg(cx.theme().secondary)
+        .items_center()
+        .gap(px(5.))
         .text_xs()
-        .font_medium()
-        .text_color(cx.theme().foreground)
-        .whitespace_nowrap()
-        .truncate()
-        .child(label.into())
+        .text_color(ink)
+        .when(tone != NoticeTone::Neutral, |row| {
+            row.font_medium().child(
+                div()
+                    .size(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(rgb(tone.border_hex(cx.theme().is_dark()))),
+            )
+        })
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 pub fn modal_frame(

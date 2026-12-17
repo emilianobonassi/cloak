@@ -3,6 +3,7 @@
 
 use crate::onboarding::{OnboardingInit, OnboardingState};
 use crate::spheres::chat::saved_work::{CloseWindow, SavedWork, ShowSettings, request_quit};
+use crate::spheres::settings::SettingsAnchor;
 use crate::state::{
     AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore,
     PreferencesStore, ReviewSession,
@@ -15,9 +16,7 @@ use cloak_desktop_service::{
     DesktopService, EventSubscriber, LifecycleEvent, OfflineGuideCatalog, ServiceEventKind,
     SingleInstanceLock, TrayMenuAction,
 };
-use cloak_platform::chrome::{
-    AppsSubRoute, CloakDestination, RegentsSubRoute, SettingsSubRoute, ShellCommand,
-};
+use cloak_platform::chrome::{AppsSubRoute, CloakDestination, RegentsSubRoute, ShellCommand};
 use cloak_platform::{
     NativeNotificationSink, NativeTrayConfig, NativeTrayHandle, PlatformError, TrayAction,
     TrayMenuState, TrayStatus, evaluate_signed_updater_gate,
@@ -25,9 +24,9 @@ use cloak_platform::{
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{
     AgentDetailsSpec, BreakUiMode, ElementTier, INPUT_MAX_NAME, INPUT_MAX_PATH, LucideIcon,
-    SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text, bind_break_ui_window_eviction,
-    break_ui_mode_for, break_ui_toolbar, cap_input_len, capped_input, lucide_icon, quiet_value,
-    regents_crown_mark, set_break_ui_mode_for, toggle_btn,
+    NoticeTone, SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text,
+    bind_break_ui_window_eviction, break_ui_mode_for, break_ui_toolbar, cap_input_len,
+    capped_input, lucide_icon, quiet_value, regents_crown_mark, set_break_ui_mode_for, toggle_btn,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -283,8 +282,8 @@ struct RailItemSpec {
     icon: AnyElement,
     selected: bool,
     compact: bool,
-    icon_only: bool,
-    badge: Option<(usize, u32)>,
+    layout: LayoutTier,
+    badge: Option<(usize, Hsla)>,
     unread_dot: bool,
 }
 
@@ -299,10 +298,12 @@ fn rail_item_button(
         icon,
         selected,
         compact,
-        icon_only,
+        layout,
         badge,
         unread_dot,
     } = spec;
+    let vertical = layout == LayoutTier::Wide;
+    let icon_only = layout == LayoutTier::Medium;
     let primary = cx.theme().primary;
     let label_color = if selected {
         cx.theme().sidebar_accent_foreground
@@ -312,13 +313,13 @@ fn rail_item_button(
 
     let icon_box = div()
         .relative()
-        .w(px(28.))
+        .w(px(26.))
         .h(px(22.))
         .flex()
         .items_center()
         .justify_center()
         .child(icon)
-        .when_some(badge.filter(|(n, _)| *n > 0), |el, (count, hex)| {
+        .when_some(badge.filter(|(n, _)| *n > 0), |el, (count, color)| {
             let text = if count > 99 {
                 "99+".to_owned()
             } else {
@@ -327,12 +328,12 @@ fn rail_item_button(
             el.child(
                 div()
                     .absolute()
-                    .top(px(-4.))
-                    .right(px(-5.))
+                    .top(px(-3.))
+                    .right(px(-6.))
                     .px(px(4.))
                     .py(px(0.5))
                     .rounded_full()
-                    .bg(rgb(hex))
+                    .bg(color)
                     .text_color(rgb(0xFFFFFF))
                     .text_size(px(9.))
                     .font_semibold()
@@ -344,9 +345,8 @@ fn rail_item_button(
                 div()
                     .absolute()
                     .top(px(-1.))
-                    .right(px(1.))
-                    .w(px(6.5))
-                    .h(px(6.5))
+                    .right(px(-3.))
+                    .size(px(7.))
                     .rounded_full()
                     .bg(primary),
             )
@@ -354,13 +354,27 @@ fn rail_item_button(
 
     let content = h_flex()
         .w_full()
-        .when(icon_only, |row| row.justify_center())
-        .when(!icon_only, |row| row.px_2().gap_2())
-        .py(px(if compact { 3.5 } else { 5.0 }))
+        .items_center()
+        .rounded(px(10.))
+        .when(vertical, |row| {
+            row.flex_col().justify_center().h(px(52.)).gap(px(3.))
+        })
+        .when(icon_only, |row| {
+            row.justify_center().h(px(if compact { 32. } else { 36. }))
+        })
+        .when(layout.is_compact(), |row| {
+            row.px_2().gap_2().py(px(if compact { 4. } else { 6. }))
+        })
+        .when(selected, |row| {
+            row.bg(cx.theme().sidebar_accent)
+                .border(px(0.75))
+                .border_color(primary.opacity(0.34))
+        })
         .child(icon_box)
         .children((!icon_only).then(|| {
             div()
                 .text_sm()
+                .when(vertical, |d| d.text_size(px(10.)).line_height(px(12.)))
                 .when(selected, |d| d.font_semibold())
                 .when(!selected, |d| d.font_medium())
                 .text_color(label_color)
@@ -373,18 +387,13 @@ fn rail_item_button(
         .aria_selected(selected)
         .w_full()
         .h_auto()
-        .px(px(2.))
-        .py(px(1.))
+        .p_0()
+        .border_0()
         .rounded(px(10.))
         .accessibility_label(label)
         .when(icon_only, |b| b.tooltip(label))
         .on_click(on_click)
         .child(content)
-        .when(selected, |b| {
-            b.bg(cx.theme().sidebar_accent)
-                .border_1()
-                .border_color(primary.opacity(0.34))
-        })
 }
 
 pub struct WorkspaceWindow {
@@ -1231,35 +1240,40 @@ impl WorkspaceWindow {
         crate::router::default_destination_for_sphere(sphere)
     }
 
+    fn open_workspace_setting(
+        &mut self,
+        target: SettingsAnchor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = self.active_sphere;
+        if self.open_settings_at(target, window, cx)
+            && from != CloakSphere::Settings
+            && self.active_sphere == CloakSphere::Settings
+        {
+            self.return_link = Some((
+                from.rail_label().into(),
+                Self::default_destination_for_sphere(from),
+            ));
+        }
+    }
+
     fn current_sphere_return_dest(&self) -> CloakDestination {
         Self::default_destination_for_sphere(self.active_sphere)
     }
 
     pub(crate) fn sphere_rail_icon(sphere: CloakSphere, color: Hsla) -> AnyElement {
-        match sphere {
-            CloakSphere::Chat => lucide_icon(LucideIcon::MessageSquare, 17.0)
-                .text_color(color)
-                .into_any_element(),
-            CloakSphere::Local => lucide_icon(LucideIcon::Laptop, 17.0)
-                .text_color(color)
-                .into_any_element(),
-            CloakSphere::Cloud => lucide_icon(LucideIcon::Cloud, 17.0)
-                .text_color(color)
-                .into_any_element(),
-            CloakSphere::Apps => lucide_icon(LucideIcon::Cable, 17.0)
-                .text_color(color)
-                .into_any_element(),
-            CloakSphere::PrivateFunds => lucide_icon(LucideIcon::Shield, 17.0)
-                .text_color(color)
-                .into_any_element(),
-            CloakSphere::Work => lucide_icon(LucideIcon::Briefcase, 17.0)
-                .text_color(color)
-                .into_any_element(),
-            CloakSphere::Regents => regents_crown_mark(18.0, color).into_any_element(),
-            CloakSphere::Settings => lucide_icon(LucideIcon::Settings, 17.0)
-                .text_color(color)
-                .into_any_element(),
-        }
+        let (icon, size) = match sphere {
+            CloakSphere::Chat => (LucideIcon::MessagesSquare, 20.),
+            CloakSphere::Local => (LucideIcon::Laptop, 21.),
+            CloakSphere::Cloud => (LucideIcon::Cloud, 20.),
+            CloakSphere::Apps => (LucideIcon::Plug, 18.),
+            CloakSphere::PrivateFunds => (LucideIcon::ShieldLock, 17.),
+            CloakSphere::Work => (LucideIcon::Briefcase, 18.),
+            CloakSphere::Regents => return regents_crown_mark(19., color).into_any_element(),
+            CloakSphere::Settings => (LucideIcon::Settings, 17.),
+        };
+        lucide_icon(icon, size).text_color(color).into_any_element()
     }
 
     pub fn inbox_count(&self, cx: &App) -> usize {
@@ -2077,27 +2091,41 @@ impl WorkspaceWindow {
         let show_agent_tooltips = !sess.locked && self.settings_show_agent_tooltips(cx);
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let paranoid_endpoint = format!("http://127.0.0.1:{door_port}/v1/cloak/paranoid/status");
-        let icon_only = layout_tier == LayoutTier::Medium && !self.rail_peek_open;
-        let rail_w = if icon_only { 56. } else { 184. };
-
-        let (profile_label, profile_dot_hex) = if door.paranoid.enabled {
+        let layout = if self.rail_peek_open {
+            LayoutTier::Compact
+        } else {
+            layout_tier
+        };
+        let icon_only = layout == LayoutTier::Medium;
+        let vertical = layout == LayoutTier::Wide;
+        let rail_w = match layout {
+            LayoutTier::Compact => 184.,
+            LayoutTier::Medium => 56.,
+            LayoutTier::Wide if compact => 64.,
+            LayoutTier::Wide => 72.,
+        };
+        let dark = cx.theme().is_dark();
+        let orange = rgb(NoticeTone::SecurityOrange.border_hex(dark)).into();
+        let green = rgb(NoticeTone::LiveGreen.border_hex(dark)).into();
+        let purple = rgb(if dark { 0xdb34f2 } else { 0xcb30e0 }).into();
+        let (profile_label, profile_dot) = if door.paranoid.enabled {
             (
                 "Paranoid",
                 if door.paranoid.status.missing_prerequisite.is_some()
                     || sess.offline_session_enforced
                 {
-                    0xFF9500u32
+                    orange
                 } else {
-                    0xAF52DEu32
+                    purple
                 },
             )
         } else if sess.offline_session_enforced {
-            ("Offline", 0xFF9500u32)
+            ("Offline", orange)
         } else {
             match sess.security_profile {
-                SecurityProfile::LocalOnly => ("Local", 0x34C759u32),
-                SecurityProfile::AnonCloud => ("Anon", 0xAF52DEu32),
-                SecurityProfile::PrivateCloud => ("All", 0x007AFFu32),
+                SecurityProfile::LocalOnly => ("Local", green),
+                SecurityProfile::AnonCloud => ("Anon", purple),
+                SecurityProfile::PrivateCloud => ("All", cx.theme().primary),
             }
         };
         // ButtonCustomVariant fills at 20% of `.color(...)`; 0.30 * 0.20 = 0.06 matching Stable.
@@ -2120,7 +2148,7 @@ impl WorkspaceWindow {
                     cx.theme().sidebar_foreground
                 };
                 let badge =
-                    (sphere == CloakSphere::Apps && pending > 0).then_some((pending, 0xFF9500u32));
+                    (sphere == CloakSphere::Apps && pending > 0).then_some((pending, orange));
                 let unread_dot = sphere == CloakSphere::Chat && self.has_unread_answer;
                 rail_item_button(
                     RailItemSpec {
@@ -2129,7 +2157,7 @@ impl WorkspaceWindow {
                         icon: Self::sphere_rail_icon(sphere, icon_color),
                         selected,
                         compact,
-                        icon_only,
+                        layout,
                         badge,
                         unread_dot,
                     },
@@ -2181,8 +2209,8 @@ impl WorkspaceWindow {
 
         v_flex()
             .id("cloak-sphere-rail")
-            .w(rems(rail_w / 16.))
-            .min_w(px(rail_w))
+            .w(px(rail_w))
+            .when(!vertical, |rail| rail.min_w(rems(rail_w / 16.)))
             .max_w_full()
             .when(self.rail_peek_open, |rail| {
                 rail.absolute().top_0().left_0().occlude()
@@ -2190,8 +2218,8 @@ impl WorkspaceWindow {
             .flex_shrink_0()
             .h_full()
             .px(px(if compact || icon_only { 4. } else { 6. }))
-            .pt_2()
-            .pb_2p5()
+            .pt(px(if vertical { 40. } else { 8. }))
+            .pb(px(12.))
             .gap(px(if compact { 3. } else { 4. }))
             .overflow_y_scroll()
             .border_r_1()
@@ -2202,17 +2230,18 @@ impl WorkspaceWindow {
                 v_flex()
                     .mt_auto()
                     .pt_2()
-                    .gap(px(if compact { 4. } else { 6. }))
+                    .gap(px(if compact { 5. } else { 8. }))
                     .items_center()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
                     .child(
                         Button::new("rail-security-profile-pill")
                             .xsmall()
                             .h_auto()
                             .max_w_full()
                             .px(px(if compact { 5. } else { 7. }))
-                            .when(icon_only, |b| b.px(px(2.)))
+                            .when(
+                                icon_only || (vertical && profile_label == "Paranoid"),
+                                |b| b.px(px(2.)),
+                            )
                             .py(px(3.))
                             .rounded(px(999.))
                             .accessibility_label(format!("Security Profile: {profile_label}"))
@@ -2231,22 +2260,11 @@ impl WorkspaceWindow {
                                     .active(profile_pill_hover),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let label = this.active_sphere.rail_label().to_owned();
-                                let from = this.current_sphere_return_dest();
-                                if this.active_sphere != CloakSphere::Settings {
-                                    this.navigate_with_return(
-                                        label,
-                                        from,
-                                        CloakDestination::Settings {
-                                            sub: SettingsSubRoute::General,
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    this.select_sphere(CloakSphere::Settings, window, cx);
-                                }
-                                this.rail_peek_open = false;
+                                this.open_workspace_setting(
+                                    SettingsAnchor::Connections,
+                                    window,
+                                    cx,
+                                );
                             }))
                             .child(
                                 h_flex()
@@ -2262,7 +2280,7 @@ impl WorkspaceWindow {
                                             .h(px(6.))
                                             .flex_shrink_0()
                                             .rounded_full()
-                                            .bg(rgb(profile_dot_hex)),
+                                            .bg(profile_dot),
                                     )
                                     .child(
                                         div()
@@ -2295,7 +2313,7 @@ impl WorkspaceWindow {
                                 .into_any_element(),
                             selected: self.help_open,
                             compact,
-                            icon_only,
+                            layout,
                             badge: None,
                             unread_dot: false,
                         },
@@ -2312,7 +2330,7 @@ impl WorkspaceWindow {
                             icon: Self::sphere_rail_icon(CloakSphere::Settings, settings_color),
                             selected: settings_selected,
                             compact,
-                            icon_only,
+                            layout,
                             badge: None,
                             unread_dot: false,
                         },
@@ -2389,6 +2407,11 @@ impl WorkspaceWindow {
     ) -> Button {
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let tor_live = door.cover_traffic.tor_available;
+        let dark = cx.theme().is_dark();
+        let orange = NoticeTone::SecurityOrange.border_hex(dark);
+        let green = NoticeTone::LiveGreen.border_hex(dark);
+        let gray = if dark { 0x98989d } else { 0x8e8e93 };
+        let purple = if dark { 0xdb34f2 } else { 0xcb30e0 };
         let (icon, label, dot_hex, up_active, down_active) = if sess.offline_session_enforced {
             (
                 LucideIcon::WifiOff,
@@ -2397,7 +2420,7 @@ impl WorkspaceWindow {
                 } else {
                     "Offline"
                 },
-                0x8E8E93u32,
+                gray,
                 false,
                 false,
             )
@@ -2406,9 +2429,9 @@ impl WorkspaceWindow {
                 LucideIcon::Shield,
                 "Paranoid",
                 if door.paranoid.status.missing_prerequisite.is_some() {
-                    0xFF9500u32
+                    orange
                 } else {
-                    0xAF52DEu32
+                    purple
                 },
                 tor_live,
                 door.running,
@@ -2419,11 +2442,11 @@ impl WorkspaceWindow {
                     LucideIcon::Lock,
                     "Local",
                     if door.last_error.is_some() {
-                        0xFF3B30u32
+                        NoticeTone::ErrorRed.border_hex(dark)
                     } else if door.running {
-                        0x34C759u32
+                        green
                     } else {
-                        0x8E8E93u32
+                        gray
                     },
                     false,
                     door.running,
@@ -2431,7 +2454,7 @@ impl WorkspaceWindow {
                 SecurityProfile::AnonCloud => (
                     LucideIcon::Shield,
                     if tor_live { "Tor" } else { "Tor off" },
-                    if tor_live { 0x56B4E9u32 } else { 0xFF9500u32 },
+                    if tor_live { 0x56B4E9u32 } else { orange },
                     tor_live,
                     door.running,
                 ),
@@ -2439,9 +2462,9 @@ impl WorkspaceWindow {
                     LucideIcon::Radio,
                     "Cloud",
                     if door.last_error.is_some() {
-                        0xFF3B30u32
+                        NoticeTone::ErrorRed.border_hex(dark)
                     } else {
-                        0x0A84FFu32
+                        NoticeTone::InfoBlue.border_hex(dark)
                     },
                     true,
                     door.running,
@@ -2508,7 +2531,7 @@ impl WorkspaceWindow {
                                         .h(px(if down_active { 9. } else { 4. }))
                                         .rounded_sm()
                                         .bg(if down_active {
-                                            Hsla::from(rgb(0x34C759))
+                                            Hsla::from(rgb(green))
                                         } else {
                                             cx.theme().muted_foreground.opacity(0.35)
                                         }),
@@ -2806,15 +2829,8 @@ impl WorkspaceWindow {
                                             .ghost()
                                             .label("Status & Proofs ›")
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                let label =
-                                                    this.active_sphere.rail_label().to_owned();
-                                                let from = this.current_sphere_return_dest();
-                                                this.navigate_with_return(
-                                                    label,
-                                                    from,
-                                                    CloakDestination::Settings {
-                                                        sub: SettingsSubRoute::StatusAndProofs,
-                                                    },
+                                                this.open_workspace_setting(
+                                                    SettingsAnchor::StatusAndProofs,
                                                     window,
                                                     cx,
                                                 );
