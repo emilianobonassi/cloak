@@ -6,7 +6,10 @@ import { usePolling, useSeqGuard } from "../lib/hooks";
 import { platformLabel } from "../lib/platform";
 import { ArkhaiView } from "./ArkhaiView";
 import { PearlView } from "./PearlView";
+import { VisaView } from "./VisaView";
 import { YukonView } from "./YukonView";
+import { visaPreview, type VisaBriefDto } from "../lib/visa";
+import type { TaskmarketRichTaskSummaryDto } from "../types/cloak";
 import { moveTabFocus, type LocalWorkTab } from "../lib/navigation";
 import { formatCount, type AppStateSnapshot, type Phase3RuntimeStatusDto } from "../types/cloak";
 import { CopySnippet } from "../components/Controls";
@@ -57,6 +60,14 @@ export function LocalWorkView({
   onAnnounce: (msg: string) => void;
 }) {
   const tab = requestedTab?.tab ?? "taskmarket";
+  const [visaBrief, setVisaBrief] = useState<VisaBriefDto | null>(null);
+  const [tempoPreviews, setTempoPreviews] = useState<TaskmarketRichTaskSummaryDto[]>([]);
+  const [previewProject, setPreviewProject] = useState(state.activeProjectId);
+  if (previewProject !== state.activeProjectId) {
+    setPreviewProject(state.activeProjectId);
+    setVisaBrief(null);
+    setTempoPreviews([]);
+  }
   type Antscan = Awaited<ReturnType<typeof cloakIpc.fetchAntscanMarketplace>>;
   const [antscan, setAntscan] = useState<Antscan | null>(null);
   const [antscanBusy, setAntscanBusy] = useState(false), [antscanErr, setAntscanErr] = useState<string | null>(null);
@@ -139,6 +150,7 @@ export function LocalWorkView({
         <div role="tablist" onKeyDown={moveTabFocus} aria-label="Local Work modules" className="flex min-w-0 max-w-full flex-wrap items-center gap-1 rounded-[8px] border border-hairline bg-subtle p-1">
           {tabBtn("darkbloom", "Darkbloom")}{tabBtn("antseed", "Antseed")}{tabBtn("taskmarket", "Taskmarket")}
           {tabBtn("arkhai", "Arkhai SCM")}{tabBtn("yukon", "Yukon")}{tabBtn("pearl", "Pearl")}
+          {tabBtn("visa", "Visa")}
         </div>
       </Row>
 
@@ -251,6 +263,22 @@ export function LocalWorkView({
         <PearlView state={state} phase3Status={phase3Status} onOpenGeneral={onOpenGeneral} onStartTor={onStartTor} onAnnounce={onAnnounce} />
       )}
 
+      {tab === "visa" && (
+        <VisaView
+          key={state.activeProjectId}
+          state={state}
+          isVisible={tab === "visa"}
+          chatAvailable={chatAvailable}
+          tempoPreviews={tempoPreviews}
+          incomingBrief={visaBrief}
+          onClearIncomingBrief={() => setVisaBrief(null)}
+          onOpenGeneral={onOpenGeneral}
+          onOpenTaskmarket={() => setTab("taskmarket")}
+          onOpenInChat={(draft) => onOpenInChat(draft)}
+          onAnnounce={onAnnounce}
+        />
+      )}
+
       {tab === "darkbloom" && (
         <SectionCard title="Darkbloom Idle Earn" subtitle="Apple Silicon Mac only">
           <AlertBanner tone="info" title={`Running on ${platformLabel(state.platform)}`}><p dir="auto">Darkbloom Idle Earn runs on Apple Silicon Macs inside Regents Cloak for macOS. Switch to <strong>Taskmarket</strong> for supervised local tasks on this computer.</p></AlertBanner>
@@ -264,6 +292,11 @@ export function LocalWorkView({
 
       {tab === "taskmarket" && (
         <TaskmarketWorkbench
+          onTempoPreviews={setTempoPreviews}
+          onPreviewVisa={(task) => {
+            setVisaBrief(visaPreview(task));
+            setTab("visa");
+          }}
           state={state}
           phase3Status={phase3Status}
           chatAvailable={chatAvailable}

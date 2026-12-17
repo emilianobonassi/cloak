@@ -2,7 +2,7 @@ import type { CloudProviderTab } from "../lib/navigation";
 
 type Provider = Exclude<CloudProviderTab, "wallets">;
 export type IntegrationLogoId =
-  | Provider | "pearl" | "darkbloom" | "antseed" | "taskmarket" | "poidh" | "arkhai"
+  | Provider | "pearl" | "darkbloom" | "antseed" | "taskmarket" | "visa" | "poidh" | "arkhai"
   | "yukon" | "bio" | "molecule" | "imd" | "privacyPools" | "railgun" | "zcash" | "techtree";
 
 type LogoAssetSpec =
@@ -28,6 +28,7 @@ const ASSETS: Partial<Record<IntegrationLogoId, LogoAssetSpec>> = {
   darkbloom: { file: "darkbloom.svg" },
   antseed: { file: "antseed.svg", mono: true },
   taskmarket: { file: "taskmarket.svg", tile: "round" },
+  visa: { file: "visa.svg", mono: true },
   poidh: { file: "poidh.png", tile: "round" },
   arkhai: { file: "arkhai.svg", mono: true },
   yukon: { file: "yukon.png", tile: "round" },

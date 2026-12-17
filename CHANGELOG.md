@@ -4,6 +4,8 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+- **Improvement · Work → Visa** Preview public Tempo tasks from Taskmarket, save drafts by project and review files on Mac, Windows and Linux. Connecting Visa CLI, finding screened tasks and reviewing free submissions require an Apple silicon Mac. Purchases are off.
+
 ## v0.11.5 (Stable + Beta · 3-OS Source Release) — 2026-12-16
 
 Synchronized Stable + Beta release (`origin/main` == `origin/beta`) bumping macOS, Windows, and Linux source manifests to `0.11.5` atop `0.11.4 (1496)`. Published Windows and Linux installers remain on their live prerelease tags until `windows-0.11.5` / `linux-0.11.5` publish, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, and Zama (Sepolia) mainnet locks remain active pending independent security audit.

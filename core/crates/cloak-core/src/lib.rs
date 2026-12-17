@@ -110,6 +110,7 @@ pub mod tor;
 pub mod tor_relay;
 pub mod trust_bundle;
 pub mod vault;
+pub mod visa;
 pub(crate) mod work_http;
 pub use work_http::{build_https_download_client, build_strict_loopback_client};
 pub mod yukon;
@@ -158,6 +159,10 @@ pub use antseed_mcp::{
     ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS, AntseedAgentJournal, AntseedAgentProposal,
     AntseedJobAllowanceRecord, AntseedOperationalHealthSnapshot, antseed_mcp_tool_definitions,
     collect_antseed_pending_proposals, dispatch_antseed_mcp_tool,
+};
+pub use visa::{
+    VISA_MCP_PROPOSE_TOOLS, VISA_MCP_READ_TOOLS, VisaProposal, collect_visa_pending_proposals,
+    dispatch_visa_mcp_tool, visa_mcp_tool_definitions,
 };
 pub use app_platform::{
     DEFAULT_GUARD_MAX_BYTES, DEFAULT_JOURNAL_MAX_BYTES, DisclosureGuardVerdict, DomainGrant,

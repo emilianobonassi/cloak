@@ -23,9 +23,22 @@ enum LocalWorkCategory: String, CaseIterable, Identifiable {
 }
 
 enum LocalWorkTab: String, CaseIterable, Identifiable {
-    case overview = "Overview", darkbloom = "Darkbloom", antseed = "Antseed", malibu = "Malibu", taskmarket = "Taskmarket", poidh = "POIDH", imd = "IMD", arkhai = "Arkhai SCM", bio = "Bio", yukon = "Yukon", pearl = "Pearl"
+    case overview = "Overview"
+    case darkbloom = "Darkbloom"
+    case antseed = "Antseed"
+    case malibu = "Malibu"
+    case taskmarket = "Taskmarket"
+    case visa = "Visa"
+    case poidh = "POIDH"
+    case imd = "IMD"
+    case arkhai = "Arkhai SCM"
+    case bio = "Bio"
+    case yukon = "Yukon"
+    case pearl = "Pearl"
     var id: Self { self }
-    static let integrations: [LocalWorkTab] = [.darkbloom, .antseed, .malibu, .taskmarket, .poidh, .arkhai, .yukon, .bio, .pearl, .imd]
+    static let integrations: [LocalWorkTab] = [
+        .darkbloom, .antseed, .malibu, .taskmarket, .visa, .poidh, .arkhai, .yukon, .bio, .pearl, .imd,
+    ]
     var button: (symbol: String, accessibilityID: String) {
         switch self {
         case .overview: ("square.grid.2x2", "cloak.localWork.tab.overview")
@@ -33,6 +46,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .antseed: ("leaf.fill", "cloak.localWork.tab.antseed")
         case .malibu: ("water.waves", "cloak.localWork.tab.malibu")
         case .taskmarket: ("briefcase.fill", "cloak.localWork.tab.taskmarket")
+        case .visa: ("creditcard", "cloak.localWork.tab.visa")
         case .poidh: ("photo.badge.checkmark", "cloak.localWork.tab.poidh")
         case .imd: ("point.3.connected.trianglepath.dotted", "cloak.localWork.tab.imd")
         case .arkhai: ("server.rack", "cloak.localWork.tab.arkhai")
@@ -43,15 +57,24 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     }
     var logoAsset: BrandLogoAsset? {
         switch self {
-        case .overview: nil; case .darkbloom: .darkbloom; case .antseed: .antseed; case .malibu: .malibu
-        case .taskmarket: .taskmarket; case .poidh: .poidh; case .imd: .imd; case .arkhai: .arkhai
-        case .bio: .bio; case .yukon: .yukon; case .pearl: .pearl
+        case .overview: nil
+        case .darkbloom: .darkbloom
+        case .antseed: .antseed
+        case .malibu: .malibu
+        case .taskmarket: .taskmarket
+        case .visa: .visa
+        case .poidh: .poidh
+        case .imd: .imd
+        case .arkhai: .arkhai
+        case .bio: .bio
+        case .yukon: .yukon
+        case .pearl: .pearl
         }
     }
     var category: LocalWorkCategory {
         switch self {
         case .overview, .darkbloom, .antseed, .malibu, .pearl: .earnCompute
-        case .taskmarket, .poidh, .arkhai, .yukon: .marketsBounties
+        case .taskmarket, .visa, .poidh, .arkhai, .yukon: .marketsBounties
         case .bio: .scienceBio
         case .imd: .monitoring
         }
@@ -63,6 +86,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .antseed: "Peer-to-peer Colony inference marketplace for buying and selling compute."
         case .malibu: "Host Apple Silicon MLX inference on Malibu and monitor live pool capacity."
         case .taskmarket: "Claim, execute, and post verifiable USDC agent tasks via Daydreams."
+        case .visa: "Connect Visa CLI, review screened Tempo tasks, save local drafts, and supervise free submissions."
         case .poidh: "Pics or it didn't happen on-chain bounties with isolated chat drafting."
         case .imd: "Inspect public IMD swarm workers, jobs, goals, and disclosure-checked request briefs."
         case .arkhai: "Rent dedicated GPUs with Touch ID Alkahest escrow, hardware checks, and agent tools."
@@ -79,6 +103,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .antseed: URL(string: "https://antseed.ai")
         case .malibu: URL(string: "https://malibu.tech/host")
         case .taskmarket: URL(string: "https://daydreams.systems")
+        case .visa: URL(string: "https://app.visacli.sh")
         case .poidh: URL(string: "https://poidh.xyz")
         case .arkhai: URL(string: "https://arkhai.io")
         case .bio: URL(string: "https://bio.xyz")
@@ -90,7 +115,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview, .bio: .localFirst
         case .yukon, .imd, .arkhai: .torSupported
-        case .darkbloom, .antseed, .malibu, .taskmarket, .poidh, .pearl: .privateCloudOnly
+        case .darkbloom, .antseed, .malibu, .taskmarket, .visa, .poidh, .pearl: .privateCloudOnly
         }
     }
     var mcpToolCount: Int {
@@ -100,6 +125,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .imd: 6
         case .pearl: 6
         case .arkhai: 5
+        case .visa: 5
         case .yukon: 6
         case .malibu: 2
         default: 0
@@ -108,6 +134,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
     var proposalDomainID: String? {
         switch self {
         case .taskmarket: "taskmarket"
+        case .visa: "visa"
         case .poidh: "poidh"
         case .bio: "science"
         case .arkhai: "arkhai"
@@ -124,6 +151,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .antseed: ["antseed", "colony", "p2p", "seller", "compute"]
         case .malibu: ["malibu", "macprovider", "mlx", "host", "earn", "compute", "glm"]
         case .taskmarket: ["taskmarket", "daydreams", "bounties", "usdc", "agents"]
+        case .visa: ["visa", "cli", "taskmarket", "ousd", "tempo", "earn", "receipts", "mcp"]
         case .poidh: ["poidh", "bounty", "bounties", "proof"]
         case .imd: ["imd", "swarm", "workers", "jobs", "goals", "seats", "request"]
         case .arkhai: ["arkhai", "scm", "escrow", "contracts", "gpu", "h200", "alkahest", "mcp"]

@@ -1,5 +1,7 @@
 //! Stateless domain dispatchers for `cloak_ffi_invoke`.
 
+mod visa;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -577,6 +579,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "agent_home" => dispatch_agent_home(op, params),
         "agent" => agent::dispatch_agent(op, params),
         "imd" => dispatch_imd(op, params),
+        "visa" => visa::dispatch(op, params),
         "poidh" => dispatch_poidh(op, params),
         "zama" => dispatch_zama(op, params),
         "pqc" => crate::pqc::dispatch(op, params, effective_science_policy),
@@ -1027,6 +1030,9 @@ fn dispatch_models(op: &str, params: Value) -> FfiResult {
                 st.synced = true;
                 st.policy_epoch
             };
+            if p.offline_session_enforced || p.security_profile != SecurityProfile::PrivateCloud {
+                cloak_core::visa::stop();
+            }
             let mut revoked_tasks = 0usize;
             if p.offline_session_enforced || matches!(p.security_profile, SecurityProfile::LocalOnly | SecurityProfile::AnonCloud) {
                 for entry in download_tasks().lock().unwrap_or_else(|e| e.into_inner()).values() {
