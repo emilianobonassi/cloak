@@ -497,6 +497,12 @@ const LOCAL_AI_PROPOSE_TOOLS: &[&str] = &[
 ];
 const REGENTS_READ_TOOLS: &[&str] = &["cloak_regents_describe", "cloak_regents_prepare"];
 const MALIBU_READ_TOOLS: &[&str] = &["cloak_malibu_describe", "cloak_malibu_host_status"];
+const GRAY_READ_TOOLS: &[&str] = &[
+    "cloak_gray_describe",
+    "cloak_gray_catalog_status",
+    "cloak_gray_validate_provider_endpoint",
+    "cloak_gray_agent_route_plan",
+];
 
 const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
     DomainMcpDescriptor {
@@ -634,6 +640,20 @@ const DOMAIN_REGISTRY: &[DomainMcpDescriptor] = &[
         posture_support: "privateCloudOnly",
         prefixes: &["cloak_malibu_"],
         read_tools: MALIBU_READ_TOOLS,
+        propose_tools: &[],
+        corpus_tools: &[],
+        remote_safe: false,
+        remote_propose_safe: false,
+        remote_private_cloud_only: true,
+    },
+    DomainMcpDescriptor {
+        domain_id: "gray",
+        display_name: "MegaETH Gray.ai",
+        sphere: "localWork",
+        tab_id: "gray",
+        posture_support: "privateCloudOnly",
+        prefixes: &["cloak_gray_"],
+        read_tools: GRAY_READ_TOOLS,
         propose_tools: &[],
         corpus_tools: &[],
         remote_safe: false,
@@ -803,6 +823,7 @@ pub fn all_domain_mcp_tool_definitions() -> Vec<Value> {
     out.extend(arkhai_mcp_tool_definitions());
     out.extend(pearl_mcp_tool_definitions());
     out.extend(malibu_mcp_tool_definitions());
+    out.extend(gray_mcp_tool_definitions());
     out.extend(crate::yukon::yukon_mcp_tool_definitions());
     out.extend(poidh_mcp_tool_definitions());
     out.extend(crate::zama::zama_mcp_tool_definitions());
@@ -1094,6 +1115,299 @@ fn dispatch_malibu_mcp_tool(
     }
 }
 
+pub fn gray_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        mcp_tool_def(
+            "cloak_gray_describe",
+            concat!(
+                "Describe MegaETH Gray.ai Cloud & Work posture, Intel TDX gateway vs serving-host ",
+                "trust boundary, MegaETH chain 4326 USDm/gCREDIT settlement, and Direct API vs BYOC economics (read-only)."
+            ),
+            json!({
+                "note": {
+                    "type": "string",
+                    "description": "Optional note checked by Cloak's secret & untrusted-text guard."
+                }
+            }),
+            &[],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_gray_catalog_status",
+            concat!(
+                "Read-only snapshot of cached MegaETH Gray.ai live catalog models, protocols, ",
+                "provider counts, buyer/supplier pricing, and active incidents (never writes disk or triggers network)."
+            ),
+            json!({
+                "query": {
+                    "type": "string",
+                    "description": "Optional substring filter over model IDs or protocols."
+                },
+                "refHex": {
+                    "type": "string",
+                    "description": "Optional 64-hex provider_ref or supplier_ref to inspect your own live routes."
+                }
+            }),
+            &[],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_gray_validate_provider_endpoint",
+            concat!(
+                "Validate a Direct API endpoint offline against Gray Inference API Standard v2.9 ",
+                "(Clauses 1.1–1.8, 3.1–3.2, 7.1, 8.x, 9.1–9.4, AWS Bedrock ARN/region rules). Never pass raw API keys."
+            ),
+            json!({
+                "baseUrl": {
+                    "type": "string",
+                    "description": "Public HTTPS base URL (port 443) or AWS Bedrock application inference profile ARN."
+                },
+                "protocol": {
+                    "type": "string",
+                    "description": concat!(
+                        "Protocol: open_ai_chat, open_ai_responses, anthropic_messages, gemini, ",
+                        "aws_bedrock, open_ai_videos, embeddings, images, speech, transcriptions, translations, rerank."
+                    )
+                },
+                "authHeader": {
+                    "type": "string",
+                    "description": "Header: authorization, x-api-key, or x-goog-api-key."
+                },
+                "customModelPath": {
+                    "type": "string",
+                    "description": "Optional fixed request path under the base URL path."
+                },
+                "bedrockProfileArn": {
+                    "type": "string",
+                    "description": "Optional AWS Bedrock inference profile ARN for region check."
+                }
+            }),
+            &["baseUrl"],
+            true,
+        ),
+        mcp_tool_def(
+            "cloak_gray_agent_route_plan",
+            concat!(
+                "Generate secret-free Cloak Incognito (127.0.0.1:8742) + x-gray-routing coding-agent ",
+                "recipes and gray-lane-verify commands for MegaETH Gray.ai (never exposes gray_key_... secrets)."
+            ),
+            json!({
+                "model": {
+                    "type": "string",
+                    "description": "Optional <vendor>/<model> ID (defaults to deepseek/deepseek-v4.1-flash)."
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "Optional routing mode: standard, interactive, autonomous, flex."
+                },
+                "trustedHosts": {
+                    "type": "boolean",
+                    "description": "Pin TLS-verified official vendors & AWS Bedrock (default true)."
+                },
+                "pinRef": {
+                    "type": "string",
+                    "description": "Optional 64-hex provider_ref or supplier_ref."
+                },
+                "harness": {
+                    "type": "string",
+                    "description": "Optional filter: cloak-incognito, claude-code, codex, verify-receipt."
+                }
+            }),
+            &[],
+            true,
+        ),
+    ]
+}
+
+fn dispatch_gray_mcp_tool(
+    data_dir: &Path,
+    name: &str,
+    args: &Value,
+    ctx: &DomainMcpCallContext,
+) -> Result<Value, (u16, &'static str, String)> {
+    let eff_profile = ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly);
+    let egress = evaluate_egress_policy(
+        eff_profile,
+        ctx.offline_session_enforced,
+        false,
+        false,
+        EgressTransport::DirectPrivateCloudOnly,
+    );
+    let serialized = serde_json::to_string(args).unwrap_or_default();
+    if crate::gray::contains_gray_secret(&serialized) {
+        return Err((
+            400,
+            "disclosure_guard_blocked",
+            "Gray / Bedrock credentials (gray_key_ / GSC- / bedrock-api-key-) are blocked from MCP tool inputs.".into(),
+        ));
+    }
+    match name {
+        "cloak_gray_describe" => {
+            if let Some(raw) = args.get("note").and_then(Value::as_str) {
+                let v = guard_untrusted_text(raw, DEFAULT_GUARD_MAX_BYTES, &[], &[]);
+                if !v.allowed {
+                    return Err((
+                        400,
+                        "disclosure_guard_blocked",
+                        v.findings
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| "Input blocked by Cloak disclosure guard.".into()),
+                    ));
+                }
+            }
+            Ok(json!({
+                "domain": "gray",
+                "displayName": "MegaETH Gray.ai",
+                "postureSupport": "privateCloudOnly",
+                "securityProfile": eff_profile.as_str(),
+                "offlineSessionEnforced": ctx.offline_session_enforced,
+                "egress": egress,
+                "apiBase": crate::gray::GRAY_API_BASE,
+                "defaultModel": crate::gray::GRAY_DEFAULT_MODEL,
+                "megaethChainId": crate::gray::GRAY_MEGAETH_CHAIN_ID,
+                "usdmTokenAddress": crate::gray::GRAY_MEGAETH_USDM_ADDRESS,
+                "gcreditContract": crate::gray::GRAY_GCREDIT_CONTRACT,
+                "disclosures": crate::gray::GrayDisclosureFacts::default(),
+            }))
+        }
+        "cloak_gray_catalog_status" => {
+            let cached = crate::gray::load_cached_gray_catalog_snapshot(data_dir);
+            let query = args
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let ref_hex = args.get("refHex").and_then(Value::as_str);
+            let (models, incidents, matched_routes, fetched_at) = match cached {
+                Some(snap) => {
+                    let matched = match ref_hex {
+                        Some(r) if !r.trim().is_empty() => {
+                            Some(crate::gray::find_routes_for_ref(&snap, r).map_err(|e| {
+                                (400, "invalid_gray_ref", e)
+                            })?)
+                        }
+                        _ => None,
+                    };
+                    let filtered: Vec<_> = snap
+                        .models
+                        .into_iter()
+                        .filter(|m| {
+                            query.as_ref().is_none_or(|q| {
+                                m.id.to_ascii_lowercase().contains(q)
+                                    || m.display_name.to_ascii_lowercase().contains(q)
+                                    || m.protocols.iter().any(|p| p.to_ascii_lowercase().contains(q))
+                            })
+                        })
+                        .take(40)
+                        .collect();
+                    (filtered, snap.incidents, matched, Some(snap.fetched_at))
+                }
+                None => (Vec::new(), Vec::new(), None, None),
+            };
+            Ok(json!({
+                "domain": "gray",
+                "cached": fetched_at.is_some(),
+                "fetchedAt": fetched_at,
+                "egress": egress,
+                "modelCount": models.len(),
+                "models": models,
+                "incidents": incidents,
+                "matchedSelfRoutes": matched_routes,
+            }))
+        }
+        "cloak_gray_validate_provider_endpoint" => {
+            let base_url = args
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let protocol = args
+                .get("protocol")
+                .and_then(Value::as_str)
+                .map(crate::gray::GrayProviderProtocol::parse)
+                .unwrap_or_default();
+            let auth_header = args
+                .get("authHeader")
+                .and_then(Value::as_str)
+                .map(crate::gray::GrayProviderAuthHeader::parse)
+                .unwrap_or_default();
+            let report = crate::gray::validate_gray_provider_endpoint(
+                &crate::gray::GrayEndpointValidationInput {
+                    base_url,
+                    protocol,
+                    auth_header,
+                    custom_model_path: args
+                        .get("customModelPath")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    bedrock_profile_arn: args
+                        .get("bedrockProfileArn")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    ..Default::default()
+                },
+            );
+            Ok(json!({
+                "domain": "gray",
+                "standardVersion": "2.9",
+                "report": report,
+            }))
+        }
+        "cloak_gray_agent_route_plan" => {
+            let mut routing = crate::gray::GrayRoutingHeaderConfig {
+                mode: args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(crate::gray::GrayRoutingMode::parse)
+                    .unwrap_or_default(),
+                trusted_hosts: args
+                    .get("trustedHosts")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                ..Default::default()
+            };
+            if let Some(pin) = args
+                .get("pinRef")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !crate::gray::is_valid_gray_ref_hex(pin) {
+                    return Err((
+                        400,
+                        "invalid_gray_ref",
+                        "pinRef must be exactly 64 hex characters.".into(),
+                    ));
+                }
+                routing.only_refs.push(pin.to_ascii_lowercase());
+                routing.allow_fallbacks = false;
+            }
+            let plan = crate::gray::build_gray_agent_route_plan(crate::gray::GrayRoutePlanInput {
+                door_port: crate::state::DEFAULT_DOOR_PORT,
+                model_id: args.get("model").and_then(Value::as_str),
+                routing,
+                profile: eff_profile,
+                offline_session_enforced: ctx.offline_session_enforced,
+                via_tor: ctx.require_tor.unwrap_or(false),
+                tor_running: ctx.tor_socks_port.is_some()
+                    || ctx
+                        .tor_socks_unix_path
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                privacy_shield_enabled: true,
+                api_key_configured: false,
+                harness_filter: args.get("harness").and_then(Value::as_str),
+            });
+            Ok(json!({
+                "domain": "gray",
+                "plan": plan,
+            }))
+        }
+        _ => Err((404, "unknown_tool", format!("Unknown Gray MCP tool '{name}'."))),
+    }
+}
+
 pub fn domain_catalog_json() -> Value {
     json!({
         "domains": DOMAIN_REGISTRY.iter().map(|d| json!({
@@ -1219,6 +1533,7 @@ pub fn dispatch_domain_mcp_tool_sync(
                 .map_err(|msg| (400, "local_ai_mcp_error", msg))
         }
         "malibu" => dispatch_malibu_mcp_tool(data_dir, home_dir, name, args, ctx),
+        "gray" => dispatch_gray_mcp_tool(data_dir, name, args, ctx),
         "antseed" => crate::antseed_mcp::dispatch_antseed_mcp_tool(data_dir, name, args, ctx),
         "visa" => crate::visa::dispatch_visa_mcp_tool(data_dir, name, args, ctx),
         "yukon" => crate::yukon::dispatch_yukon_mcp_tool(data_dir, home_dir, name, args, ctx),

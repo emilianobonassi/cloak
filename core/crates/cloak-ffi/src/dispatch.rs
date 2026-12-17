@@ -572,6 +572,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "local_server" | "failover" | "neural_pii" | "decisions" | "kv_cache" => dispatch_runtime(op, params),
         "providers" | "prime" | "catalog" | "openrouter" => dispatch_providers(op, params),
         "pearl" => dispatch_pearl(op, params),
+        "gray" => crate::gray::dispatch(op, params, effective_science_policy, ffi_runtime()),
         "opengradient" => dispatch_opengradient(op, params),
         "taskmarket" => dispatch_taskmarket(op, params),
         "bio" | "molecule" | "science" => dispatch_science(op, params),
