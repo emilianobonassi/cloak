@@ -6,9 +6,12 @@
 //! - Visible `Apply changes`, `Discard`, `Undo`, and stale-edit `Review again` (no timeout).
 
 use super::state::{ChatUiState, ChatViewCtx};
+use crate::runtime_packs::pack_supported_on_host;
 use crate::spheres::local::local_ui_entity;
 use crate::workspace::WorkspaceWindow;
-use cloak_desktop_service::domains::workspace_agent::execution_guest::current_host_supports_isolated_checks;
+use cloak_desktop_service::domains::workspace_agent::execution_guest::{
+    current_host_has_execution_backend, current_host_supports_isolated_checks,
+};
 use cloak_desktop_service::{
     AgentRunState, ConversationThread, DesktopService, GuestCheckState, ProjectGrant,
     StagedFileEdit, StagedFileStatus, StagedPatch,
@@ -669,7 +672,10 @@ fn render_guest_check_section(
             let can_setup = host_supports_isolated_check_setup(host_os, setup_link);
             let apple_silicon_host =
                 current_host_supports_isolated_checks() && host_os.eq_ignore_ascii_case("macos");
-            let title = if can_setup || apple_silicon_host {
+            let has_backend = apple_silicon_host
+                || (current_host_has_execution_backend()
+                    && host_os.eq_ignore_ascii_case(std::env::consts::OS));
+            let title = if can_setup || has_backend {
                 format!("Isolated Linux checks unavailable on {os_label}")
             } else {
                 format!("Isolated Linux checks not yet available on {os_label}")
@@ -703,14 +709,7 @@ fn render_guest_check_section(
                     ))
                     .into_any_element()
             } else {
-                let msg = if apple_silicon_host {
-                    "Use a signed Cloak app bundle with bundled check helpers to run isolated \
-                     checks. Reading, diff review, applying changes, and undo stay fully available."
-                } else {
-                    "Native isolated Linux check hosts are currently available on Apple Silicon \
-                     macOS only. Reading, diff review, applying changes, and undo all stay fully \
-                     available on this OS."
-                };
+                let msg = unavailable_host_footer_note(host_os, apple_silicon_host);
                 muted_xs(msg, cx).into_any_element()
             };
             (title, reason.clone(), Some(foot))
@@ -734,12 +733,35 @@ fn friendly_host_os_label(host_os: &str) -> &str {
     }
 }
 
+fn unavailable_host_footer_note(host_os: &str, apple_silicon_host: bool) -> &'static str {
+    if apple_silicon_host {
+        "Use a signed Cloak app bundle with Apple Silicon Virtualization helpers to run isolated \
+         checks. Reading, diff review, applying changes, and undo stay fully available."
+    } else if host_os.eq_ignore_ascii_case("linux") {
+        "Linux (x86_64/aarch64) runs isolated checks via KVM (/dev/kvm) and a pinned Firecracker \
+         VM with network off (no host shell fallback). Reading, diff review, applying changes, \
+         and undo stay fully available."
+    } else if host_os.eq_ignore_ascii_case("windows") {
+        "Windows (x64) runs isolated checks via Hyper-V HCS (computecore.dll) and AF_HYPERV using \
+         a verified helper with network off (no host shell fallback; WSL2 untouched). Reading, \
+         diff review, applying changes, and undo stay fully available."
+    } else if host_os.eq_ignore_ascii_case("macos") {
+        "On macOS, isolated Linux checks require Apple Silicon (arm64) Virtualization support. \
+         Reading, diff review, applying changes, and undo stay fully available."
+    } else {
+        "No isolated Linux check backend is supported on this host. Reading, diff review, \
+         applying changes, and undo stay fully available."
+    }
+}
+
 /// Returns `true` only when installing the `linux_vm` runtime pack can satisfy isolated
-/// Linux checks on `host_os` (Apple Silicon macOS right now) and `setup_link` is non-empty.
+/// Linux checks on `host_os` (a matching pinned pack is configured for this host) and
+/// `setup_link` is non-empty.
 pub(crate) fn host_supports_isolated_check_setup(host_os: &str, setup_link: &str) -> bool {
     !setup_link.trim().is_empty()
-        && host_os.eq_ignore_ascii_case("macos")
-        && current_host_supports_isolated_checks()
+        && host_os.eq_ignore_ascii_case(std::env::consts::OS)
+        && (current_host_supports_isolated_checks()
+            || (current_host_has_execution_backend() && pack_supported_on_host("linux_vm")))
 }
 
 fn render_before_after_pane(id: &'static str, heading: String, markdown: String, cx: &App) -> Div {
