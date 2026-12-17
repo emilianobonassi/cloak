@@ -1,0 +1,34 @@
+[package]
+name = "cloak-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Cross-platform GPUI Kit 1.0 development desktop shell for Regents Cloak (Changes A-C fixture pilot)."
+
+[features]
+default = []
+# Dev-only offline fixture pilot mode. Unreachable in production builds without this feature.
+fixture-pilot = ["cloak-desktop-service/fixture-pilot", "cloak-ui-kit/fixture-pilot"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+cloak-core.workspace = true
+cloak-desktop-service = { path = "../cloak-desktop-service" }
+cloak-platform.workspace = true
+cloak-preferences.workspace = true
+cloak-ui-kit.workspace = true
+gpui-kit = { workspace = true }
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+wallet-clear-sign-core.workspace = true
+
+[dev-dependencies]
+cloak-desktop-service = { path = "../cloak-desktop-service", features = ["fixture-pilot"] }
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

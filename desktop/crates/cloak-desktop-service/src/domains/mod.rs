@@ -1,0 +1,16 @@
+//! File-disjoint domain submodules for `DesktopService` (`WP-0C` / Wave 2 & Wave 3).
+
+pub mod benchmarks;
+pub mod chat;
+pub mod door_gateway;
+pub mod host_projection;
+pub mod kv_cache;
+pub mod legacy_chat_import;
+pub mod lifecycle;
+pub mod model_share;
+pub mod preferences;
+pub mod types;
+pub mod voice;
+pub mod wallet_review;
+pub mod workspace_agent;
+pub mod yukon;

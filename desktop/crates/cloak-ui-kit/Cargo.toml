@@ -1,0 +1,17 @@
+[package]
+name = "cloak-ui-kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Shared Cloak design-system tokens, Okabe-Ito privacy pills, and craft surface primitives over gpui-kit 1.0."
+
+[features]
+default = []
+fixture-pilot = []
+
+[dependencies]
+gpui-kit.workspace = true
+qrcode.workspace = true
+unicode-segmentation = "1.14.0"

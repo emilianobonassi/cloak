@@ -1,0 +1,1361 @@
+//! Secondary GPUI Pop-Out Chat window (`⌘⇧P / Ctrl+Shift+P` + sidebar/toolbar toggle),
+//! strictly bound to a single `thread_id` with per-thread draft, scroll position, save-history
+//! control, single-stream `Stop` authority, atomic frame persistence, and unconditional teardown
+//! on thread delete or session lock (`PRD §4`, `0.11.5` `AppDelegate+Windows.swift` parity).
+
+use crate::state::CloakSphere;
+use crate::window_frame::{
+    POPOUT_WINDOW_FRAME, PersistedWindowFrame, attach_window_frame_debounced_quit,
+    default_window_bounds, load_clamped_window_bounds, save_window_frame_atomic,
+};
+use crate::workspace::WorkspaceWindow;
+use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::{
+    AgentRunState, ConversationThread, DesktopService, EventSubscriber, TurnSubmissionOutcome,
+    WorkspaceMessage,
+};
+use cloak_ui_kit::{
+    NoticeTone, PrivacyBadgeTone, end_truncate, middle_truncate, notice_banner, privacy_pill,
+};
+use gpui_kit::base::{SelectableText, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    message_scroller::{MessageScroller, MessageScrollerState},
+    text::TextView,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+/// Shared command enum wired from BOTH toolbar/sidebar buttons and the `pop_out_chat` shortcut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PopOutCommand {
+    PopOutOrFocus(String),
+    Dock(String),
+    ToggleActive,
+}
+
+struct PopOutEntry {
+    handle: AnyWindowHandle,
+    window_id: WindowId,
+    view: WeakEntity<PopOutChatWindow>,
+    parent_window: WeakEntity<WorkspaceWindow>,
+    last_frame: Option<PersistedWindowFrame>,
+    frame_data_dir: Option<PathBuf>,
+    _close_sub: Subscription,
+}
+
+struct PopOutLaunchSpec {
+    service: DesktopService,
+    thread_id: String,
+    parent_window_id: String,
+    parent_entity: WeakEntity<WorkspaceWindow>,
+    parent_handle: AnyWindowHandle,
+    initial_scroll: Option<ListOffset>,
+    frame_data_dir: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct PopOutChatGlobal {
+    entries: BTreeMap<String, PopOutEntry>,
+    opening_threads: BTreeSet<String>,
+    lock_generation: u64,
+    main_scroll_tops: BTreeMap<String, ListOffset>,
+    returned_scroll_tops: BTreeMap<String, ListOffset>,
+    returned_draft_resync: BTreeSet<String>,
+}
+
+impl Global for PopOutChatGlobal {}
+
+impl PopOutChatGlobal {
+    fn ensure(cx: &mut App) {
+        if !cx.has_global::<Self>() {
+            cx.set_global(Self::default());
+        }
+    }
+}
+
+/// Returns `true` when `thread_id` currently owns a live pop-out chat window.
+pub(crate) fn is_thread_popped_out(thread_id: &str, cx: &App) -> bool {
+    cx.try_global::<PopOutChatGlobal>()
+        .is_some_and(|g| g.entries.contains_key(thread_id))
+}
+
+/// Returns `true` when a live pop-out chat window (matching `thread_id`, if provided) is active.
+pub(crate) fn is_popout_chat_focused(thread_id: Option<&str>, cx: &App) -> bool {
+    let Some(active) = cx.active_window() else {
+        return false;
+    };
+    let Some(g) = cx.try_global::<PopOutChatGlobal>() else {
+        return false;
+    };
+    match thread_id {
+        Some(tid) => g.entries.get(tid).is_some_and(|e| e.handle == active),
+        None => g.entries.values().any(|e| e.handle == active),
+    }
+}
+
+/// Records main Chat's latest live scroll position for `thread_id` so Pop Out opens at the
+/// exact same message offset.
+pub(crate) fn record_main_scroll_top(thread_id: &str, offset: ListOffset, cx: &mut App) {
+    if thread_id.is_empty() {
+        return;
+    }
+    PopOutChatGlobal::ensure(cx);
+    cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+        g.main_scroll_tops.insert(thread_id.to_owned(), offset);
+    });
+}
+
+/// Consumes any scroll position returned by a recently docked/closed pop-out window for `thread_id`.
+pub(crate) fn take_returned_scroll_top(thread_id: &str, cx: &mut App) -> Option<ListOffset> {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return None;
+    }
+    cx.update_global::<PopOutChatGlobal, _>(|g, _| g.returned_scroll_tops.remove(thread_id))
+}
+
+/// Returns `true` once after a pop-out window bound to `thread_id` closes or docks so main
+/// Chat immediately resynchronizes its `chat_input` from the authoritative service `t.draft`.
+pub(crate) fn take_returned_draft_resync(thread_id: &str, cx: &mut App) -> bool {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return false;
+    }
+    cx.update_global::<PopOutChatGlobal, _>(|g, _| g.returned_draft_resync.remove(thread_id))
+}
+
+/// If any live pop-out chat window currently has OS window focus, docks THAT pop-out cleanly back
+/// into the main window and returns `true` (used by native global hotkey dispatch for `pop_out_chat`).
+pub(crate) fn dock_focused_popout_if_active(cx: &mut App) -> bool {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return false;
+    }
+    let candidates: Vec<(AnyWindowHandle, WeakEntity<PopOutChatWindow>)> = cx
+        .global::<PopOutChatGlobal>()
+        .entries
+        .values()
+        .map(|e| (e.handle, e.view.clone()))
+        .collect();
+    for (handle, view) in candidates {
+        let docked = cx
+            .update_window(handle, |_, win, cx| {
+                if win.is_window_active() {
+                    let _ = view.update(cx, |v, cx| v.dock_self(win, cx));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if docked {
+            return true;
+        }
+    }
+    false
+}
+
+/// Closes any pop-out window bound to `thread_id` (e.g. immediately when a thread is deleted).
+pub(crate) fn close_popout_for_thread(thread_id: &str, cx: &mut App) {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return;
+    }
+    let removed = cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+        g.opening_threads.remove(thread_id);
+        g.main_scroll_tops.remove(thread_id);
+        g.returned_scroll_tops.remove(thread_id);
+        g.returned_draft_resync.remove(thread_id);
+        g.entries.remove(thread_id)
+    });
+    if let Some(entry) = removed {
+        if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &entry.last_frame) {
+            save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
+        }
+        let handle = entry.handle;
+        let parent = entry.parent_window;
+        cx.defer(move |cx| {
+            let _ = cx.update_window(handle, |_, window, _| {
+                window.remove_window();
+            });
+            let _ = parent.update(cx, |_, cx| cx.notify());
+        });
+    }
+}
+
+/// Unconditionally closes and tears down ALL pop-out chat windows on session lock / sleep.
+pub(crate) fn close_all_popouts_for_lock(cx: &mut App) {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return;
+    }
+    let drained: Vec<PopOutEntry> = cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+        g.lock_generation = g.lock_generation.saturating_add(1);
+        g.opening_threads.clear();
+        std::mem::take(&mut g.entries).into_values().collect()
+    });
+    if drained.is_empty() {
+        return;
+    }
+    cx.defer(move |cx| {
+        for entry in drained {
+            if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &entry.last_frame) {
+                save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
+            }
+            let _ = cx.update_window(entry.handle, |_, window, _| {
+                window.remove_window();
+            });
+            let _ = entry.parent_window.update(cx, |_, cx| cx.notify());
+        }
+    });
+}
+
+/// ONE shared Pop Out / Dock action invoked by toolbar/sidebar buttons and `⌘⇧P / Ctrl+Shift+P`.
+pub(crate) fn execute_popout_command(
+    workspace: &mut WorkspaceWindow,
+    cmd: PopOutCommand,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceWindow>,
+) -> bool {
+    if workspace.session.read(cx).locked {
+        return false;
+    }
+    let ws_snap = workspace.service.workspace_agent_snapshot();
+    let target_cmd = match cmd {
+        PopOutCommand::ToggleActive => {
+            if ws_snap.active_thread_id.is_empty() {
+                return false;
+            }
+            if is_thread_popped_out(&ws_snap.active_thread_id, cx) {
+                PopOutCommand::Dock(ws_snap.active_thread_id)
+            } else {
+                PopOutCommand::PopOutOrFocus(ws_snap.active_thread_id)
+            }
+        }
+        other => other,
+    };
+
+    match target_cmd {
+        PopOutCommand::Dock(thread_id) => dock_thread_from_main(workspace, &thread_id, window, cx),
+        PopOutCommand::PopOutOrFocus(thread_id) => {
+            popout_or_focus_thread(workspace, &thread_id, window, cx)
+        }
+        PopOutCommand::ToggleActive => false,
+    }
+}
+
+fn dock_thread_from_main(
+    workspace: &mut WorkspaceWindow,
+    thread_id: &str,
+    main_window: &mut Window,
+    cx: &mut Context<WorkspaceWindow>,
+) -> bool {
+    if !cx.has_global::<PopOutChatGlobal>() {
+        return false;
+    }
+    let entry_opt = cx.update_global::<PopOutChatGlobal, _>(|g, _| g.entries.remove(thread_id));
+    let Some(entry) = entry_opt else {
+        return false;
+    };
+    let mut returned_draft: Option<String> = None;
+    let mut returned_scroll: Option<ListOffset> = None;
+    let mut latest_frame = entry.last_frame;
+    let _ = cx.update_window(entry.handle, |_, pop_win, cx| {
+        if let Some(fr) = PersistedWindowFrame::capture_windowed(pop_win, cx) {
+            latest_frame = Some(fr);
+        }
+        let _ = entry.view.update(cx, |v, cx| {
+            let live = v.input.read(cx).value().to_string();
+            v.service.workspace_save_thread_draft(&v.thread_id, &live);
+            returned_draft = Some(live);
+            returned_scroll = Some(v.scroller.read(cx).logical_scroll_top());
+            v._stream_task = None;
+        });
+        pop_win.remove_window();
+    });
+    if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &latest_frame) {
+        save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
+    }
+    if let Some(off) = returned_scroll {
+        cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+            g.returned_scroll_tops.insert(thread_id.to_owned(), off);
+            g.returned_draft_resync.insert(thread_id.to_owned());
+        });
+    } else {
+        cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+            g.returned_draft_resync.insert(thread_id.to_owned());
+        });
+    }
+    let prev_active = workspace
+        .service
+        .workspace_agent_snapshot()
+        .active_thread_id;
+    let same_active = prev_active == thread_id;
+    if !same_active && !prev_active.is_empty() && !is_thread_popped_out(&prev_active, cx) {
+        let prev_draft = workspace.chat_input.read(cx).value().to_string();
+        if workspace.is_chat_sphere_visited(cx) || !prev_draft.is_empty() {
+            workspace
+                .service
+                .workspace_save_thread_draft(&prev_active, &prev_draft);
+        }
+    }
+    let next = workspace.service.workspace_select_thread(thread_id);
+    if same_active {
+        let draft_to_show = returned_draft.unwrap_or_else(|| {
+            next.active_thread
+                .as_deref()
+                .map(|t| t.draft.clone())
+                .unwrap_or_default()
+        });
+        workspace.chat_input.update(cx, |inp, cx| {
+            inp.set_value(draft_to_show, main_window, cx);
+        });
+    }
+    workspace.select_sphere(CloakSphere::Chat, main_window, cx);
+    main_window.activate_window();
+    cx.notify();
+    true
+}
+
+fn popout_or_focus_thread(
+    workspace: &mut WorkspaceWindow,
+    thread_id: &str,
+    main_window: &mut Window,
+    cx: &mut Context<WorkspaceWindow>,
+) -> bool {
+    if thread_id.is_empty()
+        || workspace
+            .service
+            .workspace_thread_by_id(thread_id)
+            .is_none()
+    {
+        return false;
+    }
+    PopOutChatGlobal::ensure(cx);
+    if let Some(existing_handle) = cx
+        .global::<PopOutChatGlobal>()
+        .entries
+        .get(thread_id)
+        .map(|e| e.handle)
+    {
+        let _ = cx.update_window(existing_handle, |_, win, _| {
+            win.activate_window();
+        });
+        return true;
+    }
+
+    let (already_opening, lock_gen, initial_scroll) =
+        cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+            let dup = !g.opening_threads.insert(thread_id.to_owned());
+            (
+                dup,
+                g.lock_generation,
+                g.main_scroll_tops.get(thread_id).copied(),
+            )
+        });
+    if already_opening {
+        return true;
+    }
+
+    // Flush main Chat composer draft before detaching ONLY when Chat has been visited or the
+    // composer holds non-empty text (never clobber a persisted/Work draft with pre-visit `""`).
+    let active_now = workspace
+        .service
+        .workspace_agent_snapshot()
+        .active_thread_id;
+    if active_now == thread_id {
+        let live_draft = workspace.chat_input.read(cx).value().to_string();
+        if workspace.is_chat_sphere_visited(cx) || !live_draft.is_empty() {
+            workspace
+                .service
+                .workspace_save_thread_draft(thread_id, &live_draft);
+        }
+    }
+
+    let thread_title = workspace
+        .service
+        .workspace_thread_by_id(thread_id)
+        .map(|t| t.title.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Cloak Chat".into());
+
+    let interactive = !cfg!(test) && !workspace.service.is_fixture_mode();
+    let frame_data_dir = interactive.then(|| workspace.service.data_dir());
+    let (display_id, window_bounds) = frame_data_dir
+        .as_deref()
+        .map(|dir| load_clamped_window_bounds(dir, POPOUT_WINDOW_FRAME, cx))
+        .unwrap_or_else(|| default_window_bounds(POPOUT_WINDOW_FRAME, cx));
+
+    let svc = workspace.service.clone();
+    let tid = thread_id.to_owned();
+    let parent_win_id = workspace.window_id.clone();
+    let parent_entity = cx.weak_entity();
+    let parent_handle = main_window.window_handle();
+
+    let tid_for_view = tid.clone();
+    let parent_for_view = parent_entity.clone();
+    let parent_win_id_view = parent_win_id.clone();
+    let svc_for_view = svc.clone();
+    let frame_dir_for_view = frame_data_dir.clone();
+
+    let open_task = gpui_kit::open_window(
+        WindowOptions {
+            display_id,
+            window_bounds: Some(window_bounds),
+            window_min_size: Some(POPOUT_WINDOW_FRAME.min_size()),
+            titlebar: Some(TitlebarOptions {
+                title: Some(format!("Cloak · {}", end_truncate(&thread_title, 44)).into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        cx,
+        move |window, cx| {
+            cx.new(|cx| {
+                PopOutChatWindow::new(
+                    PopOutLaunchSpec {
+                        service: svc_for_view,
+                        thread_id: tid_for_view,
+                        parent_window_id: parent_win_id_view,
+                        parent_entity: parent_for_view,
+                        parent_handle,
+                        initial_scroll,
+                        frame_data_dir: frame_dir_for_view,
+                    },
+                    window,
+                    cx,
+                )
+            })
+        },
+    );
+
+    cx.spawn(async move |_weak, cx| {
+        let opened = open_task.await;
+        cx.update(|cx| {
+            PopOutChatGlobal::ensure(cx);
+            let stale_gen = cx.global::<PopOutChatGlobal>().lock_generation != lock_gen;
+            let still_exists = svc.workspace_thread_by_id(&tid).is_some();
+            let locked_now = svc.snapshot().is_ok_and(|s| s.locked);
+            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                g.opening_threads.remove(&tid);
+            });
+            let Ok((win_handle, view_entity)) = opened else {
+                return;
+            };
+            if stale_gen || !still_exists || locked_now {
+                let _ = cx.update_window(win_handle, |_, w, _| {
+                    w.remove_window();
+                });
+                return;
+            }
+            let initial_frame = cx
+                .update_window(win_handle, |_, w, cx| {
+                    PersistedWindowFrame::capture_windowed(w, cx)
+                })
+                .ok()
+                .flatten();
+            let live_win_id = win_handle.window_id();
+            let tid_close = tid.clone();
+            let parent_close = parent_entity.clone();
+            let close_sub = cx.on_window_closed(move |cx, closed_id| {
+                if closed_id == live_win_id && cx.has_global::<PopOutChatGlobal>() {
+                    let removed = cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                        let matches = g
+                            .entries
+                            .get(&tid_close)
+                            .is_some_and(|e| e.window_id == closed_id);
+                        if matches {
+                            g.returned_draft_resync.insert(tid_close.clone());
+                            g.entries.remove(&tid_close)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(entry) = removed {
+                        if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &entry.last_frame)
+                        {
+                            save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
+                        }
+                        let par = parent_close.clone();
+                        cx.defer(move |cx| {
+                            let _ = par.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                }
+            });
+            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                g.entries.insert(
+                    tid.clone(),
+                    PopOutEntry {
+                        handle: win_handle,
+                        window_id: live_win_id,
+                        view: view_entity.downgrade(),
+                        parent_window: parent_entity.clone(),
+                        last_frame: initial_frame,
+                        frame_data_dir,
+                        _close_sub: close_sub,
+                    },
+                );
+            });
+            let _ = parent_entity.update(cx, |_, cx| cx.notify());
+        });
+    })
+    .detach();
+
+    true
+}
+
+/// Focused single-conversation secondary GPUI window strictly bound to `thread_id`.
+struct PopOutChatWindow {
+    service: DesktopService,
+    thread_id: String,
+    parent_window_id: String,
+    parent_entity: WeakEntity<WorkspaceWindow>,
+    parent_handle: AnyWindowHandle,
+    frame_data_dir: Option<PathBuf>,
+    closed_cleanly: bool,
+    focus_handle: FocusHandle,
+    input: Entity<InputState>,
+    scroller: Entity<MessageScrollerState>,
+    scroller_count: usize,
+    restored_draft_run_gen: u64,
+    status_notice: Option<String>,
+    subscriber: Arc<Mutex<EventSubscriber>>,
+    _stream_task: Option<Task<()>>,
+    _subs: Vec<Subscription>,
+}
+
+impl PopOutChatWindow {
+    fn new(spec: PopOutLaunchSpec, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let PopOutLaunchSpec {
+            service,
+            thread_id,
+            parent_window_id,
+            parent_entity,
+            parent_handle,
+            initial_scroll,
+            frame_data_dir,
+        } = spec;
+        let initial_thread = service.workspace_thread_by_id(&thread_id);
+        let initial_draft = initial_thread
+            .as_deref()
+            .map(|t| t.draft.clone())
+            .unwrap_or_default();
+        let initial_count = initial_thread.as_deref().map_or(0, |t| t.messages.len());
+        let initial_run_gen = initial_thread
+            .as_deref()
+            .map_or(0, |t| t.active_run_generation);
+
+        let focus_handle = cx.focus_handle();
+        let input = cx.new(|cx| {
+            let mut st = cloak_ui_kit::cap_input_len(
+                InputState::new(window, cx)
+                    .placeholder("Message in popped-out conversation (Enter to send)..."),
+                cloak_ui_kit::INPUT_MAX_LONG,
+            );
+            if !initial_draft.is_empty() {
+                st.set_value(initial_draft, window, cx);
+            }
+            st
+        });
+        let scroller = cx.new(|cx| {
+            let mut sc =
+                MessageScrollerState::new(initial_count, cx).with_uniform_item_height(px(84.));
+            if let Some(off) = initial_scroll
+                && off.item_ix < initial_count
+            {
+                sc.scroll_to_offset(off, cx);
+            } else if initial_count > 0 {
+                sc.scroll_to_end(cx);
+            }
+            sc
+        });
+
+        let input_sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let val = state.read(cx).value().to_string();
+                    this.service
+                        .workspace_save_thread_draft(&this.thread_id, &val);
+                }
+                InputEvent::PressEnter { secondary, shift } if !secondary && !shift => {
+                    this.send_draft(window, cx);
+                }
+                _ => {}
+            },
+        );
+
+        let subscriber = service.subscribe(32);
+        let wakeup_rx = subscriber
+            .lock()
+            .expect("popout subscriber lock")
+            .wakeup_receiver();
+        let my_handle = window.window_handle();
+        let my_win_id = my_handle.window_id();
+        let weak_close = cx.weak_entity();
+        let close_sub = cx.on_window_closed(move |cx, closed_id| {
+            if closed_id == my_win_id {
+                let weak = weak_close.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, _| {
+                        this._stream_task = None;
+                    });
+                });
+            }
+        });
+
+        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
+            if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
+                && cx.has_global::<PopOutChatGlobal>()
+            {
+                let tid = this.thread_id.clone();
+                cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                    if let Some(e) = g.entries.get_mut(&tid) {
+                        e.last_frame = Some(frame);
+                    }
+                });
+            }
+        });
+
+        let weak_should_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = weak_should_close.update(cx, |this, cx| {
+                this.flush_before_os_close(window, cx);
+            });
+            true
+        });
+
+        let stream_task = cx.spawn(async move |weak_self, cx| {
+            while wakeup_rx.recv().await.is_ok() {
+                let keep_going = cx.update_window(my_handle, |_, window, cx| {
+                    weak_self.update(cx, |this, cx| {
+                        let _ = this.service.drain_subscriber(&this.subscriber);
+                        let locked = this.service.snapshot().is_ok_and(|s| s.locked);
+                        let missing = this
+                            .service
+                            .workspace_thread_by_id(&this.thread_id)
+                            .is_none();
+                        if locked || missing {
+                            this._stream_task = None;
+                            window.remove_window();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                });
+                if !matches!(keep_going, Ok(Ok(true))) {
+                    break;
+                }
+            }
+        });
+
+        let input_fh = input.focus_handle(cx);
+        window.focus(&input_fh, cx);
+
+        let mut subs = vec![input_sub, close_sub, bounds_sub];
+        if let Some(dir) = frame_data_dir.clone() {
+            subs.extend(attach_window_frame_debounced_quit(
+                dir,
+                POPOUT_WINDOW_FRAME,
+                window,
+                cx,
+            ));
+        }
+        Self {
+            service,
+            thread_id,
+            parent_window_id,
+            parent_entity,
+            parent_handle,
+            frame_data_dir,
+            closed_cleanly: false,
+            focus_handle,
+            input,
+            scroller,
+            scroller_count: initial_count,
+            restored_draft_run_gen: initial_run_gen,
+            status_notice: None,
+            subscriber,
+            _stream_task: Some(stream_task),
+            _subs: subs,
+        }
+    }
+
+    fn flush_before_os_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed_cleanly {
+            return;
+        }
+        self.closed_cleanly = true;
+        let live_draft = self.input.read(cx).value().to_string();
+        if self
+            .service
+            .workspace_thread_by_id(&self.thread_id)
+            .is_some()
+        {
+            self.service
+                .workspace_save_thread_draft(&self.thread_id, &live_draft);
+        }
+        let scroll_top = self.scroller.read(cx).logical_scroll_top();
+        let current_frame = PersistedWindowFrame::capture_windowed(window, cx);
+        let tid = self.thread_id.clone();
+        let removed = if cx.has_global::<PopOutChatGlobal>() {
+            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                g.returned_scroll_tops.insert(tid.clone(), scroll_top);
+                g.returned_draft_resync.insert(tid.clone());
+                g.entries.remove(&tid)
+            })
+        } else {
+            None
+        };
+        let dir_opt = removed
+            .as_ref()
+            .and_then(|e| e.frame_data_dir.as_ref())
+            .or(self.frame_data_dir.as_ref());
+        let frame_opt =
+            current_frame.or_else(|| removed.as_ref().and_then(|e| e.last_frame.clone()));
+        if let (Some(dir), Some(frame)) = (dir_opt, frame_opt) {
+            save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, &frame);
+        }
+        self._stream_task = None;
+        let par = self.parent_entity.clone();
+        cx.defer(move |cx| {
+            let _ = par.update(cx, |_, cx| cx.notify());
+        });
+    }
+
+    fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.input.read(cx).value().to_string();
+        if draft.trim().is_empty() {
+            return;
+        }
+        match self
+            .service
+            .workspace_submit_turn_for_thread_checked(&self.thread_id, &draft)
+        {
+            Ok(
+                TurnSubmissionOutcome::Dispatched { .. }
+                | TurnSubmissionOutcome::Queued { .. }
+                | TurnSubmissionOutcome::AwaitingDisclosure { .. },
+            ) => {
+                self.status_notice = None;
+                self.input
+                    .update(cx, |inp, cx| inp.set_value("", window, cx));
+            }
+            Ok(TurnSubmissionOutcome::Rejected { reason, .. }) => {
+                self.status_notice = Some(reason);
+            }
+            Err(err) => {
+                self.status_notice = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn stop_active_run(&mut self, cx: &mut Context<Self>) {
+        let _ = self
+            .service
+            .workspace_stop_thread_run(&self.thread_id, None);
+        self.status_notice = Some("Stopping active run...".into());
+        cx.notify();
+    }
+
+    fn cancel_pending_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self
+            .service
+            .workspace_cancel_pending_thread_review(&self.thread_id)
+        {
+            Ok(_) => {
+                if self.input.read(cx).value().is_empty()
+                    && let Some(thread) = self.service.workspace_thread_by_id(&self.thread_id)
+                    && !thread.draft.is_empty()
+                {
+                    self.restored_draft_run_gen = thread.active_run_generation;
+                    let restored = thread.draft.clone();
+                    self.input
+                        .update(cx, |inp, cx| inp.set_value(restored, window, cx));
+                }
+                self.status_notice = Some("Request cancelled — nothing was sent.".into());
+            }
+            Err(err) => {
+                self.status_notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn dock_self(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed_cleanly {
+            return;
+        }
+        self.closed_cleanly = true;
+        let live_draft = self.input.read(cx).value().to_string();
+        self.service
+            .workspace_save_thread_draft(&self.thread_id, &live_draft);
+        let scroll_top = self.scroller.read(cx).logical_scroll_top();
+        let current_frame = PersistedWindowFrame::capture_windowed(window, cx);
+        let tid = self.thread_id.clone();
+        let parent_entity = self.parent_entity.clone();
+        let parent_handle = self.parent_handle;
+
+        let removed = if cx.has_global::<PopOutChatGlobal>() {
+            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                g.returned_scroll_tops.insert(tid.clone(), scroll_top);
+                g.returned_draft_resync.insert(tid.clone());
+                g.entries.remove(&tid)
+            })
+        } else {
+            None
+        };
+        let dir_opt = removed
+            .as_ref()
+            .and_then(|e| e.frame_data_dir.as_ref())
+            .or(self.frame_data_dir.as_ref());
+        let frame_opt =
+            current_frame.or_else(|| removed.as_ref().and_then(|e| e.last_frame.clone()));
+        if let (Some(dir), Some(frame)) = (dir_opt, frame_opt) {
+            save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, &frame);
+        }
+
+        self._stream_task = None;
+        window.remove_window();
+
+        cx.defer(move |cx| {
+            cx.activate(true);
+            let _ = cx.update_window(parent_handle, |_, main_win, cx| {
+                main_win.activate_window();
+                let _ = parent_entity.update(cx, |ws, cx| {
+                    let prev_active = ws.service.workspace_agent_snapshot().active_thread_id;
+                    let same_active = prev_active == tid;
+                    if !same_active
+                        && !prev_active.is_empty()
+                        && !is_thread_popped_out(&prev_active, cx)
+                    {
+                        let prev_draft = ws.chat_input.read(cx).value().to_string();
+                        if ws.is_chat_sphere_visited(cx) || !prev_draft.is_empty() {
+                            ws.service
+                                .workspace_save_thread_draft(&prev_active, &prev_draft);
+                        }
+                    }
+                    let _ = ws.service.workspace_select_thread(&tid);
+                    if same_active {
+                        ws.chat_input.update(cx, |inp, cx| {
+                            inp.set_value(live_draft.clone(), main_win, cx);
+                        });
+                    }
+                    ws.dismiss_command_wheel(main_win, cx);
+                    ws.dismiss_quick_bar(main_win, cx);
+                    ws.select_sphere(CloakSphere::Chat, main_win, cx);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    fn sync_scroller_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        if self.scroller_count == count {
+            return;
+        }
+        let prev = self.scroller_count;
+        self.scroller_count = count;
+        self.scroller.update(cx, |sc, cx| {
+            if count > prev && count - prev <= 16 {
+                sc.append(count - prev, cx);
+            } else {
+                sc.reset(count, cx);
+            }
+        });
+    }
+
+    fn posture_badge(&self, thread: &ConversationThread) -> (String, PrivacyBadgeTone) {
+        let snap = self.service.snapshot().ok();
+        let offline = snap.as_ref().is_some_and(|s| s.offline_session_enforced);
+        let profile = snap
+            .as_ref()
+            .map(|s| s.security_profile)
+            .unwrap_or(SecurityProfile::LocalOnly);
+        if offline {
+            return ("Strict Offline".into(), PrivacyBadgeTone::LocalOnly);
+        }
+        if let Some(lock) = &thread.locked_route {
+            let tone = if lock.is_cloud {
+                PrivacyBadgeTone::PrivateCloud
+            } else {
+                PrivacyBadgeTone::LocalOnly
+            };
+            return (lock.privacy_label.clone(), tone);
+        }
+        match profile {
+            SecurityProfile::LocalOnly => ("On this device".into(), PrivacyBadgeTone::LocalOnly),
+            SecurityProfile::AnonCloud => {
+                ("Anonymous cloud".into(), PrivacyBadgeTone::AnonymousTor)
+            }
+            SecurityProfile::PrivateCloud => {
+                ("Cloud allowed".into(), PrivacyBadgeTone::PrivateCloud)
+            }
+        }
+    }
+}
+
+impl Focusable for PopOutChatWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PopOutChatWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
+            && cx.has_global::<PopOutChatGlobal>()
+        {
+            let tid = self.thread_id.clone();
+            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                if let Some(e) = g.entries.get_mut(&tid) {
+                    e.last_frame = Some(frame);
+                }
+            });
+        }
+
+        if self.service.snapshot().is_ok_and(|s| s.locked) {
+            self._stream_task = None;
+            window.remove_window();
+            return div().id("popout-chat-locked").size_full();
+        }
+        let Some(thread) = self.service.workspace_thread_by_id(&self.thread_id) else {
+            self._stream_task = None;
+            window.remove_window();
+            return div().id("popout-chat-closed").size_full();
+        };
+
+        // Restore unsent draft rolled back by an async `NotSent` runtime failure (parity with `chat.rs`).
+        if thread.active_run_generation != self.restored_draft_run_gen
+            && self.input.read(cx).value().is_empty()
+            && !thread.draft.is_empty()
+            && matches!(
+                thread.run_state,
+                AgentRunState::NeedsReview { .. } | AgentRunState::Ready
+            )
+        {
+            let restored = thread.draft.clone();
+            self.restored_draft_run_gen = thread.active_run_generation;
+            self.input
+                .update(cx, |inp, cx| inp.set_value(restored, window, cx));
+        }
+
+        let msg_count = thread.messages.len();
+        self.sync_scroller_count(msg_count, cx);
+        let (posture_label, posture_tone) = self.posture_badge(&thread);
+        let is_running = thread.run_state.is_active();
+        let saved_now = thread.saved;
+        let dock_hotkey = crate::spheres::settings::shortcut_display_for(
+            &self.parent_window_id,
+            &self.service.db_path(),
+            "pop_out_chat",
+            cx,
+        );
+        let messages: Arc<[WorkspaceMessage]> = Arc::clone(&thread.messages);
+        let scroller_state = self.scroller.clone();
+        let activity_text = match &thread.run_state {
+            AgentRunState::Running { activity, .. } => Some(activity.clone()),
+            AgentRunState::Preparing => Some("Preparing model and permissions...".into()),
+            AgentRunState::Applying => Some("Applying reviewed changes...".into()),
+            AgentRunState::Stopping => Some("Stopping cleanly...".into()),
+            _ => None,
+        };
+        let awaiting_approval_reason = match &thread.run_state {
+            AgentRunState::AwaitingApproval { reason } => Some(reason.clone()),
+            _ => None,
+        };
+        let pending_review_detail = if let Some(preview) = &thread.cloud_inspector {
+            Some(format!(
+                "Folder disclosure required before sending excerpts to {} ({}). Nothing has been sent yet.",
+                preview.provider_name, preview.destination_host
+            ))
+        } else if let Some(reason) = awaiting_approval_reason {
+            Some(format!("{reason} Nothing has been sent yet."))
+        } else {
+            thread.pending_mode_upgrade_prompt.clone()
+        };
+        let needs_review = match &thread.run_state {
+            AgentRunState::NeedsReview { reason } => Some(reason.clone()),
+            _ => None,
+        };
+        let review_ready = matches!(thread.run_state, AgentRunState::ReviewReady);
+
+        v_flex()
+            .id("popout-chat-window-root")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let db = this.service.db_path();
+                if crate::spheres::settings::match_shortcut_action(
+                    &this.parent_window_id,
+                    &db,
+                    &ev.keystroke,
+                    cx,
+                )
+                .as_deref()
+                    == Some("pop_out_chat")
+                {
+                    cx.stop_propagation();
+                    this.dock_self(window, cx);
+                }
+            }))
+            .child(
+                h_flex()
+                    .id("popout-chat-toolbar")
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(end_truncate(&thread.title, 34)),
+                            )
+                            .child(privacy_pill(posture_label, posture_tone, cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .flex_wrap()
+                            .child({
+                                let mut b = Button::new("popout-chat-save-toggle")
+                                    .xsmall()
+                                    .label(if saved_now { "Saved" } else { "Unsaved (RAM)" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.service.workspace_set_thread_saved(
+                                            &this.thread_id,
+                                            !saved_now,
+                                        );
+                                        cx.notify();
+                                    }));
+                                b = if saved_now { b.primary() } else { b.ghost() };
+                                b
+                            })
+                            .child(
+                                Button::new("popout-chat-dock-btn")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(format!("Return ({dock_hotkey})"))
+                                    .tooltip("Return this conversation to the main window")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dock_self(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(thread.persistence_error.clone(), |el, err| {
+                el.child(div().px_3().pt_2().child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "Encrypted chat history error",
+                    Some(err.into()),
+                    cx,
+                )))
+            })
+            .when_some(pending_review_detail, |el, detail| {
+                el.child(
+                    h_flex()
+                        .id("popout-chat-pending-review-bar")
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .pt_2()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(div().flex_1().min_w_0().child(notice_banner(
+                            NoticeTone::SecurityOrange,
+                            "Return to Chat to review this request",
+                            Some(detail.into()),
+                            cx,
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(
+                                    Button::new("popout-chat-review-return-btn")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Return to Chat")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.dock_self(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("popout-chat-review-cancel-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_pending_review(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when_some(needs_review, |el, msg| {
+                el.child(
+                    h_flex()
+                        .id("popout-chat-needs-review-bar")
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .pt_2()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(div().flex_1().min_w_0().child(notice_banner(
+                            NoticeTone::SecurityOrange,
+                            "Chat Notice",
+                            Some(msg.into()),
+                            cx,
+                        )))
+                        .child(
+                            Button::new("popout-chat-needs-review-return-btn")
+                                .xsmall()
+                                .ghost()
+                                .label("Return to Chat")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dock_self(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when(review_ready, |el| {
+                el.child(
+                    h_flex()
+                        .id("popout-chat-review-ready-bar")
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .pt_2()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(div().flex_1().min_w_0().child(notice_banner(
+                            NoticeTone::SecurityOrange,
+                            "Return to Chat to review staged edits",
+                            Some("Proposed file changes have not been written to disk yet.".into()),
+                            cx,
+                        )))
+                        .child(
+                            Button::new("popout-chat-review-ready-return-btn")
+                                .xsmall()
+                                .primary()
+                                .label("Return to Chat")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.dock_self(window, cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.status_notice.clone(), |el, msg| {
+                el.child(div().px_3().pt_2().child(notice_banner(
+                    NoticeTone::SecurityOrange,
+                    "Chat Notice",
+                    Some(msg.into()),
+                    cx,
+                )))
+            })
+            .when_some(activity_text, |el, activity| {
+                el.child(
+                    h_flex()
+                        .id("popout-chat-running-bar")
+                        .mx_3()
+                        .mt_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded(px(8.))
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().primary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .font_medium()
+                                .child(activity),
+                        )
+                        .child(
+                            Button::new("popout-chat-stop-btn")
+                                .xsmall()
+                                .danger()
+                                .label("Stop")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_active_run(cx);
+                                })),
+                        ),
+                )
+            })
+            .child(
+                v_flex()
+                    .id("popout-chat-transcript")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .p_3()
+                    .overflow_hidden()
+                    .map(|area| {
+                        if msg_count == 0 {
+                            area.items_center().justify_center().child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(concat!(
+                                        "Popped-out conversation stays bound to this thread ",
+                                        "even when the main window switches chats or spheres.",
+                                    )),
+                            )
+                        } else {
+                            area.child(
+                                MessageScroller::new(
+                                    "popout-chat-message-scroller",
+                                    scroller_state,
+                                    move |index, _, cx| {
+                                        let Some(msg) = messages.get(index) else {
+                                            return div().into_any_element();
+                                        };
+                                        let is_user = msg.role == "user";
+                                        let mid = msg.id;
+                                        v_flex()
+                                            .id(format!("popout-msg-{mid}"))
+                                            .w_full()
+                                            .min_w_0()
+                                            .p_2p5()
+                                            .gap_1()
+                                            .rounded(px(10.))
+                                            .bg(if is_user {
+                                                cx.theme().secondary
+                                            } else {
+                                                cx.theme().background
+                                            })
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "{} · {} · {}",
+                                                        if is_user { "You" } else { "Cloak" },
+                                                        msg.mode.label(),
+                                                        msg.created_at
+                                                    )),
+                                            )
+                                            .child(if !is_user {
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .text_sm()
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(
+                                                        SelectableText::new(
+                                                            format!("popout-msg-sel-{mid}"),
+                                                            msg.content.clone(),
+                                                        )
+                                                        .document_order(mid),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                TextView::markdown(
+                                                    format!("popout-msg-md-{mid}"),
+                                                    msg.content.clone(),
+                                                )
+                                                .selectable(true)
+                                                .into_any_element()
+                                            })
+                                            .when(!msg.citations.is_empty(), |card| {
+                                                card.child(
+                                                    h_flex().w_full().gap_1().flex_wrap().children(
+                                                        msg.citations.iter().map(|c| {
+                                                            div()
+                                                                .px_1p5()
+                                                                .py_0p5()
+                                                                .rounded_sm()
+                                                                .bg(cx.theme().secondary)
+                                                                .border_1()
+                                                                .border_color(cx.theme().border)
+                                                                .text_xs()
+                                                                .text_color(
+                                                                    cx.theme().muted_foreground,
+                                                                )
+                                                                .child(middle_truncate(c, 34))
+                                                        }),
+                                                    ),
+                                                )
+                                            })
+                                            .into_any_element()
+                                    },
+                                )
+                                .flex_1()
+                                .min_h_0(),
+                            )
+                        }
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("popout-chat-composer")
+                    .w_full()
+                    .min_w_0()
+                    .p_3()
+                    .gap_2()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .child(
+                        Input::new(&self.input)
+                            .id("popout-chat-draft-input")
+                            .flex_1(),
+                    )
+                    .child(if is_running {
+                        Button::new("popout-chat-send-btn")
+                            .small()
+                            .danger()
+                            .label("Stop")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stop_active_run(cx);
+                            }))
+                    } else {
+                        Button::new("popout-chat-send-btn")
+                            .small()
+                            .primary()
+                            .label("Send")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.send_draft(window, cx);
+                            }))
+                    }),
+            )
+    }
+}

@@ -1,0 +1,653 @@
+//! Shared Cloak UI Kit primitives over GPUI Kit `1.0+`.
+//!
+//! Implements `docs/design-guide.md` (Apple macOS System Settings craft):
+//! calm neutral grouped surfaces with hairline borders, strict color discipline,
+//! Okabe-Ito colorblind-safe privacy posture badges, safe formatters,
+//! opt-in Agent Details cards, and dev-only `/break-ui` `BreakUiMode`.
+
+extern crate gpui_kit as gpui;
+
+mod assets;
+mod widgets;
+pub use assets::{
+    BrandLogo, CROWN_13_BLOCKS, CloakAssets, brand_logo, brand_logo_sized, lucide_icon,
+    regents_crown_mark, regents_crown_tile, settings_squircle_spec, squircle_icon,
+    zk_api_circle_mark,
+};
+pub use gpui_kit::assets::IconName as LucideIcon;
+pub use widgets::{
+    Btn, INPUT_MAX_LONG, INPUT_MAX_NAME, INPUT_MAX_PATH, INPUT_MAX_PROMPT, INPUT_MAX_SHORT,
+    QrMatrix, SphereViewRegistry, TextareaCapGuard, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH,
+    WORST_MARKUP, WORST_MULTILINE, WORST_NAME, WORST_SHORT_NAME, WORST_SUFFIX_NAME, WORST_URL,
+    WORST_VIETNAMESE, WORST_ZWJ_EMOJI, WindowStateStore, WindowStoreGlobal, act_btn, action_group,
+    action_row, adaptive_row, banner, bind_break_ui_window_eviction, break_ui_mode_for,
+    break_ui_toolbar, btn, btn_pair, cap_input_len, cap_textarea_entity, capped_input, card_box,
+    check_row, choice_btn, choice_strip, clamped_sheet, col, compact_label, compact_scroll_tabs,
+    dev_preview_banner, empty_group, empty_state_card, encode_qr, ensure_global_window_eviction,
+    grouped_rows, header_bar, icon_choice_btn, input_bar, inset_text_box, kv_group, kv_row, kv_sub,
+    labeled_checkbox, list_or_notice, mark_deep_link_consumed, maybe_group_rows, metrics_rows,
+    modal_frame, muted_card_box, padded_notice, padded_quiet, pick, pipe_parse, progress_bar,
+    qr_code_card, row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs,
+    section_kv, section_sub, selectable_mono, selectable_row, selectable_text,
+    selectable_vlist_row, set_break_ui_mode_for, sidebar_rail, status_pill, sub_surface,
+    switch_row, toggle_btn, v_btn, v_choice, v_ghost, v_primary, v_row_btn, v_scroll, v_toggle,
+    virtual_list_frame, vlist_flex_frame, vlist_row, window_mount_hook, wrap_bar,
+};
+
+/// Single-source compile-time flag enabling dev-only `/break-ui` tooling and preview datasets.
+pub const SHOW_BREAK_UI: bool = cfg!(any(debug_assertions, feature = "fixture-pilot"));
+
+use gpui_kit::base::StyledExt as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    tooltip::Tooltip,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation as _;
+
+/// Dev-only `/break-ui` data-boundary stress mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BreakUiMode {
+    #[default]
+    Normal,
+    WorstCase,
+    Empty,
+    One,
+    Huge,
+}
+
+impl BreakUiMode {
+    pub const ALL: &'static [Self] = &[
+        Self::Normal,
+        Self::WorstCase,
+        Self::Empty,
+        Self::One,
+        Self::Huge,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "Live",
+            Self::WorstCase => "Worst case",
+            Self::Empty => "Empty",
+            Self::One => "One",
+            Self::Huge => "1,000 rows",
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Normal => "break-ui-normal",
+            Self::WorstCase => "break-ui-worst",
+            Self::Empty => "break-ui-empty",
+            Self::One => "break-ui-one",
+            Self::Huge => "break-ui-huge",
+        }
+    }
+}
+
+/// Okabe-Ito colorblind-safe privacy posture tones paired with non-color prefixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyBadgeTone {
+    LocalOnly,
+    AnonymousTor,
+    PrivateCloud,
+    Caution,
+    Neutral,
+}
+
+impl PrivacyBadgeTone {
+    pub const fn accent_hex(self) -> u32 {
+        match self {
+            Self::LocalOnly => 0x009E73,
+            Self::AnonymousTor => 0x56B4E9,
+            Self::PrivateCloud => 0xE69F00,
+            Self::Caution => 0xD55E00,
+            Self::Neutral => 0x6B7280,
+        }
+    }
+
+    pub const fn shape_marker(self) -> &'static str {
+        match self {
+            Self::LocalOnly => "[L]",
+            Self::AnonymousTor => "[T]",
+            Self::PrivateCloud => "[C]",
+            Self::Caution => "[!]",
+            Self::Neutral => "[-]",
+        }
+    }
+}
+
+/// Strict color discipline for notice banners (`docs/design-guide.md §2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeTone {
+    Neutral,
+    InfoBlue,
+    LiveGreen,
+    SecurityOrange,
+    ErrorRed,
+}
+
+impl NoticeTone {
+    pub fn border_hex(self, dark: bool) -> u32 {
+        match (self, dark) {
+            (Self::Neutral, true) => 0x3A3A3C,
+            (Self::Neutral, false) => 0xD1D1D6,
+            (Self::InfoBlue, true) => 0x0A84FF,
+            (Self::InfoBlue, false) => 0x007AFF,
+            (Self::LiveGreen, true) => 0x30D158,
+            (Self::LiveGreen, false) => 0x34C759,
+            (Self::SecurityOrange, true) => 0xFF9F0A,
+            (Self::SecurityOrange, false) => 0xFF9500,
+            (Self::ErrorRed, true) => 0xFF453A,
+            (Self::ErrorRed, false) => 0xFF3B30,
+        }
+    }
+}
+
+/// Standard Element Tier (`docs/design-guide.md §4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElementTier {
+    Surface,
+    Group,
+    Row,
+    Action,
+    Notice,
+}
+
+impl ElementTier {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Surface => "Surface",
+            Self::Group => "Group",
+            Self::Row => "Row",
+            Self::Action => "Action",
+            Self::Notice => "Notice",
+        }
+    }
+}
+
+/// Metadata surfaced when `Settings -> Advanced -> Show Agent Tooltips` is enabled.
+#[derive(Debug, Clone)]
+pub struct AgentDetailsSpec {
+    pub element_id: &'static str,
+    pub tier: ElementTier,
+    pub boundary: &'static str,
+    pub mcp_tools: &'static [&'static str],
+}
+
+impl AgentDetailsSpec {
+    pub fn markdown_summary(&self) -> String {
+        let tools = if self.mcp_tools.is_empty() {
+            "none".to_owned()
+        } else {
+            self.mcp_tools.join(", ")
+        };
+        format!(
+            "Element: `{}` ({})\nBoundary: {}\nMCP tools: {}",
+            self.element_id,
+            self.tier.label(),
+            self.boundary,
+            tools
+        )
+    }
+}
+
+pub(crate) fn rounded_surface(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+/// Renders a quiet muted metadata label.
+pub fn quiet_value(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+pub(crate) fn labeled_stack(title: Div, subtitle: Option<SharedString>, cx: &App) -> Div {
+    v_flex()
+        .gap_0p5()
+        .child(title.text_color(cx.theme().foreground))
+        .when_some(subtitle, |col, sub| col.child(quiet_value(sub, cx)))
+}
+
+/// Renders a compact Okabe-Ito privacy posture pill with explicit text + shape marker.
+pub fn privacy_pill(label: impl Into<SharedString>, tone: PrivacyBadgeTone, cx: &App) -> Div {
+    h_flex()
+        .flex_shrink_0()
+        .max_w_full()
+        .min_w_0()
+        .px_2()
+        .py_0p5()
+        .gap_1()
+        .items_center()
+        .rounded_sm()
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(rgb(tone.accent_hex()))
+        .text_xs()
+        .text_color(cx.theme().foreground)
+        .whitespace_nowrap()
+        .truncate()
+        .child(format!("{} {}", tone.shape_marker(), label.into()))
+}
+
+/// Renders an Apple System Settings grouped surface card (`10px` radius, hairline border).
+pub fn section_card(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
+    rounded_surface(id, cx)
+        .p_3()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(title.into()),
+        )
+        .when_some(subtitle, |c, sub| c.child(quiet_value(sub, cx)))
+}
+
+/// Renders an Apple System Settings section header placed *above* a grouped card.
+pub fn section_header(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    labeled_stack(
+        div().text_sm().font_semibold().child(title.into()),
+        subtitle,
+        cx,
+    )
+    .w_full()
+    .min_w_0()
+}
+
+/// Renders a clean Apple Settings grouped container (`10px` radius, hairline border, vertical rows).
+pub fn settings_group(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
+    rounded_surface(id, cx).overflow_hidden()
+}
+
+/// Renders an inset hairline divider between rows inside `settings_group`.
+pub fn row_divider(cx: &App) -> Div {
+    div().w_full().h(px(1.)).bg(cx.theme().border)
+}
+
+/// Renders a single labeled Apple Settings row with guaranteed flex-overflow safety.
+pub fn settings_row(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    right: impl IntoElement,
+    cx: &App,
+) -> Div {
+    adaptive_row(title, subtitle, right, cx)
+}
+
+/// Renders a disciplined Cloak notice callout (Neutral / InfoBlue / LiveGreen / SecurityOrange / ErrorRed).
+pub fn notice_banner(
+    tone: NoticeTone,
+    title: impl Into<SharedString>,
+    body: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    labeled_stack(
+        div().text_xs().font_semibold().child(title.into()),
+        body,
+        cx,
+    )
+    .w_full()
+    .min_w_0()
+    .px_3()
+    .py_2p5()
+    .gap_1()
+    .rounded(px(10.))
+    .bg(cx.theme().secondary)
+    .border_1()
+    .border_color(rgb(tone.border_hex(cx.theme().is_dark())))
+}
+
+/// Renders a calm sphere page header with title, optional subtitle, and optional right action slot.
+pub fn page_header(
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    right_slot: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    let left = labeled_stack(
+        div().text_lg().font_semibold().child(title.into()),
+        subtitle,
+        cx,
+    )
+    .flex_1()
+    .min_w_0();
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .items_start()
+        .justify_between()
+        .flex_wrap()
+        .child(left)
+        .when_some(right_slot, |el, right| {
+            el.child(h_flex().flex_shrink_0().items_center().gap_2().child(right))
+        })
+}
+
+/// Renders a compact key-value metric cell (tabular, quiet, zero jitter).
+pub fn metric_tile(
+    label: impl Into<SharedString>,
+    value: impl Into<SharedString>,
+    sub: Option<SharedString>,
+    cx: &App,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w(px(130.))
+        .max_w_full()
+        .p_3()
+        .gap_0p5()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(quiet_value(label, cx))
+        .child(
+            div()
+                .min_w_0()
+                .text_base()
+                .font_semibold()
+                .font_features(FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])))
+                .text_color(cx.theme().foreground)
+                .child(value.into()),
+        )
+        .when_some(sub, |t, s| t.child(quiet_value(s, cx)))
+}
+
+/// Formats a plain-text / Markdown Agent Details summary with optional CLI command and endpoint.
+pub fn agent_details_tooltip_text(
+    spec: &AgentDetailsSpec,
+    cli: Option<&str>,
+    endpoint: Option<&str>,
+) -> String {
+    let mut out = spec.markdown_summary();
+    if let Some(cmd) = cli.filter(|s| !s.trim().is_empty()) {
+        out.push_str("\nCLI: `");
+        out.push_str(cmd.trim());
+        out.push('`');
+    }
+    if let Some(url) = endpoint.filter(|s| !s.trim().is_empty()) {
+        out.push_str("\nEndpoint: `");
+        out.push_str(url.trim());
+        out.push('`');
+    }
+    out
+}
+
+/// Builds a structured hover tooltip view displaying Agent Details, MCP tools, CLI, and endpoint.
+pub fn agent_details_tooltip_view(
+    spec: &AgentDetailsSpec,
+    cli: Option<&str>,
+    endpoint: Option<&str>,
+    copy_hint: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyView {
+    let header = format!("{} · {}", spec.element_id, spec.tier.label());
+    let boundary = spec.boundary.to_owned();
+    let tools = if spec.mcp_tools.is_empty() {
+        "MCP: none".to_owned()
+    } else {
+        format!("MCP: {}", spec.mcp_tools.join(", "))
+    };
+    let cli_line = cli
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("CLI: {s}"));
+    let endpoint_line = endpoint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("Endpoint: {s}"));
+
+    Tooltip::element(move |_, cx| {
+        v_flex()
+            .max_w(px(340.))
+            .py_0p5()
+            .gap_0p5()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(Icon::new(IconName::Bot).xsmall())
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(cx.theme().popover_foreground)
+                            .child(header.clone()),
+                    ),
+            )
+            .child(quiet_value(boundary.clone(), cx))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().popover_foreground)
+                    .child(tools.clone()),
+            )
+            .when_some(cli_line.clone(), |el, line| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().popover_foreground)
+                        .child(line),
+                )
+            })
+            .when_some(endpoint_line.clone(), |el, line| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().popover_foreground)
+                        .child(line),
+                )
+            })
+            .when(copy_hint, |el| {
+                el.child(quiet_value("Click to copy for agent", cx))
+            })
+    })
+    .build(window, cx)
+}
+
+/// Renders a compact opt-in hover/copy Agent Details button when `enabled` is true.
+/// Returns `None` when disabled so zero extra elements are mounted.
+pub fn agent_details_badge(
+    id: impl Into<ElementId>,
+    spec: &AgentDetailsSpec,
+    cli: Option<&str>,
+    endpoint: Option<&str>,
+    enabled: bool,
+    cx: &App,
+) -> Option<Button> {
+    if !enabled {
+        return None;
+    }
+    let copy_md = agent_details_tooltip_text(spec, cli, endpoint);
+    let tip_text = format!("{copy_md}\nClick to copy for agent");
+    let a11y_label = format!("Agent Details: {} — click to copy", spec.element_id);
+    Some(
+        Button::new(id)
+            .xsmall()
+            .outline()
+            .h_auto()
+            .px(px(5.))
+            .py(px(2.))
+            .rounded(px(6.))
+            .border_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
+            .accessibility_label(a11y_label)
+            .tooltip(tip_text)
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                cx.write_to_clipboard(ClipboardItem::new_string(copy_md.clone()));
+            })
+            .child(Icon::new(IconName::Bot).xsmall()),
+    )
+}
+
+/// Renders an opt-in Agent Details bar when `show_agent_tooltips` is enabled in Advanced settings.
+pub fn agent_details_strip(
+    spec: &AgentDetailsSpec,
+    on_copy: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let tools = if spec.mcp_tools.is_empty() {
+        "MCP: none".to_owned()
+    } else {
+        format!("MCP: {}", spec.mcp_tools.join(", "))
+    };
+    let tip_spec = spec.clone();
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .px_2p5()
+        .py_1p5()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .rounded(px(8.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark())))
+        .child(
+            h_flex()
+                .id(format!("agent-details-info-{}", spec.element_id))
+                .flex_1()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .tooltip(move |window, cx| {
+                    agent_details_tooltip_view(&tip_spec, None, None, false, window, cx)
+                })
+                .child(Icon::new(IconName::Bot).xsmall())
+                .child(div().text_xs().font_semibold().child(format!(
+                    "{} · {}",
+                    spec.element_id,
+                    spec.tier.label()
+                )))
+                .child(quiet_value(format!("{} · {}", spec.boundary, tools), cx)),
+        )
+        .child(
+            Button::new(format!("agent-copy-{}", spec.element_id))
+                .xsmall()
+                .ghost()
+                .label("Copy for Agent")
+                .tooltip("Copy Agent Details as Markdown")
+                .on_click(on_copy),
+        )
+}
+
+/// Truncates a long identifier, hash, path, or email in the middle by Unicode grapheme clusters.
+pub fn middle_truncate(input: &str, max_chars: usize) -> String {
+    if max_chars < 3 {
+        return end_truncate(input, max_chars);
+    }
+    let graphemes: Vec<&str> = input.graphemes(true).collect();
+    if graphemes.len() <= max_chars {
+        return input.to_owned();
+    }
+    let keep_start = (max_chars - 1) / 2;
+    let keep_end = max_chars - 1 - keep_start;
+    let mut out = graphemes[..keep_start].concat();
+    out.push('…');
+    out.push_str(&graphemes[graphemes.len() - keep_end..].concat());
+    out
+}
+
+/// Truncates trailing metadata cleanly at Unicode grapheme cluster boundaries with an ellipsis.
+pub fn end_truncate(input: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let graphemes: Vec<&str> = input.graphemes(true).collect();
+    if graphemes.len() <= max_chars {
+        return input.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out = graphemes[..max_chars - 1].concat();
+    out.push('…');
+    out
+}
+
+/// Singular/plural formatter so the UI never prints `"1 items"` or `"0 item"`.
+pub fn human_plural(count: usize, singular: &str, plural: &str) -> String {
+    if count == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{} {plural}", format_thousands(count as u64))
+    }
+}
+
+/// Formats integer counts with thousands separators (`1,284`).
+pub fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().enumerate() {
+        if idx > 0 && (s.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Formats byte counts cleanly without raw floats or `NaN`.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * 1024;
+    const GB: u64 = 1024 * 1024 * 1024;
+    const TB: u64 = 1024 * 1024 * 1024 * 1024;
+    if bytes >= TB {
+        format!("{:.1} TB", bytes as f64 / TB as f64)
+    } else if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats integer micro-USD (`1_000_000 = $1.00`) without floating-point drift or double currency tags.
+pub fn format_usd_micros(micros: u64) -> String {
+    if (1..=99).contains(&micros) {
+        return "<$0.0001".to_owned();
+    }
+    let dollars = micros / 1_000_000;
+    let cents = (micros % 1_000_000) / 10_000;
+    let frac = micros % 10_000;
+    if dollars == 0 && cents == 0 && frac > 0 {
+        format!("${}.{:04}", dollars, micros / 100)
+    } else {
+        format!("${}.{:02}", format_thousands(dollars), cents)
+    }
+}

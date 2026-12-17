@@ -1,0 +1,3167 @@
+//! Unified Chat & Nanocode Desktop Agent workspace (`PRD §1.2, §4, §6-§11`, `WP-2A`).
+
+mod break_ui;
+mod details;
+mod picker;
+pub(crate) mod popout;
+mod review;
+mod sidebar;
+mod state;
+
+use self::break_ui::{ChatRenderData, build_worst_case_data, synth_huge_message};
+use self::details::render_details_drawer;
+use self::picker::{
+    render_missing_model_card, render_route_lock_banner, render_two_part_route_picker,
+};
+use self::popout::PopOutCommand;
+use self::review::render_review_card;
+use self::sidebar::render_thread_sidebar;
+use self::state::{ChatUiState, ChatViewCtx, load_sidebar_open, set_sidebar_open};
+pub(crate) use self::state::{is_chat_narrow_320, toggle_chat_narrow_320};
+use crate::state::AppSession;
+use crate::workspace::WorkspaceWindow;
+use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::domains::door_gateway::DoorGatewaySnapshot;
+use cloak_desktop_service::domains::voice::{DictationState, PlaybackState, VoicePackState};
+use cloak_desktop_service::domains::workspace_agent::catalog::ROUTE_CATALOG;
+use cloak_desktop_service::domains::workspace_agent::execution_guest::{
+    CheckOutcome, CheckRecipe, CheckReport, format_command_line, is_javascript,
+};
+use cloak_desktop_service::domains::workspace_agent::normalize_search_text;
+use cloak_desktop_service::domains::workspace_agent::project_commit::{
+    FileDiskState, FileRecoveryStatus, ReviewState,
+};
+use cloak_desktop_service::{
+    AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant, StagedPatch,
+    TurnSubmissionOutcome, WorkspaceMessage, is_check_report_stale,
+};
+use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
+use cloak_ui_kit::{
+    AgentDetailsSpec, BrandLogo, BreakUiMode, ElementTier, INPUT_MAX_NAME, LucideIcon, NoticeTone,
+    PrivacyBadgeTone, SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text, brand_logo,
+    break_ui_mode_for, capped_input, end_truncate, format_bytes, format_thousands,
+    format_usd_micros, human_plural, input_bar, lucide_icon, middle_truncate, notice_banner,
+    privacy_pill, zk_api_circle_mark,
+};
+use gpui_kit::base::{SelectableText, StyledExt as _};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::{Input, InputState},
+    live_region::LiveRegion,
+    message_scroller::MessageScroller,
+    text::TextView,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::sync::Arc;
+use std::time::Instant;
+
+const CHAT_POSTURE_AGENT_SPEC: AgentDetailsSpec = AgentDetailsSpec {
+    element_id: "chat.posture_pill",
+    tier: ElementTier::Notice,
+    boundary: "Effective thread privacy posture and active project grant scope",
+    mcp_tools: &["cloak_get_profile", "cloak_get_projects"],
+};
+
+const CHAT_MODEL_PICKER_AGENT_SPEC: AgentDetailsSpec = AgentDetailsSpec {
+    element_id: "chat.model_picker",
+    tier: ElementTier::Action,
+    boundary: "First-turn route lock; local models run on-device, cloud obeys SecurityProfile",
+    mcp_tools: &["cloak_models_matrix", "cloak_models_adopt_scan"],
+};
+
+fn prompt_chat_path_into_input(
+    options: PathPromptOptions,
+    input: Entity<InputState>,
+    ui: Entity<ChatUiState>,
+    parent: Entity<WorkspaceWindow>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let blocked =
+        parent.read(cx).session.read(cx).locked || parent.read(cx).is_any_break_ui_active(cx);
+    let _ = &ui;
+    if blocked {
+        return;
+    }
+    let win_handle = window.window_handle();
+    let rx = cx.prompt_for_paths(options);
+    cx.spawn(async move |cx| {
+        let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
+        let Some(path) = picked.and_then(|mut v| v.pop()) else {
+            return;
+        };
+        let display = path.to_string_lossy().into_owned();
+        let _ = cx.update_window(win_handle, |_, window, cx| {
+            let still_blocked = parent.read(cx).session.read(cx).locked
+                || parent.read(cx).is_any_break_ui_active(cx);
+            if !still_blocked {
+                input.update(cx, |st, cx| st.set_value(display, window, cx));
+                parent.update(cx, |_, cx| cx.notify());
+            }
+        });
+    })
+    .detach();
+}
+
+impl WorkspaceWindow {
+    pub(crate) fn send_chat_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = self.chat_input.read(cx).value().to_string();
+        if draft.trim().is_empty() {
+            return;
+        }
+        let accepted = matches!(
+            self.service.workspace_submit_turn_checked(&draft),
+            Ok(TurnSubmissionOutcome::Dispatched { .. }
+                | TurnSubmissionOutcome::Queued { .. }
+                | TurnSubmissionOutcome::AwaitingDisclosure { .. })
+        );
+        // Preserve draft whenever a turn is blocked by offline/policy/missing-model/attachment.
+        // `workspace_agent` is the single authoritative turn handler; `ChatReplayState` /
+        // `append_chat_user_message` stay reserved for explicit perf/replay benchmarking.
+        if accepted {
+            self.chat_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_chat_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        ChatSphereSurface {
+            parent: cx.entity().clone(),
+            service: self.service.clone(),
+            chat_input: self.chat_input.clone(),
+            session: self.session.clone(),
+            prefs_header: self.render_chat_preferences_header(cx).into_any_element(),
+        }
+    }
+}
+
+#[derive(IntoElement)]
+struct ChatSphereSurface {
+    parent: Entity<WorkspaceWindow>,
+    service: DesktopService,
+    chat_input: Entity<InputState>,
+    session: Entity<AppSession>,
+    prefs_header: AnyElement,
+}
+
+impl RenderOnce for ChatSphereSurface {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let win_id = self.parent.read(cx).window_id.clone();
+        let saved_sidebar_open = load_sidebar_open(&win_id, window, cx);
+        let ui = window.use_keyed_state("cloak-chat-ui-state", cx, |window, cx| {
+            let mut st = ChatUiState::new(window, cx);
+            st.sidebar_open = saved_sidebar_open;
+            st
+        });
+        let live_toggle_seq = self.parent.read(cx).chat_sidebar_toggle_seq;
+        let last_toggle_seq =
+            window.use_keyed_state("cloak-chat-sidebar-toggle-seq", cx, |_, _| live_toggle_seq);
+        if *last_toggle_seq.read(cx) != live_toggle_seq {
+            last_toggle_seq.update(cx, |seq, _| *seq = live_toggle_seq);
+            let next = ui.update(cx, |u, _| {
+                u.sidebar_open = !u.sidebar_open;
+                u.sidebar_open
+            });
+            set_sidebar_open(&win_id, next, window, cx);
+        }
+        let find_input = window.use_keyed_state("cloak-chat-guest-find-input", cx, |window, cx| {
+            capped_input(
+                window,
+                cx,
+                "Text to find inside selected files...",
+                INPUT_MAX_NAME,
+            )
+        });
+        let ws = self.service.workspace_agent_snapshot();
+        let voice_snap = self.service.voice_snapshot();
+        let sess = self.session.read(cx).clone();
+        let break_mode = break_ui_mode_for(&win_id, cx);
+        let narrow_320 = is_chat_narrow_320(&win_id, cx);
+        let sidebar_open = ui.read(cx).sidebar_open && !narrow_320;
+        let details_open = ui.read(cx).details_open && !narrow_320;
+        let show_prefs_strip = ui.read(cx).show_prefs_strip;
+        let toast_text = ui.read(cx).status_toast.as_ref().map(|(_, t)| t.clone());
+
+        let render_data = build_worst_case_data(ws.active_thread.as_ref(), break_mode)
+            .unwrap_or_else(|| {
+                let active = ws.active_thread.clone();
+                let count = active.as_deref().map_or(0, |t| t.messages.len());
+                ChatRenderData {
+                    thread_key: format!("live:{}", ws.active_thread_id),
+                    thread_summaries: ws.thread_summaries.clone(),
+                    active_thread: active,
+                    virtual_message_count: count,
+                    is_huge_virtual_10k: false,
+                    huge_patch_override: None,
+                }
+            });
+
+        // Synchronize GPUI Kit virtualized scroller and cached DiffState (only recomputes diff
+        // string when `(patch_id, candidate_digest)` actually changes!).
+        let active_patch_for_sync = render_data.huge_patch_override.as_ref().or_else(|| {
+            render_data
+                .active_thread
+                .as_deref()
+                .and_then(|t| t.staged_patch.as_ref())
+        });
+        let scroller_key = render_data.thread_key.clone();
+        let scroller_count = render_data.virtual_message_count;
+        let diff_sync_args = active_patch_for_sync.and_then(|p| {
+            ui.read(cx)
+                .needs_diff_sync(&p.patch_id, &p.candidate_digest)
+                .then(|| {
+                    (
+                        p.patch_id.clone(),
+                        p.candidate_digest.clone(),
+                        p.combined_unified_diff(),
+                    )
+                })
+        });
+        // Preserve prior thread's draft on external thread switch (e.g. Work -> Chat handoff),
+        // resync composer after a bound pop-out closes/docks, AND restore any draft rolled back
+        // by an async `NotSent` runtime failure.
+        if break_mode == BreakUiMode::Normal {
+            let prev_draft_tid = ui.read(cx).active_draft_thread_id.clone();
+            let restored_gen = ui.read(cx).restored_draft_run_gen;
+            let live_draft = self.chat_input.read(cx).value().to_string();
+            let active_srv = ws.active_thread.as_deref();
+            let popout_returned = popout::take_returned_draft_resync(&ws.active_thread_id, cx);
+            if prev_draft_tid != ws.active_thread_id {
+                if ui.read(cx).dictation_generation.is_some() {
+                    let _ = self.service.voice_stop_dictation();
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = None;
+                        u.last_synced_dictated_draft.clear();
+                    });
+                }
+                let next_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
+                if !prev_draft_tid.is_empty() {
+                    if !popout::is_thread_popped_out(&prev_draft_tid, cx) {
+                        self.service
+                            .workspace_save_thread_draft(&prev_draft_tid, &live_draft);
+                    }
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(next_draft, window, cx);
+                    });
+                } else if let Some(prev_srv_tid) = ws.previous_active_thread_id.as_deref()
+                    && prev_srv_tid != ws.active_thread_id
+                {
+                    if !live_draft.is_empty() && !popout::is_thread_popped_out(prev_srv_tid, cx) {
+                        self.service
+                            .workspace_save_thread_draft(prev_srv_tid, &live_draft);
+                    }
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(next_draft, window, cx);
+                    });
+                } else if (live_draft.is_empty() && !next_draft.is_empty()) || popout_returned {
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(next_draft, window, cx);
+                    });
+                }
+                ui.update(cx, |u, _| {
+                    u.active_draft_thread_id = ws.active_thread_id.clone();
+                    u.restored_draft_run_gen = active_srv.map_or(0, |t| t.active_run_generation);
+                });
+            } else if popout_returned {
+                let fresh_draft = active_srv.map(|t| t.draft.clone()).unwrap_or_default();
+                if live_draft != fresh_draft {
+                    self.chat_input.update(cx, |inp, cx| {
+                        inp.set_value(fresh_draft, window, cx);
+                    });
+                }
+            } else if let Some(t) = active_srv
+                && t.active_run_generation != restored_gen
+                && live_draft.is_empty()
+                && !t.draft.is_empty()
+                && matches!(
+                    t.run_state,
+                    AgentRunState::NeedsReview { .. } | AgentRunState::Ready
+                )
+            {
+                let restored = t.draft.clone();
+                let gen_now = t.active_run_generation;
+                self.chat_input.update(cx, |inp, cx| {
+                    inp.set_value(restored, window, cx);
+                });
+                ui.update(cx, |u, _| {
+                    u.restored_draft_run_gen = gen_now;
+                });
+            }
+            // Refresh whole-thread Unicode sidebar search cache ONLY when query, thread revision,
+            // active thread ID, pop-out ownership, or live active composer draft changes (off-lock
+            // scan with live draft override so erasing a saved draft eliminates ghost matches).
+            let search_raw = ui.read(cx).search_input.read(cx).value().to_string();
+            let draft_now = self.chat_input.read(cx).value().to_string();
+            let active_popped_out = !ws.active_thread_id.is_empty()
+                && popout::is_thread_popped_out(&ws.active_thread_id, cx);
+            let needs_search_refresh = {
+                let u = ui.read(cx);
+                u.search_cache_query != search_raw
+                    || u.search_cache_revision != ws.search_revision
+                    || (!search_raw.trim().is_empty()
+                        && (u.search_cache_live_draft != draft_now
+                            || u.search_cache_active_thread_id != ws.active_thread_id
+                            || u.search_cache_active_popped_out != active_popped_out))
+            };
+            if needs_search_refresh {
+                let q_norm = normalize_search_text(&search_raw);
+                let matched = if q_norm.is_empty() {
+                    None
+                } else {
+                    // When the active thread is popped out, its live draft lives in the pop-out
+                    // window (synced into service `t.draft`), NOT in the hidden main `chat_input`.
+                    let active_override = (!ws.active_thread_id.is_empty() && !active_popped_out)
+                        .then_some((ws.active_thread_id.as_str(), draft_now.as_str()));
+                    Some(
+                        self.service
+                            .workspace_search_thread_ids_with_draft(&search_raw, active_override),
+                    )
+                };
+                ui.update(cx, |u, _| {
+                    u.search_cache_query = search_raw;
+                    u.search_cache_revision = ws.search_revision;
+                    u.search_cache_live_draft = draft_now;
+                    u.search_cache_active_thread_id = ws.active_thread_id.clone();
+                    u.search_cache_active_popped_out = active_popped_out;
+                    u.search_cache_matched_ids = matched;
+                });
+            }
+        }
+        if let Some(active_gen) = ui.read(cx).dictation_generation {
+            let current_input = self.chat_input.read(cx).value().to_string();
+            let last_synced = ui.read(cx).last_synced_dictated_draft.clone();
+            match &voice_snap.dictation_state {
+                DictationState::Listening {
+                    composed_draft,
+                    generation,
+                    ..
+                } if *generation == active_gen => {
+                    if current_input != last_synced {
+                        // User manually edited draft while listening: sync into service first so
+                        // subsequent dictation chunks append instead of clobbering manual edits.
+                        self.service
+                            .voice_sync_live_draft(active_gen, &current_input);
+                        ui.update(cx, |u, _| {
+                            u.last_synced_dictated_draft = current_input;
+                        });
+                    } else if composed_draft != &last_synced {
+                        let next_draft = composed_draft.clone();
+                        self.chat_input.update(cx, |inp, cx| {
+                            inp.set_value(next_draft.clone(), window, cx);
+                        });
+                        ui.update(cx, |u, _| {
+                            u.last_synced_dictated_draft = next_draft;
+                        });
+                    }
+                }
+                DictationState::Error { reason } => {
+                    let msg = reason.clone();
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = None;
+                        u.bump_gen_and_toast(msg);
+                    });
+                }
+                DictationState::Idle => {
+                    if let Some((done_gen, final_draft)) = &voice_snap.dictation_last_completed
+                        && *done_gen == active_gen
+                        && current_input == last_synced
+                        && final_draft != &last_synced
+                    {
+                        let next_draft = final_draft.clone();
+                        self.chat_input.update(cx, |inp, cx| {
+                            inp.set_value(next_draft.clone(), window, cx);
+                        });
+                        ui.update(cx, |u, _| {
+                            u.last_synced_dictated_draft = next_draft;
+                        });
+                    }
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = None;
+                    });
+                }
+                DictationState::Listening { .. } => {
+                    // Another surface superseded our dictation generation; detach cleanly.
+                    ui.update(cx, |u, _| {
+                        u.dictation_generation = None;
+                    });
+                }
+            }
+        }
+        match &voice_snap.playback_state {
+            PlaybackState::Error { reason } => {
+                if ui.read(cx).last_playback_error.as_deref() != Some(reason.as_str()) {
+                    let msg = reason.clone();
+                    ui.update(cx, |u, _| {
+                        u.last_playback_error = Some(msg.clone());
+                        u.bump_gen_and_toast(msg);
+                    });
+                }
+            }
+            _ => {
+                if ui.read(cx).last_playback_error.is_some() {
+                    ui.update(cx, |u, _| {
+                        u.last_playback_error = None;
+                    });
+                }
+            }
+        }
+        let returned_scroll = (break_mode == BreakUiMode::Normal)
+            .then(|| popout::take_returned_scroll_top(&ws.active_thread_id, cx))
+            .flatten();
+        ui.update(cx, |u, cx| {
+            u.sync_scroller(&scroller_key, scroller_count, returned_scroll, cx);
+            if let Some((pid, dig, diff_txt)) = diff_sync_args {
+                u.sync_diff(&pid, &dig, &diff_txt, cx);
+            }
+        });
+        if break_mode == BreakUiMode::Normal && !ws.active_thread_id.is_empty() {
+            let live_top = ui.read(cx).scroller.read(cx).logical_scroll_top();
+            popout::record_main_scroll_top(&ws.active_thread_id, live_top, cx);
+        }
+
+        let active_thread_arc = render_data.active_thread.clone();
+        let active_thread = active_thread_arc.as_deref();
+        let active_grant = active_thread.and_then(|t| {
+            t.project_grant_id
+                .as_deref()
+                .and_then(|gid| ws.grants.iter().find(|g| g.id == gid))
+        });
+
+        let live_announcement = build_live_announcement(active_thread);
+        let view_ctx = ChatViewCtx {
+            ws: &ws,
+            voice: &voice_snap,
+            sess: &sess,
+            ui: &ui,
+            chat_input: &self.chat_input,
+            service: &self.service,
+            parent: &self.parent,
+        };
+
+        let body = v_flex()
+            .id("chat-sphere-surface")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(cx.theme().background)
+            // AccessKit live region announcing meaningful state transitions ONLY (never tokens).
+            .child(
+                LiveRegion::new("chat-run-live-region", live_announcement)
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
+            // Top workspace bar: drawer, project pill, posture, model picker, usage, credits,
+            // Phone Handoff, Pop-Out/Dock, Mode Settings, 1-Click Paranoid, Details, BreakUI
+            .child(render_top_workspace_bar(
+                active_thread,
+                active_grant,
+                &view_ctx,
+                cx,
+            ))
+            // Preserved AI Profile / Juniper header strip (keeps existing acceptance tests 100% live)
+            .when(show_prefs_strip, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .pt_2()
+                        .child(self.prefs_header),
+                )
+            })
+            .when_some(toast_text, |el, msg| {
+                el.child(
+                    div().px_3().pt_1().child(
+                        div()
+                            .id("chat-status-toast")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(cx.theme().secondary)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(msg),
+                    ),
+                )
+            })
+            .child(
+                h_flex()
+                    .id("chat-workspace-split")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(sidebar_open, |el| {
+                        el.child(render_thread_sidebar(
+                            &render_data.thread_summaries,
+                            active_thread,
+                            &view_ctx,
+                            cx,
+                        ))
+                    })
+                    .child(render_center_column(
+                        &render_data,
+                        active_thread,
+                        active_grant,
+                        &find_input,
+                        &view_ctx,
+                        cx,
+                    ))
+                    .when(details_open, |el| {
+                        if let Some(t) = active_thread {
+                            el.child(render_details_drawer(t, active_grant, &view_ctx, cx))
+                        } else {
+                            el
+                        }
+                    }),
+            );
+
+        if narrow_320 {
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .bg(cx.theme().secondary)
+                .child(
+                    div()
+                        .w(px(320.))
+                        .h_full()
+                        .border_x_1()
+                        .border_color(cx.theme().border)
+                        .overflow_hidden()
+                        .child(body),
+                )
+                .into_any_element()
+        } else {
+            body.into_any_element()
+        }
+    }
+}
+
+fn chat_route_brand_mark(route_id: &str, size_px: f32, cx: &App) -> AnyElement {
+    let is_dark = cx.theme().is_dark();
+    let logo = match route_id {
+        "zkapi" => return zk_api_circle_mark(size_px, cx),
+        "near" => Some(BrandLogo::Near),
+        "phala" => Some(BrandLogo::Phala),
+        "venice" => Some(BrandLogo::Venice),
+        "surplus" => Some(BrandLogo::Surplus),
+        "tempo" => Some(BrandLogo::Boundless),
+        "pearl" => Some(BrandLogo::Pearl),
+        "prime_inference" => Some(BrandLogo::Prime),
+        "openrouter" => Some(BrandLogo::OpenRouter),
+        "engy" => Some(BrandLogo::Engy),
+        "deepinfra" => Some(BrandLogo::DeepInfra),
+        "akashml" => Some(BrandLogo::AkashMl),
+        "malibu" => Some(BrandLogo::Malibu),
+        "antseed" => Some(BrandLogo::Antseed),
+        "chutes" => Some(BrandLogo::Chutes),
+        "orbio_incognito" | "orbio_gateway" => Some(BrandLogo::Orbio),
+        "opengradient_private" | "opengradient_verified" => Some(BrandLogo::OpenGradient),
+        _ => None,
+    };
+    if let Some(mark) = logo {
+        brand_logo(mark, size_px, is_dark)
+    } else {
+        let icon = if route_id == "blackthorn" {
+            LucideIcon::Cpu
+        } else {
+            LucideIcon::Laptop
+        };
+        lucide_icon(icon, size_px)
+            .text_color(cx.theme().muted_foreground)
+            .into_any_element()
+    }
+}
+
+fn render_picker_brand_strip(
+    thread: &ConversationThread,
+    selected_group: &str,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &App,
+) -> Stateful<Div> {
+    let profile = view_ctx.sess.security_profile;
+    let offline = view_ctx.sess.offline_session_enforced;
+    let active_route = thread
+        .locked_route
+        .as_ref()
+        .map(|l| l.route_id.as_str())
+        .unwrap_or(thread.selected_route_id.as_str());
+    let first_local = view_ctx
+        .ws
+        .local_models
+        .iter()
+        .find(|m| m.running || (m.installed && m.runnable_on_host))
+        .or_else(|| view_ctx.ws.local_models.first());
+    h_flex()
+        .id("chat-picker-brand-strip")
+        .w_full()
+        .min_w_0()
+        .px_2()
+        .py_1p5()
+        .gap_1p5()
+        .flex_wrap()
+        .items_center()
+        .rounded(px(8.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .children(
+            ROUTE_CATALOG
+                .iter()
+                .filter(|r| r.provider_group == selected_group)
+                .map(|r| {
+                    let is_active = r.route_id == active_route;
+                    let allowed = r.is_allowed(profile, offline);
+                    let target_model: Option<(String, String)> = if r.route_id == "local" {
+                        first_local.map(|m| (m.model_id.clone(), m.display_name.clone()))
+                    } else {
+                        r.models
+                            .first()
+                            .map(|m| (m.id.to_owned(), m.display_name.to_owned()))
+                    };
+                    let can_select = allowed && target_model.is_some();
+                    let svc = view_ctx.service.clone();
+                    let par = view_ctx.parent.clone();
+                    let ui_c = view_ctx.ui.clone();
+                    let rid = r.route_id.to_owned();
+                    let is_cloud = r.is_cloud;
+                    let mut chip = Button::new(format!("chat-picker-brand-{}", r.route_id))
+                        .xsmall()
+                        .disabled(!can_select)
+                        .accessibility_label(r.display_name)
+                        .on_click(move |_, _, cx| {
+                            if let Some((mid, mname)) = target_model.as_ref() {
+                                let _ = svc.workspace_request_route_change_with_id(
+                                    &rid,
+                                    Some(mid),
+                                    mname,
+                                    is_cloud,
+                                );
+                                ui_c.update(cx, |u, cx| {
+                                    u.picker_open = false;
+                                    cx.notify();
+                                });
+                                par.update(cx, |_, cx| cx.notify());
+                            }
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(!allowed, |d| d.opacity(0.45))
+                                .child(chat_route_brand_mark(r.route_id, 14.0, cx))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .when(is_active, |d| d.font_semibold())
+                                        .child(r.display_name),
+                                ),
+                        );
+                    chip = if is_active {
+                        chip.primary()
+                    } else {
+                        chip.ghost()
+                    };
+                    chip
+                }),
+        )
+}
+
+fn build_live_announcement(thread: Option<&ConversationThread>) -> String {
+    let Some(t) = thread else {
+        return "No active conversation.".into();
+    };
+    match &t.run_state {
+        AgentRunState::Ready => String::new(),
+        AgentRunState::Preparing => "Preparing request.".into(),
+        AgentRunState::Running { activity, .. } => format!("Working: {activity}"),
+        AgentRunState::AwaitingApproval { reason } => format!("Approval required: {reason}"),
+        AgentRunState::ReviewReady => "Staged changes ready for review. Nothing saved yet.".into(),
+        AgentRunState::Applying => "Applying reviewed changes.".into(),
+        AgentRunState::Verified { summary } => summary.clone(),
+        AgentRunState::NeedsReview { reason } => format!("Needs review: {reason}"),
+        AgentRunState::Stopping => "Stopping active run.".into(),
+        AgentRunState::Stopped => "Stopped.".into(),
+        AgentRunState::Reconciling { reason } => format!("Reconciling: {reason}"),
+    }
+}
+
+fn render_top_workspace_bar(
+    thread: Option<&ConversationThread>,
+    grant: Option<&ProjectGrant>,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &mut App,
+) -> Stateful<Div> {
+    let sess = view_ctx.sess;
+    let ui = view_ctx.ui;
+    let service = view_ctx.service;
+    let parent = view_ctx.parent;
+    let ui_read = ui.read(cx);
+    let win_id = parent.read(cx).window_id.clone();
+    let narrow_320 = is_chat_narrow_320(&win_id, cx);
+    let door_snap = service.door_gateway_snapshot();
+    let (posture_text, posture_tone) =
+        build_posture_summary(thread, grant, sess, &door_snap, narrow_320);
+    let model_label = thread
+        .map(|t| {
+            if t.selected_model.trim().is_empty() {
+                "No local model".to_owned()
+            } else {
+                end_truncate(&t.selected_model, 26)
+            }
+        })
+        .unwrap_or_else(|| "No local model".into());
+    let details_open = ui_read.details_open;
+    let sidebar_open = ui_read.sidebar_open;
+    let break_mode = break_ui_mode_for(&win_id, cx);
+    let paranoid_on = door_snap.paranoid.enabled;
+    let active_tid = thread.map(|t| t.id.clone()).unwrap_or_default();
+    let is_popped_out = !active_tid.is_empty() && popout::is_thread_popped_out(&active_tid, cx);
+    let db_path = service.db_path();
+    let show_agent_tooltips =
+        !sess.locked && WorkspaceWindow::settings_show_agent_tooltips_for(&win_id, &db_path, cx);
+    let door_port = door_snap.bound_port.unwrap_or(door_snap.configured_port);
+    let models_endpoint = format!("http://127.0.0.1:{door_port}/v1/models");
+    let popout_hotkey =
+        crate::spheres::settings::shortcut_display_for(&win_id, &db_path, "pop_out_chat", cx);
+    let effective_route = thread
+        .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
+        .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
+        .unwrap_or("local")
+        .to_owned();
+    let is_cloud_route = effective_route != "local" && effective_route != "external_local";
+    let cloud_allowed = !sess.offline_session_enforced && sess.security_profile.allows_any_cloud();
+    let project_label = match grant.filter(|g| !g.revoked) {
+        Some(g) => format!("Project: {}", end_truncate(&g.name, 16)),
+        None => "No Project".to_owned(),
+    };
+    let (usage_label, credits_label) = build_toolbar_usage_and_credits(thread, cloud_allowed);
+
+    h_flex()
+        .id("chat-top-workspace-bar")
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2()
+        .gap_2()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .flex_wrap()
+                .min_w_0()
+                .child({
+                    let ui_c = ui.clone();
+                    let win_id_sb = win_id.clone();
+                    Button::new("chat-toggle-sidebar")
+                        .xsmall()
+                        .ghost()
+                        .label(if sidebar_open { "Hide chats" } else { "Chats" })
+                        .on_click(move |_, window, cx| {
+                            let next = ui_c.update(cx, |u, cx| {
+                                u.sidebar_open = !u.sidebar_open;
+                                cx.notify();
+                                u.sidebar_open
+                            });
+                            set_sidebar_open(&win_id_sb, next, window, cx);
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    Button::new("chat-toolbar-project-pill")
+                        .xsmall()
+                        .ghost()
+                        .label(project_label)
+                        .tooltip("Manage project scopes and memory in Local -> Projects")
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(
+                                    CloakDestination::Local {
+                                        sub: LocalSubRoute::MemoryProjects,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                })
+                .child(privacy_pill(posture_text, posture_tone, cx))
+                .when_some(
+                    agent_details_badge(
+                        "agent-badge-chat-posture",
+                        &CHAT_POSTURE_AGENT_SPEC,
+                        Some("cloak capabilities --json"),
+                        Some(&format!("http://127.0.0.1:{door_port}/v1/context/capabilities")),
+                        show_agent_tooltips,
+                        cx,
+                    ),
+                    |el, badge| el.child(badge),
+                )
+                .child({
+                    let ui_c = ui.clone();
+                    let svc_p = service.clone();
+                    let picker_label = format!("Model: {model_label}");
+                    Button::new("chat-open-model-picker")
+                        .xsmall()
+                        .ghost()
+                        .accessibility_label(picker_label.clone())
+                        .when(show_agent_tooltips, |b| {
+                            b.tooltip(agent_details_tooltip_text(
+                                &CHAT_MODEL_PICKER_AGENT_SPEC,
+                                Some("cloak mcp-bridge"),
+                                Some(&models_endpoint),
+                            ))
+                        })
+                        .on_click(move |_, _, cx| {
+                            let opening = !ui_c.read(cx).picker_open;
+                            if opening {
+                                svc_p.workspace_refresh_local_models_async();
+                            }
+                            ui_c.update(cx, |u, cx| {
+                                u.picker_open = !u.picker_open;
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(chat_route_brand_mark(&effective_route, 14.0, cx))
+                                .child(div().text_xs().child(picker_label)),
+                        )
+                })
+                .when_some(
+                    agent_details_badge(
+                        "agent-badge-chat-model-picker",
+                        &CHAT_MODEL_PICKER_AGENT_SPEC,
+                        Some("cloak mcp-bridge"),
+                        Some(&models_endpoint),
+                        show_agent_tooltips,
+                        cx,
+                    ),
+                    |el, badge| el.child(badge),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .flex_wrap()
+                .child({
+                    let par = parent.clone();
+                    let ui_c = ui.clone();
+                    Button::new("chat-toolbar-usage-pill")
+                        .xsmall()
+                        .ghost()
+                        .label(usage_label)
+                        .tooltip(if is_cloud_route && cloud_allowed {
+                            "Inspect thread token usage and Cloud Activity"
+                        } else {
+                            "Inspect thread turn receipts in Details"
+                        })
+                        .on_click(move |_, window, cx| {
+                            if is_cloud_route && cloud_allowed {
+                                par.update(cx, |v, cx| {
+                                    let _ = v.navigate_destination(
+                                        CloakDestination::Cloud {
+                                            sub: CloudSubRoute::Activity,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            } else {
+                                ui_c.update(cx, |u, cx| {
+                                    u.details_open = true;
+                                    cx.notify();
+                                });
+                            }
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    Button::new("chat-toolbar-credits-readout")
+                        .xsmall()
+                        .ghost()
+                        .label(credits_label)
+                        .tooltip("Open Cloud & Credits balances and spend caps")
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(
+                                    CloakDestination::Cloud {
+                                        sub: CloudSubRoute::Overview,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    Button::new("chat-toolbar-phone-handoff")
+                        .xsmall()
+                        .ghost()
+                        .label("Phone Handoff")
+                        .tooltip("Pair Regents Mobile or hand off conversations to your phone")
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(
+                                    CloakDestination::Regents {
+                                        sub: RegentsSubRoute::Companion,
+                                        item_id: None,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    let tid = active_tid.clone();
+                    let mut btn = Button::new("chat-toolbar-popout-toggle")
+                        .xsmall()
+                        .disabled(tid.is_empty())
+                        .label(if is_popped_out {
+                            format!("Dock ({popout_hotkey})")
+                        } else {
+                            format!("Pop Out ({popout_hotkey})")
+                        })
+                        .tooltip(if is_popped_out {
+                            format!("Return conversation to Main Window ({popout_hotkey})")
+                        } else {
+                            format!("Open conversation in a separate window ({popout_hotkey})")
+                        })
+                        .on_click(move |_, window, cx| {
+                            let cmd = if is_popped_out {
+                                PopOutCommand::Dock(tid.clone())
+                            } else {
+                                PopOutCommand::PopOutOrFocus(tid.clone())
+                            };
+                            par.update(cx, |v, cx| {
+                                let _ = popout::execute_popout_command(v, cmd, window, cx);
+                            });
+                        });
+                    btn = if is_popped_out {
+                        btn.primary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn
+                })
+                .child({
+                    let par = parent.clone();
+                    let route_copy = effective_route.clone();
+                    Button::new("chat-toolbar-mode-settings")
+                        .xsmall()
+                        .ghost()
+                        .label("Mode Settings")
+                        .tooltip(if is_cloud_route {
+                            "Manage Cloud route settings and credentials"
+                        } else {
+                            "Manage Local Models and on-device engines"
+                        })
+                        .on_click(move |_, window, cx| {
+                            let dest = if is_cloud_route {
+                                CloakDestination::Cloud {
+                                    sub: CloudSubRoute::from_alias(&route_copy)
+                                        .unwrap_or(CloudSubRoute::Overview),
+                                }
+                            } else {
+                                CloakDestination::Local {
+                                    sub: LocalSubRoute::Models,
+                                }
+                            };
+                            par.update(cx, |v, cx| {
+                                let _ = v.navigate_destination(dest, window, cx);
+                            });
+                        })
+                })
+                .child({
+                    let par = parent.clone();
+                    let in_break = break_mode != BreakUiMode::Normal;
+                    let is_locked = sess.locked;
+                    let mut btn = Button::new("chat-paranoid-toggle")
+                        .xsmall()
+                        .disabled(in_break || is_locked)
+                        .label(if paranoid_on {
+                            "Paranoid: ON"
+                        } else {
+                            "Paranoid Mode"
+                        })
+                        .accessibility_label(if is_locked {
+                            "Unlock Cloak to change Paranoid Mode"
+                        } else if paranoid_on {
+                            "Paranoid: ON"
+                        } else {
+                            "Paranoid Mode"
+                        })
+                        .tooltip(if is_locked {
+                            "Unlock Cloak to change Paranoid Mode"
+                        } else if in_break {
+                            "Disabled while BreakUI preview is active"
+                        } else if paranoid_on {
+                            "Turn off Paranoid Mode and restore previous posture"
+                        } else {
+                            "Enable 1-click Paranoid Mode (Anonymous cloud, Tor cover traffic, prompt rewriting)"
+                        })
+                        .on_click(move |_, _, cx| {
+                            if in_break || is_locked {
+                                return;
+                            }
+                            par.update(cx, |v, cx| {
+                                v.toggle_paranoid_mode_from_ui(!paranoid_on, cx);
+                            });
+                        });
+                    btn = if paranoid_on {
+                        btn.danger()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn
+                })
+                .child({
+                    let ui_c = ui.clone();
+                    let mut btn = Button::new("chat-details-toggle")
+                        .xsmall()
+                        .label("Details")
+                        .on_click(move |_, _, cx| {
+                            ui_c.update(cx, |u, cx| {
+                                u.details_open = !u.details_open;
+                                cx.notify();
+                            });
+                        });
+                    btn = if details_open {
+                        btn.primary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn
+                }),
+        )
+}
+
+fn build_toolbar_usage_and_credits(
+    thread: Option<&ConversationThread>,
+    cloud_allowed: bool,
+) -> (String, String) {
+    let Some(t) = thread else {
+        return ("0 turns".into(), "Credits".into());
+    };
+    let total_tokens: u64 = t
+        .turn_receipts
+        .iter()
+        .map(|r| r.input_tokens.unwrap_or(0) + r.output_tokens.unwrap_or(0))
+        .sum();
+    let turns = t.turn_receipts.len();
+    let usage = if total_tokens > 0 {
+        format!("{} tok", format_thousands(total_tokens))
+    } else if turns > 0 {
+        format!("{turns} {}", if turns == 1 { "turn" } else { "turns" })
+    } else {
+        "Usage: 0".into()
+    };
+    let credits = if !cloud_allowed {
+        "Credits · Local".into()
+    } else if t.estimated_cost_micros > 0 {
+        format!("Credits · {}", format_usd_micros(t.estimated_cost_micros))
+    } else {
+        "Credits · $0.00".into()
+    };
+    (usage, credits)
+}
+
+fn build_posture_summary(
+    thread: Option<&ConversationThread>,
+    grant: Option<&ProjectGrant>,
+    sess: &AppSession,
+    door: &DoorGatewaySnapshot,
+    narrow_320: bool,
+) -> (String, PrivacyBadgeTone) {
+    let effective_route = thread
+        .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
+        .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
+        .unwrap_or("local");
+    let paranoid_label;
+    let base = if door.paranoid.enabled {
+        let tone = if sess.offline_session_enforced {
+            PrivacyBadgeTone::LocalOnly
+        } else {
+            PrivacyBadgeTone::AnonymousTor
+        };
+        paranoid_label = if sess.offline_session_enforced {
+            "Paranoid · Offline · RAM only".to_owned()
+        } else {
+            format!("Paranoid · {}", door.paranoid.status.pill_label)
+        };
+        (paranoid_label.as_str(), tone)
+    } else if sess.offline_session_enforced {
+        ("Strict Offline", PrivacyBadgeTone::LocalOnly)
+    } else if effective_route == "external_local" {
+        // PRD §7.3.5: Distinguish built-in on-device engine from an external loopback server.
+        ("Loopback server", PrivacyBadgeTone::PrivateCloud)
+    } else if let Some(lock) = thread.and_then(|t| t.locked_route.as_ref()) {
+        if lock.is_cloud {
+            (lock.privacy_label.as_str(), PrivacyBadgeTone::PrivateCloud)
+        } else {
+            ("On this device", PrivacyBadgeTone::LocalOnly)
+        }
+    } else {
+        match sess.security_profile {
+            SecurityProfile::LocalOnly => ("On this device", PrivacyBadgeTone::LocalOnly),
+            SecurityProfile::AnonCloud => ("Anonymous cloud", PrivacyBadgeTone::AnonymousTor),
+            SecurityProfile::PrivateCloud => ("Cloud allowed", PrivacyBadgeTone::PrivateCloud),
+        }
+    };
+    let raw = match grant {
+        Some(g) if !g.revoked => format!(
+            "{} · {} · Changes need approval",
+            base.0,
+            end_truncate(&g.name, if narrow_320 { 12 } else { 20 })
+        ),
+        _ => base.0.to_owned(),
+    };
+    let max_len = if narrow_320 { 28 } else { 52 };
+    (end_truncate(&raw, max_len), base.1)
+}
+
+fn render_center_column(
+    data: &ChatRenderData,
+    thread: Option<&ConversationThread>,
+    grant: Option<&ProjectGrant>,
+    find_input: &Entity<InputState>,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &App,
+) -> Stateful<Div> {
+    if !view_ctx.parent.read(cx).is_any_break_ui_active(cx)
+        && let Some(t) = thread
+        && popout::is_thread_popped_out(&t.id, cx)
+    {
+        return render_popped_out_placeholder_card(t, view_ctx.parent, cx);
+    }
+    let ws = view_ctx.ws;
+    let ui = view_ctx.ui;
+    let picker_open = ui.read(cx).picker_open;
+    let folder_picker_open = ui.read(cx).folder_picker_open;
+    let service = view_ctx.service;
+    let parent = view_ctx.parent;
+    let in_break_ui = parent.read(cx).is_any_break_ui_active(cx);
+    let paranoid_banner = (!in_break_ui)
+        .then(|| service.door_gateway_snapshot().paranoid)
+        .filter(|p| p.enabled);
+    let active_patch = data
+        .huge_patch_override
+        .as_ref()
+        .or_else(|| thread.and_then(|t| t.staged_patch.as_ref()));
+
+    v_flex()
+        .id("chat-center-column")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .p_3()
+        .gap_2p5()
+        .overflow_hidden()
+        // Optional 2-part Cloud Provider / Model Picker with bundled provider brand marks
+        .when(picker_open, |el| {
+            if let Some(t) = thread {
+                let selected_group = ui.read(cx).picker_group.clone();
+                el.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .gap_1p5()
+                        .child(render_picker_brand_strip(t, &selected_group, view_ctx, cx))
+                        .child(render_two_part_route_picker(t, view_ctx, cx)),
+                )
+            } else {
+                el
+            }
+        })
+        // First-Turn Route Lock banner
+        .when_some(
+            thread.and_then(|t| render_route_lock_banner(t, view_ctx, cx)),
+            |el, banner| el.child(banner),
+        )
+        // Per-thread persistence/delete error banner (NEVER hide save errors behind "Encrypted")
+        .when_some(
+            thread.and_then(|t| t.persistence_error.clone()),
+            |el, err_msg| {
+                el.child(notice_banner(
+                    NoticeTone::ErrorRed,
+                    "Encrypted chat history error — check storage permissions",
+                    Some(err_msg.into()),
+                    cx,
+                ))
+            },
+        )
+        // Paranoid Mode honest readiness / prerequisite banner
+        .when_some(paranoid_banner, |el, p| {
+            let (tone, body) = match p.status.missing_prerequisite {
+                Some(ref prereq) => (NoticeTone::SecurityOrange, prereq.clone()),
+                None if view_ctx.sess.offline_session_enforced => (
+                    NoticeTone::InfoBlue,
+                    format!(
+                        "{} · {} Ephemeral history locked on.",
+                        p.status.live_readiness, p.status.reason
+                    ),
+                ),
+                None => (
+                    NoticeTone::InfoBlue,
+                    format!(
+                        "{} · Ephemeral history · Cover traffic & review-before-send locked on.",
+                        p.status.live_readiness
+                    ),
+                ),
+            };
+            el.child(notice_banner(
+                tone,
+                format!("Paranoid Mode · {}", p.status.pill_label),
+                Some(body.into()),
+                cx,
+            ))
+        })
+        // Store-level cold-restart load error banner (kept distinct from healthy active threads)
+        .when_some(ws.storage_load_error.clone(), |el, load_err| {
+            el.child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Could not load one or more earlier saved chats from disk",
+                Some(load_err.into()),
+                cx,
+            ))
+        })
+        // Isolated Work thread notice + deep-link Return to Work (`Work -> Chat` handoff)
+        .when_some(
+            thread.filter(|t| t.exclude_personal_context || t.return_destination.is_some()),
+            |el, t| {
+                let dest = t.return_destination.clone();
+                let par = parent.clone();
+                let mut label =
+                    "Isolated Work thread · Local only · Personal AI Profile excluded".to_owned();
+                if let Some(ctx) = t.work_source_context.as_deref() {
+                    label.push_str(&format!(" · {ctx}"));
+                }
+                if let Some(task) = t.work_task_id.as_deref() {
+                    label.push_str(&format!(" ({task})"));
+                }
+                el.child(
+                    h_flex()
+                        .id("chat-isolated-work-banner")
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label),
+                        )
+                        .when_some(dest, |row, link| {
+                            row.child(
+                                Button::new("chat-return-to-work")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Return to Work")
+                                    .on_click(move |_, window, cx| {
+                                        par.update(cx, |v, cx| {
+                                            let _ = v.apply_deep_link(&link, window, cx);
+                                        });
+                                    }),
+                            )
+                        }),
+                )
+            },
+        )
+        // Ask -> Agent explicit upgrade prompt (never silent!)
+        .when_some(
+            thread.and_then(|t| t.pending_mode_upgrade_prompt.clone()),
+            |el, note| {
+                let svc = service.clone();
+                let par = parent.clone();
+                el.child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(notice_banner(
+                            NoticeTone::InfoBlue,
+                            "Switch to Agent to inspect files and propose edits?",
+                            Some(note.into()),
+                            cx,
+                        ))
+                        .child(
+                            Button::new("chat-upgrade-to-agent")
+                                .xsmall()
+                                .primary()
+                                .label("Switch to Agent")
+                                .on_click(move |_, _, cx| {
+                                    let _ = svc.workspace_set_mode(ChatMode::Agent);
+                                    par.update(cx, |_, cx| cx.notify());
+                                }),
+                        ),
+                )
+            },
+        )
+        // Cloud Folder Disclosure pre-flight approval card (`PRD §4.2, §7.3`)
+        .when_some(
+            thread.and_then(|t| t.cloud_inspector.clone()),
+            |el, preview| {
+                let svc_ok = service.clone();
+                let svc_ex = service.clone();
+                let svc_loc = service.clone();
+                let par_ok = parent.clone();
+                let par_ex = parent.clone();
+                let par_loc = parent.clone();
+                el.child(
+                    v_flex()
+                        .id("chat-cloud-disclosure-card")
+                        .gap_1p5()
+                        .child(notice_banner(
+                            NoticeTone::SecurityOrange,
+                            format!(
+                                "Send folder excerpts to {} ({})?",
+                                preview.provider_name, preview.destination_host
+                            ),
+                            Some(
+                                format!(
+                                    "Eligible: {} · Excluded: {} · Cap: {} · Est: {}",
+                                    preview.eligible_categories.join("; "),
+                                    preview.excluded_categories.join("; "),
+                                    format_usd_micros(preview.spend_cap_micros),
+                                    format_usd_micros(preview.estimated_cost_micros)
+                                )
+                                .into(),
+                            ),
+                            cx,
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("chat-cloud-approve-send")
+                                        .xsmall()
+                                        .primary()
+                                        .label("Approve & Send")
+                                        .on_click(move |_, _, cx| {
+                                            let _ = svc_ok
+                                                .workspace_resolve_cloud_disclosure(true, false);
+                                            par_ok.update(cx, |_, cx| cx.notify());
+                                        }),
+                                )
+                                .child(
+                                    Button::new("chat-cloud-exclude-folder")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Exclude folder")
+                                        .on_click(move |_, _, cx| {
+                                            let _ = svc_ex
+                                                .workspace_resolve_cloud_disclosure(false, true);
+                                            par_ex.update(cx, |_, cx| cx.notify());
+                                        }),
+                                )
+                                .child({
+                                    let ui_loc = ui.clone();
+                                    let inp_loc = view_ctx.chat_input.clone();
+                                    let pending_txt =
+                                        thread.and_then(|t| t.pending_cloud_prompt.clone());
+                                    Button::new("chat-cloud-continue-local")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Continue locally in new chat")
+                                        .on_click(move |_, window, cx| {
+                                            let _ = svc_loc
+                                                .workspace_resolve_cloud_disclosure(false, false);
+                                            let next = svc_loc.workspace_start_new_chat_for_route(
+                                                "local",
+                                                "",
+                                                pending_txt.as_deref(),
+                                            );
+                                            let next_draft = next
+                                                .active_thread
+                                                .as_deref()
+                                                .map(|t| t.draft.clone())
+                                                .unwrap_or_default();
+                                            inp_loc.update(cx, |s, cx| {
+                                                s.set_value(next_draft, window, cx)
+                                            });
+                                            ui_loc.update(cx, |u, _| {
+                                                u.active_draft_thread_id = next.active_thread_id;
+                                            });
+                                            par_loc.update(cx, |_, cx| cx.notify());
+                                        })
+                                }),
+                        ),
+                )
+            },
+        )
+        // While running: single plain activity line + instant <150ms Stop + Steer/Queue with Cancel
+        .when_some(thread.filter(|t| t.run_state.is_active()), |el, t| {
+            el.child(render_running_activity_bar(t, ui, service, parent, cx))
+        })
+        // Queued follow-up pill when run finished/stopped so queued text is never stranded invisibly
+        .when_some(
+            thread
+                .filter(|t| !t.run_state.is_active() && !t.queued_followups.is_empty())
+                .map(|t| (t.queued_followups[0].clone(), t.queued_followups.len())),
+            |el, (q_text, q_count)| {
+                let svc_clr = service.clone();
+                let par_clr = parent.clone();
+                let inp_load = view_ctx.chat_input.clone();
+                let svc_load = service.clone();
+                let par_load = parent.clone();
+                let badge = if q_count > 1 {
+                    format!("Queued follow-up ready (1 of {q_count}): \"{q_text}\"")
+                } else {
+                    format!("Queued follow-up ready: \"{q_text}\"")
+                };
+                el.child(
+                    h_flex()
+                        .id("chat-queued-followup-ready-bar")
+                        .w_full()
+                        .min_w_0()
+                        .px_2p5()
+                        .py_1p5()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(badge),
+                        )
+                        .child(
+                            Button::new("chat-queued-load-composer")
+                                .xsmall()
+                                .primary()
+                                .label("Edit / Send")
+                                .on_click(move |_, window, cx| {
+                                    if let Some(popped) =
+                                        svc_load.workspace_take_next_queued_followup()
+                                    {
+                                        let cur = inp_load.read(cx).value().to_string();
+                                        let merged = if cur.trim().is_empty() {
+                                            popped
+                                        } else {
+                                            format!("{} {}", cur.trim_end(), popped)
+                                        };
+                                        inp_load
+                                            .update(cx, |s, cx| s.set_value(merged, window, cx));
+                                    }
+                                    par_load.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                        .child(
+                            Button::new("chat-queued-dismiss")
+                                .xsmall()
+                                .ghost()
+                                .label("Dismiss")
+                                .on_click(move |_, _, cx| {
+                                    let _ = svc_clr.workspace_dismiss_next_queued_followup();
+                                    par_clr.update(cx, |_, cx| cx.notify());
+                                }),
+                        ),
+                )
+            },
+        )
+        // Compaction summary pill (user-visible retention summary, zero hidden reasoning)
+        .when_some(
+            thread.and_then(|t| t.compacted_summary.clone()),
+            |el, summary| {
+                el.child(notice_banner(
+                    NoticeTone::Neutral,
+                    "Conversation compacted",
+                    Some(summary.into()),
+                    cx,
+                ))
+            },
+        )
+        // Honest runtime/policy notice when a turn could not run (always preserves user draft)
+        .when_some(
+            thread
+                .filter(|_| active_patch.is_none())
+                .and_then(|t| match &t.run_state {
+                    AgentRunState::NeedsReview { reason } => Some(reason.clone()),
+                    _ => None,
+                }),
+            |el, reason| {
+                el.child(notice_banner(
+                    NoticeTone::SecurityOrange,
+                    "Action needed before sending",
+                    Some(reason.into()),
+                    cx,
+                ))
+            },
+        )
+        // Missing-model inline guidance (when local route has no local model ready yet)
+        .when(
+            ws.missing_local_model && thread.is_none_or(|t| t.selected_route_id == "local"),
+            |el| el.child(render_missing_model_card(view_ctx, cx)),
+        )
+        // Main Transcript Area: Empty state OR Virtualized `MessageScroller` (handles 10k rows!)
+        .child(
+            v_flex()
+                .id("chat-transcript-scroll")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .gap_2()
+                .overflow_hidden()
+                .map(|area| {
+                    if data.virtual_message_count == 0 {
+                        area.child(render_empty_welcome_state(view_ctx, cx))
+                    } else {
+                        area.child(render_virtualized_transcript(data, thread, view_ctx, cx))
+                    }
+                })
+                .when_some(
+                    thread.and_then(|t| match t.review_state.as_ref() {
+                        Some(ReviewState::Uncertain(rows)) => Some(rows.as_slice()),
+                        _ => None,
+                    }),
+                    |area, statuses| {
+                        area.child(render_uncertain_recovery_banner(
+                            statuses, service, parent, cx,
+                        ))
+                    },
+                )
+                .when_some(active_patch, |area, patch| {
+                    if let Some(t) = thread {
+                        area.child(render_review_card(t, patch, grant, view_ctx, cx))
+                            .child(render_guest_check_comparison_card(
+                                t, patch, grant, find_input, service, parent, cx,
+                            ))
+                    } else {
+                        area
+                    }
+                }),
+        )
+        // ONE Predictable Composer Bar at the bottom (`PRD §4.1`)
+        .child(render_unified_composer(
+            thread,
+            grant,
+            folder_picker_open,
+            view_ctx,
+            cx,
+        ))
+}
+
+fn render_popped_out_placeholder_card(
+    thread: &ConversationThread,
+    parent: &Entity<WorkspaceWindow>,
+    cx: &App,
+) -> Stateful<Div> {
+    let tid_focus = thread.id.clone();
+    let tid_dock = thread.id.clone();
+    let par_focus = parent.clone();
+    let par_dock = parent.clone();
+    let title = end_truncate(&thread.title, 48);
+    let has_pending_review = thread.cloud_inspector.is_some()
+        || thread.pending_mode_upgrade_prompt.is_some()
+        || matches!(
+            thread.run_state,
+            AgentRunState::AwaitingApproval { .. }
+                | AgentRunState::NeedsReview { .. }
+                | AgentRunState::ReviewReady
+        );
+
+    v_flex()
+        .id("chat-center-column")
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .p_6()
+        .gap_3()
+        .items_center()
+        .justify_center()
+        .when(has_pending_review, |el| {
+            el.child(div().max_w(px(460.)).w_full().child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Review required in Main Window",
+                Some(
+                    "Return this conversation to the Main Window to inspect, approve, or cancel \
+                     the pending request."
+                        .into(),
+                ),
+                cx,
+            )))
+        })
+        .child(
+            div()
+                .text_base()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child("Open in Separate Window"),
+        )
+        .child(
+            div()
+                .max_w(px(460.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .text_center()
+                .child(format!(
+                    "“{title}” is popped out with single-stream Stop authority, draft sync, \
+                     and scroll preservation. Focus its window or return it here."
+                )),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .justify_center()
+                .child(
+                    Button::new("chat-popout-focus-btn")
+                        .small()
+                        .primary()
+                        .label("Focus Window")
+                        .on_click(move |_, window, cx| {
+                            let tid = tid_focus.clone();
+                            par_focus.update(cx, |v, cx| {
+                                let _ = popout::execute_popout_command(
+                                    v,
+                                    PopOutCommand::PopOutOrFocus(tid),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("chat-popout-dock-btn")
+                        .small()
+                        .ghost()
+                        .label("Return to Main Window")
+                        .on_click(move |_, window, cx| {
+                            let tid = tid_dock.clone();
+                            par_dock.update(cx, |v, cx| {
+                                let _ = popout::execute_popout_command(
+                                    v,
+                                    PopOutCommand::Dock(tid),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                ),
+        )
+}
+
+fn render_running_activity_bar(
+    thread: &ConversationThread,
+    ui: &Entity<ChatUiState>,
+    service: &DesktopService,
+    parent: &Entity<WorkspaceWindow>,
+    cx: &App,
+) -> Stateful<Div> {
+    let activity = match &thread.run_state {
+        AgentRunState::Running { activity, .. } => activity.clone(),
+        AgentRunState::Preparing => "Preparing model and permissions".into(),
+        AgentRunState::Applying => "Saving and verifying reviewed files".into(),
+        AgentRunState::Stopping => "Stopping cleanly...".into(),
+        _ => "Working".into(),
+    };
+    let steer_inp = ui.read(cx).steer_input.clone();
+    let queued = if thread.queued_followups.is_empty() {
+        None
+    } else {
+        Some((
+            thread.queued_followups[0].clone(),
+            thread.queued_followups.len(),
+        ))
+    };
+
+    v_flex()
+        .id("chat-running-activity-bar")
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().primary)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .font_medium()
+                        .child(activity),
+                )
+                .child({
+                    let svc = service.clone();
+                    let par = parent.clone();
+                    let ui_c = ui.clone();
+                    Button::new("chat-stop-run-btn")
+                        .xsmall()
+                        .danger()
+                        .label("Stop")
+                        .on_click(move |_, _, cx| {
+                            let t0 = Instant::now();
+                            let snap = svc.workspace_stop_active_run();
+                            let elapsed_ms = t0.elapsed().as_millis();
+                            let is_stopping = snap
+                                .active_thread
+                                .as_deref()
+                                .is_some_and(|t| t.run_state == AgentRunState::Stopping);
+                            let msg = if is_stopping {
+                                format!("Stopping active run (requested in {elapsed_ms} ms)...")
+                            } else {
+                                format!("Stopped (acknowledged in {elapsed_ms} ms).")
+                            };
+                            ui_c.update(cx, |u, cx| {
+                                u.bump_gen_and_toast(msg);
+                                cx.notify();
+                            });
+                            par.update(cx, |_, cx| cx.notify());
+                        })
+                }),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1p5()
+                .items_center()
+                .child(Input::new(&steer_inp).id("chat-steer-input").flex_1())
+                .child({
+                    let svc = service.clone();
+                    let par = parent.clone();
+                    let s_inp = steer_inp.clone();
+                    Button::new("chat-steer-queue-btn")
+                        .xsmall()
+                        .ghost()
+                        .label("Queue follow-up")
+                        .on_click(move |_, window, cx| {
+                            let txt = s_inp.read(cx).value().to_string();
+                            let _ = svc.workspace_queue_followup(&txt);
+                            s_inp.update(cx, |s, cx| s.set_value("", window, cx));
+                            par.update(cx, |_, cx| cx.notify());
+                        })
+                }),
+        )
+        .when_some(queued, |el, (q_text, q_count)| {
+            let svc = service.clone();
+            let par = parent.clone();
+            let label = if q_count > 1 {
+                format!("Queued next turns ({q_count}): \"{q_text}\"")
+            } else {
+                format!("Queued next turn: \"{q_text}\"")
+            };
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    )
+                    .child(
+                        Button::new("chat-cancel-queued-followup")
+                            .xsmall()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(move |_, _, cx| {
+                                let _ = svc.workspace_dismiss_next_queued_followup();
+                                par.update(cx, |_, cx| cx.notify());
+                            }),
+                    ),
+            )
+        })
+}
+
+fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<Div> {
+    let svc_sample = view_ctx.service.clone();
+    let par_sample = view_ctx.parent.clone();
+    let inp_sample = view_ctx.chat_input.clone();
+    let ui_folder = view_ctx.ui.clone();
+    let svc_missing = view_ctx.service.clone();
+    let par_missing = view_ctx.parent.clone();
+    let missing_now = view_ctx.ws.missing_local_model;
+
+    v_flex()
+        .id("chat-empty-state")
+        .flex_1()
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .gap_3()
+        .child(
+            div()
+                .text_xl()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child("What would you like to work on?"),
+        )
+        .child(
+            div()
+                .max_w(px(520.))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(concat!(
+                    "Your personal AI, under your control. Ask a question or grant a folder so ",
+                    "Agent can read files, propose exact diffs, and run isolated checks before ",
+                    "anything is saved."
+                )),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .justify_center()
+                .child(
+                    Button::new("chat-try-sample-juniper")
+                        .small()
+                        .primary()
+                        .label("Try a sample (Juniper Pottery)")
+                        .on_click(move |_, window, cx| {
+                            if svc_sample.workspace_try_juniper_sample().is_ok() {
+                                inp_sample.update(cx, |inp, cx| {
+                                    inp.set_value(
+                                        "Update the workshop page from my event notes. Keep my writing style.",
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            par_sample.update(cx, |_, cx| cx.notify());
+                        }),
+                )
+                .child(
+                    Button::new("chat-empty-choose-folder")
+                        .small()
+                        .ghost()
+                        .label("Choose a folder")
+                        .on_click(move |_, _, cx| {
+                            ui_folder.update(cx, |u, cx| {
+                                u.folder_picker_open = true;
+                                cx.notify();
+                            });
+                        }),
+                )
+                .when(SHOW_BREAK_UI, |el| {
+                    el.child(
+                        Button::new("chat-toggle-missing-model-preview")
+                            .xsmall()
+                            .ghost()
+                            .label(if missing_now {
+                                "Restore local model"
+                            } else {
+                                "Preview missing-model state"
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = svc_missing.workspace_set_missing_local_model(!missing_now);
+                                par_missing.update(cx, |_, cx| cx.notify());
+                            }),
+                    )
+                }),
+        )
+}
+
+fn render_virtualized_transcript(
+    data: &ChatRenderData,
+    thread: Option<&ConversationThread>,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &App,
+) -> Stateful<Div> {
+    let scroller_state = view_ctx.ui.read(cx).scroller.clone();
+    let is_huge = data.is_huge_virtual_10k;
+    let total = data.virtual_message_count;
+    let messages: Arc<[WorkspaceMessage]> = thread
+        .map(|t| Arc::clone(&t.messages))
+        .unwrap_or_else(|| Arc::from(Vec::new()));
+    let thread_id = thread.map(|t| t.id.clone()).unwrap_or_default();
+    let svc_row = view_ctx.service.clone();
+    let par_row = view_ctx.parent.clone();
+    let ui_row = view_ctx.ui.clone();
+    let pack_state = view_ctx.voice.pack_state.clone();
+    let pack_installed = view_ctx.voice.pack_installed;
+    let synthesis_available = view_ctx.voice.synthesis_available;
+    let synth_unavail_reason = view_ctx
+        .voice
+        .speech_output_capability
+        .unavailable_reason
+        .clone();
+    let playback_state = view_ctx.voice.playback_state.clone();
+
+    v_flex()
+        .id("chat-virtual-transcript-wrap")
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .gap_1()
+        .when(is_huge, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Virtualized transcript: {} (zero pagination footers)",
+                        human_plural(total, "message", "messages")
+                    )),
+            )
+        })
+        .child(
+            MessageScroller::new(
+                "chat-message-scroller",
+                scroller_state,
+                move |index, _, cx| {
+                    let msg = if is_huge {
+                        synth_huge_message(index)
+                    } else if let Some(m) = messages.get(index) {
+                        m.clone()
+                    } else {
+                        return div().into_any_element();
+                    };
+                    let is_user = msg.role == "user";
+                    let svc_f = svc_row.clone();
+                    let par_f = par_row.clone();
+                    let tid_f = thread_id.clone();
+                    let mid = msg.id;
+                    let turn_id = format!("{tid_f}:{mid}");
+                    let is_synth = matches!(
+                        &playback_state,
+                        PlaybackState::Synthesizing { turn_id: t } if t == &turn_id
+                    );
+                    let is_playing = matches!(
+                        &playback_state,
+                        PlaybackState::Playing { turn_id: t } if t == &turn_id
+                    );
+                    let pack_downloading =
+                        matches!(pack_state, VoicePackState::Downloading { .. });
+                    let msg_for_tts = msg.content.clone();
+                    let svc_tts = svc_row.clone();
+                    let par_tts = par_row.clone();
+                    let ui_tts = ui_row.clone();
+                    let synth_reason = synth_unavail_reason.clone();
+
+                    v_flex()
+                        .id(format!("chat-msg-{}", msg.id))
+                        .w_full()
+                        .min_w_0()
+                        .p_2p5()
+                        .gap_1()
+                        .rounded(px(10.))
+                        .bg(if is_user {
+                            cx.theme().secondary
+                        } else {
+                            cx.theme().background
+                        })
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            if is_user { "You" } else { "Cloak" },
+                                            msg.mode.label(),
+                                            msg.created_at
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .flex_shrink_0()
+                                        .gap_1()
+                                        .items_center()
+                                        .when(
+                                            !is_user && !is_huge && !msg_for_tts.trim().is_empty(),
+                                            |hdr| {
+                                                let runtime_missing =
+                                                    pack_installed && !synthesis_available;
+                                                let lbl = if is_synth {
+                                                    "Synthesizing..."
+                                                } else if is_playing {
+                                                    "Stop"
+                                                } else if pack_downloading {
+                                                    "Voice installing..."
+                                                } else if runtime_missing {
+                                                    "Read Aloud (Runtime N/A)"
+                                                } else {
+                                                    "Read Aloud"
+                                                };
+                                                let tip = if is_synth || is_playing {
+                                                    "Stop offline read-aloud".to_owned()
+                                                } else if pack_downloading {
+                                                    "Supertonic 3 voice pack is downloading..."
+                                                        .to_owned()
+                                                } else if !pack_installed {
+                                                    "Install Supertonic 3 in Local -> Voice to \
+                                                     read replies aloud offline."
+                                                        .to_owned()
+                                                } else if runtime_missing {
+                                                    synth_reason.unwrap_or_else(|| {
+                                                        "Offline Supertonic 3 synthesis runtime \
+                                                         is not bundled in this build yet."
+                                                            .to_owned()
+                                                    })
+                                                } else {
+                                                    "Read reply aloud offline with Supertonic 3"
+                                                        .to_owned()
+                                                };
+                                                let mut b = Button::new(format!(
+                                                    "chat-read-aloud-{mid}"
+                                                ))
+                                                .xsmall()
+                                                .disabled(
+                                                    pack_downloading
+                                                        || (runtime_missing
+                                                            && !is_synth
+                                                            && !is_playing),
+                                                )
+                                                .tooltip(tip)
+                                                .label(lbl)
+                                                .on_click(move |_, _, cx| {
+                                                    if is_synth || is_playing {
+                                                        let _ = svc_tts.voice_stop_playback();
+                                                    } else if !pack_installed {
+                                                        ui_tts.update(cx, |u, cx| {
+                                                            u.bump_gen_and_toast(
+                                                                "Install Supertonic 3 in Local -> Voice to read replies aloud offline.",
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    } else if let Err(err) =
+                                                        svc_tts.voice_toggle_speak(
+                                                            &turn_id,
+                                                            &msg_for_tts,
+                                                        )
+                                                    {
+                                                        ui_tts.update(cx, |u, cx| {
+                                                            u.bump_gen_and_toast(err);
+                                                            cx.notify();
+                                                        });
+                                                    }
+                                                    par_tts.update(cx, |_, cx| cx.notify());
+                                                });
+                                                b = if is_synth || is_playing {
+                                                    b.primary()
+                                                } else {
+                                                    b.ghost()
+                                                };
+                                                hdr.child(b)
+                                            },
+                                        )
+                                        .when(!is_huge && !tid_f.is_empty(), |hdr| {
+                                            hdr.child(
+                                                Button::new(format!("chat-fork-msg-{mid}"))
+                                                    .xsmall()
+                                                    .ghost()
+                                                    .label("Fork from here")
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = svc_f
+                                                            .workspace_fork_thread(&tid_f, Some(mid));
+                                                        par_f.update(cx, |_, cx| cx.notify());
+                                                    }),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(if is_huge {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_sm()
+                                .child(msg.content)
+                                .into_any_element()
+                        } else if !is_user {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_sm()
+                                .text_color(cx.theme().foreground)
+                                .child(
+                                    SelectableText::new(
+                                        format!("chat-msg-selectable-{mid}"),
+                                        msg.content,
+                                    )
+                                    .document_order(mid),
+                                )
+                                .into_any_element()
+                        } else {
+                            TextView::markdown(format!("chat-msg-md-{mid}"), msg.content)
+                                .selectable(true)
+                                .into_any_element()
+                        })
+                        .when(!msg.citations.is_empty(), |card| {
+                            card.child(h_flex().w_full().gap_1().flex_wrap().children(
+                                msg.citations.into_iter().map(|c| {
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(middle_truncate(&c, 34))
+                                }),
+                            ))
+                        })
+                        .into_any_element()
+                },
+            )
+            .flex_1()
+            .min_h_0(),
+        )
+}
+
+fn render_unified_composer(
+    thread: Option<&ConversationThread>,
+    grant: Option<&ProjectGrant>,
+    folder_picker_open: bool,
+    view_ctx: &ChatViewCtx<'_>,
+    cx: &App,
+) -> Stateful<Div> {
+    let ui = view_ctx.ui;
+    let chat_input = view_ctx.chat_input;
+    let service = view_ctx.service;
+    let parent = view_ctx.parent;
+    let mode = thread.map(|t| t.mode).unwrap_or(ChatMode::Ask);
+    let is_running = thread.is_some_and(|t| t.run_state.is_active());
+    let attachments = thread.map(|t| t.attachments.clone()).unwrap_or_default();
+    let folder_inp = ui.read(cx).folder_input.clone();
+    let dict_cap = &view_ctx.voice.dictation_capability;
+    let owned_dict_gen = ui.read(cx).dictation_generation;
+    let is_chat_dictating = matches!(
+        view_ctx.voice.dictation_state,
+        DictationState::Listening { generation, .. } if owned_dict_gen == Some(generation)
+    );
+    let is_any_dictating = matches!(
+        view_ctx.voice.dictation_state,
+        DictationState::Listening { .. }
+    );
+    let dict_avail = view_ctx.voice.live_mic_available;
+    let dict_os = dict_cap.os.clone();
+    let dict_unavailable_msg = dict_cap.unavailable_reason.clone();
+
+    v_flex()
+        .id("chat-unified-composer")
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_2()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        // Composer controls row: Ask / Agent toggle, Folder & Attachment pickers, Grant chip
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .flex_wrap()
+                        .child({
+                            let svc = service.clone();
+                            let par = parent.clone();
+                            let mut b = Button::new("chat-mode-ask")
+                                .xsmall()
+                                .label("Ask")
+                                .on_click(move |_, _, cx| {
+                                    let _ = svc.workspace_set_mode(ChatMode::Ask);
+                                    par.update(cx, |_, cx| cx.notify());
+                                });
+                            b = if mode == ChatMode::Ask {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b
+                        })
+                        .child({
+                            let svc = service.clone();
+                            let par = parent.clone();
+                            let mut b = Button::new("chat-mode-agent")
+                                .xsmall()
+                                .label("Agent")
+                                .on_click(move |_, _, cx| {
+                                    let _ = svc.workspace_set_mode(ChatMode::Agent);
+                                    par.update(cx, |_, cx| cx.notify());
+                                });
+                            b = if mode == ChatMode::Agent {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b
+                        })
+                        .child({
+                            let ui_c = ui.clone();
+                            Button::new("chat-composer-folder-btn")
+                                .xsmall()
+                                .ghost()
+                                .label("Folder")
+                                .on_click(move |_, _, cx| {
+                                    ui_c.update(cx, |u, cx| {
+                                        u.folder_picker_open = !u.folder_picker_open;
+                                        cx.notify();
+                                    });
+                                })
+                        })
+                        .child({
+                            let svc = service.clone();
+                            let par = parent.clone();
+                            Button::new("chat-composer-attach-btn")
+                                .xsmall()
+                                .ghost()
+                                .label("Attach")
+                                .on_click(move |_, _, cx| {
+                                    let _ = svc.workspace_attach_file("notes.md", 1420);
+                                    par.update(cx, |_, cx| cx.notify());
+                                })
+                        })
+                        .child({
+                            let svc = service.clone();
+                            let par = parent.clone();
+                            let ui_d = ui.clone();
+                            let inp_d = chat_input.clone();
+                            let unavail_msg = dict_unavailable_msg.clone();
+                            let lbl = if is_chat_dictating {
+                                "Stop Dictation"
+                            } else if dict_avail {
+                                "Dictate"
+                            } else if dict_os == "linux" {
+                                "Dictate (Unavailable on Linux)"
+                            } else {
+                                "Dictate (Unavailable)"
+                            };
+                            let tip = if is_chat_dictating {
+                                "Stop on-device dictation and keep your draft".to_owned()
+                            } else if dict_avail {
+                                "Dictate on this device (appends to your current draft)".to_owned()
+                            } else {
+                                unavail_msg.clone().unwrap_or_else(|| {
+                                    "On-device dictation runtime is not bundled in this build yet."
+                                        .to_owned()
+                                })
+                            };
+                            let mut b = Button::new("chat-composer-dictate-btn")
+                                .xsmall()
+                                .disabled(!dict_avail && !is_chat_dictating)
+                                .tooltip(tip)
+                                .label(lbl)
+                                .on_click(move |_, window, cx| {
+                                    if is_chat_dictating {
+                                        let final_draft = svc.voice_stop_dictation();
+                                        inp_d.update(cx, |i, cx| {
+                                            i.set_value(final_draft.clone(), window, cx);
+                                        });
+                                        ui_d.update(cx, |u, cx| {
+                                            u.dictation_generation = None;
+                                            u.last_synced_dictated_draft = final_draft;
+                                            u.bump_gen_and_toast(
+                                                "Stopped on-device dictation. Draft preserved.",
+                                            );
+                                            cx.notify();
+                                        });
+                                    } else if !dict_avail {
+                                        let msg = unavail_msg.clone().unwrap_or_else(|| {
+                                            "On-device dictation is not available on this OS."
+                                                .to_owned()
+                                        });
+                                        ui_d.update(cx, |u, cx| {
+                                            u.bump_gen_and_toast(msg);
+                                            cx.notify();
+                                        });
+                                    } else {
+                                        let initial_prefix =
+                                            inp_d.read(cx).value().to_string();
+                                        match svc.voice_start_dictation(&initial_prefix) {
+                                            Ok(DictationState::Listening {
+                                                generation,
+                                                composed_draft,
+                                                ..
+                                            }) => {
+                                                ui_d.update(cx, |u, cx| {
+                                                    u.dictation_generation = Some(generation);
+                                                    u.last_synced_dictated_draft = composed_draft;
+                                                    u.bump_gen_and_toast(
+                                                        "Listening on this device (existing draft preserved)...",
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            }
+                                            Ok(_) => {}
+                                            Err(err) => {
+                                                ui_d.update(cx, |u, cx| {
+                                                    u.dictation_generation = None;
+                                                    u.bump_gen_and_toast(err);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }
+                                    }
+                                    par.update(cx, |_, cx| cx.notify());
+                                });
+                            b = if is_chat_dictating {
+                                b.primary()
+                            } else {
+                                b.ghost()
+                            };
+                            b
+                        })
+                        .when_some(grant.filter(|g| !g.revoked), |row, g| {
+                            let gid = g.id.clone();
+                            let svc = service.clone();
+                            let par = parent.clone();
+                            row.child(
+                                Button::new("chat-composer-revoke-grant")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(format!("{} ×", end_truncate(&g.name, 18)))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = svc.workspace_revoke_grant(&gid);
+                                        par.update(cx, |_, cx| cx.notify());
+                                    }),
+                            )
+                        }),
+                )
+                .when(SHOW_BREAK_UI, |row| {
+                        let svc = service.clone();
+                        let par = parent.clone();
+                        row.child(
+                            Button::new("chat-composer-demo-run")
+                                .xsmall()
+                                .ghost()
+                                .label("Test Stop")
+                                .on_click(move |_, _, cx| {
+                                    let _ =
+                                        svc.workspace_begin_running_activity("Reading event notes");
+                                    par.update(cx, |_, cx| cx.notify());
+                                }),
+                        )
+                    },
+                ),
+        )
+        // Optional Folder Grant Input row
+        .when(folder_picker_open, |el| {
+            let svc = service.clone();
+            let par = parent.clone();
+            let par_browse = parent.clone();
+            let ui_c = ui.clone();
+            let ui_browse = ui.clone();
+            let f_inp = folder_inp.clone();
+            let f_inp_browse = folder_inp.clone();
+            let browse_disabled =
+                view_ctx.sess.locked || parent.read(cx).is_any_break_ui_active(cx);
+            el.child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Input::new(&folder_inp)
+                            .id("chat-folder-path-input")
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(
+                        Button::new("chat-folder-browse-btn")
+                            .xsmall()
+                            .ghost()
+                            .disabled(browse_disabled)
+                            .label("Browse…")
+                            .on_click(move |_, window, cx| {
+                                prompt_chat_path_into_input(
+                                    PathPromptOptions {
+                                        files: false,
+                                        directories: true,
+                                        multiple: false,
+                                        prompt: Some("Choose a project folder".into()),
+                                    },
+                                    f_inp_browse.clone(),
+                                    ui_browse.clone(),
+                                    par_browse.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("chat-folder-grant-submit")
+                            .xsmall()
+                            .primary()
+                            .label("Grant folder")
+                            .on_click(move |_, window, cx| {
+                                let raw = f_inp.read(cx).value().to_string();
+                                match svc.workspace_grant_folder_path(&raw) {
+                                    Ok(_) => {
+                                        f_inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                        ui_c.update(cx, |u, cx| {
+                                            u.folder_picker_open = false;
+                                            u.bump_gen_and_toast("Granted scoped folder access.");
+                                            cx.notify();
+                                        });
+                                    }
+                                    Err(err) => {
+                                        ui_c.update(cx, |u, cx| {
+                                            u.bump_gen_and_toast(format!(
+                                                "Folder grant refused: {err}"
+                                            ));
+                                            cx.notify();
+                                        });
+                                    }
+                                }
+                                par.update(cx, |_, cx| cx.notify());
+                            }),
+                    ),
+            )
+        })
+        // Attached file chips (showing unsupported-format warning BEFORE send!)
+        .when(!attachments.is_empty(), |el| {
+            el.child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(attachments.into_iter().map(|att| {
+                        let aid = att.id.clone();
+                        let svc = service.clone();
+                        let par = parent.clone();
+                        let label = if att.supported {
+                            format!(
+                                "{} ({}) ×",
+                                middle_truncate(&att.filename, 24),
+                                format_bytes(att.byte_len)
+                            )
+                        } else {
+                            format!("Unsupported: {} ×", middle_truncate(&att.filename, 20))
+                        };
+                        let mut b = Button::new(format!("chat-att-{}", att.id))
+                            .xsmall()
+                            .label(label)
+                            .on_click(move |_, _, cx| {
+                                let _ = svc.workspace_remove_attachment(&aid);
+                                par.update(cx, |_, cx| cx.notify());
+                            });
+                        b = if att.supported { b.ghost() } else { b.danger() };
+                        b
+                    })),
+            )
+        })
+        // Active on-device dictation bar (only restores Chat draft when Chat owns the session!)
+        .when(is_any_dictating, |el| {
+            let svc_stop = service.clone();
+            let par_stop = parent.clone();
+            let ui_stop = ui.clone();
+            let inp_stop = chat_input.clone();
+            let svc_cancel = service.clone();
+            let par_cancel = parent.clone();
+            let ui_cancel = ui.clone();
+            let inp_cancel = chat_input.clone();
+            let bar_msg = if is_chat_dictating {
+                "Listening on this device — appending to your current draft."
+            } else {
+                "On-device dictation active in Local -> Voice (Chat draft untouched)."
+            };
+            el.child(
+                h_flex()
+                    .id("chat-dictation-active-bar")
+                    .w_full()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .rounded_sm()
+                    .bg(cx.theme().background)
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(bar_msg),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .gap_1()
+                            .child(
+                                Button::new("chat-dictation-stop-btn")
+                                    .xsmall()
+                                    .primary()
+                                    .label("Stop")
+                                    .on_click(move |_, window, cx| {
+                                        let final_draft = svc_stop.voice_stop_dictation();
+                                        if is_chat_dictating {
+                                            inp_stop.update(cx, |i, cx| {
+                                                i.set_value(final_draft.clone(), window, cx);
+                                            });
+                                        }
+                                        ui_stop.update(cx, |u, cx| {
+                                            u.dictation_generation = None;
+                                            if is_chat_dictating {
+                                                u.last_synced_dictated_draft = final_draft;
+                                            }
+                                            u.bump_gen_and_toast(
+                                                "Dictation stopped; draft preserved.",
+                                            );
+                                            cx.notify();
+                                        });
+                                        par_stop.update(cx, |_, cx| cx.notify());
+                                    }),
+                            )
+                            .when(is_chat_dictating, |row| {
+                                row.child(
+                                    Button::new("chat-dictation-cancel-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(move |_, window, cx| {
+                                            let restored = svc_cancel.voice_cancel_dictation();
+                                            inp_cancel.update(cx, |inp, cx| {
+                                                inp.set_value(restored, window, cx);
+                                            });
+                                            ui_cancel.update(cx, |u, cx| {
+                                                u.dictation_generation = None;
+                                                u.last_synced_dictated_draft.clear();
+                                                u.bump_gen_and_toast(
+                                                    "Dictation cancelled; original draft restored.",
+                                                );
+                                                cx.notify();
+                                            });
+                                            par_cancel.update(cx, |_, cx| cx.notify());
+                                        }),
+                                )
+                            }),
+                    ),
+            )
+        })
+        // Main Input + Send / Stop row (preserves `chat-draft-input` and `chat-send-btn` IDs!)
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .child(Input::new(chat_input).id("chat-draft-input").flex_1())
+                .child(if is_running {
+                    let svc = service.clone();
+                    let par = parent.clone();
+                    Button::new("chat-send-btn")
+                        .small()
+                        .danger()
+                        .label("Stop")
+                        .on_click(move |_, _, cx| {
+                            let _ = svc.workspace_stop_active_run();
+                            par.update(cx, |_, cx| cx.notify());
+                        })
+                } else {
+                    let par = parent.clone();
+                    Button::new("chat-send-btn")
+                        .small()
+                        .primary()
+                        .label("Send")
+                        .on_click(move |_, window, cx| {
+                            par.update(cx, |v, cx| {
+                                v.send_chat_draft(window, cx);
+                            });
+                        })
+                }),
+        )
+}
+
+fn render_uncertain_recovery_banner(
+    statuses: &[FileRecoveryStatus],
+    service: &DesktopService,
+    parent: &Entity<WorkspaceWindow>,
+    cx: &App,
+) -> Stateful<Div> {
+    let svc = service.clone();
+    let par = parent.clone();
+    let svc_dismiss = service.clone();
+    let par_dismiss = parent.clone();
+    v_flex()
+        .id("chat-review-uncertain-banner")
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_1p5()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().danger)
+        .child(notice_banner(
+            NoticeTone::ErrorRed,
+            "Uncertain disk state — verify files before writing",
+            Some(
+                concat!(
+                    "An interrupted save or partial rollback could not verify every file. ",
+                    "Nothing else will be written automatically until you inspect disk contents."
+                )
+                .into(),
+            ),
+            cx,
+        ))
+        .child(
+            v_flex()
+                .id("chat-uncertain-file-list")
+                .w_full()
+                .min_w_0()
+                .max_h(px(150.))
+                .overflow_y_scroll()
+                .gap_1()
+                .children(statuses.iter().enumerate().map(|(idx, row)| {
+                    let badge_color = match row.state {
+                        FileDiskState::MatchesRequested => cx.theme().primary,
+                        FileDiskState::Unchanged => cx.theme().muted_foreground,
+                        FileDiskState::NeedsReview => cx.theme().danger_foreground,
+                    };
+                    h_flex()
+                        .id(format!("chat-uncertain-file-{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .rounded_sm()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .child(middle_truncate(&row.path, 38)),
+                        )
+                        .child(div().text_xs().text_color(badge_color).child(format!(
+                            "{} · {}",
+                            row.state.label(),
+                            row.detail
+                        )))
+                })),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    Button::new("chat-review-reconcile-uncertain")
+                        .xsmall()
+                        .primary()
+                        .label("Re-check files on disk")
+                        .on_click(move |_, _, cx| {
+                            let _ = svc.workspace_reconcile_uncertain_review();
+                            par.update(cx, |_, cx| cx.notify());
+                        }),
+                )
+                .child(
+                    Button::new("chat-review-dismiss-uncertain")
+                        .xsmall()
+                        .ghost()
+                        .label("Acknowledge & dismiss")
+                        .on_click(move |_, _, cx| {
+                            let _ = svc_dismiss.workspace_dismiss_uncertain_review();
+                            par_dismiss.update(cx, |_, cx| cx.notify());
+                        }),
+                ),
+        )
+}
+
+fn render_guest_check_comparison_card(
+    thread: &ConversationThread,
+    patch: &StagedPatch,
+    grant: Option<&ProjectGrant>,
+    find_input: &Entity<InputState>,
+    service: &DesktopService,
+    parent: &Entity<WorkspaceWindow>,
+    cx: &App,
+) -> Stateful<Div> {
+    let active_recipe = thread.check_recipe;
+    let compare_on = thread.check_compare_original;
+    let selected_count = patch.selected_count();
+    let has_js = patch
+        .edits
+        .iter()
+        .any(|e| e.selected && is_javascript(&e.rel_path));
+    let has_notebook = patch.edits.iter().any(|e| {
+        e.selected
+            && std::path::Path::new(&e.rel_path)
+                .file_name()
+                .is_some_and(|n| n == "notebook.py")
+    });
+    let scope_note = thread
+        .check_report
+        .as_ref()
+        .map(|r| r.scope.summary.clone())
+        .or_else(|| {
+            thread
+                .check_plan_preview
+                .as_ref()
+                .map(|p| p.scope.summary.clone())
+        })
+        .unwrap_or_else(|| {
+            let noun = if selected_count == 1 { "file" } else { "files" };
+            format!(
+                concat!(
+                    "Selected files only ({} {} copied into /work). ",
+                    "Unselected project files and external dependencies are excluded."
+                ),
+                selected_count, noun
+            )
+        });
+
+    v_flex()
+        .id("chat-guest-check-comparison-card")
+        .w_full()
+        .min_w_0()
+        .max_h(px(230.))
+        .p_2p5()
+        .gap_1p5()
+        .rounded(px(10.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .overflow_hidden()
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .child("Isolated Linux Check · Original vs Proposed"),
+                )
+                .child({
+                    let svc = service.clone();
+                    let par = parent.clone();
+                    let mut btn = Button::new("chat-guest-toggle-compare")
+                        .xsmall()
+                        .label(if compare_on {
+                            "Compare Original vs Proposed: On"
+                        } else {
+                            "Proposed only"
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                svc.workspace_set_guest_check_options(active_recipe, !compare_on);
+                            par.update(cx, |_, cx| cx.notify());
+                        });
+                    btn = if compare_on {
+                        btn.primary()
+                    } else {
+                        btn.ghost()
+                    };
+                    btn
+                }),
+        )
+        .child(h_flex().w_full().gap_1().flex_wrap().children(
+            CheckRecipe::ALL.iter().copied().map(|recipe| {
+                let svc = service.clone();
+                let par = parent.clone();
+                let incompatible = (recipe.uses_node() && !has_js)
+                    || (recipe == CheckRecipe::Notebook && !has_notebook);
+                let mut btn = Button::new(format!("chat-guest-recipe-{recipe:?}"))
+                    .xsmall()
+                    .disabled(incompatible)
+                    .label(recipe.label())
+                    .on_click(move |_, _, cx| {
+                        let _ = svc.workspace_set_guest_check_options(recipe, compare_on);
+                        par.update(cx, |_, cx| cx.notify());
+                    });
+                if incompatible {
+                    btn = btn.tooltip(if recipe.uses_node() {
+                        "Requires a selected JavaScript file (.js, .mjs, .cjs)."
+                    } else {
+                        "Requires a selected notebook.py file."
+                    });
+                }
+                btn = if active_recipe == recipe {
+                    btn.primary()
+                } else {
+                    btn.ghost()
+                };
+                btn
+            }),
+        ))
+        .when(active_recipe == CheckRecipe::Find, |card| {
+            let svc = service.clone();
+            let par = parent.clone();
+            let inp = find_input.clone();
+            let apply_btn = Button::new("chat-guest-find-term-apply")
+                .xsmall()
+                .ghost()
+                .label("Set term")
+                .on_click(move |_, _, cx| {
+                    let term = inp.read(cx).value().to_string();
+                    let _ = svc.workspace_set_guest_check_search_term(&term);
+                    par.update(cx, |_, cx| cx.notify());
+                });
+            card.child(
+                div()
+                    .id("chat-guest-find-term-row")
+                    .w_full()
+                    .min_w_0()
+                    .child(input_bar(
+                        "chat-guest-find-term-input",
+                        Some(find_input),
+                        apply_btn,
+                    )),
+            )
+        })
+        .child(
+            div()
+                .id("chat-guest-scope-disclosure")
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!("Scope: {scope_note}")),
+        )
+        .child(
+            v_flex()
+                .id("chat-guest-check-comparison-body")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .overflow_y_scroll()
+                .when_some(
+                    thread
+                        .check_plan_preview
+                        .as_ref()
+                        .filter(|_| thread.check_report.is_none()),
+                    |body, plan| {
+                        body.child(
+                            h_flex()
+                                .id("chat-guest-plan-comparison")
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .flex_wrap()
+                                .when_some(plan.original_command.as_ref(), |row, orig_cmd| {
+                                    row.child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w(px(180.))
+                                            .p_1p5()
+                                            .rounded_sm()
+                                            .bg(cx.theme().background)
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .child(
+                                                div().text_xs().font_semibold().child("Original"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(orig_cmd.clone()),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(180.))
+                                        .p_1p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().background)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .child(div().text_xs().font_semibold().child("Proposed"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(plan.proposed_command.clone()),
+                                        ),
+                                ),
+                        )
+                    },
+                )
+                .when_some(thread.check_report.as_ref(), |body, report| {
+                    let stale = is_check_report_stale(thread, patch, grant, report);
+                    body.child(render_guest_check_report_excerpts(report, stale, cx))
+                }),
+        )
+}
+
+fn render_guest_check_report_excerpts(
+    report: &CheckReport,
+    stale: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let heading = if stale {
+        format!("Previous · {}", report.label())
+    } else {
+        report.label()
+    };
+    v_flex()
+        .id("chat-guest-check-report-box")
+        .w_full()
+        .min_w_0()
+        .gap_1p5()
+        .when(report.sources_changed, |el| {
+            el.child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Project files changed after this check snapshot was prepared",
+                Some(
+                    "Disk files drifted after this snapshot was prepared. Click Review again before applying."
+                        .into(),
+                ),
+                cx,
+            ))
+        })
+        .when(stale && !report.sources_changed, |el| {
+            el.child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Previous check · Selection, files or access changed",
+                Some(
+                    "Kept for reference only. Run checks again to evaluate the current selection and folder access."
+                        .into(),
+                ),
+                cx,
+            ))
+        })
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(if stale {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                })
+                .child(heading),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .flex_wrap()
+                .when_some(report.original.as_ref(), |row, (orig_argv, orig_receipt)| {
+                    let body = if orig_receipt.output.trim().is_empty() {
+                        "(no output)".to_owned()
+                    } else if orig_receipt.truncated {
+                        format!("{}\n[Output shortened]", orig_receipt.output)
+                    } else {
+                        orig_receipt.output.clone()
+                    };
+                    row.child(
+                        v_flex()
+                            .id("chat-guest-original-card")
+                            .flex_1()
+                            .min_w(px(200.))
+                            .p_2()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(div().text_xs().font_semibold().child(format!(
+                                "Original · {} · Exit {} · {} ms",
+                                orig_receipt.label(report.recipe),
+                                orig_receipt.exit_code,
+                                orig_receipt.elapsed_ms
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format_command_line(orig_argv)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(SelectableText::new("chat-guest-original-output", body)),
+                            ),
+                    )
+                })
+                .child(match &report.outcome {
+                    CheckOutcome::Complete(prop_receipt) => {
+                        let body = if prop_receipt.output.trim().is_empty() {
+                            "(no output)".to_owned()
+                        } else if prop_receipt.truncated {
+                            format!("{}\n[Output shortened]", prop_receipt.output)
+                        } else {
+                            prop_receipt.output.clone()
+                        };
+                        v_flex()
+                            .id("chat-guest-proposed-card")
+                            .flex_1()
+                            .min_w(px(200.))
+                            .p_2()
+                            .gap_1()
+                            .rounded_sm()
+                            .bg(cx.theme().background)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .child(div().text_xs().font_semibold().child(format!(
+                                "Proposed · {} · Exit {} · {} ms",
+                                prop_receipt.label(report.recipe),
+                                prop_receipt.exit_code,
+                                prop_receipt.elapsed_ms
+                            )))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "{} · snap {} · img {}",
+                                        format_command_line(&report.proposed_argv),
+                                        middle_truncate(&prop_receipt.snapshot_sha256, 12),
+                                        middle_truncate(&prop_receipt.image_sha256, 12)
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(SelectableText::new("chat-guest-proposed-output", body)),
+                            )
+                    }
+                    CheckOutcome::Stopped => v_flex()
+                        .id("chat-guest-stopped-card")
+                        .flex_1()
+                        .min_w(px(200.))
+                        .p_2()
+                        .rounded_sm()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(div().text_xs().font_semibold().child("Proposed · Stopped"))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(SelectableText::new(
+                                    "chat-guest-stopped-output",
+                                    "Stopped before the isolated Linux check finished.",
+                                )),
+                        ),
+                    CheckOutcome::Unavailable(reason) => v_flex()
+                        .id("chat-guest-unavailable-card")
+                        .flex_1()
+                        .min_w(px(200.))
+                        .p_2()
+                        .rounded_sm()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child("Proposed · Unavailable"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(SelectableText::new(
+                                    "chat-guest-unavailable-output",
+                                    reason.clone(),
+                                )),
+                        ),
+                }),
+        )
+        .child(
+            div()
+                .id("chat-guest-check-binding-meta")
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!(
+                    "Review binding {} · {}",
+                    middle_truncate(&report.binding, 16),
+                    human_plural(
+                        report.fingerprints.len(),
+                        "SHA-256 file fingerprint",
+                        "SHA-256 file fingerprints",
+                    ),
+                )),
+        )
+}

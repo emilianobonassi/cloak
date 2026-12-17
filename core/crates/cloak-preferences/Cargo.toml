@@ -1,0 +1,23 @@
+[package]
+name = "cloak-preferences"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Host-owned portable user preferences, optional guides, budget-aware prompt resolution, and explicit Onefold v0.2.1 import/share planning."
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+cloak-core = { path = "../cloak-core" }
+hex.workspace = true
+onefold = { git = "https://github.com/0xBreadguy/onefold", rev = "9b671c32c292d06d084922d4826898bd54b3d253" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile = "3"
+thiserror.workspace = true
+uuid.workspace = true

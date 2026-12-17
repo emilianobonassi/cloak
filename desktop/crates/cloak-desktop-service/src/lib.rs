@@ -1,0 +1,67 @@
+//! UI-agnostic Rust application service for the Cloak GPUI desktop shell.
+//!
+//! Boundary rules:
+//! - Owns principal/policy checks, `ApprovalBindingV3` execution-time revalidation, durable SQLite
+//!   WAL host commits, single-winner CAS decisions, worker fencing, `MemoryGovernor` prover
+//!   coordination, redacted snapshots/projections, lifecycle teardown, crash reconciliation, and
+//!   the single shared Tokio <-> `smol::channel` runtime bridge.
+//! - Zero dependency on GPUI or any GUI widget type.
+//! - Never holds a database write lock while waiting for an OS prompt or worker call.
+
+pub mod domains;
+#[cfg(any(test, feature = "fixture-pilot"))]
+pub mod fake_worker;
+pub mod host_readonly;
+pub mod ledger;
+pub mod offline_docs;
+pub mod preferences;
+pub mod runtime_bridge;
+pub mod service;
+
+pub use domains::kv_cache::{
+    BUILTIN_RENEWAL_RECIPE_ID, CloudRecipeBriefPreview, DocumentRecipe, KvCacheMode,
+    KvCacheRuntimeSnapshot, KvCacheShredOutcome, LocalInferencePolicy, LocalSpeculativeStrategy,
+    PersistedImportedModel, RecipeClauseHit, RecipeComparisonEntry, RecipeComparisonReport,
+    RecipeDocumentMatch, RecipePhraseCoverage, RecipeReadinessCheckItem, RecipeRunResult,
+    SAMPLE_RECIPE_BRIEFS, SecretsBrokerRuntimeSnapshot, build_recipe_comparison,
+    delete_document_recipe, draft_recipe_locally_from_brief, export_recipe_report_atomic,
+    format_recipe_report_json, format_recipe_report_markdown, list_document_recipes_readonly,
+    load_persisted_imported_models_readonly, prepare_cloud_recipe_brief_preview,
+    run_document_recipe_on_folder, save_document_recipe,
+};
+pub use domains::workspace_agent::catalog::LocalPickerModel;
+pub use domains::workspace_agent::{
+    AgentRunState, AppliedUndoRecord, ChatMode, ConversationThread, GuestCheckState, ProjectGrant,
+    RouteLock, StagedFileEdit, StagedFileStatus, StagedPatch, ThreadSidebarSummary,
+    ToolChronologyItem, TurnPreferenceAudit, TurnReceipt, TurnSubmissionOutcome, UsageKind,
+    WorkspaceAgentSnapshot, WorkspaceMessage, build_unified_diff, compute_check_binding,
+    is_check_report_stale, validate_scoped_rel_path,
+};
+#[cfg(any(test, feature = "fixture-pilot"))]
+pub use fake_worker::{FakeCustodyWorker, WorkerDispatchBehavior, WorkerPrepBehavior};
+pub use host_readonly::{
+    ActivationSignal, DeepLinkAction, HostReadOnlyError, ModelInventoryEntry, NotificationIntent,
+    OAuthCallbackParams, OfflinePackStatus, ProcessMemorySample, ProviderSummary,
+    ReadOnlyHostSnapshot, SingleInstanceLock, TrayMenuAction, TrayStatusProjection,
+    UpdateChannelProjection, build_redacted_notification, current_process_rss_mib,
+    evaluate_update_channel, inspect_readonly_host_dir, parse_deep_link_url,
+    parse_deep_link_with_oauth_params, sample_process_memory_mib,
+};
+pub use ledger::{
+    ActivityOutcome, AttemptRecord, ClearSignActivityRecord, HeldPositionBinding, HoldEffectRole,
+    HostLedger, LedgerError, ProposalRecord, ServiceMeta, clear_sign_proposal_id,
+};
+pub use offline_docs::{
+    GuideHeading, GuideLinkTarget, GuidePageMeta, GuideSearchHit, OfflineGuideCatalog,
+    RECOVERY_GUIDE_KEY,
+};
+pub use preferences::{
+    JUNIPER_DEFAULT_CANDIDATE_TEXT, JUNIPER_DEFAULT_REPLY, JUNIPER_PLAIN_LANGUAGE_REPLY,
+    JUNIPER_REVOKED_NOTICE, JuniperAgentRun, JuniperProjectFixture,
+};
+pub use runtime_bridge::{ChannelEventSink, HostEvent, HostEventSink, RuntimeBridge};
+pub use service::{
+    ChatMessage, ChatReplayState, DesktopService, DispatchFaultInjector, DrainOutcome,
+    EventSubscriber, HostInterruptionPoint, LifecycleEvent, PresenceEvidence, ProverLeaseHandle,
+    ServiceError, ServiceEvent, ServiceEventKind, ServiceSnapshot, TeardownAck,
+};

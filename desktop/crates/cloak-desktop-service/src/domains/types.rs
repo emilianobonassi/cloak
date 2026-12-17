@@ -1,0 +1,630 @@
+//! Public error, event, snapshot, lifecycle, and bounded subscriber types for `DesktopService`.
+
+use cloak_core::security_profile::SecurityProfile;
+use cloak_core::{CoverLiveState, FirewallRewriteMode, ParanoidStatusSnapshot};
+use cloak_preferences::PreferencesError;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use thiserror::Error;
+use uuid::Uuid;
+use wallet_clear_sign_core::{InboxProposalRef, Position, RedactedEventSummary};
+
+#[cfg(any(test, feature = "fixture-pilot"))]
+use crate::fake_worker::{WorkerDispatchBehavior, WorkerPrepBehavior};
+use crate::host_readonly::HostReadOnlyError;
+use crate::ledger::LedgerError;
+
+pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 64;
+
+pub const STREAM_CHUNKS: &[&str] = &[
+    "Checking local workspace status and verifying offline fixture integrity... ",
+    "Wallet review plans freeze exact unsigned 256-bit quantities before display. ",
+    "Canonical RFC 8785 JCS binds every recipient, asset ID, fee ceiling, and signer route. ",
+    "When a proposal changes mid-review, prior acknowledgments clear automatically. ",
+    "Host commits use a single SQLite WAL transaction while custody stays isolated by attempt ID. ",
+    "Meanwhile, this chat continues streaming smoothly without blocking wallet interactions.\n",
+];
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("ledger error: {0}")]
+    Ledger(#[from] LedgerError),
+    #[error("canonicalization error: {0}")]
+    Jcs(#[from] wallet_clear_sign_core::JcsError),
+    #[error("invalid amount: {0}")]
+    Amount(#[from] wallet_clear_sign_core::DecimalParseError),
+    #[error("position error: {0}")]
+    Position(#[from] wallet_clear_sign_core::types::PositionError),
+    #[error("proposal not found: {0}")]
+    NotFound(String),
+    #[error("idempotency key conflict against existing proposal {0}")]
+    IdempotencyConflict(String),
+    #[error("wallet surface is locked ({0}); re-authenticate to continue")]
+    Locked(String),
+    #[error(
+        "stale revision or generation (expected rev {expected_rev}, got {got_rev}; expected gen {expected_gen}, got {got_gen})"
+    )]
+    StaleRevisionOrGeneration {
+        expected_rev: u64,
+        got_rev: u64,
+        expected_gen: u64,
+        got_gen: u64,
+    },
+    #[error("plan digest mismatch; review changed before decision")]
+    PlanDigestMismatch,
+    #[error("one-time review challenge mismatch")]
+    ChallengeMismatch,
+    #[error("grant was revoked before execution")]
+    GrantRevoked,
+    #[error("decision already recorded for this proposal")]
+    DecisionAlreadyRecorded,
+    #[error("missing required risk acknowledgments: {0:?}")]
+    MissingRiskAcknowledgments(Vec<String>),
+    #[error("owner presence verification failed or was cancelled: {0}")]
+    PresenceFailed(String),
+    #[error("operation cannot execute: {0}")]
+    ExecutionBlocked(String),
+    #[error("approval binding revalidation failed: {0}")]
+    ApprovalRevalidation(String),
+    #[error("insufficient spendable balance for {asset_id}")]
+    InsufficientBalance { asset_id: String },
+    #[error("accounting inconsistency: {0}")]
+    AccountingInconsistency(String),
+    #[error("interrupted at host stage {0:?}")]
+    InjectedHostInterruption(HostInterruptionPoint),
+    #[error("worker unavailable or failed: {0}")]
+    Worker(String),
+    #[error("fixture pilot is disabled in this build")]
+    FixtureDisabled,
+    #[error("memory governor denied prover lease: {0}")]
+    ProverBusy(String),
+    #[error("caller disconnected before dispatch claim; request cancelled cleanly")]
+    CallerDisconnectedBeforeDispatch,
+    #[error("preferences error: {0}")]
+    Preferences(#[from] PreferencesError),
+    #[error("host read-only error: {0}")]
+    HostReadOnly(#[from] HostReadOnlyError),
+    #[error("runtime initialization error: {0}")]
+    Runtime(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostInterruptionPoint {
+    BeforeHostDecisionCommit,
+    AfterHostDecisionCommitBeforeWorkerPrep,
+    AfterWorkerPrepBeforeHostRecord,
+    BeforeDispatchClaimCommit,
+    AfterDispatchClaimBeforeWorkerSend,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DispatchFaultInjector {
+    pub host_interrupt: Option<HostInterruptionPoint>,
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    pub worker_prep: WorkerPrepBehavior,
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    pub worker_dispatch: WorkerDispatchBehavior,
+    pub disconnect_rpc_before_claim: bool,
+    pub disconnect_rpc_after_claim: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceEvidence {
+    pub(crate) owner_principal_id: Uuid,
+    pub(crate) device_id: String,
+    pub(crate) auth_generation: u64,
+    pub(crate) lock_epoch: u64,
+    pub(crate) nonce: String,
+    pub(crate) verified: bool,
+    pub(crate) reason: Option<String>,
+    pub(crate) simulated: bool,
+}
+
+impl PresenceEvidence {
+    #[cfg(any(test, feature = "fixture-pilot"))]
+    pub fn simulated_verified(auth_generation: u64) -> Self {
+        Self {
+            owner_principal_id: Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0001),
+            device_id: "fixture-owner-presence".into(),
+            auth_generation,
+            lock_epoch: 0,
+            nonce: String::new(),
+            verified: true,
+            reason: None,
+            simulated: true,
+        }
+    }
+
+    /// Unverified marker (used for zero-effect Decline actions or explicit denials).
+    /// External crates cannot construct or mutate a verified `PresenceEvidence`.
+    pub fn unverified(auth_generation: u64, reason: impl Into<String>) -> Self {
+        Self {
+            owner_principal_id: Uuid::nil(),
+            device_id: String::new(),
+            auth_generation,
+            lock_epoch: 0,
+            nonce: String::new(),
+            verified: false,
+            reason: Some(reason.into()),
+            simulated: false,
+        }
+    }
+
+    pub(crate) fn from_platform_payload(
+        expected_principal_id: Uuid,
+        expected_device_id: &str,
+        expected_nonce: &str,
+        lock_epoch: u64,
+        payload: cloak_platform::PresenceEvidencePayload,
+    ) -> Self {
+        let verified = payload.verified
+            && payload.mechanism != cloak_platform::PresenceMechanism::Unavailable
+            && !expected_principal_id.is_nil()
+            && !expected_device_id.trim().is_empty()
+            && !expected_nonce.trim().is_empty()
+            && payload.owner_principal_id == expected_principal_id.to_string()
+            && payload.device_id == expected_device_id
+            && payload.nonce == expected_nonce;
+        Self {
+            owner_principal_id: expected_principal_id,
+            device_id: payload.device_id,
+            auth_generation: payload.auth_generation,
+            lock_epoch,
+            nonce: payload.nonce,
+            verified,
+            reason: payload.reason,
+            simulated: false,
+        }
+    }
+
+    pub fn owner_principal_id(&self) -> Uuid {
+        self.owner_principal_id
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn auth_generation(&self) -> u64 {
+        self.auth_generation
+    }
+
+    pub fn is_verified(&self) -> bool {
+        self.verified
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub(crate) fn is_authorized_for(
+        &self,
+        expected_principal_id: Uuid,
+        expected_device_id: &str,
+        live_generation: u64,
+        live_lock_epoch: u64,
+        fixture_mode: bool,
+    ) -> bool {
+        if !self.verified || self.auth_generation != live_generation {
+            return false;
+        }
+        if self.device_id.trim().is_empty() || self.owner_principal_id.is_nil() {
+            return false;
+        }
+        if self.simulated {
+            return fixture_mode;
+        }
+        self.owner_principal_id == expected_principal_id
+            && self.device_id == expected_device_id
+            && self.lock_epoch == live_lock_epoch
+            && !self.nonce.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleEvent {
+    SystemSleep,
+    ScreenSleep,
+    SessionLock,
+    UserSwitch,
+    EmergencyLockdown,
+    OfflineEnforced(bool),
+    SecurityProfileChanged(SecurityProfile),
+    DoorPaused(bool),
+    LeavePrivateFunds,
+    RailChanged {
+        new_rail: String,
+    },
+    WindowHidden,
+    WindowMinimized,
+    WindowClosed,
+    ForegroundLossForOsAuth,
+    OsAuthCompleted {
+        auth_generation: u64,
+        succeeded: bool,
+    },
+    UnlockWithFreshPresence,
+    UnlockWithVerifiedPresence(PresenceEvidence),
+    RpcCallerDisconnected {
+        proposal_id: String,
+    },
+    RevokeGrant {
+        grant_id: String,
+    },
+    ForkReset {
+        new_instance_gen: String,
+    },
+    TorAvailabilityChanged(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeardownAck {
+    pub hard_locked: bool,
+    pub clipboard_cleared: bool,
+    pub service_generation: u64,
+    pub policy_epoch: u64,
+    pub cancelled_unclaimed_proposals: Vec<String>,
+    pub preserved_claimed_attempts: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub id: u64,
+    pub role: String,
+    pub content: String,
+    pub streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatReplayState {
+    pub messages: Vec<ChatMessage>,
+    pub total_chunks_emitted: u64,
+    pub streaming_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceSnapshot {
+    pub cursor_seq: u64,
+    pub service_generation: u64,
+    pub policy_epoch: u64,
+    pub accounting_revision: u64,
+    pub security_profile: SecurityProfile,
+    pub apps_paused: bool,
+    pub offline_session_enforced: bool,
+    pub tor_available: bool,
+    pub locked: bool,
+    pub lock_reason: Option<String>,
+    pub os_auth_in_progress: bool,
+    pub clipboard_has_owned_secret: bool,
+    pub inbox: Vec<InboxProposalRef>,
+    pub positions: Vec<Position>,
+    pub recent_audit: Vec<RedactedEventSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ServiceEventKind {
+    InboxUpdated {
+        item: InboxProposalRef,
+    },
+    ProposalMutated {
+        proposal_id: String,
+        new_revision: u64,
+        announcement: String,
+    },
+    OperationUpdated {
+        proposal_id: String,
+        attempt_id: String,
+        stage: String,
+        announcement: String,
+    },
+    LifecycleChanged {
+        locked: bool,
+        reason: Option<String>,
+        os_auth_in_progress: bool,
+    },
+    ProgressCoalesced {
+        proposal_id: String,
+        percent: u8,
+        generation: u64,
+    },
+    WorkspaceUpdated {
+        thread_id: Option<String>,
+    },
+    SnapshotResync {
+        snapshot: Box<ServiceSnapshot>,
+    },
+}
+
+impl ServiceEventKind {
+    /// Returns `true` for durable ledger-backed events whose sequence advances the subscriber
+    /// cursor. Coalesced UI wake events (`ProgressCoalesced`, `WorkspaceUpdated`) carry a shared
+    /// snapshot cursor and MUST NOT pollute durable sequence tracking.
+    pub fn is_durable(&self) -> bool {
+        !matches!(
+            self,
+            Self::ProgressCoalesced { .. } | Self::WorkspaceUpdated { .. }
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceEvent {
+    pub seq: u64,
+    pub service_generation: u64,
+    pub kind: ServiceEventKind,
+}
+
+/// Lock-free drain outcome separating queue drain from snapshot resync so callers
+/// drop `EventSubscriber` locks BEFORE acquiring `DesktopService` locks (no AB-BA deadlock).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Events(Vec<ServiceEvent>),
+    ResyncNeeded { last_delivered_seq: u64 },
+}
+
+/// Bounded cursor-ordered event subscriber with separate coalesced progress & resnapshot fallback.
+#[derive(Debug)]
+pub struct EventSubscriber {
+    capacity: usize,
+    queue: VecDeque<ServiceEvent>,
+    coalesced_progress: Option<ServiceEvent>,
+    coalesced_workspace: Option<ServiceEvent>,
+    overflowed: bool,
+    last_delivered_seq: u64,
+    wakeup_tx: smol::channel::Sender<()>,
+    wakeup_rx: smol::channel::Receiver<()>,
+}
+
+impl EventSubscriber {
+    pub(crate) fn new(capacity: usize, initial_cursor: u64) -> Self {
+        let (wakeup_tx, wakeup_rx) = smol::channel::bounded(1);
+        Self {
+            capacity: capacity.max(2),
+            queue: VecDeque::new(),
+            coalesced_progress: None,
+            coalesced_workspace: None,
+            overflowed: false,
+            last_delivered_seq: initial_cursor,
+            wakeup_tx,
+            wakeup_rx,
+        }
+    }
+
+    /// Event-driven wakeup channel signaled (non-blocking, coalesced) whenever an event arrives.
+    pub fn wakeup_receiver(&self) -> smol::channel::Receiver<()> {
+        self.wakeup_rx.clone()
+    }
+
+    /// Re-signals the bounded wakeup channel (used for backoff retry after a transient resync error).
+    pub fn rearm_wakeup(&self) {
+        let _ = self.wakeup_tx.try_send(());
+    }
+
+    /// Highest durable ledger sequence delivered to this subscriber.
+    pub fn last_delivered_seq(&self) -> u64 {
+        self.last_delivered_seq
+    }
+
+    pub(crate) fn push_event(&mut self, event: ServiceEvent) {
+        match event.kind {
+            ServiceEventKind::ProgressCoalesced { .. } => {
+                // High-rate progress coalesces independently and never crowds out durable events.
+                self.coalesced_progress = Some(event);
+            }
+            ServiceEventKind::WorkspaceUpdated { .. } => {
+                // High-rate chat/agent stream updates coalesce without crowding durable events.
+                self.coalesced_workspace = Some(event);
+            }
+            _ => {
+                if self.queue.len() >= self.capacity {
+                    self.queue.pop_front();
+                    self.overflowed = true;
+                }
+                self.queue.push_back(event);
+            }
+        }
+        let _ = self.wakeup_tx.try_send(());
+    }
+
+    pub fn needs_resync(&self) -> bool {
+        self.overflowed
+    }
+
+    /// Drains queued events without invoking any external callback while holding the subscriber lock.
+    /// When `DrainOutcome::ResyncNeeded` is returned, `overflowed` stays `true` until the caller
+    /// successfully builds a snapshot and commits [`Self::apply_snapshot_resync`].
+    pub fn drain_events(&mut self) -> DrainOutcome {
+        if self.overflowed {
+            return DrainOutcome::ResyncNeeded {
+                last_delivered_seq: self.last_delivered_seq,
+            };
+        }
+        let mut out: Vec<ServiceEvent> = self.queue.drain(..).collect();
+        for ev in &out {
+            if ev.kind.is_durable() {
+                self.last_delivered_seq = self.last_delivered_seq.max(ev.seq);
+            }
+        }
+        if let Some(prog) = self.coalesced_progress.take() {
+            out.push(prog);
+        }
+        if let Some(ws) = self.coalesced_workspace.take() {
+            out.push(ws);
+        }
+        DrainOutcome::Events(out)
+    }
+
+    /// Commits a successful snapshot resync at `snap_seq`: clears `overflowed`, advances durable
+    /// `last_delivered_seq`, prunes durable events `<= snap_seq` while retaining durable events
+    /// `> snap_seq` and independent coalesced UI wakes, and re-signals wakeup if work remains.
+    pub fn apply_snapshot_resync(&mut self, snap_seq: u64) {
+        self.overflowed = false;
+        self.last_delivered_seq = self.last_delivered_seq.max(snap_seq);
+        self.queue.retain(|ev| ev.seq > snap_seq);
+        if !self.queue.is_empty()
+            || self.coalesced_progress.is_some()
+            || self.coalesced_workspace.is_some()
+        {
+            let _ = self.wakeup_tx.try_send(());
+        }
+    }
+
+    /// Records the cursor sequence delivered by a snapshot resync (alias for [`Self::apply_snapshot_resync`]).
+    pub fn note_resync_seq(&mut self, seq: u64) {
+        self.apply_snapshot_resync(seq);
+    }
+
+    /// Legacy single-threaded drain helper kept for existing test compatibility.
+    /// Concurrent callers MUST use [`Self::drain_events`] or `DesktopService::drain_subscriber`.
+    pub fn drain(&mut self, snapshot_fn: impl FnOnce() -> ServiceSnapshot) -> Vec<ServiceEvent> {
+        match self.drain_events() {
+            DrainOutcome::Events(events) => events,
+            DrainOutcome::ResyncNeeded { .. } => {
+                let snap = snapshot_fn();
+                let seq = snap.cursor_seq;
+                let sgen = snap.service_generation;
+                self.apply_snapshot_resync(seq);
+                vec![ServiceEvent {
+                    seq,
+                    service_generation: sgen,
+                    kind: ServiceEventKind::SnapshotResync {
+                        snapshot: Box::new(snap),
+                    },
+                }]
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProverLeaseHandle {
+    pub lease_id: u64,
+    pub job_id: String,
+    pub stop_pending: bool,
+}
+
+pub const DOOR_GATEWAY_POLICY_FILE: &str = "door-gateway-policy.json";
+pub const DOOR_GATEWAY_POLICY_VERSION: u32 = 1;
+pub const MIN_DOOR_PORT: u16 = 1024;
+pub const MAX_DOOR_PORT: u16 = u16::MAX;
+
+/// Shared persistent policy file at `<data_dir>/door-gateway-policy.json` (shared with Wave 8B).
+/// Always merged field-by-field so sibling keys remain untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DoorGatewayPolicy {
+    pub version: u32,
+    pub block_secrets: bool,
+    pub mask_entities: bool,
+    pub neural_pii_enabled: bool,
+    pub cover_traffic: bool,
+    pub rewrite_enabled: bool,
+}
+
+impl Default for DoorGatewayPolicy {
+    fn default() -> Self {
+        Self {
+            version: DOOR_GATEWAY_POLICY_VERSION,
+            block_secrets: true,
+            mask_entities: true,
+            neural_pii_enabled: false,
+            cover_traffic: true,
+            rewrite_enabled: true,
+        }
+    }
+}
+
+/// Field-scoped mutation request for `DesktopService::door_gateway_apply_config`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorGatewayConfig {
+    pub enabled: Option<bool>,
+    pub paused: Option<bool>,
+    pub port: Option<u16>,
+    pub block_secrets: Option<bool>,
+    pub mask_entities: Option<bool>,
+    pub neural_pii_enabled: Option<bool>,
+    pub cover_traffic: Option<bool>,
+    pub rewrite_enabled: Option<bool>,
+    pub rewrite_mode: Option<FirewallRewriteMode>,
+    pub restart: bool,
+    pub spend_guard_enabled: Option<bool>,
+    pub daily_cap_micro_usd: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorParanoidSnapshot {
+    pub enabled: bool,
+    pub saved_profile: Option<SecurityProfile>,
+    pub local_model_ready: bool,
+    pub tor_ready: bool,
+    pub rewriter_ready: bool,
+    pub zkapi_ready: bool,
+    pub last_notice: Option<String>,
+    pub status: ParanoidStatusSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorCoverSnapshot {
+    pub configured_enabled: bool,
+    pub required_by_policy: bool,
+    pub effective_enabled: bool,
+    pub live_state: CoverLiveState,
+    pub status_label: String,
+    pub detail: String,
+    pub tor_available: bool,
+    pub total_requests: u32,
+    pub total_bytes: u64,
+    pub failed_requests: u32,
+    pub max_requests_per_session: u32,
+    pub max_bytes_per_session: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorRewriteSnapshot {
+    pub enabled: bool,
+    pub mode: FirewallRewriteMode,
+    pub locked_by_paranoid: bool,
+    pub model_label: String,
+    pub model_installed: bool,
+    pub binary_available: bool,
+    pub worker_running: bool,
+    pub ready: bool,
+    pub status_label: String,
+    pub detail: String,
+}
+
+/// Live snapshot of the persistent `CloakDoor` (`127.0.0.1`) gateway, Paranoid Mode,
+/// Tor cover traffic, and local prompt rewriter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorGatewaySnapshot {
+    pub enabled: bool,
+    pub running: bool,
+    pub paused: bool,
+    pub suspended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_reason: Option<String>,
+    pub bound_port: Option<u16>,
+    pub configured_port: u16,
+    pub active_policy: DoorGatewayPolicy,
+    pub last_error: Option<String>,
+    pub policy_error: Option<String>,
+    pub requests_handled: u64,
+    pub generation: u64,
+    pub security_profile: SecurityProfile,
+    pub offline_session_enforced: bool,
+    pub paranoid: DoorParanoidSnapshot,
+    pub cover_traffic: DoorCoverSnapshot,
+    pub rewrite: DoorRewriteSnapshot,
+}

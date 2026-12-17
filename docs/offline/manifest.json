@@ -1,0 +1,3264 @@
+{
+  "schema": "cloak.offline-guide.manifest.v1",
+  "sourceRepo": "regents-ai/regents",
+  "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+  "pageCount": 52,
+  "canonicalPageCount": 51,
+  "supplementPageCount": 1,
+  "pages": [
+    {
+      "key": "cloak",
+      "group": "Start",
+      "title": "Overview & how it fits",
+      "description": "See how Local AI, Private Cloud AI, Cloak Incognito, security settings, private payments and Work fit together.",
+      "path": "/docs/cloak",
+      "canonicalUrl": "https://regents.sh/docs/cloak",
+      "relativeFile": "pages/overview.md",
+      "sha256": "ad4d3e4ffa430ffbd8ac78ac3e015af602df8b064f61da73b77f65cf08a17cbb",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak",
+        "cloak",
+        "overview"
+      ],
+      "headings": [
+        {
+          "anchor": "overview-how-it-fits",
+          "title": "Overview & how it fits"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "how-cloaks-five-pillars-work-together",
+          "title": "How Cloak's Five Pillars Work Together"
+        },
+        {
+          "anchor": "mac-0114-stable-build-1496-desktop-beta-builds",
+          "title": "Mac 0.11.4 Stable (Build 1496) + Desktop Beta Builds"
+        },
+        {
+          "anchor": "earlier-mac-011x-010x-releases",
+          "title": "Earlier Mac 0.11.x / 0.10.x Releases"
+        },
+        {
+          "anchor": "platform-support-feature-availability",
+          "title": "Platform Support & Feature Availability"
+        },
+        {
+          "anchor": "where-to-start-pick-your-path",
+          "title": "Where to Start (Pick Your Path)"
+        },
+        {
+          "anchor": "choose-where-to-work",
+          "title": "Choose where to work"
+        },
+        {
+          "anchor": "preview-the-next-work-tools",
+          "title": "Preview the next Work tools"
+        },
+        {
+          "anchor": "compare-gpu-quotes-in-arkhai-scm",
+          "title": "Compare GPU quotes in Arkhai SCM"
+        },
+        {
+          "anchor": "compare-proof-bounties-on-mac",
+          "title": "Compare proof bounties on Mac"
+        },
+        {
+          "anchor": "check-worker-activity-on-mac",
+          "title": "Check worker activity on Mac"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/install",
+      "group": "Start",
+      "title": "Install & first-time setup",
+      "description": "Download, verify SHA-256 checksums & signatures, and complete first-run setup on macOS (DMG/Homebrew/Sparkle), Windows, Linux, iOS TestFlight, and Android, plus Cloak Dev A\u2013Z.",
+      "path": "/docs/cloak/install",
+      "canonicalUrl": "https://regents.sh/docs/cloak/install",
+      "relativeFile": "pages/install.md",
+      "sha256": "5210311448b31098cc8b54efa3dbcc2f346005a3b69b8576c0ae4f3a6c022ea3",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/install",
+        "cloak/install",
+        "install"
+      ],
+      "headings": [
+        {
+          "anchor": "install-first-time-setup",
+          "title": "Install & first-time setup"
+        },
+        {
+          "anchor": "published-desktop-support-matrix-scope-boundaries",
+          "title": "Published Desktop Support Matrix & Scope Boundaries"
+        },
+        {
+          "anchor": "install-on-macos-apple-silicon-macos-26",
+          "title": "Install on macOS (Apple silicon, macOS 26+)"
+        },
+        {
+          "anchor": "homebrew",
+          "title": "Homebrew"
+        },
+        {
+          "anchor": "signed-disk-image",
+          "title": "Signed disk image"
+        },
+        {
+          "anchor": "choosing-a-mac-update-channel",
+          "title": "Choosing a Mac update channel"
+        },
+        {
+          "anchor": "developing-side-by-side-cloak-dev-az",
+          "title": "Developing Side-by-Side (`Cloak Dev A`\u2013`Z`)"
+        },
+        {
+          "anchor": "install-on-windows-windows-11-x64",
+          "title": "Install on Windows (Windows 11 x64)"
+        },
+        {
+          "anchor": "install-on-linux-x64-arm64",
+          "title": "Install on Linux (`x64` & `ARM64`)"
+        },
+        {
+          "anchor": "mobile-companions-ios-testflight-android",
+          "title": "Mobile Companions: iOS TestFlight & Android"
+        },
+        {
+          "anchor": "iphone-ipad-ios-18-public-testflight-beta",
+          "title": "iPhone & iPad (`iOS 18+` \u2014 Public TestFlight Beta)"
+        },
+        {
+          "anchor": "android-android-11-arm64-open-apk-beta",
+          "title": "Android (`Android 11+ ARM64` \u2014 Open APK Beta)"
+        },
+        {
+          "anchor": "first-time-tour-initial-setup-checklist",
+          "title": "First-Time Tour & Initial Setup Checklist"
+        },
+        {
+          "anchor": "how-install-ties-all-five-pillars-together",
+          "title": "How Install Ties All Five Pillars Together"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-five-minute-zero-account-local-laptop-setup",
+          "title": "Use Case 1: Five-Minute Zero-Account Local Laptop Setup"
+        },
+        {
+          "anchor": "use-case-2-reproducible-security-verified-workstation-rollout",
+          "title": "Use Case 2: Reproducible Security-Verified Workstation Rollout"
+        },
+        {
+          "anchor": "use-case-3-multi-device-desktop-iphone-approval-loop",
+          "title": "Use Case 3: Multi-Device Desktop + iPhone Approval Loop"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/quick-controls",
+      "group": "Start",
+      "title": "Menu bar, Quick Bar & Wheel",
+      "description": "Use Cloak's Rex-style menu bar/tray popover, Quick Bar global hotkey, 2-ring Radial Command Wheel, OS Services, and desktop keyboard shortcuts.",
+      "path": "/docs/cloak/quick-controls",
+      "canonicalUrl": "https://regents.sh/docs/cloak/quick-controls",
+      "relativeFile": "pages/quick-controls.md",
+      "sha256": "e8e9e76fc324bbf78a59724d09eeaad73cd24037c41a524e31f01541b4791003",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/quick-controls",
+        "cloak/quick-controls",
+        "quick-controls"
+      ],
+      "headings": [
+        {
+          "anchor": "menu-bar-quick-bar-wheel",
+          "title": "Menu bar, Quick Bar & Wheel"
+        },
+        {
+          "anchor": "1-menu-bar-popover-rex-style-status-tray-control",
+          "title": "1. Menu Bar Popover (Rex-Style Status & Tray Control)"
+        },
+        {
+          "anchor": "2-floating-quick-bar-space-global-hotkey",
+          "title": "2. Floating Quick Bar (`\u2325Space` / Global Hotkey)"
+        },
+        {
+          "anchor": "3-six-sector-apps-radial-command-wheel-space-altshiftspace-upgraded-in-0114",
+          "title": "3. Six-Sector Apps Radial Command Wheel (`\u2325\u21e7Space` / `Alt+Shift+Space`, Upgraded in `0.11.4`)"
+        },
+        {
+          "anchor": "keyboard-shortcuts-across-macos-windows-linux",
+          "title": "Keyboard Shortcuts Across macOS, Windows & Linux"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-scrubbing-a-copied-env-or-key-before-sharing-screen",
+          "title": "Use Case 1: Scrubbing a Copied `.env` or Key Before Sharing Screen"
+        },
+        {
+          "anchor": "use-case-2-instant-lockdown-before-opening-sensitive-local-work",
+          "title": "Use Case 2: Instant Lockdown Before Opening Sensitive Local Work"
+        },
+        {
+          "anchor": "use-case-3-hands-free-voice-memo-from-any-window",
+          "title": "Use Case 3: Hands-Free Voice Memo From Any Window"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/chat",
+      "group": "Chat",
+      "title": "Private Chat workspace",
+      "description": "Encrypted local threads, 2-part Cloud Provider + Model picker, hover local downloads, startup Suggestions, attachments, Voice Dictation, Pop-Out Windows, and Phone Handoff.",
+      "path": "/docs/cloak/chat",
+      "canonicalUrl": "https://regents.sh/docs/cloak/chat",
+      "relativeFile": "pages/chat.md",
+      "sha256": "03ac548cf6a6762e75309d0ddd653b2e21b2969219835d6e5c9565edec6a5a72",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/chat",
+        "cloak/chat",
+        "chat",
+        "delete a conversation",
+        "saved chats",
+        "history"
+      ],
+      "headings": [
+        {
+          "anchor": "private-chat-workspace",
+          "title": "Private Chat workspace"
+        },
+        {
+          "anchor": "photos-in-local-chat",
+          "title": "Photos in Local Chat"
+        },
+        {
+          "anchor": "encrypted-local-history-thread-isolation",
+          "title": "Encrypted Local History & Thread Isolation"
+        },
+        {
+          "anchor": "choosing-a-model-2-part-cloud-picker-hover-local-download",
+          "title": "Choosing a Model: 2-Part Cloud Picker & Hover Local Download"
+        },
+        {
+          "anchor": "1-local-models-with-hover-download-disk-checks",
+          "title": "1. Local Models With Hover Download & Disk Checks"
+        },
+        {
+          "anchor": "2-two-part-cloud-provider-model-selector",
+          "title": "2. Two-Part Cloud Provider + Model Selector"
+        },
+        {
+          "anchor": "diverse-startup-suggestions-attachments-voice-pop-outs",
+          "title": "Diverse Startup Suggestions, Attachments, Voice & Pop-Outs"
+        },
+        {
+          "anchor": "pre-send-cloud-review-sent-receipts",
+          "title": "Pre-Send Cloud Review & Sent Receipts"
+        },
+        {
+          "anchor": "phone-handoff-companion-regents-mobile",
+          "title": "Phone Handoff & Companion (`Regents Mobile`)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-comparing-two-reasoning-answers-without-data-exposure",
+          "title": "Use Case 1: Comparing Two Reasoning Answers Without Data Exposure"
+        },
+        {
+          "anchor": "use-case-2-analyzing-screenshots-error-logs-safely",
+          "title": "Use Case 2: Analyzing Screenshots & Error Logs Safely"
+        },
+        {
+          "anchor": "use-case-3-remote-desktop-chat-from-your-couch",
+          "title": "Use Case 3: Remote Desktop Chat From Your Couch"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/models",
+      "group": "Local",
+      "title": "Models & Studio",
+      "description": "Hardware-matched MLX and llama.cpp GGUF models (Qwen4-35B-A3B, Inkling 2 Mini, Qwen 3.8 Flash Next), Local Model Studio, models.user.toml, and loopback server discovery.",
+      "path": "/docs/cloak/local/models",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/models",
+      "relativeFile": "pages/local/models.md",
+      "sha256": "201773132d0546a2bd5d8859511aa693c666cefda279e46e6d389a4ebaa03929",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/models",
+        "cloak/local/models",
+        "local/models"
+      ],
+      "headings": [
+        {
+          "anchor": "models-studio",
+          "title": "Models & Studio"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "download-a-model-and-open-local-chat",
+          "title": "Download a model and open Local Chat"
+        },
+        {
+          "anchor": "choose-which-connections-to-allow",
+          "title": "Choose which connections to allow"
+        },
+        {
+          "anchor": "download-and-check-a-model-in-mac-01010-stable-0110-beta-and-desktop-0110-beta1",
+          "title": "Download and check a model in Mac 0.10.10 Stable / 0.11.0 Beta and Desktop 0.11.0-beta.1"
+        },
+        {
+          "anchor": "check-or-repair-a-built-in-model",
+          "title": "Check or repair a built-in model"
+        },
+        {
+          "anchor": "review-an-openface-archive-before-downloading",
+          "title": "Review an OpenFace archive before downloading"
+        },
+        {
+          "anchor": "decide-whether-to-share-with-peers",
+          "title": "Decide whether to share with peers"
+        },
+        {
+          "anchor": "check-a-gguf-file-from-the-command-line-windows-and-linux-0110-beta1",
+          "title": "Check a GGUF file from the command line (Windows and Linux `0.11.0-beta.1`)"
+        },
+        {
+          "anchor": "best-local-models-4-category-tabs-hardware-matched-catalog-0113",
+          "title": "Best Local Models, 4-Category Tabs & Hardware-Matched Catalog (`0.11.3`)"
+        },
+        {
+          "anchor": "nvidia-nemotron-35-decision-8b-nvfp4-fast-decisions",
+          "title": "NVIDIA Nemotron-3.5-Decision-8B-NVFP4 (`Fast Decisions`)"
+        },
+        {
+          "anchor": "models-by-platform",
+          "title": "Models by platform"
+        },
+        {
+          "anchor": "opt-in-64-gb-local-model-deepseek-v41-flash-1214-1-bit-engram-gguf",
+          "title": "Opt-in 64 GB+ local model: DeepSeek-V4.1-Flash-1214 (1-bit Engram GGUF)"
+        },
+        {
+          "anchor": "built-in-inference-workers",
+          "title": "Built-in inference workers"
+        },
+        {
+          "anchor": "auto-discovery-of-external-local-servers-127001",
+          "title": "Auto-discovery of external local servers (`127.0.0.1`)"
+        },
+        {
+          "anchor": "local-model-studio-and-power-tools",
+          "title": "Local Model Studio and Power Tools"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use cases"
+        },
+        {
+          "anchor": "1-choose-a-smaller-download",
+          "title": "1. Choose a smaller download"
+        },
+        {
+          "anchor": "2-compare-models-before-upgrading",
+          "title": "2. Compare models before upgrading"
+        },
+        {
+          "anchor": "3-prepare-a-personal-adapter-on-mac",
+          "title": "3. Prepare a personal adapter on Mac"
+        },
+        {
+          "anchor": "preview-a-routine-or-stop-training-in-mac-0109-beta",
+          "title": "Preview a routine or stop training in Mac 0.10.9 Beta"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/voice-notes",
+      "group": "Local",
+      "title": "Voice Notes",
+      "description": "Offline speech transcription, Supertonic 3 neural TTS playback, and private local audio summarization with zero cloud upload.",
+      "path": "/docs/cloak/local/voice-notes",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/voice-notes",
+      "relativeFile": "pages/local/voice-notes.md",
+      "sha256": "97d09ed62e031c191f50b7c12a4d3ca357e311c149fed83804f0778ead870590",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/voice-notes",
+        "cloak/local/voice-notes",
+        "local/voice-notes"
+      ],
+      "headings": [
+        {
+          "anchor": "voice-notes",
+          "title": "Voice Notes"
+        },
+        {
+          "anchor": "how-offline-transcription-read-aloud-work-per-platform",
+          "title": "How Offline Transcription & Read-Aloud Work Per Platform"
+        },
+        {
+          "anchor": "step-by-step-recording-importing-summarizing",
+          "title": "Step-by-Step: Recording, Importing & Summarizing"
+        },
+        {
+          "anchor": "enabling-supertonic-3-offline-neural-voice",
+          "title": "Enabling Supertonic 3 Offline Neural Voice"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-confidential-board-legal-meeting-notes-completely-offline",
+          "title": "Use Case 1: Confidential Board / Legal Meeting Notes Completely Offline"
+        },
+        {
+          "anchor": "use-case-2-turning-long-video-walkthroughs-into-searchable-tasks",
+          "title": "Use Case 2: Turning Long Video Walkthroughs Into Searchable Tasks"
+        },
+        {
+          "anchor": "use-case-3-hands-free-reading-while-coding-or-driving-safely-desktop-mobile",
+          "title": "Use Case 3: Hands-Free Reading While Coding or Driving Safely (Desktop + Mobile)"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/access",
+      "group": "Local",
+      "title": "Local Access, Library & Memory",
+      "description": "Connect opt-in Library RAG folders, Portable AI Profile, USER.md/MEMORY.md, Private Inbox, and Permission Center strictly inside offline Local AI.",
+      "path": "/docs/cloak/local/access",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/access",
+      "relativeFile": "pages/local/access.md",
+      "sha256": "d0f048fb2ade80d337ea71323bc33ab330a73761fd9ff2139154170985e607a6",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/access",
+        "cloak/local/access",
+        "local/access"
+      ],
+      "headings": [
+        {
+          "anchor": "local-access-library-memory",
+          "title": "Local Access, Library & Memory"
+        },
+        {
+          "anchor": "what-you-can-enable-under-local-access",
+          "title": "What You Can Enable Under Local Access"
+        },
+        {
+          "anchor": "1-library-folders-hybrid-local-rag-citations",
+          "title": "1. Library Folders & Hybrid Local RAG Citations"
+        },
+        {
+          "anchor": "2-portable-ai-profile-ai-profile",
+          "title": "2. Portable AI Profile (`AI Profile`)"
+        },
+        {
+          "anchor": "3-local-memory-usermd-memorymd-optional-hermes-sync",
+          "title": "3. Local Memory (`USER.md` & `MEMORY.md` + Optional Hermes Sync)"
+        },
+        {
+          "anchor": "4-private-inbox",
+          "title": "4. Private Inbox"
+        },
+        {
+          "anchor": "5-hardware-info-apple-foundation-models-macos-personal-data",
+          "title": "5. Hardware Info, Apple Foundation Models & macOS Personal Data"
+        },
+        {
+          "anchor": "permission-center-floating-glass-permission-hud",
+          "title": "Permission Center & Floating Glass Permission HUD"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-zero-upload-pdf-research-across-500-internal-reports",
+          "title": "Use Case 1: Zero-Upload PDF Research Across 500 Internal Reports"
+        },
+        {
+          "anchor": "use-case-2-migrating-away-from-chatgpt-memory-without-losing-context",
+          "title": "Use Case 2: Migrating Away From ChatGPT Memory Without Losing Context"
+        },
+        {
+          "anchor": "use-case-3-permissioned-context-sharing-with-claude-code-or-remote-hermes",
+          "title": "Use Case 3: Permissioned Context Sharing With Claude Code or Remote Hermes"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/projects",
+      "group": "Local",
+      "title": "Projects",
+      "description": "Configure per-project folder scoping, Private Words redaction lists, and Connected App project binding.",
+      "path": "/docs/cloak/local/projects",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/projects",
+      "relativeFile": "pages/local/projects.md",
+      "sha256": "c6c0c70b9c144d2acbf0ae7b72eeb4727d4319d97af5b505a78ef246783742c2",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/projects",
+        "cloak/local/projects",
+        "local/projects"
+      ],
+      "headings": [
+        {
+          "anchor": "projects",
+          "title": "Projects"
+        },
+        {
+          "anchor": "what-each-project-controls",
+          "title": "What Each Project Controls"
+        },
+        {
+          "anchor": "how-switching-deleting-projects-stays-safe",
+          "title": "How Switching & Deleting Projects Stays Safe"
+        },
+        {
+          "anchor": "step-by-step-isolating-a-client-codebase-in-2-minutes",
+          "title": "Step-by-Step: Isolating a Client Codebase in 2 Minutes"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-consulting-across-competing-clients-without-cross-bleed",
+          "title": "Use Case 1: Consulting Across Competing Clients Without Cross-Bleed"
+        },
+        {
+          "anchor": "use-case-2-zero-setup-redaction-for-pre-launch-codenames",
+          "title": "Use Case 2: Zero-Setup Redaction for Pre-Launch Codenames"
+        },
+        {
+          "anchor": "use-case-3-locking-high-sensitivity-repositories-to-local-inference",
+          "title": "Use Case 3: Locking High-Sensitivity Repositories to Local Inference"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/offline-data",
+      "group": "Local",
+      "title": "Offline Data & backups",
+      "description": "Download verified Kiwix, DevDocs, CourtListener, PubMed Central, and Tinfoil Kit packs, and export encrypted .cloaklibrary archives and scrubbed datasets.",
+      "path": "/docs/cloak/local/offline-data",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/offline-data",
+      "relativeFile": "pages/local/offline-data.md",
+      "sha256": "ab57369885a615d94e799d964bfe4eadec3a2fb63ab382e7a35f4c8f37a4e8ff",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/offline-data",
+        "cloak/local/offline-data",
+        "local/offline-data"
+      ],
+      "headings": [
+        {
+          "anchor": "offline-data-backups",
+          "title": "Offline Data & backups"
+        },
+        {
+          "anchor": "1-progressive-offline-knowledge-packs",
+          "title": "1. Progressive Offline Knowledge Packs"
+        },
+        {
+          "anchor": "2-encrypted-cloaklibrary-backup-restore-libraryarchiveview",
+          "title": "2. Encrypted `.cloaklibrary` Backup & Restore (`LibraryArchiveView`)"
+        },
+        {
+          "anchor": "3-privacy-scrubbed-lora-training-trace-recipes-datasets",
+          "title": "3. Privacy-Scrubbed LoRA & Training Trace Recipes (`Datasets\u2026`)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-building-a-15-minute-travel-field-kit-before-going-offline",
+          "title": "Use Case 1: Building a 15-Minute Travel & Field Kit Before Going Offline"
+        },
+        {
+          "anchor": "use-case-2-migrating-your-personal-context-from-macbook-to-workstation",
+          "title": "Use Case 2: Migrating Your Personal Context From MacBook to Workstation"
+        },
+        {
+          "anchor": "use-case-3-curating-clean-domain-fine-tuning-data-from-taskmarket-local-sessions",
+          "title": "Use Case 3: Curating Clean Domain Fine-Tuning Data From Taskmarket & Local Sessions"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/secrets-broker",
+      "group": "Local",
+      "title": "Secrets & SSH Broker",
+      "description": "Touch ID, Windows Hello, and Polkit approval for 1Password secrets (op-remote) and OpenSSH 8.9+ hostbound SSH keys for local agents and remote Linux cloud VMs (nearai/op-broker).",
+      "path": "/docs/cloak/local/secrets-broker",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/secrets-broker",
+      "relativeFile": "pages/local/secrets-broker.md",
+      "sha256": "88fb8158ac50961fe21daa892cb91cfb205f7b2b615c090949e3b357ea58c2c2",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/secrets-broker",
+        "cloak/local/secrets-broker",
+        "local/secrets-broker"
+      ],
+      "headings": [
+        {
+          "anchor": "secrets-ssh-broker",
+          "title": "Secrets & SSH Broker"
+        },
+        {
+          "anchor": "top-stories-human-agent-let-agents-use-secrets-without-saving-them",
+          "title": "Top Stories (Human + Agent): Let Agents Use Secrets Without Saving Them"
+        },
+        {
+          "anchor": "what-secrets-ssh-broker-does",
+          "title": "What Secrets & SSH Broker Does"
+        },
+        {
+          "anchor": "offline-first-local-post-quantum-audit-0113-stable",
+          "title": "Offline-First Local Post-Quantum Audit (`0.11.3` Stable)"
+        },
+        {
+          "anchor": "platform-notes",
+          "title": "Platform Notes"
+        },
+        {
+          "anchor": "quick-setup-3-minutes",
+          "title": "Quick Setup (3 Minutes)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-giving-a-cloud-devbox-agent-deploy-credentials-without-leaving-keys-on-the-server",
+          "title": "Use Case 1: Giving a Cloud Devbox Agent Deploy Credentials Without Leaving Keys on the Server"
+        },
+        {
+          "anchor": "use-case-2-signed-git-commits-without-exposing-login-ssh-keys",
+          "title": "Use Case 2: Signed Git Commits Without Exposing Login SSH Keys"
+        },
+        {
+          "anchor": "use-case-3-layered-defense-with-cloak-incognito-private-data-mask",
+          "title": "Use Case 3: Layered Defense With Cloak Incognito Private Data Mask"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/openface-swarm",
+      "group": "Local",
+      "title": "OpenFace & Model Swarm",
+      "description": "Decentralized HF client, Pirate Face Spotlight, offline catalog snapshots, Tor .onion routing, selective quant downloads, SHA-256 pinning, and confined P2P sharing.",
+      "path": "/docs/cloak/local/openface-swarm",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/openface-swarm",
+      "relativeFile": "pages/local/openface-swarm.md",
+      "sha256": "39677d4b50e57c8702c2a56dddfab9da03a0294e979e75c8d6d3c1ece8e5bc55",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/openface-swarm",
+        "cloak/local/openface-swarm",
+        "local/openface-swarm"
+      ],
+      "headings": [
+        {
+          "anchor": "openface-model-swarm",
+          "title": "OpenFace & Model Swarm"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "whats-new-in-0113-stable-openface-10x-hub",
+          "title": "What's New in `0.11.3` Stable (`OpenFace 10x Hub`)"
+        },
+        {
+          "anchor": "step-by-step-inspect-and-download-safely",
+          "title": "Step-by-Step: Inspect and Download Safely"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/local/benchmarks",
+      "group": "Local",
+      "title": "Cloak Benchmarks",
+      "description": "Run local throughput and memory trials and publish Ed25519-signed cloak-bench/1 receipts to regents.sh/cloak/benchmarks with zero prompt upload.",
+      "path": "/docs/cloak/local/benchmarks",
+      "canonicalUrl": "https://regents.sh/docs/cloak/local/benchmarks",
+      "relativeFile": "pages/local/benchmarks.md",
+      "sha256": "d46aeea89f283232acafc12cb6423f8c78a7a53bd36c3c0c31c933fdb44743f2",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/local/benchmarks",
+        "cloak/local/benchmarks",
+        "local/benchmarks"
+      ],
+      "headings": [
+        {
+          "anchor": "cloak-benchmarks",
+          "title": "Cloak Benchmarks"
+        },
+        {
+          "anchor": "top-stories-human-agent-real-numbers-for-your-mac",
+          "title": "Top Stories (Human + Agent): Real Numbers for Your Mac"
+        },
+        {
+          "anchor": "how-cloak-bench1-verification-works",
+          "title": "How `cloak-bench/1` Verification Works"
+        },
+        {
+          "anchor": "run-and-submit-from-cloak-or-the-cli",
+          "title": "Run and Submit from Cloak or the CLI"
+        },
+        {
+          "anchor": "in-cloak-desktop-0110-beta",
+          "title": "In Cloak Desktop (`0.11.0` Beta)"
+        },
+        {
+          "anchor": "from-the-cloak-cli",
+          "title": "From the `cloak` CLI"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud",
+      "group": "Cloud AI",
+      "title": "Cloud AI, Credits & Bridges",
+      "description": "How Private Cloud AI complements Local AI across 14 core providers (+ Pearl Inference & Malibu in 0.11.0 Beta), Local Rewriter, Tor vs Direct routing, offline EVM wallets, Arc/CCTP bridging, and 30-day spend charts.",
+      "path": "/docs/cloak/cloud",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud",
+      "relativeFile": "pages/cloud/overview.md",
+      "sha256": "b0018a9012d4eb68120ca213f46ba3a1346a8e4a4f2788171cb801074e0d7b40",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud",
+        "cloak/cloud",
+        "cloud/overview"
+      ],
+      "headings": [
+        {
+          "anchor": "cloud-ai-credits-bridges",
+          "title": "Cloud AI, Credits & Bridges"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "local-ai-private-cloud-ai-complementary-strengths",
+          "title": "Local AI + Private Cloud AI: Complementary Strengths"
+        },
+        {
+          "anchor": "compare-cloud-ai-providers",
+          "title": "Compare Cloud AI providers"
+        },
+        {
+          "anchor": "group-a-private-cloud-zkapi-9-core-providers",
+          "title": "Group A: Private Cloud & zkAPI (9 Core Providers)"
+        },
+        {
+          "anchor": "group-b-other-cloud-providers-0110-beta-additions-5-core-2-beta",
+          "title": "Group B: Other Cloud Providers & `0.11.0` Beta Additions (5 Core + 2 Beta)"
+        },
+        {
+          "anchor": "credits-offline-evm-wallets-cross-rail-bridge",
+          "title": "Credits, Offline EVM Wallets & Cross-Rail Bridge"
+        },
+        {
+          "anchor": "local-prompt-rewriter-tor-vs-direct-routing",
+          "title": "Local Prompt Rewriter & Tor vs. Direct Routing"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-comparing-threat-models-per-task-instead-of-trusting-one-cloud",
+          "title": "Use Case 1: Comparing Threat Models Per Task Instead of Trusting One Cloud"
+        },
+        {
+          "anchor": "use-case-2-privacy-preserving-wallet-funding-without-cross-chain-correlation",
+          "title": "Use Case 2: Privacy-Preserving Wallet Funding Without Cross-Chain Correlation"
+        },
+        {
+          "anchor": "use-case-3-keeping-coding-agent-costs-predictable-across-cloud-providers",
+          "title": "Use Case 3: Keeping Coding Agent Costs Predictable Across Cloud Providers"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/zkapi",
+      "group": "Cloud AI",
+      "title": "Anon Inference (zkAPI)",
+      "description": "Reusable Ethereum Mainnet ETH deposits with fresh zero-knowledge one-time API keys per turn over per-conversation Tor circuits.",
+      "path": "/docs/cloak/cloud/zkapi",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/zkapi",
+      "relativeFile": "pages/cloud/zkapi.md",
+      "sha256": "f54dc6e613a56d1d7c8509991e01008a0fb344cdcd2ebddee3f4e0317dd98488",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/zkapi",
+        "cloak/cloud/zkapi",
+        "cloud/zkapi"
+      ],
+      "headings": [
+        {
+          "anchor": "anon-inference-zkapi",
+          "title": "Anon Inference (zkAPI)"
+        },
+        {
+          "anchor": "why-it-exists-what-it-protects-against",
+          "title": "Why It Exists & What It Protects Against"
+        },
+        {
+          "anchor": "step-by-step-setup-critical-30-day-rule",
+          "title": "Step-by-Step Setup & Critical 30-Day Rule"
+        },
+        {
+          "anchor": "1-start-helpers-fund-your-zkapi-wallet",
+          "title": "1. Start Helpers & Fund Your zkAPI Wallet"
+        },
+        {
+          "anchor": "2-understand-the-30-day-protocol-deposit-window-expiryguard",
+          "title": "2. Understand the 30-Day Protocol Deposit Window (`ExpiryGuard`)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-asking-sensitive-high-consequence-strategy-or-health-questions",
+          "title": "Use Case 1: Asking Sensitive High-Consequence Strategy or Health Questions"
+        },
+        {
+          "anchor": "use-case-2-periodically-consulting-flagship-claude-models-without-a-persistent-account",
+          "title": "Use Case 2: Periodically Consulting Flagship Claude Models Without a Persistent Account"
+        },
+        {
+          "anchor": "use-case-3-maximum-unattended-safety-with-expiry-guardrails",
+          "title": "Use Case 3: Maximum Unattended Safety With Expiry Guardrails"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/near-ai",
+      "group": "Cloud AI",
+      "title": "NEAR AI",
+      "description": "Hardware-verified Intel TDX + NVIDIA GPU enclaves (cloak-near), E2EE v4 over hybrid X25519MLKEM768 TLS, and opt-in local Letta trajectory export.",
+      "path": "/docs/cloak/cloud/near-ai",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/near-ai",
+      "relativeFile": "pages/cloud/near-ai.md",
+      "sha256": "ddfd9edc0f8fe3c977fc2622e8a7f3973df1fb531b8cf0f59aaa56741d63ee7f",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/near-ai",
+        "cloak/cloud/near-ai",
+        "cloud/near-ai"
+      ],
+      "headings": [
+        {
+          "anchor": "near-ai",
+          "title": "NEAR AI"
+        },
+        {
+          "anchor": "what-makes-near-ai-strong-and-how-cloak-verifies-it",
+          "title": "What Makes NEAR AI Strong (and How Cloak Verifies It)"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "opt-in-traces-export-100-local-unless-you-submit-elsewhere",
+          "title": "Opt-In Traces Export (100% Local Unless You Submit Elsewhere)"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-hardware-attested-sensitive-code-document-drafting-on-an-8-gb-laptop",
+          "title": "Use Case 1: Hardware-Attested Sensitive Code & Document Drafting on an 8 GB Laptop"
+        },
+        {
+          "anchor": "use-case-2-coding-agents-requiring-strict-verified-hardware-evidence",
+          "title": "Use Case 2: Coding Agents Requiring Strict Verified Hardware Evidence"
+        },
+        {
+          "anchor": "use-case-3-contributing-curated-open-trajectories-on-your-own-schedule",
+          "title": "Use Case 3: Contributing Curated Open Trajectories on Your Own Schedule"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/boundless",
+      "group": "Cloud AI",
+      "title": "Boundless",
+      "description": "Tempo USDC.e HTTP 402 MPP payment channels with cooperative close, unilateral withdraw, and frontier Claude/open-weight models over Tor.",
+      "path": "/docs/cloak/cloud/boundless",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/boundless",
+      "relativeFile": "pages/cloud/boundless.md",
+      "sha256": "2d8eaa27fcaa740d275de0d283fe6c15c3a6e61da4088ca2246ffa780a90301b",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/boundless",
+        "cloak/cloud/boundless",
+        "cloud/boundless"
+      ],
+      "headings": [
+        {
+          "anchor": "boundless",
+          "title": "Boundless"
+        },
+        {
+          "anchor": "top-stories-0110-1188-mac-beta-hardening",
+          "title": "Top Stories & `0.11.0-1188` Mac Beta Hardening"
+        },
+        {
+          "anchor": "key-strengths-tempo-mpp-channel-architecture",
+          "title": "Key Strengths & Tempo `MPP` Channel Architecture"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-running-claude-code-without-a-consumer-anthropic-account",
+          "title": "Use Case 1: Running Claude Code Without a Consumer Anthropic Account"
+        },
+        {
+          "anchor": "use-case-2-comparing-boundless-models-mid-project-against-local-ai",
+          "title": "Use Case 2: Comparing Boundless Models Mid-Project Against Local AI"
+        },
+        {
+          "anchor": "use-case-3-sovereign-exit-guarantee-on-micro-funded-work-sessions",
+          "title": "Use Case 3: Sovereign Exit Guarantee on Micro-Funded Work Sessions"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/venice",
+      "group": "Cloud AI",
+      "title": "Venice",
+      "description": "Private & TEE tiers via Base USDC HTTP x402 or API key with non-downgrade tier locks and zero silent fallback.",
+      "path": "/docs/cloak/cloud/venice",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/venice",
+      "relativeFile": "pages/cloud/venice.md",
+      "sha256": "65cfa23be69f78dae661cb24186a29dc38236a0311b6a54375513827d304bbba",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/venice",
+        "cloak/cloud/venice",
+        "cloud/venice"
+      ],
+      "headings": [
+        {
+          "anchor": "venice",
+          "title": "Venice"
+        },
+        {
+          "anchor": "top-stories-0110-1188-mac-beta-hardening",
+          "title": "Top Stories & `0.11.0-1188` Mac Beta Hardening"
+        },
+        {
+          "anchor": "key-features-privacy-safeguards-inside-cloak",
+          "title": "Key Features & Privacy Safeguards Inside Cloak"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-streaming-coding-agents-with-zero-subscriptions-fast-direct-open-weights",
+          "title": "Use Case 1: Streaming Coding Agents With Zero Subscriptions & Fast Direct Open Weights"
+        },
+        {
+          "anchor": "use-case-2-privacy-preserving-research-funded-from-private-pools",
+          "title": "Use Case 2: Privacy-Preserving Research Funded From Private Pools"
+        },
+        {
+          "anchor": "use-case-3-offline-funded-open-weight-drafting-without-censorship-guardrails-blocking-security-research",
+          "title": "Use Case 3: Offline-Funded Open-Weight Drafting Without Censorship Guardrails Blocking Security Research"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/surplus",
+      "group": "Cloud AI",
+      "title": "Surplus",
+      "description": "Verified zero-data-retention (:zdr) gateway paid in Base USDC via HTTP x402.",
+      "path": "/docs/cloak/cloud/surplus",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/surplus",
+      "relativeFile": "pages/cloud/surplus.md",
+      "sha256": "1e466f9cc9edbdc5566b04970a7f0cd907f46c7055f1294c51803e31e763c5f5",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/surplus",
+        "cloak/cloud/surplus",
+        "cloud/surplus"
+      ],
+      "headings": [
+        {
+          "anchor": "surplus",
+          "title": "Surplus"
+        },
+        {
+          "anchor": "key-features-zdr-permit2-design",
+          "title": "Key Features & `:zdr` / Permit2 Design"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-cost-optimized-batch-coding-with-zero-data-retention",
+          "title": "Use Case 1: Cost-Optimized Batch Coding With Zero Data Retention"
+        },
+        {
+          "anchor": "use-case-2-preserving-profit-margins-on-paid-taskmarket-bounties",
+          "title": "Use Case 2: Preserving Profit Margins on Paid Taskmarket Bounties"
+        },
+        {
+          "anchor": "use-case-3-strict-bounded-wallet-spending-without-credit-cards",
+          "title": "Use Case 3: Strict Bounded Wallet Spending Without Credit Cards"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/orbio",
+      "group": "Cloud AI",
+      "title": "Orbio",
+      "description": "Public PKCE OAuth suite combining attested E2EE Orbio Incognito (Phala/NEAR/Orbio-Private) with the 737+ model Orbio Gateway.",
+      "path": "/docs/cloak/cloud/orbio",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/orbio",
+      "relativeFile": "pages/cloud/orbio.md",
+      "sha256": "a2335fc1d6aaea403ca28ca6097b02db504504e1c8e26537e0fa70df0b05e680",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/orbio",
+        "cloak/cloud/orbio",
+        "cloud/orbio"
+      ],
+      "headings": [
+        {
+          "anchor": "orbio",
+          "title": "Orbio"
+        },
+        {
+          "anchor": "four-surfaces-inside-orbio-suite",
+          "title": "Four Surfaces Inside Orbio Suite"
+        },
+        {
+          "anchor": "1-orbio-incognito-private-text-hardware-attested-e2ee",
+          "title": "1. Orbio Incognito (`Private Text` \u2014 Hardware-Attested E2EE)"
+        },
+        {
+          "anchor": "2-orbio-gateway-standard-cloud-737-models-streaming-tools-vision",
+          "title": "2. Orbio Gateway (`Standard Cloud` \u2014 737+ Models, Streaming, Tools & Vision)"
+        },
+        {
+          "anchor": "3-hosted-tools-4-managed-infra-tools-social-infra-scopes",
+          "title": "3. Hosted Tools & 4. Managed Infra (`+ Tools`, `+ Social`, `+ Infra` Scopes)"
+        },
+        {
+          "anchor": "sealed-rotating-pkce-oauth-orbiooauthandprivatetexttla",
+          "title": "Sealed Rotating PKCE OAuth (`OrbioOAuthAndPrivateText.tla`)"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-switching-cleanly-between-enclave-models-without-multiple-accounts",
+          "title": "Use Case 1: Switching Cleanly Between Enclave Models Without Multiple Accounts"
+        },
+        {
+          "anchor": "use-case-2-coding-agents-on-orbio-gateway-sensitive-pre-checks-on-incognito",
+          "title": "Use Case 2: Coding Agents on Orbio Gateway + Sensitive Pre-Checks on Incognito"
+        },
+        {
+          "anchor": "use-case-3-least-privilege-oauth-with-instant-revocation",
+          "title": "Use Case 3: Least-Privilege OAuth With Instant Revocation"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/opengradient",
+      "group": "Cloud AI",
+      "title": "OpenGradient",
+      "description": "Verifiable AI execution over two separated tracks: OpenGradient Private (OHTTP HPKE) and OpenGradient Verified (Base $OPG Permit2 x402 with local RSA-PSS verification).",
+      "path": "/docs/cloak/cloud/opengradient",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/opengradient",
+      "relativeFile": "pages/cloud/opengradient.md",
+      "sha256": "8d4364e495736a004f5325a8c858b1395f451747e2b5c58b3f657d496610a0ab",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/opengradient",
+        "cloak/cloud/opengradient",
+        "cloud/opengradient"
+      ],
+      "headings": [
+        {
+          "anchor": "opengradient",
+          "title": "OpenGradient"
+        },
+        {
+          "anchor": "top-stories-0110-1188-track-2-opg-x402-hardening",
+          "title": "Top Stories & `0.11.0-1188` Track 2 (`$OPG x402`) Hardening"
+        },
+        {
+          "anchor": "two-explicit-tracks-in-cloak",
+          "title": "Two Explicit Tracks in Cloak"
+        },
+        {
+          "anchor": "1-opengradient-private-ohttp-oblivious-http-relay",
+          "title": "1. OpenGradient Private (`OHTTP` \u2014 Oblivious HTTP Relay)"
+        },
+        {
+          "anchor": "2-opengradient-verified-opg-x402-base-permit2-micro-payments",
+          "title": "2. OpenGradient Verified (`$OPG x402` \u2014 Base Permit2 Micro-Payments)"
+        },
+        {
+          "anchor": "key-features-inside-cloak",
+          "title": "Key Features Inside Cloak"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "payment-cost-model",
+          "title": "Payment & Cost Model"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-cryptographically-receipted-agent-calls-on-base",
+          "title": "Use Case 1: Cryptographically Receipted Agent Calls on Base"
+        },
+        {
+          "anchor": "use-case-2-ip-separated-developer-access-via-oblivious-http",
+          "title": "Use Case 2: IP-Separated Developer Access via Oblivious HTTP"
+        },
+        {
+          "anchor": "use-case-3-safe-multi-provider-coding-loops-with-automatic-secret-blocking",
+          "title": "Use Case 3: Safe Multi-Provider Coding Loops With Automatic Secret Blocking"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/chutes",
+      "group": "Cloud AI",
+      "title": "Chutes",
+      "description": "Bittensor SN64 Standard HTTPS inference across macOS, Windows, and Linux; attested E2EE is not yet wired and blocks requests with HTTP 501 chutes_e2ee_not_configured.",
+      "path": "/docs/cloak/cloud/chutes",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/chutes",
+      "relativeFile": "pages/cloud/chutes.md",
+      "sha256": "11e4cbbbd1a53fca72e8c215a842516eae8444e223846c9c03a9c63842d8b7c8",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/chutes",
+        "cloak/cloud/chutes",
+        "cloud/chutes"
+      ],
+      "headings": [
+        {
+          "anchor": "chutes",
+          "title": "Chutes"
+        },
+        {
+          "anchor": "why-choose-chutes-in-cloak",
+          "title": "Why Choose Chutes in Cloak"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "payment-cost-model",
+          "title": "Payment & Cost Model"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak-macos-windows-linux",
+          "title": "Step-by-Step Setup in Cloak (macOS, Windows & Linux)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-open-weight-coding-agent-fallback-across-decentralized-gpu-supply",
+          "title": "Use Case 1: Open-Weight Coding Agent Fallback Across Decentralized GPU Supply"
+        },
+        {
+          "anchor": "use-case-2-streaming-open-weight-chat-with-optional-tor-ip-separation",
+          "title": "Use Case 2: Streaming Open-Weight Chat With Optional Tor IP Separation"
+        },
+        {
+          "anchor": "use-case-3-comparing-standard-cloud-vs-locally-verified-enclaves-side-by-side",
+          "title": "Use Case 3: Comparing Standard Cloud vs. Locally Verified Enclaves Side by Side"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/prime",
+      "group": "Cloud AI",
+      "title": "Prime Intellect",
+      "description": "Prime Inference open-intelligence API with team scoping, prompt caching, and honest Prime Hosted vs Prime Gateway provenance.",
+      "path": "/docs/cloak/cloud/prime",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/prime",
+      "relativeFile": "pages/cloud/prime.md",
+      "sha256": "0c974ad0e675f076929818991cedcafb8e62b965146b3e303d91d53da56e5b1d",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/prime",
+        "cloak/cloud/prime",
+        "cloud/prime"
+      ],
+      "headings": [
+        {
+          "anchor": "prime-intellect",
+          "title": "Prime Intellect"
+        },
+        {
+          "anchor": "strengths-key-features-in-cloak",
+          "title": "Strengths & Key Features in Cloak"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "payment-cost-model",
+          "title": "Payment & Cost Model"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-long-context-agent-iteration-with-prompt-caching",
+          "title": "Use Case 1: Long-Context Agent Iteration With Prompt Caching"
+        },
+        {
+          "anchor": "use-case-2-team-scoped-evaluations-behind-cloak-spend-caps",
+          "title": "Use Case 2: Team-Scoped Evaluations Behind Cloak Spend Caps"
+        },
+        {
+          "anchor": "use-case-3-hybrid-private-research-workflow",
+          "title": "Use Case 3: Hybrid Private Research Workflow"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/openrouter",
+      "group": "Cloud AI",
+      "title": "OpenRouter",
+      "description": "Hardened OpenRouter integration enforcing allow_fallbacks: false, stripped attribution headers, :zdr filtering, and Safety Retention checks.",
+      "path": "/docs/cloak/cloud/openrouter",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/openrouter",
+      "relativeFile": "pages/cloud/openrouter.md",
+      "sha256": "339de13e04a4017d99955c6455343c4bd332648e9a0dc3a6bd024f3286c8c680",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/openrouter",
+        "cloak/cloud/openrouter",
+        "cloud/openrouter"
+      ],
+      "headings": [
+        {
+          "anchor": "openrouter",
+          "title": "OpenRouter"
+        },
+        {
+          "anchor": "how-cloak-hardens-openrouter",
+          "title": "How Cloak Hardens OpenRouter"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "payment-cost-model",
+          "title": "Payment & Cost Model"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-broad-frontier-model-selection-with-strict-non-fallback-rules",
+          "title": "Use Case 1: Broad Frontier Model Selection With Strict Non-Fallback Rules"
+        },
+        {
+          "anchor": "use-case-2-protecting-openrouter-keys-from-raw-env-leaks-in-multi-repo-coding",
+          "title": "Use Case 2: Protecting OpenRouter Keys From Raw `.env` Leaks in Multi-Repo Coding"
+        },
+        {
+          "anchor": "use-case-3-backup-failover-behind-primary-tee-or-private-providers",
+          "title": "Use Case 3: Backup Failover Behind Primary TEE or Private Providers"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/engy",
+      "group": "Cloud AI",
+      "title": "Engy",
+      "description": "Bittensor SN53 verified ZDR inference with per-request region, ZDR, and TOPLOC proof header controls.",
+      "path": "/docs/cloak/cloud/engy",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/engy",
+      "relativeFile": "pages/cloud/engy.md",
+      "sha256": "ccacb819ac81787cc171ce22379adff10ecfdd579a7e8e32f158609cf1f2c35b",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/engy",
+        "cloak/cloud/engy",
+        "cloud/engy"
+      ],
+      "headings": [
+        {
+          "anchor": "engy",
+          "title": "Engy"
+        },
+        {
+          "anchor": "why-engy-stands-out-in-cloak",
+          "title": "Why Engy Stands Out in Cloak"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "payment-cost-model",
+          "title": "Payment & Cost Model"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-jurisdiction-pinned-zdr-constrained-open-weight-queries",
+          "title": "Use Case 1: Jurisdiction-Pinned & ZDR-Constrained Open-Weight Queries"
+        },
+        {
+          "anchor": "use-case-2-coding-tool-routing-with-decentralized-sn53-compute",
+          "title": "Use Case 2: Coding Tool Routing With Decentralized SN53 Compute"
+        },
+        {
+          "anchor": "use-case-3-zero-wallet-comparison-against-on-chain-ai-rails",
+          "title": "Use Case 3: Zero-Wallet Comparison Against On-Chain AI Rails"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/deepinfra",
+      "group": "Cloud AI",
+      "title": "DeepInfra",
+      "description": "Direct-host serverless open-weight inference with documented in-memory zero retention behind Cloak's Privacy Shield.",
+      "path": "/docs/cloak/cloud/deepinfra",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/deepinfra",
+      "relativeFile": "pages/cloud/deepinfra.md",
+      "sha256": "75f6823223217ac473b21e9a913b5bebb8ab331590f8e0e73afd6b0cac6b2bc5",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/deepinfra",
+        "cloak/cloud/deepinfra",
+        "cloud/deepinfra"
+      ],
+      "headings": [
+        {
+          "anchor": "deepinfra",
+          "title": "DeepInfra"
+        },
+        {
+          "anchor": "why-choose-deepinfra-in-cloak",
+          "title": "Why Choose DeepInfra in Cloak"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "payment-cost-model",
+          "title": "Payment & Cost Model"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-high-speed-batch-coding-refactors-behind-private-data-mask",
+          "title": "Use Case 1: High-Speed Batch Coding Refactors Behind Private Data Mask"
+        },
+        {
+          "anchor": "use-case-2-low-latency-direct-cloud-option-inside-one-auditable-shell",
+          "title": "Use Case 2: Low-Latency Direct Cloud Option Inside One Auditable Shell"
+        },
+        {
+          "anchor": "use-case-3-private-local-triage-fast-cloud-drafting",
+          "title": "Use Case 3: Private Local Triage + Fast Cloud Drafting"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/akashml",
+      "group": "Cloud AI",
+      "title": "AkashML",
+      "description": "Managed Akash decentralized GPU credits with OpenAI-compatible tooling and explicit 30-day error-log exception disclosure.",
+      "path": "/docs/cloak/cloud/akashml",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/akashml",
+      "relativeFile": "pages/cloud/akashml.md",
+      "sha256": "1c10fee550886928e14d088fe0260b0c896cc33cf35a84caeb55a6530cd26e6d",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/akashml",
+        "cloak/cloud/akashml",
+        "cloud/akashml"
+      ],
+      "headings": [
+        {
+          "anchor": "akashml",
+          "title": "AkashML"
+        },
+        {
+          "anchor": "key-features-inside-cloak",
+          "title": "Key Features Inside Cloak"
+        },
+        {
+          "anchor": "security-privacy-profile-honest-boundaries",
+          "title": "Security & Privacy Profile (Honest Boundaries)"
+        },
+        {
+          "anchor": "payment-cost-model",
+          "title": "Payment & Cost Model"
+        },
+        {
+          "anchor": "step-by-step-setup-in-cloak",
+          "title": "Step-by-Step Setup in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-cost-effective-decentralized-gpu-runs-on-non-confidential-code",
+          "title": "Use Case 1: Cost-Effective Decentralized GPU Runs on Non-Confidential Code"
+        },
+        {
+          "anchor": "use-case-2-multi-provider-redundancy-across-decentralized-infrastructure",
+          "title": "Use Case 2: Multi-Provider Redundancy Across Decentralized Infrastructure"
+        },
+        {
+          "anchor": "use-case-3-keeping-highly-sensitive-inputs-strictly-off-error-loggable-rails",
+          "title": "Use Case 3: Keeping Highly Sensitive Inputs Strictly Off Error-Loggable Rails"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/phala",
+      "group": "Cloud AI",
+      "title": "Phala",
+      "description": "Direct BYO-key Phala Private AI Gateway (#14 in Cloak's 14-Cloud taxonomy) with gateway attestation proof and verified signed reply receipts (blocks unverified responses).",
+      "path": "/docs/cloak/cloud/phala",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/phala",
+      "relativeFile": "pages/cloud/phala.md",
+      "sha256": "fff1dd491340c1bb9be4a3f4d6050190d61ad79aa148963e4f4d85e2e670f892",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/phala",
+        "cloak/cloud/phala",
+        "cloud/phala"
+      ],
+      "headings": [
+        {
+          "anchor": "phala",
+          "title": "Phala"
+        },
+        {
+          "anchor": "top-stories-human-agent-verify-gateway-proofs-export-portable-receipts",
+          "title": "Top Stories (Human + Agent): Verify Gateway Proofs & Export Portable Receipts"
+        },
+        {
+          "anchor": "how-phala-works-in-cloak-0114",
+          "title": "How Phala Works in Cloak (`0.11.4`)"
+        },
+        {
+          "anchor": "setup-steps",
+          "title": "Setup Steps"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/cloud/pearl",
+      "group": "Cloud AI",
+      "title": "Pearl Inference",
+      "description": "Prepaid USD Global, strict Enterprise EU, and HTTPS custom Pearl endpoints with dynamic GET /models, local JSON Schema validation, and honest prompt-storage disclosure.",
+      "path": "/docs/cloak/cloud/pearl",
+      "canonicalUrl": "https://regents.sh/docs/cloak/cloud/pearl",
+      "relativeFile": "pages/cloud/pearl.md",
+      "sha256": "d8a18088ba650bc62b3c0e879c79603bc4d29fdc57a01ce6a5ff1d8dac868ffc",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/cloud/pearl",
+        "cloak/cloud/pearl",
+        "cloud/pearl"
+      ],
+      "headings": [
+        {
+          "anchor": "pearl-inference",
+          "title": "Pearl Inference"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "key-safeguards-in-cloaks-pearl-integration",
+          "title": "Key Safeguards in Cloak's Pearl Integration"
+        },
+        {
+          "anchor": "setup-cli-usage-0110-beta",
+          "title": "Setup & CLI Usage (`0.11.0` Beta)"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/apps",
+      "group": "Apps (Cloak Incognito)",
+      "title": "Connected Apps & Cloak Incognito",
+      "description": "Localhost gateway (127.0.0.1:8742) with unified app cards, 14+ coding tools, Context MCP, Hermes Remote MCP Bridge, Smart Failover, and Shielded Grant Ledger.",
+      "path": "/docs/cloak/apps",
+      "canonicalUrl": "https://regents.sh/docs/cloak/apps",
+      "relativeFile": "pages/apps.md",
+      "sha256": "cd00ea4093960e1ecb0d6fbe71cffb2a05f12956efa80ab98203eb3302b360c4",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/apps",
+        "cloak/apps",
+        "apps"
+      ],
+      "headings": [
+        {
+          "anchor": "connected-apps-cloak-incognito",
+          "title": "Connected Apps & Cloak Incognito"
+        },
+        {
+          "anchor": "unified-app-containers-14-auto-detected-coding-tools",
+          "title": "Unified App Containers & 14+ Auto-Detected Coding Tools"
+        },
+        {
+          "anchor": "per-app-routing-failover-pinning",
+          "title": "Per-App Routing, Failover & Pinning"
+        },
+        {
+          "anchor": "personal-agent-home-one-safe-home-for-every-agent-you-use",
+          "title": "Personal Agent Home: One Safe Home for Every Agent You Use"
+        },
+        {
+          "anchor": "1-hand-off-work-between-agents-offline-with-zero-copy-paste",
+          "title": "1. Hand off work between agents offline, with zero copy-paste"
+        },
+        {
+          "anchor": "2-agents-propose-you-dispose-and-one-switch-rules-every-agent",
+          "title": "2. Agents propose, you dispose \u2014 and one switch rules every agent"
+        },
+        {
+          "anchor": "shielded-grant-ledger-sm-1sm-7",
+          "title": "Shielded Grant Ledger (`SM-1`\u2013`SM-7`)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-one-gateway-for-every-coding-tool-in-your-terminal-ide",
+          "title": "Use Case 1: One Gateway for Every Coding Tool in Your Terminal & IDE"
+        },
+        {
+          "anchor": "use-case-2-0-private-repo-prototyping-with-1-click-menu-bar-switch",
+          "title": "Use Case 2: `$0` Private Repo Prototyping With 1-Click Menu Bar Switch"
+        },
+        {
+          "anchor": "use-case-3-giving-remote-cloud-agents-read-only-context-without-giving-away-secrets",
+          "title": "Use Case 3: Giving Remote Cloud Agents Read-Only Context Without Giving Away Secrets"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/claude-code",
+      "group": "Apps (Cloak Incognito)",
+      "title": "Claude Code, Hermes & Quickstart",
+      "description": "Step-by-step quickstart to connect Claude Code, Codex, OpenCode, Goose, Hermes 1.0, Prime Agent, and Yukon runs to Cloak Incognito (127.0.0.1:8742) with curl checks and Private Data Mask.",
+      "path": "/docs/cloak/claude-code",
+      "canonicalUrl": "https://regents.sh/docs/cloak/claude-code",
+      "relativeFile": "pages/claude-code.md",
+      "sha256": "25cf2c0f4fec5aa6fb1585ea666aa18f5b1d9392276d69e3b619078600094be2",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/claude-code",
+        "cloak/claude-code",
+        "claude-code"
+      ],
+      "headings": [
+        {
+          "anchor": "claude-code-hermes-quickstart",
+          "title": "Claude Code, Hermes & Quickstart"
+        },
+        {
+          "anchor": "your-first-5-minutes",
+          "title": "Your First 5 Minutes"
+        },
+        {
+          "anchor": "1-prerequisites-lifecycle",
+          "title": "1. Prerequisites & Lifecycle"
+        },
+        {
+          "anchor": "2-generate-copy-rotate-or-revoke-an-app-key",
+          "title": "2. Generate, Copy, Rotate, or Revoke an App Key"
+        },
+        {
+          "anchor": "option-a-1-click-connect-14-auto-detected-tools",
+          "title": "Option A: 1-Click Connect (14+ Auto-Detected Tools)"
+        },
+        {
+          "anchor": "option-b-manual-key-creation-tool-presets",
+          "title": "Option B: Manual Key Creation & Tool Presets"
+        },
+        {
+          "anchor": "3-auth-environment-variables-anthropicapikey-vs-anthropicauthtoken",
+          "title": "3. Auth Environment Variables (`ANTHROPIC_API_KEY` vs `ANTHROPIC_AUTH_TOKEN`)"
+        },
+        {
+          "anchor": "4-hermes-10-phases-12-remote-mcp-bridge-yukon-runner",
+          "title": "4. Hermes 1.0 (Phases 1\u20132), Remote MCP Bridge & Yukon Runner"
+        },
+        {
+          "anchor": "5-per-app-routing-private-data-mask-model-aliases",
+          "title": "5. Per-App Routing, Private Data Mask & Model Aliases"
+        },
+        {
+          "anchor": "6-cloak-incognito-limits-streaming-behavior",
+          "title": "6. Cloak Incognito Limits & Streaming Behavior"
+        },
+        {
+          "anchor": "7-bundled-cloak-cli-verification-curl-secret-block-test",
+          "title": "7. Bundled `cloak` CLI & Verification (`curl` + Secret Block Test)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-guarded-claude-code-refactoring-inside-sensitive-repos",
+          "title": "Use Case 1: Guarded Claude Code Refactoring Inside Sensitive Repos"
+        },
+        {
+          "anchor": "use-case-2-running-hermes-10-with-0-local-context-compaction",
+          "title": "Use Case 2: Running Hermes 1.0 With `$0` Local Context Compaction"
+        },
+        {
+          "anchor": "use-case-3-automated-overnight-yukon-sweeps-under-hardware-budget-limits",
+          "title": "Use Case 3: Automated Overnight Yukon Sweeps Under Hardware & Budget Limits"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/firewall",
+      "group": "Apps (Cloak Incognito)",
+      "title": "Private Data Mask & Guardrails",
+      "description": "3-layer Two-Way Disclosure Firewall, pre-send secret blocking (0 bytes sent), reversible PII masking, opt-in NewmeanPII protection (blocks on error), Firewall Test Sheet, and Spend Guardrails.",
+      "path": "/docs/cloak/firewall",
+      "canonicalUrl": "https://regents.sh/docs/cloak/firewall",
+      "relativeFile": "pages/firewall.md",
+      "sha256": "08841768c95dd35999ca9b4927c1288945d51ccdc39ce220dba6753cb4f206c0",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/firewall",
+        "cloak/firewall",
+        "firewall"
+      ],
+      "headings": [
+        {
+          "anchor": "private-data-mask-guardrails",
+          "title": "Private Data Mask & Guardrails"
+        },
+        {
+          "anchor": "3-layer-two-way-disclosure-firewall",
+          "title": "3-Layer Two-Way Disclosure Firewall"
+        },
+        {
+          "anchor": "firewall-presets-built-in-firewall-test-sheet",
+          "title": "Firewall Presets & Built-In Firewall Test Sheet"
+        },
+        {
+          "anchor": "spend-guardrails-spendledger-shielded-grant-ledger",
+          "title": "Spend Guardrails (`SpendLedger`) & Shielded Grant Ledger"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-accidentally-pasting-an-env-secret-into-a-coding-agent",
+          "title": "Use Case 1: Accidentally Pasting an `.env` Secret Into a Coding Agent"
+        },
+        {
+          "anchor": "use-case-2-keeping-client-names-local-folder-structures-out-of-cloud-logs",
+          "title": "Use Case 2: Keeping Client Names & Local Folder Structures Out of Cloud Logs"
+        },
+        {
+          "anchor": "use-case-3-safe-requester-review-of-external-taskmarket-deliverables",
+          "title": "Use Case 3: Safe Requester Review of External Taskmarket Deliverables"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/private",
+      "group": "Private (Wallet & Money)",
+      "title": "Private Funds & Guardrails",
+      "description": "Check which private payment features are available, restricted or limited to a test network, and review the Privacy Audit checks.",
+      "path": "/docs/cloak/private",
+      "canonicalUrl": "https://regents.sh/docs/cloak/private",
+      "relativeFile": "pages/private/overview.md",
+      "sha256": "9b8d78004ee8d4453104f7e869336391f4bc663c842912c5d44a8e88ff7b6c08",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/private",
+        "cloak/private",
+        "private/overview"
+      ],
+      "headings": [
+        {
+          "anchor": "private-funds-guardrails",
+          "title": "Private Funds & Guardrails"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "why-have-a-private-money-hub-inside-an-ai-app",
+          "title": "Why Have a Private Money Hub Inside an AI App?"
+        },
+        {
+          "anchor": "what-lives-in-the-private-workspace-0113-stable-status",
+          "title": "What Lives in the Private Workspace (`0.11.3` Stable Status)"
+        },
+        {
+          "anchor": "anti-footgun-guardrails-formal-state-machines-sm-1sm-7",
+          "title": "Anti-Footgun Guardrails & Formal State Machines (`SM-1`\u2013`SM-7`)"
+        },
+        {
+          "anchor": "step-by-step-moving-funds-safely-through-private-funds",
+          "title": "Step-by-Step: Moving Funds Safely Through Private Funds"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-cleanly-funding-cloud-ai-from-idle-desktop-earnings",
+          "title": "Use Case 1: Cleanly Funding Cloud AI From Idle Desktop Earnings"
+        },
+        {
+          "anchor": "use-case-2-avoiding-common-zk-pool-timing-amount-traps",
+          "title": "Use Case 2: Avoiding Common ZK Pool Timing & Amount Traps"
+        },
+        {
+          "anchor": "use-case-3-hardware-backed-self-custody-cloakvault-portability",
+          "title": "Use Case 3: Hardware-Backed Self-Custody & `.cloakvault` Portability"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/private/railgun",
+      "group": "Private (Wallet & Money)",
+      "title": "RAILGUN explained",
+      "description": "How RAILGUN 0zk addresses, UTXO shielded notes, Spending vs Viewing Keys, Private Proofs of Innocence, and Broadcasters work in Cloak.",
+      "path": "/docs/cloak/private/railgun",
+      "canonicalUrl": "https://regents.sh/docs/cloak/private/railgun",
+      "relativeFile": "pages/private/railgun.md",
+      "sha256": "292d416060d9e8de92d5ca57688ebd1eed53fb67010a4e3c23c02cc8fc3ff536",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/private/railgun",
+        "cloak/private/railgun",
+        "private/railgun"
+      ],
+      "headings": [
+        {
+          "anchor": "railgun-explained",
+          "title": "RAILGUN explained"
+        },
+        {
+          "anchor": "top-stories-human-agent-verify-every-fee-keep-custody-honest",
+          "title": "Top Stories (Human + Agent): Verify Every Fee & Keep Custody Honest"
+        },
+        {
+          "anchor": "how-railgun-works-educational-guide",
+          "title": "How RAILGUN Works (Educational Guide)"
+        },
+        {
+          "anchor": "1-0zk-addresses-shielded-utxo-notes",
+          "title": "1. `0zk` Addresses & Shielded UTXO Notes"
+        },
+        {
+          "anchor": "2-dual-key-architecture-spending-key-vs-viewing-key",
+          "title": "2. Dual Key Architecture: Spending Key vs. Viewing Key"
+        },
+        {
+          "anchor": "3-private-proofs-of-innocence-ppoi-solving-the-poisoned-well-problem",
+          "title": "3. Private Proofs of Innocence (`PPOI`) \u2014 Solving the \"Poisoned Well\" Problem"
+        },
+        {
+          "anchor": "4-broadcasters-trustless-gas-relayers",
+          "title": "4. Broadcasters (Trustless Gas Relayers)"
+        },
+        {
+          "anchor": "how-cloak-protects-your-railgun-workflow",
+          "title": "How Cloak Protects Your RAILGUN Workflow"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-tax-audit-readiness-without-exposing-live-spending-custody",
+          "title": "Use Case 1: Tax & Audit Readiness Without Exposing Live Spending Custody"
+        },
+        {
+          "anchor": "use-case-2-understanding-compliant-shielded-balances-vs-pool-mixers",
+          "title": "Use Case 2: Understanding Compliant Shielded Balances vs Pool Mixers"
+        },
+        {
+          "anchor": "use-case-3-staging-cross-chain-shielded-architecture-before-mainnet-liquidity",
+          "title": "Use Case 3: Staging Cross-Chain Shielded Architecture Before Mainnet Liquidity"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/private/privacy-pools-v2",
+      "group": "Private (Wallet & Money)",
+      "title": "Privacy Pools v2 explained",
+      "description": "0xbow Privacy Pools v2 ASPs, ZK inclusion proofs, ragequit failsafe, Base ppUSDC yield wrapping, per-tx rotating Tor circuits, and Lean 4 CloakPPv2 theorems.",
+      "path": "/docs/cloak/private/privacy-pools-v2",
+      "canonicalUrl": "https://regents.sh/docs/cloak/private/privacy-pools-v2",
+      "relativeFile": "pages/private/privacy-pools-v2.md",
+      "sha256": "d62d91f294817ac601458f2f39b9d17ce47ed21ddc726a1236219a663e2032a5",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/private/privacy-pools-v2",
+        "cloak/private/privacy-pools-v2",
+        "private/privacy-pools-v2"
+      ],
+      "headings": [
+        {
+          "anchor": "privacy-pools-v2-explained",
+          "title": "Privacy Pools v2 explained"
+        },
+        {
+          "anchor": "top-stories-human-agent-pay-privately-without-linking-your-wallet",
+          "title": "Top Stories (Human + Agent): Pay Privately Without Linking Your Wallet"
+        },
+        {
+          "anchor": "how-privacy-pools-v2-works-educational-guide",
+          "title": "How Privacy Pools v2 Works (Educational Guide)"
+        },
+        {
+          "anchor": "1-association-set-providers-asp-compliance-without-surveillance",
+          "title": "1. Association Set Providers (`ASP`) & Compliance Without Surveillance"
+        },
+        {
+          "anchor": "2-zero-knowledge-inclusion-proofs-transact1x1-5x5",
+          "title": "2. Zero-Knowledge Inclusion Proofs (`transact_1x1` \u2026 `5x5`)"
+        },
+        {
+          "anchor": "3-ragequit-the-censorship-resistant-failsafe",
+          "title": "3. `Ragequit` \u2014 The Censorship-Resistant Failsafe"
+        },
+        {
+          "anchor": "base-ppusdc-ppeth-yield-token-mechanics-why-0x8335-direct-is-disabled",
+          "title": "Base `ppUSDC` / `ppETH` Yield-Token Mechanics (Why `0x8335\u2026` Direct Is Disabled)"
+        },
+        {
+          "anchor": "cloak-0110-privacy-pools-hardenings",
+          "title": "Cloak `0.11.0` Privacy Pools Hardenings"
+        },
+        {
+          "anchor": "step-by-step-setup-workflow-in-cloak",
+          "title": "Step-by-Step Setup & Workflow in Cloak"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-separating-taskmarket-darkbloom-work-earnings-from-cloud-ai-spending",
+          "title": "Use Case 1: Separating Taskmarket / Darkbloom Work Earnings From Cloud AI Spending"
+        },
+        {
+          "anchor": "use-case-2-safe-practice-on-sepolia-testnet-before-touching-mainnet-capital",
+          "title": "Use Case 2: Safe Practice on Sepolia Testnet Before Touching Mainnet Capital"
+        },
+        {
+          "anchor": "use-case-3-retaining-100-exit-sovereignty-under-worst-case-relayerasp-failure",
+          "title": "Use Case 3: Retaining 100% Exit Sovereignty Under Worst-Case Relayer/ASP Failure"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/private/kohaku-pq-ethereum",
+      "group": "Private (Wallet & Money)",
+      "title": "Kohaku, PQAI & Agent Money",
+      "description": "Ethereum Foundation Kohaku privacy wallets, PQAI devnets, LeanSPHINCS & EIP-8141 Frames (dev-gated), and why agent-native private money + AI belongs in one shell.",
+      "path": "/docs/cloak/private/kohaku-pq-ethereum",
+      "canonicalUrl": "https://regents.sh/docs/cloak/private/kohaku-pq-ethereum",
+      "relativeFile": "pages/private/kohaku-pq-ethereum.md",
+      "sha256": "c955bb05ef9212615feb49800b1464585c444de0edc16fc3c718d07698e27c51",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/private/kohaku-pq-ethereum",
+        "cloak/private/kohaku-pq-ethereum",
+        "private/kohaku-pq-ethereum"
+      ],
+      "headings": [
+        {
+          "anchor": "kohaku-pqai-agent-money",
+          "title": "Kohaku, PQAI & Agent Money"
+        },
+        {
+          "anchor": "top-stories-human-agent-isolated-proving-hygiene-zcash-testnet-beta",
+          "title": "Top Stories (Human + Agent): Isolated Proving Hygiene & Zcash Testnet Beta"
+        },
+        {
+          "anchor": "part-1-why-ethereum-built-kohaku-pqai-devnets",
+          "title": "Part 1: Why Ethereum Built Kohaku & PQAI Devnets"
+        },
+        {
+          "anchor": "1-the-kohaku-privacy-wallet-framework",
+          "title": "1. The Kohaku Privacy Wallet Framework"
+        },
+        {
+          "anchor": "2-post-quantum-ai-pqai-security-harvest-now-decrypt-later",
+          "title": "2. Post-Quantum & AI (`PQAI`) Security & \"Harvest Now, Decrypt Later\""
+        },
+        {
+          "anchor": "3-leansphincs-versioned-eip-8141-frames-0x06-inside-cloak",
+          "title": "3. `LeanSPHINCS` & Versioned `EIP-8141` Frames (`0x06`) Inside Cloak"
+        },
+        {
+          "anchor": "part-2-why-an-agent-native-private-wallet-ai-manager-is-a-new-category",
+          "title": "Part 2: Why an Agent-Native Private Wallet + AI Manager Is a New Category"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-tracking-ethereums-pq-kohaku-roadmap-without-unsafe-mainnet-hacks",
+          "title": "Use Case 1: Tracking Ethereum's PQ & Kohaku Roadmap Without Unsafe Mainnet Hacks"
+        },
+        {
+          "anchor": "use-case-2-understanding-agent-native-private-money-in-action-today",
+          "title": "Use Case 2: Understanding \"Agent-Native Private Money\" in Action Today"
+        },
+        {
+          "anchor": "use-case-3-preparing-post-quantum-operational-habits-early",
+          "title": "Use Case 3: Preparing Post-Quantum Operational Habits Early"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/private/aztec-tacit",
+      "group": "Private (Wallet & Money)",
+      "title": "Aztec Stage 1 & Tacit / STARFISH",
+      "description": "Sandboxed, testnet-only Aztec Stage 1 adapter and dev-preview Tacit & STARFISH V2 archive verifier / ERC-8810 PQ (both excluded from production bundles).",
+      "path": "/docs/cloak/private/aztec-tacit",
+      "canonicalUrl": "https://regents.sh/docs/cloak/private/aztec-tacit",
+      "relativeFile": "pages/private/aztec-tacit.md",
+      "sha256": "ed7cb636eba267e933e77d20543eaccdf2b01d8e9ac7894aac4fb55ec39cb12c",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/private/aztec-tacit",
+        "cloak/private/aztec-tacit",
+        "private/aztec-tacit"
+      ],
+      "headings": [
+        {
+          "anchor": "aztec-stage-1-tacit-starfish",
+          "title": "Aztec Stage 1 & Tacit / STARFISH"
+        },
+        {
+          "anchor": "1-zama-confidential-tokens-private-zama-public-sepolia-preview-in-0112",
+          "title": "1. Zama Confidential Tokens (`Private \u2192 Zama`, Public Sepolia Preview in `0.11.2`)"
+        },
+        {
+          "anchor": "2-seal-private-seal-public-sepolia-preview-in-0112",
+          "title": "2. SEAL (`Private \u2192 SEAL`, Public Sepolia Preview in `0.11.2`)"
+        },
+        {
+          "anchor": "3-aztec-private-preview-zkmoney-public-testnet-only-preview-in-0113",
+          "title": "3. Aztec Private Preview (`zk.money`, Public Testnet-Only Preview in `0.11.3`)"
+        },
+        {
+          "anchor": "4-tacit-starfish-v2-public-preview-hardened-in-0113",
+          "title": "4. Tacit & STARFISH V2 (Public Preview \u00b7 Hardened in `0.11.3`)"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/wallets",
+      "group": "Private (Wallet & Money)",
+      "title": "Wallet security & recovery",
+      "description": "Offline EVM wallet creation/import, device-only Keychain/DPAPI/oo7 custody, .cloakvault encrypted recovery, failure modes, and the 30-day zkAPI deposit limit.",
+      "path": "/docs/cloak/wallets",
+      "canonicalUrl": "https://regents.sh/docs/cloak/wallets",
+      "relativeFile": "pages/wallets.md",
+      "sha256": "17362473ee849609a4f0694063732bd83e250cd71afeaf3ac377cebb2b4b6db5",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/wallets",
+        "cloak/wallets",
+        "wallets"
+      ],
+      "headings": [
+        {
+          "anchor": "wallet-security-recovery",
+          "title": "Wallet security & recovery"
+        },
+        {
+          "anchor": "1-per-rail-key-isolation-custody-model",
+          "title": "1. Per-Rail Key Isolation & Custody Model"
+        },
+        {
+          "anchor": "top-stories-human-agent-clear-signing-guardrails-cross-rail-funding",
+          "title": "Top Stories (Human + Agent): Clear-Signing, Guardrails & Cross-Rail Funding"
+        },
+        {
+          "anchor": "1-see-what-a-transaction-really-does-before-signing-wallets-clear-signing-allowances",
+          "title": "1. See what a transaction really does before signing (`Wallets \u2192 Clear-Signing & Allowances`)"
+        },
+        {
+          "anchor": "2-give-your-ai-tools-a-daily-spend-cap-not-a-card-cloud-ai-overview",
+          "title": "2. Give your AI tools a daily spend cap, not a card (`Cloud AI \u2192 Overview`)"
+        },
+        {
+          "anchor": "3-move-usdc-across-arc-base-tempo-ethereum-and-inspect-preview-private-quotes",
+          "title": "3. Move USDC across Arc, Base, Tempo & Ethereum \u2014 and inspect preview private quotes"
+        },
+        {
+          "anchor": "2-offline-evm-creationimport-cloakvault-backups-cross-rail-bridges",
+          "title": "2. Offline EVM Creation/Import, `.cloakvault` Backups & Cross-Rail Bridges"
+        },
+        {
+          "anchor": "3-common-failure-modes-without-a-backup",
+          "title": "3. Common Failure Modes Without a Backup"
+        },
+        {
+          "anchor": "4-the-30-day-protocol-limit-on-untouched-zkapi-deposits",
+          "title": "4. The 30-Day Protocol Limit on Untouched zkAPI Deposits"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-recovering-safely-after-a-laptop-upgrade",
+          "title": "Use Case 1: Recovering Safely After a Laptop Upgrade"
+        },
+        {
+          "anchor": "use-case-2-rebalancing-funds-across-base-arc-5042-tempo-eth-without-browser-extensions",
+          "title": "Use Case 2: Rebalancing Funds Across Base, Arc (`5042`), Tempo & ETH Without Browser Extensions"
+        },
+        {
+          "anchor": "use-case-3-safe-beginner-checklist-before-funding-live-crypto",
+          "title": "Use Case 3: Safe Beginner Checklist Before Funding Live Crypto"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/darkbloom",
+      "group": "Work",
+      "title": "Darkbloom: Earn when idle",
+      "description": "Serve idle Apple silicon memory via EigenLayer Darkbloom (macOS 27+ only, 0% Cloak cut) with --me-first Instant Handoff, Mac QoS, and Tor payout bridging.",
+      "path": "/docs/cloak/work/darkbloom",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/darkbloom",
+      "relativeFile": "pages/work/darkbloom.md",
+      "sha256": "eb57f6f7bf0cac368d3d53b7705ade62db234e4e1a0f71209fbfbee015be0d04",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/darkbloom",
+        "cloak/work/darkbloom",
+        "work/darkbloom"
+      ],
+      "headings": [
+        {
+          "anchor": "darkbloom-earn-when-idle",
+          "title": "Darkbloom: Earn when idle"
+        },
+        {
+          "anchor": "top-stories-human-agent-use-idle-mac-power-without-slowing-your-work",
+          "title": "Top Stories (Human + Agent): Use Idle Mac Power Without Slowing Your Work"
+        },
+        {
+          "anchor": "how-eigenlayer-darkbloom-actually-works-architecture-honest-trust-model",
+          "title": "How EigenLayer Darkbloom Actually Works (Architecture & Honest Trust Model)"
+        },
+        {
+          "anchor": "cloak-protection-me-first-instant-handoff-mac-guardrails-qos",
+          "title": "Cloak Protection: `--me-first` Instant Handoff & Mac Guardrails (QoS)"
+        },
+        {
+          "anchor": "setup-economics-payout-privacy",
+          "title": "Setup, Economics & Payout Privacy"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-overnight-workstation-compute-paying-your-cloud-ai-bill",
+          "title": "Use Case 1: Overnight Workstation Compute Paying Your Cloud AI Bill"
+        },
+        {
+          "anchor": "use-case-2-zero-friction-coexistence-with-daytime-xcode-local-ai",
+          "title": "Use Case 2: Zero-Friction Coexistence With Daytime Xcode & Local AI"
+        },
+        {
+          "anchor": "use-case-3-unlinking-earner-identity-from-agent-spending",
+          "title": "Use Case 3: Unlinking Earner Identity From Agent Spending"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/taskmarket",
+      "group": "Work",
+      "title": "Taskmarket: Request & Earn",
+      "description": "Request paid work or earn USDC on Daydreams Taskmarket with vault-sealed wallets, Margin Guard, Disclosure Firewall, submission quarantine, and 13 cloak_tm_* MCP tools.",
+      "path": "/docs/cloak/work/taskmarket",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/taskmarket",
+      "relativeFile": "pages/work/taskmarket.md",
+      "sha256": "4b4fc73f8c7f54410a0cffca6720cbbd1cca1355d3329d3bfa005c9b44853e0f",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/taskmarket",
+        "cloak/work/taskmarket",
+        "work/taskmarket"
+      ],
+      "headings": [
+        {
+          "anchor": "taskmarket-request-earn",
+          "title": "Taskmarket: Request & Earn"
+        },
+        {
+          "anchor": "top-stories-human-agent-earn-usdc-while-you-hold-the-keys",
+          "title": "Top Stories (Human + Agent): Earn USDC While You Hold the Keys"
+        },
+        {
+          "anchor": "find-the-right-task",
+          "title": "Find the right task"
+        },
+        {
+          "anchor": "mac-0110-beta-985-mac-01010-stable-919-windows-linux-0110-beta1",
+          "title": "Mac `0.11.0 Beta (985)` \u00b7 Mac `0.10.10 Stable (919)` \u00b7 Windows & Linux `0.11.0-beta.1`"
+        },
+        {
+          "anchor": "earlier-windows-and-linux-0107-beta1-builds",
+          "title": "Earlier Windows and Linux `0.10.7-beta.1` builds"
+        },
+        {
+          "anchor": "taskmarket-tabs",
+          "title": "Taskmarket tabs"
+        },
+        {
+          "anchor": "earn",
+          "title": "Earn"
+        },
+        {
+          "anchor": "request",
+          "title": "Request"
+        },
+        {
+          "anchor": "review-a-submission",
+          "title": "Review a submission"
+        },
+        {
+          "anchor": "agents-activity",
+          "title": "Agents & Activity"
+        },
+        {
+          "anchor": "wallet-settings",
+          "title": "Wallet & Settings"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/antseed",
+      "group": "Work",
+      "title": "Antseed Colony",
+      "description": "Compare Antscan Network offers across desktops and coordinate Antseed Use, Colony, and Serve on macOS.",
+      "path": "/docs/cloak/work/antseed",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/antseed",
+      "relativeFile": "pages/work/antseed.md",
+      "sha256": "14d8fc587c82e4636bc0293928499dec247b23343274aa01efd4b0cb63950135",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/antseed",
+        "cloak/work/antseed",
+        "work/antseed"
+      ],
+      "headings": [
+        {
+          "anchor": "antseed-colony",
+          "title": "Antseed Colony"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "compare-offers-before-setup",
+          "title": "Compare offers before setup"
+        },
+        {
+          "anchor": "if-the-list-changes",
+          "title": "If the list changes"
+        },
+        {
+          "anchor": "choose-how-to-participate",
+          "title": "Choose how to participate"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/bio-molecule",
+      "group": "Work",
+      "title": "Bio & Molecule + marimo",
+      "description": "Literature-only Bio Protocol, honest non-ZK Molecule Labs airlock, first-class marimo Notebooks, and local BioEmu2-MLX with 3D Metal PDB viewing.",
+      "path": "/docs/cloak/work/bio-molecule",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/bio-molecule",
+      "relativeFile": "pages/work/bio-molecule.md",
+      "sha256": "3464f72d238e900025157baa4b0713c8322398891eaeb98abdcc0bb6fd73ac83",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/bio-molecule",
+        "cloak/work/bio-molecule",
+        "work/bio-molecule"
+      ],
+      "headings": [
+        {
+          "anchor": "bio-molecule-marimo",
+          "title": "Bio & Molecule + marimo"
+        },
+        {
+          "anchor": "top-stories-human-agent-private-science-on-your-own-mac",
+          "title": "Top Stories (Human + Agent): Private Science on Your Own Mac"
+        },
+        {
+          "anchor": "what-ships-in-0110-beta-originbeta",
+          "title": "What Ships in `0.11.0` Beta (`origin/beta`)"
+        },
+        {
+          "anchor": "platform-availability",
+          "title": "Platform Availability"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/yukon",
+      "group": "Work",
+      "title": "Yukon Research Workbench",
+      "description": "Benchmark charts, read-only O_NOFOLLOW repo inspection, offline Privacy Shield pre-flight, hypothesis ledger, and Cross-Cloak navigation.",
+      "path": "/docs/cloak/work/yukon",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/yukon",
+      "relativeFile": "pages/work/yukon.md",
+      "sha256": "bcf5f11696cb65e1a6b56a7e49b251aa6ac3d41731390fecb11e6eaad5ce632e",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/yukon",
+        "cloak/work/yukon",
+        "work/yukon"
+      ],
+      "headings": [
+        {
+          "anchor": "yukon-research-workbench",
+          "title": "Yukon Research Workbench"
+        },
+        {
+          "anchor": "top-stories-human-agent",
+          "title": "Top Stories (Human + Agent)"
+        },
+        {
+          "anchor": "what-ships-in-yukon-research-workbench-originbeta",
+          "title": "What Ships in Yukon Research Workbench (`origin/beta`)"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/malibu",
+      "group": "Work",
+      "title": "Malibu",
+      "description": "Opt-in Apple Silicon cloud inference (api.malibu.tech/v1) and verified local macprovider-cli hosting with Keychain sealing, dual-axis USDC vs beta points accounting, MemoryGovernor arbitration, and local-only MCP.",
+      "path": "/docs/cloak/work/malibu",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/malibu",
+      "relativeFile": "pages/work/malibu.md",
+      "sha256": "16c32a403ebabbbd59a39b5f6738a177d8eac240159156cb58742ebcfdfdd090",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/malibu",
+        "cloak/work/malibu",
+        "work/malibu"
+      ],
+      "headings": [
+        {
+          "anchor": "malibu",
+          "title": "Malibu"
+        },
+        {
+          "anchor": "part-1-malibu-cloud-inference-cloud-ai-malibu",
+          "title": "Part 1: Malibu Cloud Inference (`Cloud AI \u2192 Malibu`)"
+        },
+        {
+          "anchor": "1-share-one-keychain-sealed-mp-key-across-chat-and-coding-agents",
+          "title": "1. Share one Keychain-sealed `mp_\u2026` key across Chat and coding agents"
+        },
+        {
+          "anchor": "2-explicit-opt-in-clear-receipts-and-default-off-attribution",
+          "title": "2. Explicit opt-in, clear receipts, and default-off attribution"
+        },
+        {
+          "anchor": "part-2-malibu-work-host-work-malibu",
+          "title": "Part 2: Malibu Work Host (`Work \u2192 Malibu`)"
+        },
+        {
+          "anchor": "1-verify-binaries-and-inspect-installers-before-running-anything",
+          "title": "1. Verify binaries and inspect installers before running anything"
+        },
+        {
+          "anchor": "2-live-pool-telemetry-and-honest-dual-axis-accounting",
+          "title": "2. Live pool telemetry and honest dual-axis accounting"
+        },
+        {
+          "anchor": "3-universal-memory-arbitration-memorygovernor-local-only-mcp",
+          "title": "3. Universal memory arbitration (`MemoryGovernor`) & local-only MCP"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/arkhai",
+      "group": "Work",
+      "title": "Arkhai SCM",
+      "description": "Compare local Mac and external GPU quotes, scrub pasted quotes locally, stage two-step Touch ID Alkahest simulations, and verify delivered hardware truth.",
+      "path": "/docs/cloak/work/arkhai",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/arkhai",
+      "relativeFile": "pages/work/arkhai.md",
+      "sha256": "a9a3c6342d2aa767bc398c612452132c5de4c373c2e874c42e48ae2a37fca2d5",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/arkhai",
+        "cloak/work/arkhai",
+        "work/arkhai"
+      ],
+      "headings": [
+        {
+          "anchor": "arkhai-scm",
+          "title": "Arkhai SCM"
+        },
+        {
+          "anchor": "how-arkhai-scm-works-in-cloak",
+          "title": "How Arkhai SCM Works in Cloak"
+        },
+        {
+          "anchor": "1-check-local-0-capacity-first-then-scrub-messy-quotes-market",
+          "title": "1. Check local `$0` capacity first, then scrub messy quotes (`Market`)"
+        },
+        {
+          "anchor": "2-let-coding-agents-propose-deals-approve-in-two-touch-id-steps-my-deals-agents-activity",
+          "title": "2. Let coding agents propose deals \u2014 approve in two Touch ID steps (`My deals` & `Agents & activity`)"
+        },
+        {
+          "anchor": "3-verify-delivered-hardware-before-settling-verify-hardware",
+          "title": "3. Verify delivered hardware before settling (`Verify Hardware`)"
+        },
+        {
+          "anchor": "shared-security-controls",
+          "title": "Shared Security Controls"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/imd",
+      "group": "Work",
+      "title": "IMD",
+      "description": "Run local disclosure checks on public AI briefs before browser handoff, inspect public workers and jobs on api.imd.fun, and connect 6 read/draft cloak_imd_* MCP tools.",
+      "path": "/docs/cloak/work/imd",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/imd",
+      "relativeFile": "pages/work/imd.md",
+      "sha256": "cedc4c2a73942583e2ffa4488f9e1b4ccf207026890c0aef62654ef18ad4159d",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/imd",
+        "cloak/work/imd",
+        "work/imd"
+      ],
+      "headings": [
+        {
+          "anchor": "imd",
+          "title": "IMD"
+        },
+        {
+          "anchor": "how-imd-works-in-cloak",
+          "title": "How IMD Works in Cloak"
+        },
+        {
+          "anchor": "1-draft-a-public-ai-brief-without-leaking-private-notes-work-imd-request",
+          "title": "1. Draft a public AI brief without leaking private notes (`Work \u2192 IMD \u2192 Request`)"
+        },
+        {
+          "anchor": "2-give-coding-agents-read-draft-proposal-tools-with-zero-key-custody-cloakimd-mcp",
+          "title": "2. Give coding agents read, draft & proposal tools with zero key custody (`cloak_imd_*` MCP)"
+        },
+        {
+          "anchor": "3-paid-checkout-dedicated-walletkindimd-and-native-virtualized-browsing-workers-activity-wallet-settings",
+          "title": "3. Paid checkout, dedicated `WalletKind::Imd`, and native virtualized browsing (`Workers`, `Activity` & `Wallet & Settings`)"
+        },
+        {
+          "anchor": "network-transport-rules",
+          "title": "Network & Transport Rules"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/work/poidh",
+      "group": "Work",
+      "title": "POIDH",
+      "description": "Verify POIDH v3 proof bounties directly on chain, scrub EXIF metadata and secrets from proof files locally, and inspect pull-payment withdrawals with zero wallet custody.",
+      "path": "/docs/cloak/work/poidh",
+      "canonicalUrl": "https://regents.sh/docs/cloak/work/poidh",
+      "relativeFile": "pages/work/poidh.md",
+      "sha256": "7decaac13898ec6f8ef3da22ab0182e838a333d727d407bf9e3b0289547189a5",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/work/poidh",
+        "cloak/work/poidh",
+        "work/poidh"
+      ],
+      "headings": [
+        {
+          "anchor": "poidh",
+          "title": "POIDH"
+        },
+        {
+          "anchor": "how-poidh-works-in-cloak",
+          "title": "How POIDH Works in Cloak"
+        },
+        {
+          "anchor": "1-browse-bounties-and-verify-them-directly-on-chain",
+          "title": "1. Browse bounties and verify them directly on chain"
+        },
+        {
+          "anchor": "2-strip-metadata-and-secrets-from-proof-files-locally-check-proof-file",
+          "title": "2. Strip metadata and secrets from proof files locally (`Check Proof File\u2026`)"
+        },
+        {
+          "anchor": "3-check-withdrawable-eth-and-assist-with-read-only-mcp-tools",
+          "title": "3. Check withdrawable ETH and assist with read-only MCP tools"
+        },
+        {
+          "anchor": "network-privacy-boundaries",
+          "title": "Network & Privacy Boundaries"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/settings/security",
+      "group": "Settings & Reference",
+      "title": "Security Profiles & Sandboxing",
+      "description": "Enforceable Security Profiles (Local only, Anon only, All modes), Offline Session locks, bundled Tor 0.4.9.16, Cover Traffic, and macOS/Windows/Linux sandboxing.",
+      "path": "/docs/cloak/settings/security",
+      "canonicalUrl": "https://regents.sh/docs/cloak/settings/security",
+      "relativeFile": "pages/settings/security.md",
+      "sha256": "ce3f442003b9734fc4cb46784e6e3c9e6c9c272581b121aa222912fa73aea3a8",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/settings/security",
+        "cloak/settings/security",
+        "settings/security",
+        "turn off cloud",
+        "local only",
+        "offline mode",
+        "strict offline"
+      ],
+      "headings": [
+        {
+          "anchor": "security-profiles-sandboxing",
+          "title": "Security Profiles & Sandboxing"
+        },
+        {
+          "anchor": "1-the-three-master-security-profiles",
+          "title": "1. The Three Master Security Profiles"
+        },
+        {
+          "anchor": "1a-1-click-paranoid-mode-phase-2-0113-stable-macos-windows-11-linux",
+          "title": "1A. 1-Click Paranoid Mode Phase 2 (`0.11.3` Stable \u00b7 macOS, Windows 11 & Linux)"
+        },
+        {
+          "anchor": "2-offline-session-network-traffic-sigil",
+          "title": "2. Offline Session & Network Traffic Sigil"
+        },
+        {
+          "anchor": "3-bundled-tor-engine-04916-live-cover-traffic",
+          "title": "3. Bundled Tor Engine (`0.4.9.16`) & Live Cover Traffic"
+        },
+        {
+          "anchor": "4-per-os-sealed-sandboxing-process-isolation",
+          "title": "4. Per-OS Sealed Sandboxing & Process Isolation"
+        },
+        {
+          "anchor": "macos-virtualizationframework-nic-less-linux-microvm-process-workers",
+          "title": "macOS (`Virtualization.framework` NIC-Less Linux MicroVM + Process Workers)"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-instant-one-click-lockdown-before-opening-confidential-docs",
+          "title": "Use Case 1: Instant One-Click Lockdown Before Opening Confidential Docs"
+        },
+        {
+          "anchor": "use-case-2-inspecting-real-cryptographic-process-posture-before-trusting-a-run",
+          "title": "Use Case 2: Inspecting Real Cryptographic & Process Posture Before Trusting a Run"
+        },
+        {
+          "anchor": "use-case-3-separating-coding-agent-sandbox-shell-from-host-files",
+          "title": "Use Case 3: Separating Coding-Agent Sandbox Shell From Host Files"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/settings",
+      "group": "Settings & Reference",
+      "title": "Complete Settings reference",
+      "description": "Find update controls, connection settings, keyboard shortcuts and notifications in Cloak\u2019s ten Settings panes.",
+      "path": "/docs/cloak/settings",
+      "canonicalUrl": "https://regents.sh/docs/cloak/settings",
+      "relativeFile": "pages/settings/overview.md",
+      "sha256": "bca58c9ae95b9560e8ce958bfa3ac5c95c653dd72857d595e547c72ebb193b65",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/settings",
+        "cloak/settings",
+        "settings/overview"
+      ],
+      "headings": [
+        {
+          "anchor": "complete-settings-reference",
+          "title": "Complete Settings reference"
+        },
+        {
+          "anchor": "all-10-settings-panes-generalsubtab-reference",
+          "title": "All 10 Settings Panes (`GeneralSubTab` Reference)"
+        },
+        {
+          "anchor": "1-general",
+          "title": "1. General"
+        },
+        {
+          "anchor": "2-remote-hosts",
+          "title": "2. Remote Hosts"
+        },
+        {
+          "anchor": "3-interface",
+          "title": "3. Interface"
+        },
+        {
+          "anchor": "4-themes",
+          "title": "4. Themes"
+        },
+        {
+          "anchor": "5-shortcuts",
+          "title": "5. Shortcuts"
+        },
+        {
+          "anchor": "6-notifications",
+          "title": "6. Notifications"
+        },
+        {
+          "anchor": "7-status-proofs-trustproofssheet",
+          "title": "7. Status & Proofs (`TrustProofsSheet`)"
+        },
+        {
+          "anchor": "8-advanced",
+          "title": "8. Advanced"
+        },
+        {
+          "anchor": "9-developer",
+          "title": "9. Developer"
+        },
+        {
+          "anchor": "10-feedback",
+          "title": "10. Feedback"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-connecting-your-mac-studio-to-your-travel-laptop-via-remote-hosts",
+          "title": "Use Case 1: Connecting Your Mac Studio to Your Travel Laptop via `Remote Hosts`"
+        },
+        {
+          "anchor": "use-case-2-auditing-live-security-posture-before-using-shielded-funds",
+          "title": "Use Case 2: Auditing Live Security Posture Before Using Shielded Funds"
+        },
+        {
+          "anchor": "use-case-3-safe-ephemeral-research-with-instant-kv-shredding",
+          "title": "Use Case 3: Safe Ephemeral Research With Instant KV Shredding"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/trust-and-receipts",
+      "group": "Settings & Reference",
+      "title": "Trust, Receipts & Audit Roadmap",
+      "description": "Four-layer formal verification scope, bounded Observation Receipts v2, property-matched failover, TUF pin updates, and the 5-stage audit roadmap.",
+      "path": "/docs/cloak/trust-and-receipts",
+      "canonicalUrl": "https://regents.sh/docs/cloak/trust-and-receipts",
+      "relativeFile": "pages/trust-and-receipts.md",
+      "sha256": "dfd072f58e9f774f02ae7d761a0dc142b7fee4a1657e00371ce5abe49fd80c95",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/trust-and-receipts",
+        "cloak/trust-and-receipts",
+        "trust-and-receipts"
+      ],
+      "headings": [
+        {
+          "anchor": "trust-receipts-audit-roadmap",
+          "title": "Trust, Receipts & Audit Roadmap"
+        },
+        {
+          "anchor": "1-four-layer-formal-verification-scope-formalstatusmd",
+          "title": "1. Four-Layer Formal Verification Scope (`formal/STATUS.md`)"
+        },
+        {
+          "anchor": "2-bounded-observation-receipts-cloudreceiptbundle",
+          "title": "2. Bounded Observation Receipts (`CloudReceiptBundle`)"
+        },
+        {
+          "anchor": "top-story-human-agent-verify-where-cloud-replies-ran-and-keep-your-own-traces",
+          "title": "Top Story (Human + Agent): Verify Where Cloud Replies Ran \u2014 and Keep Your Own Traces"
+        },
+        {
+          "anchor": "3-property-matched-failover-tuf-grade-attestation-pin-updates-implemented-contracts",
+          "title": "3. Property-Matched Failover & TUF-Grade Attestation Pin Updates *(Implemented Contracts)*"
+        },
+        {
+          "anchor": "4-release-specific-behavior-5-stage-external-audit-roadmap",
+          "title": "4. Release-Specific Behavior & 5-Stage External Audit Roadmap"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/devices-and-mobile",
+      "group": "Settings & Reference",
+      "title": "Your Devices & Mobile Companion",
+      "description": "Pairing vs. scoped grants, ApprovalBindingV3 hardware signing, minimal-info push, honest Tailscale & remote-lockdown state, and Vault Guardian restore rehearsal.",
+      "path": "/docs/cloak/devices-and-mobile",
+      "canonicalUrl": "https://regents.sh/docs/cloak/devices-and-mobile",
+      "relativeFile": "pages/devices-and-mobile.md",
+      "sha256": "39225c1089b84ef869191084e5de29d2d2e95240406cdbe0ce12e6da9801dade",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/devices-and-mobile",
+        "cloak/devices-and-mobile",
+        "devices-and-mobile"
+      ],
+      "headings": [
+        {
+          "anchor": "your-devices-mobile-companion",
+          "title": "Your Devices & Mobile Companion"
+        },
+        {
+          "anchor": "1-pairing-is-identity-not-blanket-spending-authority",
+          "title": "1. Pairing Is Identity \u2014 Not Blanket Spending Authority"
+        },
+        {
+          "anchor": "2-exact-effect-mobile-approvals-approvalbindingv3-minimal-info-push-contract-implemented",
+          "title": "2. Exact-Effect Mobile Approvals (`ApprovalBindingV3`) & Minimal-Info Push *(Contract Implemented)*"
+        },
+        {
+          "anchor": "top-stories-human-agent-stay-in-control-of-agent-work-from-your-phone",
+          "title": "Top Stories (Human + Agent): Stay in Control of Agent Work From Your Phone"
+        },
+        {
+          "anchor": "3-honest-network-tailscale-lockdown-boundaries",
+          "title": "3. Honest Network, Tailscale & Lockdown Boundaries"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/reference",
+      "group": "Settings & Reference",
+      "title": "Architecture, CLI & proofs",
+      "description": "Compare direct cloud requests with requests through Cloak, review the formal proofs, use the Cloak CLI and verify a download.",
+      "path": "/docs/cloak/reference",
+      "canonicalUrl": "https://regents.sh/docs/cloak/reference",
+      "relativeFile": "pages/reference.md",
+      "sha256": "6c0803d95a2ec4c9f3ca22c0496c2744171eb3560380304f44166f580070ab70",
+      "sourceCommit": "b71328ae576d01576238cb17db764a596d49564f",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": false,
+      "aliases": [
+        "/docs/cloak/reference",
+        "cloak/reference",
+        "reference"
+      ],
+      "headings": [
+        {
+          "anchor": "architecture-cli-proofs",
+          "title": "Architecture, CLI & proofs"
+        },
+        {
+          "anchor": "overview-cost-model",
+          "title": "Overview & Cost Model"
+        },
+        {
+          "anchor": "architecture-process-isolation",
+          "title": "Architecture & Process Isolation"
+        },
+        {
+          "anchor": "security-profiles-master-switchboard",
+          "title": "Security Profiles (Master Switchboard)"
+        },
+        {
+          "anchor": "direct-cloud-ai-vs-with-cloak",
+          "title": "Direct Cloud AI vs. With Cloak"
+        },
+        {
+          "anchor": "mode-2-private-cloud-inference-near-venice-boundless-zkapi",
+          "title": "Mode 2: Private Cloud Inference (NEAR, Venice, Boundless & zkAPI)"
+        },
+        {
+          "anchor": "inference-serving-darkbloom",
+          "title": "Inference Serving (Darkbloom)"
+        },
+        {
+          "anchor": "privacy-boundaries-what-each-layer-actually-does",
+          "title": "Privacy Boundaries: What Each Layer Actually Does"
+        },
+        {
+          "anchor": "check-a-sealed-vm-job-record",
+          "title": "Check a Sealed VM job record"
+        },
+        {
+          "anchor": "formal-verification-suite-0113-stable-cli-reference",
+          "title": "Formal Verification Suite (`0.11.3` Stable) & CLI Reference"
+        },
+        {
+          "anchor": "hardware-memory-tiers",
+          "title": "Hardware & Memory Tiers"
+        },
+        {
+          "anchor": "use-cases",
+          "title": "Use Cases"
+        },
+        {
+          "anchor": "use-case-1-auditing-release-checksums-formal-claims-before-deployment",
+          "title": "Use Case 1: Auditing Release Checksums & Formal Claims Before Deployment"
+        },
+        {
+          "anchor": "use-case-2-enforcing-organizational-guardrails-across-developer-machines",
+          "title": "Use Case 2: Enforcing Organizational Guardrails Across Developer Machines"
+        },
+        {
+          "anchor": "use-case-3-tracing-exact-isolation-between-guest-microvm-local-ai-wallets",
+          "title": "Use Case 3: Tracing Exact Isolation Between Guest MicroVM, Local AI & Wallets"
+        },
+        {
+          "anchor": "try-combining-with",
+          "title": "Try combining with\u2026"
+        }
+      ]
+    },
+    {
+      "key": "cloak/desktop-workflow",
+      "group": "Start",
+      "title": "Desktop Workspace, Project Agent & Offline Recovery",
+      "description": "Offline guide for Ask vs Agent, folder access, review/undo, isolated Linux checks, turning off cloud, deleting conversations, and Onefold preferences.",
+      "path": "/docs/cloak/desktop-workflow",
+      "canonicalUrl": "https://regents.sh/docs/cloak/desktop-workflow",
+      "relativeFile": "pages/desktop-workflow.md",
+      "sha256": "6315c5e1c6b0f7fdc6dc841bd8f65482ae3be395f138d20ee68870f87d5ff809",
+      "sourceCommit": "desktop-supplement-rev1",
+      "language": "en",
+      "applicableVersion": "0.11.4+",
+      "supplement": true,
+      "aliases": [
+        "/docs/cloak/desktop-workflow",
+        "cloak/desktop-workflow",
+        "turn off cloud",
+        "where did my files go",
+        "my changes disappeared",
+        "linux checks unavailable",
+        "delete a conversation",
+        "ask vs agent",
+        "onefold",
+        "offline pack transfer"
+      ],
+      "headings": [
+        {
+          "anchor": "desktop-workspace-project-agent-offline-recovery-guide",
+          "title": "Desktop Workspace, Project Agent & Offline Recovery Guide"
+        },
+        {
+          "anchor": "turn-off-cloud",
+          "title": "Turn off cloud and work strictly offline"
+        },
+        {
+          "anchor": "ask-vs-agent",
+          "title": "First local project, Ask vs Agent & folder access"
+        },
+        {
+          "anchor": "where-did-my-files-go",
+          "title": "Where did my files go? Review, Apply & Undo"
+        },
+        {
+          "anchor": "linux-checks-unavailable",
+          "title": "Isolated Linux checks unavailable"
+        },
+        {
+          "anchor": "delete-a-conversation",
+          "title": "Delete a conversation & saved history"
+        },
+        {
+          "anchor": "onefold-and-offline-packs",
+          "title": "Onefold guides, revocation & offline pack transfer"
+        }
+      ]
+    }
+  ]
+}

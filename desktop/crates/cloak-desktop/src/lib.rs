@@ -1,0 +1,25 @@
+//! GPUI Kit 1.0 cross-platform desktop shell for Regents Cloak.
+//!
+//! Boundary rules:
+//! - Owns windows, routes, focus, selection, input drafts, presentation, accessible actions, and
+//!   bounded subscriptions to `DesktopService`.
+//! - Never opens custody stores, creates execution tickets, authorizes amounts independently,
+//!   performs network calls from render, uses `Dialog` Enter-to-confirm, or uses `NumberInput` f64.
+
+extern crate gpui_kit as gpui;
+
+pub(crate) mod onboarding;
+pub mod preferences_ui;
+pub mod router;
+pub(crate) mod runtime_packs;
+pub mod spheres;
+pub mod state;
+pub mod updater;
+pub mod window_frame;
+pub mod workspace;
+
+pub use state::{
+    AppSession, ChatStore, CloakSphere, FundsStore, HostReadOnlyStore, InboxStore, LocalSubTab,
+    LocalWorkIntegration, PreferencesStore, ReviewSession,
+};
+pub use workspace::WorkspaceWindow;

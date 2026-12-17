@@ -1,0 +1,399 @@
+//! Separated §2 GPUI entity stores: `AppSession`, `InboxStore`, `FundsStore`, `ChatStore`,
+//! and `(proposal_id, revision, service_generation)`-keyed `ReviewSession`.
+
+use cloak_core::security_profile::SecurityProfile;
+use cloak_desktop_service::{
+    ChatReplayState, JuniperAgentRun, NotificationIntent, ReadOnlyHostSnapshot, ServiceSnapshot,
+    TrayStatusProjection,
+};
+use cloak_preferences::{
+    PreferencesDocument, PreferencesPreview, RemovePlanPreview, ShareApplyResult, ShareCheckReport,
+    SharePlanPreview,
+};
+use std::collections::BTreeSet;
+use wallet_clear_sign_core::{
+    DecimalParseError, DisplayLocale, InboxProposalRef, OwnerReviewProjection, Position, U256,
+    parse_checked_decimal,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CloakSphere {
+    Chat,
+    Local,
+    Cloud,
+    Apps,
+    PrivateFunds,
+    Work,
+    Regents,
+    Settings,
+}
+
+impl CloakSphere {
+    pub const ALL: &'static [Self] = &[
+        Self::Chat,
+        Self::Local,
+        Self::Cloud,
+        Self::Apps,
+        Self::PrivateFunds,
+        Self::Work,
+        Self::Regents,
+        Self::Settings,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Chat => "sphere-chat",
+            Self::Local => "sphere-local",
+            Self::Cloud => "sphere-cloud",
+            Self::Apps => "sphere-apps",
+            Self::PrivateFunds => "sphere-private-funds",
+            Self::Work => "sphere-work",
+            Self::Regents => "sphere-regents",
+            Self::Settings => "sphere-settings",
+        }
+    }
+
+    pub const fn rail_label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Local => "Local",
+            Self::Cloud => "Cloud",
+            Self::Apps => "Apps",
+            Self::PrivateFunds => "Private",
+            Self::Work => "Work",
+            Self::Regents => "Regents",
+            Self::Settings => "Settings",
+        }
+    }
+
+    pub const fn full_title(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Local => "Local",
+            Self::Cloud => "Cloud & Credits",
+            Self::Apps => "Connected Apps & Agent Home",
+            Self::PrivateFunds => "Private Funds",
+            Self::Work => "Local Work",
+            Self::Regents => "Regents",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// All 10 Work integrations from `MainWorkspaceView.swift:28` (`LocalWorkTab.integrations`)
+/// plus Overview, explicitly distinguishing shared vs. host-only operations.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalWorkIntegration {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+    pub scope_note: &'static str,
+}
+
+pub const LOCAL_WORK_INTEGRATIONS: &[LocalWorkIntegration] = &[
+    LocalWorkIntegration {
+        id: "overview",
+        label: "Overview",
+        category: "Summary",
+        scope_note: "Shared desktop overview",
+    },
+    LocalWorkIntegration {
+        id: "darkbloom",
+        label: "Darkbloom",
+        category: "Earn & Compute",
+        scope_note: "Host-only (macOS upstream)",
+    },
+    LocalWorkIntegration {
+        id: "antseed",
+        label: "Antseed",
+        category: "Earn & Compute",
+        scope_note: "Shared route (macOS / Win / Linux)",
+    },
+    LocalWorkIntegration {
+        id: "malibu",
+        label: "Malibu",
+        category: "Earn & Compute",
+        scope_note: "Client shared route pending; MLX Host macOS-only",
+    },
+    LocalWorkIntegration {
+        id: "taskmarket",
+        label: "Taskmarket",
+        category: "Markets & Bounties",
+        scope_note: "Shared route (macOS / Win / Linux)",
+    },
+    LocalWorkIntegration {
+        id: "poidh",
+        label: "POIDH",
+        category: "Markets & Bounties",
+        scope_note: "Pending shared route",
+    },
+    LocalWorkIntegration {
+        id: "arkhai",
+        label: "Arkhai SCM",
+        category: "Markets & Bounties",
+        scope_note: "Shared route (macOS / Win / Linux)",
+    },
+    LocalWorkIntegration {
+        id: "yukon",
+        label: "Yukon",
+        category: "Markets & Bounties",
+        scope_note: "Shared route (macOS / Win / Linux)",
+    },
+    LocalWorkIntegration {
+        id: "bio",
+        label: "Bio & marimo",
+        category: "Science & Bio",
+        scope_note: "macOS-first; embedded notebook evaluated separately",
+    },
+    LocalWorkIntegration {
+        id: "pearl",
+        label: "Pearl",
+        category: "Earn & Compute",
+        scope_note: "Shared route (joined Windows post-0.11.1)",
+    },
+    LocalWorkIntegration {
+        id: "imd",
+        label: "IMD",
+        category: "Monitoring & Quotes",
+        scope_note: "Pending shared route",
+    },
+];
+
+/// App-lifetime session store (profile, policy epoch, generation, connectivity, locale).
+#[derive(Debug, Clone)]
+pub struct AppSession {
+    pub cursor_seq: u64,
+    pub service_generation: u64,
+    pub policy_epoch: u64,
+    pub accounting_revision: u64,
+    pub security_profile: SecurityProfile,
+    pub apps_paused: bool,
+    pub offline_session_enforced: bool,
+    pub tor_available: bool,
+    pub locked: bool,
+    pub lock_reason: Option<String>,
+    pub os_auth_in_progress: bool,
+    pub display_locale: DisplayLocale,
+    pub last_announcement: String,
+    pub last_notice: Option<String>,
+}
+
+impl AppSession {
+    pub fn from_snapshot(snap: &ServiceSnapshot) -> Self {
+        Self {
+            cursor_seq: snap.cursor_seq,
+            service_generation: snap.service_generation,
+            policy_epoch: snap.policy_epoch,
+            accounting_revision: snap.accounting_revision,
+            security_profile: snap.security_profile,
+            apps_paused: snap.apps_paused,
+            offline_session_enforced: snap.offline_session_enforced,
+            tor_available: snap.tor_available,
+            locked: snap.locked,
+            lock_reason: snap.lock_reason.clone(),
+            os_auth_in_progress: snap.os_auth_in_progress,
+            display_locale: DisplayLocale::EnUs,
+            last_announcement: "Offline fixture pilot ready.".into(),
+            last_notice: None,
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, snap: &ServiceSnapshot) {
+        self.cursor_seq = snap.cursor_seq;
+        self.service_generation = snap.service_generation;
+        self.policy_epoch = snap.policy_epoch;
+        self.accounting_revision = snap.accounting_revision;
+        self.security_profile = snap.security_profile;
+        self.apps_paused = snap.apps_paused;
+        self.offline_session_enforced = snap.offline_session_enforced;
+        self.tor_available = snap.tor_available;
+        self.locked = snap.locked;
+        self.lock_reason = snap.lock_reason.clone();
+        self.os_auth_in_progress = snap.os_auth_in_progress;
+    }
+}
+
+/// Domain store for redacted Agent Home inbox items indexed by stable `proposal_id`.
+#[derive(Debug, Clone, Default)]
+pub struct InboxStore {
+    pub items: Vec<InboxProposalRef>,
+}
+
+impl InboxStore {
+    pub fn apply_snapshot(&mut self, snap: &ServiceSnapshot) {
+        self.items = snap.inbox.clone();
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.state == "awaiting_review")
+            .count()
+    }
+}
+
+/// Domain store for observed account positions & Private Funds rail state.
+#[derive(Debug, Clone)]
+pub struct FundsStore {
+    pub positions: Vec<Position>,
+    pub selected_rail: String,
+    pub deactivated_message: Option<String>,
+}
+
+impl FundsStore {
+    pub fn from_snapshot(snap: &ServiceSnapshot) -> Self {
+        Self {
+            positions: snap.positions.clone(),
+            selected_rail: "evm-fixture".into(),
+            deactivated_message: None,
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, snap: &ServiceSnapshot) {
+        self.positions = snap.positions.clone();
+    }
+}
+
+/// Domain store for concurrent streaming chat replay.
+#[derive(Debug, Clone)]
+pub struct ChatStore {
+    pub replay: ChatReplayState,
+}
+
+impl ChatStore {
+    pub fn new(replay: ChatReplayState) -> Self {
+        Self { replay }
+    }
+}
+
+/// Domain store for AI Profile preferences, Juniper Pottery agent check runs,
+/// and optional Connected Apps Onefold sharing state.
+#[derive(Debug, Clone)]
+pub struct PreferencesStore {
+    pub doc: PreferencesDocument,
+    pub agent_preview: Option<PreferencesPreview>,
+    pub last_juniper_run: Option<JuniperAgentRun>,
+    pub juniper_run_thread_id: Option<String>,
+    pub show_preferences_used_details: bool,
+    pub show_advanced_onefold: bool,
+    pub pending_share_preview: Option<SharePlanPreview>,
+    pub last_share_result: Option<ShareApplyResult>,
+    pub last_share_check: Option<ShareCheckReport>,
+    pub last_remove_preview: Option<RemovePlanPreview>,
+    pub status_notice: Option<String>,
+}
+
+impl PreferencesStore {
+    pub fn new(doc: PreferencesDocument, agent_preview: Option<PreferencesPreview>) -> Self {
+        Self {
+            doc,
+            agent_preview,
+            last_juniper_run: None,
+            juniper_run_thread_id: None,
+            show_preferences_used_details: false,
+            show_advanced_onefold: false,
+            pending_share_preview: None,
+            last_share_result: None,
+            last_share_check: None,
+            last_remove_preview: None,
+            status_notice: None,
+        }
+    }
+}
+
+/// Sub-tab selector inside `CloakSphere::Local`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LocalSubTab {
+    #[default]
+    AiProfile,
+    MemoryAndProjects,
+    ModelsAndPacks,
+}
+
+/// Domain store for Change D read-only host projections, tray status, packs, and deep links.
+#[derive(Debug, Clone)]
+pub struct HostReadOnlyStore {
+    pub host: ReadOnlyHostSnapshot,
+    pub tray: TrayStatusProjection,
+    pub local_sub_tab: LocalSubTab,
+    pub last_deep_link: Option<String>,
+    pub last_notification: Option<NotificationIntent>,
+}
+
+impl HostReadOnlyStore {
+    pub fn new(host: ReadOnlyHostSnapshot, tray: TrayStatusProjection) -> Self {
+        Self {
+            host,
+            tray,
+            local_sub_tab: LocalSubTab::AiProfile,
+            last_deep_link: None,
+            last_notification: None,
+        }
+    }
+}
+
+/// Presentation session for one open wallet review, strictly keyed by
+/// `(proposal_id, revision, service_generation)`. Any key change clears local acknowledgments!
+#[derive(Debug, Clone)]
+pub struct ReviewSession {
+    pub proposal_id: String,
+    pub revision: u64,
+    pub service_generation: u64,
+    pub projection: OwnerReviewProjection,
+    pub checked_acks: BTreeSet<String>,
+    pub show_technical_details: bool,
+    pub amount_check_result: Result<U256, DecimalParseError>,
+    pub stale_banner: Option<String>,
+}
+
+impl ReviewSession {
+    pub fn new(projection: OwnerReviewProjection, live_service_generation: u64) -> Self {
+        let initial_parse = match &projection.plan.semantics {
+            wallet_clear_sign_core::ReviewSemantics::EvmTransfer { amount, .. } => {
+                amount.atomic_u256()
+            }
+            _ => Ok(U256::ZERO),
+        };
+        Self {
+            proposal_id: projection.plan.proposal_id.clone(),
+            revision: projection.plan.revision,
+            service_generation: live_service_generation,
+            projection,
+            checked_acks: BTreeSet::new(),
+            show_technical_details: false,
+            amount_check_result: initial_parse,
+            stale_banner: None,
+        }
+    }
+
+    /// Replaces the review with a newer revision/generation, clearing ALL prior acknowledgments!
+    pub fn replace_on_update(
+        &mut self,
+        new_projection: OwnerReviewProjection,
+        live_service_generation: u64,
+        reason: Option<String>,
+    ) {
+        let key_changed = self.proposal_id != new_projection.plan.proposal_id
+            || self.revision != new_projection.plan.revision
+            || self.service_generation != live_service_generation;
+        if key_changed {
+            self.checked_acks.clear();
+        }
+        self.proposal_id = new_projection.plan.proposal_id.clone();
+        self.revision = new_projection.plan.revision;
+        self.service_generation = live_service_generation;
+        self.projection = new_projection;
+        self.stale_banner = reason;
+    }
+
+    pub fn all_required_acks_checked(&self) -> bool {
+        self.projection
+            .plan
+            .required_ack_ids()
+            .is_subset(&self.checked_acks)
+    }
+
+    pub fn update_checked_amount_input(&mut self, text: &str, decimals: u8) {
+        self.amount_check_result = parse_checked_decimal(text, decimals);
+    }
+}
