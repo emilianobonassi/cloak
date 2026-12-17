@@ -298,6 +298,7 @@ pub enum ProposalActionKind {
     },
     CrossDomainRoute {
         dest: CloakDestination,
+        target_id: Option<String>,
         label: &'static str,
     },
     ReadOnly,

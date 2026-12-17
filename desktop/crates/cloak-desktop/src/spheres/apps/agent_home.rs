@@ -460,6 +460,7 @@ pub fn load_agent_home_disk_snapshot(
             let action = match cross_domain_destination(&item) {
                 Some(dest) => ProposalActionKind::CrossDomainRoute {
                     dest,
+                    target_id: item.target_id.clone(),
                     label: "Open",
                 },
                 None => ProposalActionKind::ReadOnly,
@@ -1592,12 +1593,24 @@ fn render_proposal_row(
                 ));
             }
         }
-        ProposalActionKind::CrossDomainRoute { dest, label } => {
+        ProposalActionKind::CrossDomainRoute {
+            dest,
+            target_id,
+            label,
+        } => {
             right = right.child(act_btn(
                 format!("ah-open-domain-{ix}"),
                 label,
                 Btn::Ghost,
                 cx.listener(move |this, _, window, cx| {
+                    if matches!(
+                        dest,
+                        CloakDestination::Local {
+                            sub: LocalSubRoute::Notebooks
+                        }
+                    ) {
+                        this.stage_pending_notebook_target(target_id.clone(), cx);
+                    }
                     this.navigate_destination(dest.clone(), window, cx);
                 }),
             ));

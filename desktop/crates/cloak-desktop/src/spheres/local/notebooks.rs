@@ -744,13 +744,23 @@ fn apply_notebook_snapshot(
     select_doc_id: Option<String>,
     cx: &mut App,
 ) {
-    let target = select_doc_id.or_else(|| {
+    let pending_target = state.notebook_pending_target_doc_id.take();
+    let target = if let Some(req_id) = select_doc_id.or(pending_target) {
+        if snap.notebooks.iter().any(|d| d.document_id == req_id) {
+            Some(req_id)
+        } else {
+            state.notebook_error_notice = Some(format!(
+                "Notebook '{req_id}' is no longer available in the local library."
+            ));
+            None
+        }
+    } else {
         state
             .notebook_selected_doc_id
             .as_ref()
             .filter(|id| snap.notebooks.iter().any(|d| d.document_id == **id))
             .cloned()
-    });
+    };
     state.notebook_selected_revision = target
         .as_deref()
         .and_then(|id| snap.notebooks.iter().find(|d| d.document_id == id))
@@ -1975,6 +1985,23 @@ impl WorkspaceWindow {
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// Records a requested notebook document ID from cross-domain navigation (e.g. Agent Home)
+    /// and clears the cached-loaded flag so Notebooks reloads the exact target instead of keeping
+    /// a stale previous selection open.
+    pub(crate) fn stage_pending_notebook_target(&self, doc_id: Option<String>, cx: &mut App) {
+        let Some(req_id) = doc_id.filter(|s| !s.trim().is_empty()) else {
+            return;
+        };
+        local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
+            s.notebook_pending_target_doc_id = Some(req_id);
+            s.notebook_selected_doc_id = None;
+            s.notebook_selected_revision = 0;
+            s.notebook_error_notice = None;
+            s.notebook_library_loaded = false;
+            cx.notify();
+        });
     }
 
     fn sync_notebooks_readonly(&self, force: bool, cx: &mut Context<Self>) {
