@@ -1369,12 +1369,29 @@ fn ffi_namespace_wave2_door_contracts() {
     let zdr_on = OpenRouterZdrStatus::evaluate(true, Some(true));
     assert_ne!(zdr_off, zdr_on);
     let t0 = Utc::now();
+    // Build the authorization URL in memory only. No browser, listener or token exchange.
     let sess = OpenRouterPkceSession::start(48123, t0).expect("pkce start");
-    let verifier = sess
-        .verify_callback(&sess.state, "code-1", t0)
-        .expect("pkce ok");
-    assert!(!verifier.is_empty());
+    assert_eq!(sess.callback_url, "http://127.0.0.1:48123/callback");
+    assert!(!sess.challenge.is_empty() && !sess.state.is_empty());
+    assert_eq!(
+        sess.auth_url,
+        format!(
+            "https://openrouter.ai/auth?callback_url={}&code_challenge={}&code_challenge_method=S256&state={}",
+            sess.callback_url, sess.challenge, sess.state
+        )
+    );
+    assert_eq!(sess.expires_at, t0 + chrono::Duration::minutes(5));
+    assert_eq!(
+        sess.verify_callback(&sess.state, "code-1", t0)
+            .expect("pkce ok"),
+        "code-1"
+    );
     assert!(sess.verify_callback("wrong-state", "code-1", t0).is_err());
+    assert_eq!(
+        sess.verify_callback(&sess.state, "code-1", t0 + chrono::Duration::minutes(6)),
+        Err("pkce_expired")
+    );
+    emit_pass("tauri.command.start_openrouter_pkce", tid);
     emit_ns_and_literals(
         "openrouter",
         &["consume_pkce", "start_pkce", "zdr_status"],
@@ -6509,6 +6526,9 @@ fn ffi_benchmark_progress_and_cancellation() {
 
 #[test]
 fn ffi_model_transfer_contracts() {
+    use cloak_core::local_models_studio::{
+        ArtifactFileEntry, ArtifactProvenance, ExecutionProfile, PinnedArtifactStore,
+    };
     use cloak_core::models::{ModelError, download_files_verified_with_cancel};
     use cloak_model_share::coordinator::ModelDistributionCoordinator;
     use cloak_model_share::openface::{OpenFaceError, OpenFaceSelection};
@@ -6537,6 +6557,9 @@ fn ffi_model_transfer_contracts() {
             sha256: hex::encode(Sha256::digest(name.as_bytes())),
         }
     });
+    // Leave the second shard awaiting verification so a pause must preserve it for resume.
+    let partial = target.join("b.gguf.part");
+    fs::rename(target.join("b.gguf"), &partial).expect("stage partial");
     let cancel = Arc::new(AtomicBool::new(false));
     let mut progress = Vec::new();
     let result = rt.block_on(download_files_verified_with_cancel(
@@ -6556,6 +6579,16 @@ fn ffi_model_transfer_contracts() {
     assert_eq!(progress.len(), 1);
     assert_eq!(progress[0].file_path, files[0].path);
     assert_eq!(progress[0].overall_bytes_downloaded, files[0].size);
+    assert_eq!(
+        fs::read(target.join("a.gguf")).expect("retained"),
+        b"a.gguf"
+    );
+    assert_eq!(fs::read(&partial).expect("pending shard"), b"b.gguf");
+    assert!(!target.join("b.gguf").exists());
+    assert!(matches!(
+        cloak_core::models::verify_and_mint_install_receipt("local-model", &target, &files),
+        Err(ModelError::ModifiedModel(path)) if path == "b.gguf"
+    ));
     let receipt = rt
         .block_on(download_files_verified_with_cancel(
             &root,
@@ -6569,6 +6602,8 @@ fn ffi_model_transfer_contracts() {
         ))
         .expect("resume from verified files");
     assert_eq!(receipt.files.len(), 2);
+    assert!(!partial.exists());
+    assert_eq!(fs::read(target.join("b.gguf")).expect("resumed"), b"b.gguf");
     assert_eq!(progress.len(), 3);
     assert_eq!(progress[0], progress[1]);
     assert_eq!(progress[2].file_path, files[1].path);
@@ -6577,6 +6612,49 @@ fn ffi_model_transfer_contracts() {
         progress[2].overall_total_bytes,
         files[0].size + files[1].size
     );
+
+    // Check target identity and persistence for a complete two-shard receipt.
+    let mut artifact = wave4_sample_artifact("local-model", &target);
+    artifact.split_shard_count = 2;
+    artifact.provenance = ArtifactProvenance::HuggingFace {
+        repo_id: files[0].source_repo.clone(),
+        revision: files[0].source_revision.clone(),
+        gated: false,
+        browser_url: "https://huggingface.co/org/local-model".into(),
+    };
+    artifact.files = files
+        .iter()
+        .map(|file| ArtifactFileEntry {
+            path: file.path.clone(),
+            size_bytes: None,
+            sha256: None,
+            role: "weights".into(),
+        })
+        .collect();
+    let mut store = PinnedArtifactStore::open(&root);
+    let profile = ExecutionProfile::default_for_artifact(&artifact, "built-in", "cpu");
+    let mut wrong = artifact.clone();
+    wrong.artifact_id = "other-model".into();
+    assert!(
+        store
+            .pin_verified_download(wrong, profile.clone(), &receipt)
+            .is_err()
+    );
+    assert!(store.data.artifacts.is_empty());
+    assert!(
+        store
+            .pin_verified_download(artifact, profile, &receipt)
+            .expect("install")
+    );
+    let installed = PinnedArtifactStore::open(&root).data;
+    assert_eq!(installed.active_artifact_id.as_deref(), Some("local-model"));
+    let pinned = &installed.artifacts[0];
+    assert!(pinned.files_verified);
+    assert_eq!(pinned.files.len(), files.len());
+    for (entry, spec) in pinned.files.iter().zip(&files) {
+        assert_eq!(entry.sha256.as_ref(), Some(&spec.sha256));
+        assert_eq!(entry.size_bytes, Some(spec.size));
+    }
 
     // A stale caller still requesting online transfers cannot override a synced Offline Session.
     let manager = Arc::new(ShareRuntimeManager::default());
@@ -6670,6 +6748,17 @@ fn ffi_model_transfer_contracts() {
     let journal = ModelDistributionCoordinator::read_journal(&root).expect("updated journal");
     assert!(!journal.offline_session_enforced);
     assert!(journal.shares.is_empty() && journal.leases.is_empty());
+    let tid = "parity_contracts::ffi_model_transfer_contracts";
+    emit_all_pass(
+        &[
+            "tauri.command.pause_gguf_download",
+            "tauri.command.install_hf_model_artifact",
+            "tauri.command.start_openface_download",
+            "tauri.command.start_pirateface_download",
+            "tauri.command.start_model_share_seed",
+        ],
+        tid,
+    );
     emit_ns_and_literals(
         "models",
         &[
@@ -6679,7 +6768,7 @@ fn ffi_model_transfer_contracts() {
             "pirateface_download",
             "share_start_seed",
         ],
-        "parity_contracts::ffi_model_transfer_contracts",
+        tid,
     );
 }
 
@@ -6759,6 +6848,10 @@ fn ffi_regents_offline_identity_contracts() {
     let tid = "parity_contracts::ffi_regents_offline_identity_contracts";
     emit_ns_and_literals("regents_work", &["run"], tid);
     emit_ns_and_literals("regents_agent", &["run"], tid);
+    emit_all_pass(
+        &["tauri.command.regents_work", "tauri.command.regents_agent"],
+        tid,
+    );
 }
 
 #[test]
@@ -6819,7 +6912,12 @@ fn ffi_dynamic_provider_contracts() {
         Err(OrbioError::CapabilityUnsupported(_))
     ));
     emit_all_pass(
-        &["ffi.namespace.opengradient", "ffi.namespace.orbio"],
+        &[
+            "ffi.namespace.opengradient",
+            "ffi.namespace.orbio",
+            "tauri.command.opengradient::opengradient_action",
+            "tauri.command.orbio::orbio_action",
+        ],
         "parity_contracts::ffi_dynamic_provider_contracts",
     );
 }
@@ -8244,5 +8342,762 @@ fn tauri_offline_agent_task_interruption() {
             "tauri.command.agent_tasks::stop_agent_task",
         ],
         "parity_contracts::tauri_offline_agent_task_interruption",
+    );
+}
+
+#[test]
+fn tauri_offline_tripwire_prompts() {
+    use cloak_platform::chrome::{
+        TransientSurfaceKind, TransientWindowManager, TripwireDecision, TripwireHudController,
+        TripwirePrompt,
+    };
+
+    let mut windows = TransientWindowManager::default();
+    let mut hud = TripwireHudController::default();
+    let preview = TripwirePrompt {
+        id: "preview".into(),
+        app_name: "Claude Code".into(),
+        destination: "Direct Venice".into(),
+        secret_kinds: vec!["API key".into()],
+        can_reroute_local: true,
+        remaining_ms: 8000,
+        total_ms: 8000,
+        is_preview: true,
+    };
+    let kind = TransientSurfaceKind::TripwireHud;
+    hud.enqueue(preview.clone(), &mut windows);
+    hud.enqueue(preview.clone(), &mut windows);
+    assert_eq!(hud.active(), Some(&preview));
+    assert_eq!(hud.queue_len(), 0);
+    assert!(windows.slot(kind).expect("preview").visible);
+    let first = hud.generation();
+    hud.enqueue(
+        TripwirePrompt {
+            id: "next".into(),
+            is_preview: false,
+            ..preview
+        },
+        &mut windows,
+    );
+    assert_eq!(hud.tick(7999, first, &mut windows), None);
+    assert_eq!(hud.active().expect("countdown").remaining_ms, 1);
+    assert_eq!(
+        hud.tick(1, first, &mut windows),
+        Some(("preview".into(), TripwireDecision::Block))
+    );
+    assert_eq!(
+        hud.resolve(first, TripwireDecision::ScrubAndSend, &mut windows),
+        None
+    );
+    assert_eq!(hud.active().expect("queued").id, "next");
+    assert_eq!(
+        hud.resolve(
+            hud.generation(),
+            TripwireDecision::RerouteLocal,
+            &mut windows
+        ),
+        Some(("next".into(), TripwireDecision::RerouteLocal))
+    );
+    assert!(hud.active().is_none());
+    let slot = windows.slot(kind).expect("hidden HUD");
+    assert!(!slot.visible && !slot.has_sensitive_state);
+    emit_all_pass(
+        &[
+            "tauri.command.preview_tripwire_hud",
+            "tauri.command.get_active_tripwire_prompt",
+            "tauri.command.resolve_tripwire_decision",
+        ],
+        "parity_contracts::tauri_offline_tripwire_prompts",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_connected_apps() {
+    use cloak_core::agents::AgentAutoWirer;
+    use cloak_core::spend_guard::SpendLedger;
+    use cloak_core::{CloakConfig, SmartPrivatePreset};
+    use cloak_door::{DoorState, LoopbackUpstreamAdapter, verify_door_connection};
+    use std::sync::Arc;
+
+    let door = DoorState::new(
+        CloakConfig::default(),
+        SpendLedger::open(None, 8),
+        Arc::new(LoopbackUpstreamAdapter::new(None).expect("loopback")),
+    );
+    let app = door.create_app("Editor");
+    let id = app.app.id;
+    door.create_app("Other");
+    let pinned = || {
+        door.list_apps()
+            .into_iter()
+            .filter(|a| a.policy.pinned_to_menu_bar)
+            .collect::<Vec<_>>()
+    };
+    assert!(pinned().is_empty());
+    let mut policy = app.app.policy;
+    policy.pinned_to_menu_bar = true;
+    policy.local_only = true;
+    door.set_app_policy(id, policy.clone());
+    let apps = pinned();
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].id, id);
+    assert!(apps[0].policy.local_only);
+    policy.local_only = false;
+    policy.route = Some(DoorRoute::Near);
+    door.set_app_policy(id, policy.clone());
+    assert_eq!(pinned()[0].policy, policy);
+    policy.pinned_to_menu_bar = false;
+    door.set_app_policy(id, policy);
+    assert!(pinned().is_empty());
+
+    door.update_config(|cfg| {
+        cfg.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
+        cfg.offline_session_enforced = false;
+    });
+    let preset = SmartPrivatePreset::Reasoning;
+    assert_eq!(
+        door.smart_private_plan(preset, |r| r == DoorRoute::Near),
+        [DoorRoute::Near]
+    );
+    door.update_config(|cfg| cfg.offline_session_enforced = true);
+    assert!(door.smart_private_plan(preset, |_| true).is_empty());
+
+    // An invalid header fails during request construction, before any socket can open.
+    let home = TempDir::new().expect("tool settings");
+    let key = || AgentAutoWirer::wired_api_key("claude-code", home.path());
+    assert!(key().is_none());
+    fs::create_dir(home.path().join(".claude")).expect("tool directory");
+    fs::write(
+        home.path().join(".claude/settings.json"),
+        json!({"env":{"ANTHROPIC_API_KEY":"invalid\nkey"}}).to_string(),
+    )
+    .expect("tool config");
+    let malformed = key().expect("wired key");
+    assert_eq!(malformed, "invalid\nkey");
+    let check = verify_door_connection(0, Some(&malformed)).await;
+    assert!(!check.ok && !check.summary.contains(&malformed));
+    assert!(check.summary.starts_with("Could not reach 127.0.0.1:0:"));
+    assert_eq!((check.status_code, check.model_count), (0, 0));
+    emit_all_pass(
+        &[
+            "tauri.command.get_pinned_apps",
+            "tauri.command.set_app_pinned",
+            "tauri.command.set_pinned_app_cloud",
+            "tauri.command.smart_private_suggestions",
+            "tauri.command.probe_connected_app",
+        ],
+        "parity_contracts::tauri_offline_connected_apps",
+    );
+}
+
+#[test]
+fn tauri_offline_runtime_status() {
+    use cloak_core::{CoverTrafficPolicy, HyperVGuestSupervisor, TorManager, TorState, VmState};
+    use cloak_door::ManagedLlamaRuntime;
+
+    let tmp = TempDir::new().expect("runtime");
+    let tor = TorManager::new(tmp.path());
+    let llama = ManagedLlamaRuntime::new();
+    let status = llama.status();
+    assert!(!status.running && status.model_id.is_none() && status.base_url.is_none());
+    assert!(llama.pid().is_none() && tor.pid().is_none());
+    assert!(llama.command().is_none() && tor.command().is_none());
+    let status = tor.status();
+    assert!(matches!(
+        status.state,
+        TorState::Stopped | TorState::Unavailable
+    ));
+    assert!(status.socks_addr.is_none() && status.unix_socks_path.is_none());
+    let vm = HyperVGuestSupervisor::new(tmp.path());
+    let guest = vm.status();
+    assert!(matches!(
+        guest.state,
+        VmState::Stopped | VmState::Unavailable
+    ));
+    assert!(!guest.zkapi_ready && guest.vm_id.is_none());
+    assert_eq!(
+        vm.preflight().ready_to_boot,
+        guest.state == VmState::Stopped
+    );
+    let cover = CoverTrafficPolicy::embedded();
+    assert!(cover.locked_on_for_zkapi() && cover.target_count() > 0);
+    emit_all_pass(
+        &[
+            "tauri.command.get_managed_llama_status",
+            "tauri.command.get_phase3_runtime_status",
+            "tauri.command.started_commands",
+        ],
+        "parity_contracts::tauri_offline_runtime_status",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_service_refusals() {
+    use cloak_desktop_service::domains::types::DoorGatewayConfig;
+    use cloak_desktop_service::domains::voice::{
+        parse_voice_note_summary, voice_note_summary_prompt,
+    };
+    use cloak_desktop_service::domains::workspace_agent::TurnSubmissionOutcome;
+    use cloak_desktop_service::{DesktopService, PresenceEvidence, ServiceError};
+
+    let tmp = TempDir::new().expect("isolated service");
+    let svc = DesktopService::open_production(tmp.path(), None).expect("service");
+    let prompt = "Keep this draft";
+    let result = svc.workspace_submit_turn_checked(prompt).expect("submit");
+    let TurnSubmissionOutcome::Rejected {
+        reason, snapshot, ..
+    } = result
+    else {
+        panic!("no model installed");
+    };
+    assert!(reason.contains("No local model"));
+    let thread = snapshot.active_thread.expect("draft thread");
+    assert_eq!(thread.draft, prompt);
+    assert!(thread.messages.is_empty() && thread.locked_route.is_none());
+    assert_eq!(snapshot.completed_assistant_replies, 0);
+
+    assert_eq!(
+        svc.voice_speak_text("turn", "  ").expect_err("empty text"),
+        "There is nothing to read aloud."
+    );
+    assert!(
+        svc.voice_speak_text("turn", "Hello")
+            .expect_err("missing voice")
+            .contains("Download Supertonic")
+    );
+    assert!(!svc.voice_in_process_engine_resident());
+    let wav = tmp.path().join("bad.wav");
+    fs::write(&wav, [0u8; 44]).expect("malformed WAV");
+    assert!(
+        svc.voice_transcribe_local_wav(&wav)
+            .expect_err("bad header")
+            .contains("PCM WAV")
+    );
+    assert_eq!(
+        svc.voice_summarize_note_loopback_async(uuid::Uuid::nil(), None, None)
+            .await
+            .expect_err("missing note"),
+        "This voice note is unavailable."
+    );
+    assert!(
+        voice_note_summary_prompt("  Choose Friday.  ", "Meeting")
+            .ends_with("Transcript:\nChoose Friday.")
+    );
+    assert_eq!(
+        parse_voice_note_summary("Summary: Friday.\nAction Items:\n- [ ] Send invite"),
+        ("Friday.".into(), vec!["Send invite".into()])
+    );
+
+    let wallet = svc.custody_sidecar_status(CustodySidecarKind::CloakWallet);
+    assert_eq!(wallet.kind, CustodySidecarKind::CloakWallet);
+    assert!(!wallet.running && !wallet.detail.is_empty());
+    assert_eq!(
+        wallet.staged && wallet.verified,
+        wallet.binary_path.is_some()
+    );
+    let transport =
+        svc.evaluate_rail_posture(PrivateFundsRailId::PrivacyPoolsV2, false, false, false);
+    assert_eq!(transport.status_code, "local_only_profile");
+    assert!(!transport.network_allowed && !transport.uses_private_funds_tor);
+    let denied = PresenceEvidence::unverified(0, "Declined");
+    assert!(matches!(svc.import_evm_shielded_seed("short", 1, &denied),
+        Err(ServiceError::ExecutionBlocked(msg)) if msg.contains("12 lowercase")));
+    assert!(matches!(svc.restore_zcash_seed("short", None, &denied),
+        Err(ServiceError::ExecutionBlocked(msg)) if msg.contains("24 lowercase")));
+    assert!(matches!(
+        svc.import_evm_shielded_seed(&"word ".repeat(12), 1, &denied),
+        Err(ServiceError::PresenceFailed(_))
+    ));
+    assert!(matches!(
+        svc.restore_zcash_seed(&"word ".repeat(24), None, &denied),
+        Err(ServiceError::PresenceFailed(_))
+    ));
+
+    // A late retry cannot reopen a closed service. This instance never bound a listener.
+    svc.door_gateway_shutdown();
+    let retry = svc.door_gateway_apply_config(DoorGatewayConfig {
+        enabled: Some(true),
+        restart: true,
+        ..Default::default()
+    });
+    assert!(!retry.running && retry.bound_port.is_none());
+    assert!(
+        retry
+            .last_error
+            .is_some_and(|err| err.contains("shut down"))
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.open_door_again",
+            "tauri.command.shielded_wallet::shielded_wallet_dev_status",
+            "tauri.command.send_chat_turn",
+            "tauri.command.supertonic::synthesize_speech",
+            "tauri.command.workspace_voice::transcribe_voice_wav",
+            "tauri.command.workspace_voice::summarize_voice_note",
+            "tauri.command.shielded_wallet::shielded_wallet_call",
+            "tauri.command.zcash_wallet::zcash_wallet_call",
+        ],
+        "parity_contracts::tauri_offline_service_refusals",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_model_downloads() {
+    use cloak_core::models::{
+        ModelError, delete_model_files, download_files_verified_with_cancel,
+        inspect_adapter_on_disk, inspect_model_on_disk, inspect_rewording_model,
+        load_curated_catalog, rewording_model,
+    };
+    use cloak_core::neural_pii::{NeuralPiiManager, NeuralPiiStatus};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let tmp = TempDir::new().expect("models");
+    let root = tmp.path();
+    let model = load_curated_catalog(None)
+        .expect("catalog")
+        .into_iter()
+        .find(|m| m.is_gguf && m.unfiltered_lora.is_some())
+        .expect("model with adapter");
+    let adapter = model.unfiltered_lora.clone().expect("adapter");
+    let rewriter = rewording_model().expect("rewriter");
+    for action in ["Unfiltered adapter download", "Rewriting model download"] {
+        let err =
+            cloak_core::check_provisioning_allowed(SecurityProfile::PrivateCloud, true, action)
+                .expect_err("offline session");
+        assert!(err.starts_with(action) && err.contains("Offline Session"));
+    }
+    for (id, files) in [
+        (&model.id, model.files.as_slice()),
+        (&adapter.id, std::slice::from_ref(&adapter.file)),
+        (&rewriter.name, rewriter.files.as_slice()),
+    ] {
+        let part = root.join(id).join(format!("{}.part", files[0].path));
+        fs::create_dir_all(part.parent().expect("parent")).expect("download directory");
+        fs::write(&part, b"partial").expect("interrupted download");
+        let result = download_files_verified_with_cancel(
+            root,
+            id,
+            files,
+            "",
+            &[],
+            u64::MAX,
+            Some(Arc::new(AtomicBool::new(true))),
+            |_| panic!("stopped before transfer"),
+        )
+        .await;
+        assert!(matches!(result, Err(ModelError::Cancelled)));
+    }
+    let before = inspect_model_on_disk(root, model.clone());
+    assert!(!before.installed && before.has_partials);
+    assert_eq!(before.partial_bytes, 7);
+    assert!(delete_model_files(root, &model.id).expect("cancel GGUF"));
+    let after = inspect_model_on_disk(root, model);
+    assert!(!after.installed && !after.has_partials);
+    assert_eq!(after.partial_bytes, 0);
+    let status = inspect_adapter_on_disk(root, adapter);
+    assert!(!status.installed);
+    assert_eq!(status.downloaded_bytes, 7);
+    let status = inspect_rewording_model(root, &rewriter);
+    assert!(!status.installed);
+    assert_eq!(status.downloaded_bytes, 7);
+
+    // Malformed source fails before DNS. Retrying must not leave a busy or loaded detector.
+    let pii = NeuralPiiManager::new(root);
+    for _ in 0..2 {
+        let message = pii
+            .download_and_load_from_base(Some("invalid URL"))
+            .await
+            .expect_err("bad URL");
+        assert!(message.contains(pii.pinned_files()[0].path));
+        let snapshot = pii.snapshot();
+        assert_eq!(snapshot.status, NeuralPiiStatus::Failed { message });
+        assert!(!snapshot.is_installed_on_disk && !snapshot.is_loaded);
+    }
+    emit_all_pass(
+        &[
+            "tauri.command.cancel_gguf_download",
+            "tauri.command.download_unfiltered_adapter",
+            "tauri.command.rewording::download_rewording_model",
+            "tauri.command.download_neural_pii_model",
+        ],
+        "parity_contracts::tauri_offline_model_downloads",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_rewording() {
+    use cloak_door::rewrite::{MAX_CHARACTERS, RewriteStop, deadline, reword};
+    use std::future::{pending, ready};
+
+    let texts = ["Rewrite this".to_owned()];
+    let limit = deadline(texts[0].len());
+    let too_long = ["é".repeat(MAX_CHARACTERS + 1)];
+    assert_eq!(
+        reword(&too_long, pending(), limit, pending()).await,
+        Err(RewriteStop::TooLong(MAX_CHARACTERS + 1))
+    );
+    assert_eq!(
+        reword(&texts, ready(None), limit, pending()).await,
+        Err(RewriteStop::Stopped)
+    );
+    assert_eq!(
+        reword(&texts, pending(), limit, ready(())).await,
+        Err(RewriteStop::Cancelled)
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.rewording::reword_texts",
+            "tauri.command.rewording::cancel_reword",
+        ],
+        "parity_contracts::tauri_offline_rewording",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_provider_checks() {
+    use cloak_door::{
+        NearRoute, SENDER_FRAME_REQUEST, VeniceClient, parse_near_check_answer,
+        parse_phala_check_answer,
+    };
+
+    for route in [DoorRoute::Near, DoorRoute::Phala, DoorRoute::Venice] {
+        assert!(SecurityProfile::LocalOnly.route_refusal(route).is_some());
+    }
+    assert!(NearRoute::pick(true, None).is_none());
+    let missing = json!({"answer": "passed"});
+    assert!(parse_near_check_answer(&missing, true).is_err());
+    assert!(parse_phala_check_answer(&missing, true).is_err());
+    let refused = json!({"answer": "stopped", "stop": "refused"});
+    assert_eq!(
+        parse_near_check_answer(&refused, true)
+            .expect_err("refused")
+            .code,
+        "attestation_failed"
+    );
+    let unavailable = json!({"answer":"stopped", "stop":"status", "code":503});
+    assert_eq!(
+        parse_phala_check_answer(&unavailable, true)
+            .expect_err("no host")
+            .code,
+        "phala_no_verified_host"
+    );
+
+    let wire = OfflineWire::provider(200, &json!({"data":[{"id":"one"}, {"id":"two"}]}));
+    let client = VeniceClient::new(std::sync::Arc::new(wire.sender()), "check", true);
+    assert_eq!(
+        client
+            .fetch_models(" ")
+            .await
+            .expect_err("missing key")
+            .code,
+        "venice_api_key_missing"
+    );
+    assert!(wire.sent.lock().expect("wire").is_empty());
+    let models = client.fetch_models("fixture").await.expect("model list");
+    assert_eq!(models.model_ids, ["one", "two"]);
+    assert!(models.via_tor);
+    let request = wire.request(SENDER_FRAME_REQUEST);
+    assert_eq!(request["method"], "GET");
+    assert_eq!(request["url"], "https://api.venice.ai/api/v1/models");
+    emit_all_pass(
+        &[
+            "tauri.command.verify_near_tee",
+            "tauri.command.verify_phala",
+            "tauri.command.test_venice_connection",
+        ],
+        "parity_contracts::tauri_offline_provider_checks",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_chain_bridge() {
+    use cloak_core::bridge::{
+        BridgeAsset, BridgeTransferJournal, BridgeTransferRecord, ChainBalanceInputs,
+        ChainBalanceSummary, CrossRailBridgePolicy,
+    };
+    use cloak_core::spend_guard::SpendPolicy;
+    use cloak_door::SENDER_FRAME_REQUEST;
+
+    let profile = SecurityProfile::PrivateCloud;
+    let policy = SpendPolicy::default();
+    let address = format!("0x{}", "12".repeat(20));
+    let balances = OfflineWire::answered(json!({"erc20Units":"5000000"}));
+    let arc = balances
+        .sender()
+        .read_arc_balance(&address)
+        .await
+        .expect("Arc");
+    assert_eq!(balances.request(SENDER_FRAME_REQUEST)["op"], "arc_status");
+    let mut inputs = ChainBalanceInputs {
+        profile,
+        arc_bridge_micro_usd: arc.erc20_micro_usd,
+        venice_wallet_micro_usd: 2_000_000,
+        ..Default::default()
+    };
+    let summary = ChainBalanceSummary::compute(&inputs);
+    assert_eq!(summary.total_spendable_micro_usd, 7_000_000);
+    inputs.profile = SecurityProfile::LocalOnly;
+    let local = ChainBalanceSummary::compute(&inputs);
+    assert!(local.chains.is_empty());
+    assert_eq!(local.total_spendable_micro_usd, 0);
+
+    let (origin, destination) = (BridgeAsset::ArcUsdc, BridgeAsset::BaseUsdc);
+    let id = "0x12345678";
+    let atomic = origin.parse_atomic_amount("5").expect("amount");
+    let wire = OfflineWire::answered(json!({
+        "requestId":id, "originChainId":5042, "destinationChainId":8453,
+        "executionKind":"depositAddress", "depositAddress":format!("0x{}", "34".repeat(20)),
+        "amountInAtomic":atomic, "amountInFormatted":"5.00", "amountInSymbol":"USDC", "amountInUsd":"5",
+        "amountOutFormatted":"4.95", "amountOutSymbol":"USDC", "amountOutUsd":"4.95",
+        "relayerFeeUsd":"0.04", "gasFeeUsd":"0.01", "timeEstimateSeconds":5
+    }));
+    let sender = wire.sender();
+    let quote = sender
+        .relay_quote(origin, destination, &address, &address, &atomic)
+        .await
+        .expect("quote");
+    let request = wire.request(SENDER_FRAME_REQUEST);
+    assert_eq!(request["op"], "relay_quote");
+    assert_eq!(request["amountAtomic"], "5000000000000000000");
+    CrossRailBridgePolicy::validate(profile, &policy, origin, destination, &address, &quote)
+        .expect("valid quote");
+    // A changed amount must stop before the sender receives an execution request.
+    let err = sender
+        .execute_validated_bridge(
+            profile,
+            &policy,
+            origin,
+            destination,
+            &address,
+            &quote,
+            "",
+            4_000_000,
+        )
+        .await
+        .expect_err("amount changed");
+    assert_eq!(err.code, "bridge_amount_mismatch");
+    assert!(wire.sent.lock().expect("wire").is_empty());
+
+    let tmp = TempDir::new().expect("journal");
+    let mut journal = BridgeTransferJournal::in_data_dir(tmp.path());
+    let now = Utc::now();
+    journal
+        .record(BridgeTransferRecord {
+            request_id: quote.request_id,
+            origin,
+            destination,
+            amount_in_formatted: quote.amount_in_formatted,
+            amount_in_symbol: quote.amount_in_symbol,
+            amount_out_formatted: quote.amount_out_formatted,
+            amount_out_symbol: quote.amount_out_symbol,
+            recipient: address,
+            deposit_address: quote.deposit_address,
+            origin_tx_hash: None,
+            destination_tx_hash: None,
+            status: "pending".into(),
+            created_at: now,
+            updated_at: now,
+            gasless_permit: false,
+        })
+        .expect("pending transfer");
+    let refresh = OfflineWire::answered(json!({
+        "requestId":id, "status":"success", "inTxHashes":["origin"], "txHashes":["destination"]
+    }));
+    let status = refresh.sender().relay_status(id).await.expect("refresh");
+    assert_eq!(
+        refresh.request(SENDER_FRAME_REQUEST),
+        json!({"op":"relay_status", "requestId":id})
+    );
+    let saved = journal
+        .update_status(
+            &status.request_id,
+            &status.status,
+            status.in_tx_hashes.first().cloned(),
+            status.tx_hashes.first().cloned(),
+        )
+        .expect("save refresh")
+        .expect("transfer");
+    assert_eq!(saved.status, "success");
+    assert_eq!(saved.origin_tx_hash.as_deref(), Some("origin"));
+    assert_eq!(saved.destination_tx_hash.as_deref(), Some("destination"));
+    assert!(journal.update_status(id, "pending", None, None).is_err());
+    assert_eq!(
+        BridgeTransferJournal::in_data_dir(tmp.path()).get(id),
+        Some(&saved)
+    );
+    emit_all_pass(
+        &[
+            "tauri.command.get_wallet_balances",
+            "tauri.command.quote_chain_bridge",
+            "tauri.command.execute_chain_bridge",
+            "tauri.command.refresh_bridge_transfer_status",
+        ],
+        "parity_contracts::tauri_offline_chain_bridge",
+    );
+}
+
+#[test]
+fn tauri_offline_diagnostics() {
+    use cloak_core::{CloakConfig, diagnostics::redact_and_truncate_line};
+    use cloak_desktop_service::{inspect_readonly_host_dir, sample_process_memory_mib};
+
+    let tmp = TempDir::new().expect("diagnostics");
+    let dir = tmp.path().join("alice@example.test");
+    fs::create_dir(&dir).expect("host");
+    let mut config = CloakConfig::default();
+    config.firewall_snapshot.security_profile = SecurityProfile::PrivateCloud;
+    config.offline_session_enforced = true;
+    config.save(&dir.join("config.json")).expect("config");
+    let report = inspect_readonly_host_dir(Some(&dir));
+    assert!(report.config_found && report.offline_session_enforced);
+    assert_eq!(report.security_profile, SecurityProfile::PrivateCloud);
+    assert_eq!(report.effective_profile, SecurityProfile::LocalOnly);
+    assert_eq!(report.provider_count, report.providers.len());
+    let log = report.redacted_diagnostics.join("\n");
+    assert!(log.contains("<redacted-email>") && !log.contains("alice@example.test"));
+    let line = redact_and_truncate_line(
+        &format!(
+            "192.0.2.1 Authorization: Bearer exampletoken {}",
+            "é".repeat(300)
+        ),
+        240,
+    );
+    assert!(line.starts_with("<redacted-ip>") && !line.contains("exampletoken"));
+    assert!(line.ends_with('…') && line.chars().count() == 241);
+
+    let memory = sample_process_memory_mib();
+    let mib = memory
+        .rss_mib
+        .or(memory.phys_footprint_mib)
+        .expect("process memory");
+    assert!(mib.is_finite() && mib > 0.0);
+    emit_all_pass(
+        &[
+            "tauri.command.diagnostics::generate_diagnostic_report",
+            "tauri.command.memory::read_memory",
+        ],
+        "parity_contracts::tauri_offline_diagnostics",
+    );
+}
+
+#[test]
+fn tauri_offline_library_answer() {
+    use cloak_core::rag::{LocalFolderRagIndex, verify_passage};
+
+    // The text-search answer returns only passages still verifiable in the selected folder.
+    let tmp = TempDir::new().expect("library");
+    let mut index = LocalFolderRagIndex::open(&tmp.path().join("library.sqlite")).expect("index");
+    for name in ["Other", "Selected"] {
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).expect("folder");
+        fs::write(dir.join("guide.md"), format!("Juniper: {name}")).expect("guide");
+        index.add_and_index_folder(&dir).expect("approve");
+    }
+    assert_eq!(index.search("Juniper", 12).expect("all folders").len(), 2);
+    let folder = index
+        .list_folders()
+        .expect("folders")
+        .into_iter()
+        .find(|f| Path::new(&f.path).ends_with("Selected"))
+        .expect("selected");
+    index.reindex_folder(&folder.id).expect("refresh");
+    let hits = index
+        .scoped_search(Some(&folder.id), "Juniper", 12)
+        .expect("answer");
+    assert_eq!(hits.len(), 1);
+    let hit = &hits[0];
+    assert_eq!(hit.folder_id, folder.id);
+    let root = Path::new(&folder.path);
+    let current =
+        || verify_passage(root, &hit.relative_path, &hit.citation, &hit.snippet).expect("citation");
+    assert!(current());
+    fs::write(root.join("guide.md"), "Updated content").expect("replace source");
+    assert!(!current());
+    index.reindex_folder(&folder.id).expect("refresh");
+    assert!(
+        index
+            .scoped_search(Some(&folder.id), "Juniper", 12)
+            .expect("updated answer")
+            .is_empty()
+    );
+    emit_pass(
+        "tauri.command.library::library_ask_local",
+        "parity_contracts::tauri_offline_library_answer",
+    );
+}
+
+#[test]
+fn tauri_offline_trust_proofs() {
+    use cloak_core::storage::write_owner_only_atomically;
+    use cloak_core::trust_bundle::{
+        BuildPosture, ReceiptBundle, ReceiptBundleCheck, ReceiptEntry, ReceiptId, ReceiptTime,
+        formal_verification_catalog, verify_receipt_bundle_file,
+    };
+
+    let catalog = formal_verification_catalog();
+    assert!(!catalog.scope_disclaimer.is_empty() && !catalog.state_machines.is_empty());
+    let count = |items: &[cloak_core::trust_bundle::FormalSpecItem]| {
+        items.iter().map(|m| m.config_count).sum::<usize>()
+    };
+    assert_eq!(catalog.tla_model_count, catalog.state_machines.len());
+    assert_eq!(catalog.tla_config_count, count(&catalog.state_machines));
+    assert_eq!(
+        catalog.z3_evaluated_count,
+        count(&catalog.containment_policies)
+    );
+    assert_eq!(catalog.lean4_theorem_count, count(&catalog.lean4_models));
+
+    let tmp = TempDir::new().expect("export");
+    let path = tmp.path().join("chat-receipt.json");
+    let now = Utc::now();
+    let text = "Keep the chat body out of the receipt";
+    let entry = ReceiptEntry {
+        degraded_notice: None,
+        destination: "localhost".into(),
+        model_name: "local model".into(),
+        near_signature: None,
+        observation_bounds: None,
+        outgoing_text_sha256: hex::encode(Sha256::digest(text)),
+        phala: None,
+        prior_turn_count: 0,
+        provider_evidence_note: None,
+        provider_name: "Local".into(),
+        receipt_id: ReceiptId::new(uuid::Uuid::new_v4()),
+        replaced_kinds: vec![],
+        replacement_count: 0,
+        restored_placeholder_count: 0,
+        rewritten_locally: false,
+        sent_at: ReceiptTime::new(now),
+        spending_detail: "None".into(),
+        spending_method: "None".into(),
+        transport: "loopback".into(),
+        usage: None,
+    };
+    let build = BuildPosture {
+        apple_cd_hash: None,
+        apple_team_id: None,
+        binary_sha256: None,
+        pq_key_fingerprint: None,
+        release: env!("CARGO_PKG_VERSION").into(),
+        security_profile: "localOnly".into(),
+    };
+    let mut bundle = ReceiptBundle::build(vec![entry], build, None, now).expect("one receipt");
+    let bytes = bundle.to_mac_pretty_json().expect("encode receipt");
+    assert!(!String::from_utf8_lossy(&bytes).contains(text));
+    write_owner_only_atomically(&path, &bytes).expect("export");
+    assert!(matches!(verify_receipt_bundle_file(&path),
+        ReceiptBundleCheck::Intact { entry_count: 1, bundle_sha256, .. } if bundle_sha256 == bundle.bundle_sha256));
+    bundle.entries[0].model_name = "changed".into();
+    fs::write(&path, bundle.to_mac_pretty_json().expect("changed receipt")).expect("edit");
+    assert!(matches!(
+        verify_receipt_bundle_file(&path),
+        ReceiptBundleCheck::Altered
+    ));
+    emit_all_pass(
+        &[
+            "tauri.command.trust_proofs::get_trust_proofs_snapshot",
+            "tauri.command.trust_proofs::export_chat_receipt",
+        ],
+        "parity_contracts::tauri_offline_trust_proofs",
     );
 }
