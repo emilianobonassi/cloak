@@ -44,8 +44,6 @@ struct HelpUiState {
     back_meta: Vec<HelpHistoryMeta>,
     forward_meta: Vec<HelpHistoryMeta>,
     pending_scroll: Option<PendingHelpScroll>,
-    bound_window_id: Option<WindowId>,
-    _close_sub: Option<Subscription>,
 }
 
 impl Default for HelpUiState {
@@ -56,68 +54,19 @@ impl Default for HelpUiState {
             back_meta: Vec::new(),
             forward_meta: Vec::new(),
             pending_scroll: None,
-            bound_window_id: None,
-            _close_sub: None,
         }
     }
 }
 
-#[derive(Default)]
-struct HelpUiGlobal {
-    windows: BTreeMap<String, HelpUiState>,
-}
-
-impl Global for HelpUiGlobal {}
+cloak_ui_kit::impl_window_store_global!(HelpUiGlobal, HelpUiState);
 
 impl HelpUiGlobal {
-    fn ensure(window_id: &str, cx: &mut App) {
-        if !cx.has_global::<Self>() {
-            cx.set_global(Self::default());
-        }
-        if !cx.global::<Self>().windows.contains_key(window_id) {
-            cx.update_global::<Self, _>(|g, _| {
-                g.windows.entry(window_id.to_owned()).or_default();
-            });
-        }
-    }
-
     fn bind_window_close(window_id: &str, window: &mut Window, cx: &mut App) {
-        Self::ensure(window_id, cx);
-        let live_win_id = window.window_handle().window_id();
-        let needs_bind = cx
-            .global::<Self>()
-            .windows
-            .get(window_id)
-            .is_some_and(|st| st.bound_window_id != Some(live_win_id));
-        if !needs_bind {
-            return;
-        }
-        let win_key = window_id.to_owned();
-        let close_sub = cx.on_window_closed(move |cx, closed_id| {
-            if closed_id == live_win_id && cx.has_global::<Self>() {
-                let should_remove = cx
-                    .global::<Self>()
-                    .windows
-                    .get(&win_key)
-                    .is_some_and(|st| st.bound_window_id == Some(closed_id));
-                if should_remove {
-                    cx.update_global::<Self, _>(|g, _| {
-                        g.windows.remove(&win_key);
-                    });
-                }
-            }
-        });
-        cx.update_global::<Self, _>(|g, _| {
-            if let Some(st) = g.windows.get_mut(window_id) {
-                st.bound_window_id = Some(live_win_id);
-                st._close_sub = Some(close_sub);
-            }
-        });
+        cloak_ui_kit::ensure_global_window_eviction::<HelpUiState, Self>(window_id, window, cx);
     }
 
     fn mutate<R>(window_id: &str, cx: &mut App, f: impl FnOnce(&mut HelpUiState) -> R) -> R {
-        Self::ensure(window_id, cx);
-        cx.update_global::<Self, R>(|g, _| f(g.windows.get_mut(window_id).expect("help ui")))
+        f(cx.default_global::<Self>().inner.entry_mut(window_id))
     }
 }
 
@@ -218,13 +167,13 @@ impl WorkspaceWindow {
 
     pub fn active_help_anchor(&self, cx: &App) -> Option<String> {
         cx.try_global::<HelpUiGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
+            .and_then(|g| g.inner.windows.get(&self.window_id))
             .and_then(|st| st.active_anchor.clone())
     }
 
     pub fn help_scroll_offset(&self, cx: &App) -> Point<Pixels> {
         cx.try_global::<HelpUiGlobal>()
-            .and_then(|g| g.windows.get(&self.window_id))
+            .and_then(|g| g.inner.windows.get(&self.window_id))
             .map(|st| st.scroll_handle.offset())
             .unwrap_or_default()
     }

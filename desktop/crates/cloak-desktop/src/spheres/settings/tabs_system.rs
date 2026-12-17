@@ -49,33 +49,16 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 
-#[derive(Default)]
-struct SettingsKvToggleGlobal {
-    gen_by_window: BTreeMap<String, u64>,
-    pending_by_window: BTreeMap<String, bool>,
-}
-
-impl Global for SettingsKvToggleGlobal {}
+cloak_ui_kit::impl_window_store_global!(SettingsKvToggleGlobal, (u64, bool));
 
 impl SettingsKvToggleGlobal {
     fn bump_gen_and_mark_pending(window_id: &str, cx: &mut App) -> u64 {
-        if !cx.has_global::<Self>() {
-            cx.set_global(Self::default());
-        }
-        cx.update_global::<Self, _>(|g, _| {
-            let next = g
-                .gen_by_window
-                .get(window_id)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1);
-            g.gen_by_window.insert(window_id.to_owned(), next);
-            g.pending_by_window.insert(window_id.to_owned(), true);
-            next
-        })
+        let entry = cx.default_global::<Self>().inner.entry_mut(window_id);
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = true;
+        entry.0
     }
 
     fn clear_pending_if_current(window_id: &str, expected: u64, cx: &mut App) -> bool {
@@ -83,25 +66,26 @@ impl SettingsKvToggleGlobal {
             return false;
         }
         cx.update_global::<Self, _>(|g, _| {
-            if g.gen_by_window.get(window_id).copied() != Some(expected) {
+            let Some(entry) = g.inner.windows.get_mut(window_id) else {
+                return false;
+            };
+            if entry.0 != expected {
                 return false;
             }
-            g.pending_by_window.insert(window_id.to_owned(), false);
+            entry.1 = false;
             true
         })
     }
 
     fn is_pending(window_id: &str, cx: &App) -> bool {
         cx.try_global::<Self>()
-            .and_then(|g| g.pending_by_window.get(window_id).copied())
-            .unwrap_or(false)
+            .is_some_and(|g| g.inner.read_for(window_id).1)
     }
 
     pub(super) fn evict_window(window_id: &str, cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.update_global::<Self, _>(|g, _| {
-                g.gen_by_window.remove(window_id);
-                g.pending_by_window.remove(window_id);
+                g.inner.windows.remove(window_id);
             });
         }
     }
@@ -109,10 +93,10 @@ impl SettingsKvToggleGlobal {
     fn invalidate_all(cx: &mut App) {
         if cx.has_global::<Self>() {
             cx.update_global::<Self, _>(|g, _| {
-                for gen_v in g.gen_by_window.values_mut() {
-                    *gen_v = gen_v.saturating_add(1);
+                for entry in g.inner.windows.values_mut() {
+                    entry.0 = entry.0.saturating_add(1);
+                    entry.1 = false;
                 }
-                g.pending_by_window.clear();
             });
         }
     }

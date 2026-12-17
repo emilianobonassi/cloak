@@ -662,12 +662,19 @@ impl HostLedger {
                 |r| r.get(0),
             )
             .optional()?;
-        if let Some(ref raw) = live_meta_json {
-            let live_meta: ServiceMeta = serde_json::from_str(raw)?;
-            if live_meta.accounting_revision != commit.expected_accounting_revision {
+        match live_meta_json {
+            Some(ref raw) => {
+                let live_meta: ServiceMeta = serde_json::from_str(raw)?;
+                if live_meta.accounting_revision != commit.expected_accounting_revision {
+                    tx.rollback()?;
+                    return Ok((AuthorizeCommitOutcome::AccountingConflict, None));
+                }
+            }
+            None if commit.expected_accounting_revision != 0 => {
                 tx.rollback()?;
                 return Ok((AuthorizeCommitOutcome::AccountingConflict, None));
             }
+            None => {}
         }
         let ack_json = serde_json::to_string(commit.acks)?;
         let changed = tx.execute(
@@ -910,7 +917,8 @@ impl HostLedger {
             "SELECT MAX(a.nonce_allocated)
              FROM attempts a
              JOIN proposals p ON p.proposal_id = a.proposal_id
-             WHERE COALESCE(json_extract(p.plan_json, '$.submittingAccount'),
+             WHERE COALESCE(NULLIF(TRIM(json_extract(p.plan_json, '$.semantics.feePayerAccount')), ''),
+                            NULLIF(TRIM(json_extract(p.plan_json, '$.submittingAccount')), ''),
                             json_extract(p.plan_json, '$.accountId')) = ?1
                AND json_extract(p.plan_json, '$.chainContext.caip2') = ?2",
             params![account_id, caip2],

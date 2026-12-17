@@ -1769,67 +1769,10 @@ fn decode_xml_entities(raw: &str) -> String {
 }
 
 fn b64_encode(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(T[(b0 >> 2) as usize] as char);
-        out.push(T[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            T[(b2 & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+    cloak_core::trust_bundle::encode_standard_base64(bytes)
 }
 
 fn b64_decode(raw: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() || !clean.len().is_multiple_of(4) {
-        return Err("Invalid base64 length in release signature.".into());
-    }
-    let val = |b: u8| -> Result<u8, String> {
-        match b {
-            b'A'..=b'Z' => Ok(b - b'A'),
-            b'a'..=b'z' => Ok(b - b'a' + 26),
-            b'0'..=b'9' => Ok(b - b'0' + 52),
-            b'+' => Ok(62),
-            b'/' => Ok(63),
-            _ => Err("Invalid base64 character in release signature.".into()),
-        }
-    };
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for (idx, chunk) in clean.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = idx + 1 == clean.len() / 4;
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        if chunk[2] == b'=' {
-            if !is_last || chunk[3] != b'=' {
-                return Err("Invalid base64 padding in release signature.".into());
-            }
-            out.push((a << 2) | (b >> 4));
-        } else if chunk[3] == b'=' {
-            if !is_last {
-                return Err("Invalid base64 padding in release signature.".into());
-            }
-            let c = val(chunk[2])?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-        } else {
-            let c = val(chunk[2])?;
-            let d = val(chunk[3])?;
-            out.push((a << 2) | (b >> 4));
-            out.push((b << 4) | (c >> 2));
-            out.push((c << 6) | d);
-        }
-    }
-    Ok(out)
+    cloak_core::trust_bundle::decode_standard_base64(raw)
+        .map_err(|e| format!("Invalid base64 in release signature: {e}"))
 }

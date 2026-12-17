@@ -16,7 +16,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, compiler_fence};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -64,7 +64,7 @@ use crate::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, PrivateClearSignPlan, PrivateFundsRailId,
 };
 use crate::ledger::{AttemptRecord, ProposalRecord};
-use crate::service::{DesktopService, ServiceInner, build_policy_snapshot, wire_to_profile};
+use crate::service::{DesktopService, build_policy_snapshot, wire_to_profile};
 
 /// Maximum single stdio JSON response line accepted from a custody sidecar (4 MiB).
 pub const MAX_SIDECAR_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -2049,28 +2049,17 @@ impl Drop for ServiceCustodySlot {
     }
 }
 
-type CustodySlotRegistry = Vec<(Weak<Mutex<ServiceInner>>, Arc<ServiceCustodySlot>)>;
-static SERVICE_CUSTODY_SLOTS: OnceLock<Mutex<CustodySlotRegistry>> = OnceLock::new();
+static SERVICE_CUSTODY_SLOTS: crate::service::ServiceSlotMap<Arc<ServiceCustodySlot>> =
+    crate::service::ServiceSlotMap::new();
 
 fn prune_dead_custody_slots() {
-    if let Some(reg) = SERVICE_CUSTODY_SLOTS.get() {
-        let mut g = reg.lock().unwrap_or_else(|e| e.into_inner());
-        g.retain(|(weak, _)| weak.strong_count() > 0);
-    }
+    SERVICE_CUSTODY_SLOTS.prune();
 }
 
 fn custody_slot_for_service(svc: &DesktopService) -> Arc<ServiceCustodySlot> {
-    let target = Arc::downgrade(&svc.inner);
-    let data_dir = svc.data_dir();
-    let reg = SERVICE_CUSTODY_SLOTS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut g = reg.lock().unwrap_or_else(|e| e.into_inner());
-    g.retain(|(weak, _)| weak.strong_count() > 0);
-    if let Some((_, slot)) = g.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
-        return Arc::clone(slot);
-    }
-    let slot = Arc::new(ServiceCustodySlot::new(data_dir));
-    g.push((target, Arc::clone(&slot)));
-    slot
+    SERVICE_CUSTODY_SLOTS.get_or_init(svc, |data_dir| {
+        Arc::new(ServiceCustodySlot::new(data_dir.to_path_buf()))
+    })
 }
 
 fn ensure_custody_watchdog(svc: &DesktopService, slot: &Arc<ServiceCustodySlot>) {
@@ -2308,17 +2297,7 @@ impl DesktopService {
     /// Clears any cached Private Funds Tor endpoint and Unix bridge for this service if a custody
     /// slot already exists (zero allocation when idle). Must be called after dropping `ServiceInner`.
     pub(crate) fn clear_custody_cached_tor(&self) {
-        let Some(reg) = SERVICE_CUSTODY_SLOTS.get() else {
-            return;
-        };
-        let target = Arc::downgrade(&self.inner);
-        let slot = {
-            let g = reg.lock().unwrap_or_else(|e| e.into_inner());
-            g.iter()
-                .find(|(weak, _)| Weak::ptr_eq(weak, &target))
-                .map(|(_, s)| Arc::clone(s))
-        };
-        if let Some(slot) = slot {
+        if let Some(slot) = SERVICE_CUSTODY_SLOTS.get(self) {
             slot.clear_cached_tor();
         }
     }
@@ -3738,13 +3717,16 @@ impl DesktopService {
         &self,
         plan: &PrivateClearSignPlan,
         outcome: &LiveClearSignDispatchOutcome,
-    ) {
+    ) -> Result<(), ServiceError> {
         let tx_tag = outcome
             .tx_hash
             .as_deref()
             .map(|h| {
-                if h.len() > 18 {
-                    format!("{}…{}", &h[..10], &h[h.len() - 6..])
+                let n = h.chars().count();
+                if n > 18 {
+                    let head: String = h.chars().take(10).collect();
+                    let tail: String = h.chars().skip(n - 6).collect();
+                    format!("{head}…{tail}")
                 } else {
                     h.to_owned()
                 }
@@ -3763,7 +3745,85 @@ impl DesktopService {
             tx_hash: outcome.tx_hash.clone(),
             updated_at: Utc::now().to_rfc3339(),
         };
-        let _ = self.record_clear_sign_outcome(&rec);
+        self.record_clear_sign_outcome(&rec)
+    }
+
+    /// Single durable broadcast funnel: inserts `attemptId`, records a pre-dispatch ledger entry
+    /// (aborting on DB error before any sidecar broadcast), calls the RPC, and records
+    /// `"outcome_unknown"` on transport/RPC error so timeouts never disappear from activity.
+    fn broadcast_wallet_op_durable(
+        &self,
+        plan: &PrivateClearSignPlan,
+        ids: (&str, &str),
+        rpc_op: &str,
+        mut fields: Map<String, Value>,
+        pre_tx_ref: Option<&str>,
+    ) -> Result<Value, ServiceError> {
+        let (proposal_id, attempt_id) = ids;
+        fields.insert("attemptId".into(), json!(attempt_id));
+        let mut pending = LiveClearSignDispatchOutcome {
+            proposal_id: proposal_id.to_owned(),
+            attempt_id: attempt_id.to_owned(),
+            stage: "submitted".into(),
+            tx_hash: pre_tx_ref.map(str::to_owned),
+            receipt_verified: false,
+            routed_via_tor: true,
+            hardware_packets_hex: Vec::new(),
+            summary: format!("Dispatching {rpc_op} to custody sidecar…"),
+        };
+        self.persist_clear_sign_dispatch_outcome(plan, &pending)?;
+        match self.call_wallet_op(rpc_op, fields, true, BROADCAST_RPC_TIMEOUT) {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                let svc_err = err.into_service_error();
+                pending.stage = "outcome_unknown".into();
+                pending.summary = format!(
+                    "Broadcast outcome unknown after {rpc_op} error (check chain before retrying): {svc_err}"
+                );
+                let _ = self.persist_clear_sign_dispatch_outcome(plan, &pending);
+                Err(svc_err)
+            }
+        }
+    }
+
+    fn sign_and_broadcast_built_tx(
+        &self,
+        plan: &PrivateClearSignPlan,
+        ids: (&str, &str),
+        rpc_op: &str,
+        sec_profile: String,
+        hw: (Option<&LiveHardwareDevice>, Option<&str>),
+        payload: (Value, Value),
+    ) -> Result<Result<(Value, Vec<String>), LiveClearSignDispatchOutcome>, ServiceError> {
+        let (tx_val, binding_val) = payload;
+        let mut fields = Map::new();
+        let hw_packets = match self.maybe_sign_with_hardware(
+            plan,
+            ids,
+            hw.0,
+            hw.1,
+            &binding_val,
+            (Some(&tx_val), None),
+        )? {
+            HardwareSignStep::ProceedSoftware => Vec::new(),
+            HardwareSignStep::ProceedHardware {
+                signature_hex,
+                signer_address,
+                packets_hex,
+            } => {
+                fields.insert("hardwareSignatureHex".into(), json!(signature_hex));
+                fields.insert("hardwareSignerAddress".into(), json!(signer_address));
+                packets_hex
+            }
+            HardwareSignStep::AwaitingSignature(outcome) => return Ok(Err(outcome)),
+        };
+        fields.insert("tx".into(), tx_val);
+        fields.insert("binding".into(), binding_val);
+        fields.insert("allowMainnet".into(), json!(plan.is_mainnet));
+        fields.insert("riskAcknowledged".into(), json!(true));
+        fields.insert("securityProfile".into(), json!(sec_profile));
+        let val = self.broadcast_wallet_op_durable(plan, ids, rpc_op, fields, None)?;
+        Ok(Ok((val, hw_packets)))
     }
 
     /// Executes a staged `PrivateClearSignPlan` via the verified custody sidecar after fresh OS
@@ -3885,39 +3945,20 @@ impl DesktopService {
                     ServiceError::Worker("Sidecar revoke build missing review binding.".into())
                 })?;
 
-            let mut bc_fields = Map::new();
-            match self.maybe_sign_with_hardware(
+            match self.sign_and_broadcast_built_tx(
                 plan,
                 (&proposal_id, &attempt_id),
-                hardware_device,
-                hardware_signature_hex,
-                &binding_val,
-                (Some(&tx_val), None),
-            )? {
-                HardwareSignStep::ProceedSoftware => {}
-                HardwareSignStep::ProceedHardware {
-                    signature_hex,
-                    signer_address,
-                    packets_hex,
-                } => {
-                    hw_packets = packets_hex;
-                    bc_fields.insert("hardwareSignatureHex".into(), json!(signature_hex));
-                    bc_fields.insert("hardwareSignerAddress".into(), json!(signer_address));
-                }
-                HardwareSignStep::AwaitingSignature(outcome) => return Ok(outcome),
-            }
-            bc_fields.insert("tx".into(), tx_val);
-            bc_fields.insert("binding".into(), binding_val);
-            bc_fields.insert("allowMainnet".into(), json!(plan.is_mainnet));
-            bc_fields.insert("riskAcknowledged".into(), json!(true));
-            bc_fields.insert("securityProfile".into(), json!(sec_profile));
-            self.call_wallet_op(
                 "allowanceRevokeBroadcast",
-                bc_fields,
-                true,
-                BROADCAST_RPC_TIMEOUT,
-            )
-            .map_err(CustodyBridgeError::into_service_error)?
+                sec_profile,
+                (hardware_device, hardware_signature_hex),
+                (tx_val, binding_val),
+            )? {
+                Ok((val, pkts)) => {
+                    hw_packets = pkts;
+                    val
+                }
+                Err(outcome) => return Ok(outcome),
+            }
         } else if op == "safe.v141.execTransaction" {
             let safe_tx = plan.safe_tx.as_ref().ok_or_else(|| {
                 ServiceError::ExecutionBlocked(
@@ -3978,8 +4019,13 @@ impl DesktopService {
             safe_fields.insert("allowMainnet".into(), json!(plan.is_mainnet));
             safe_fields.insert("riskAcknowledged".into(), json!(true));
             safe_fields.insert("securityProfile".into(), json!(sec_profile));
-            self.call_wallet_op("safeTxExecute", safe_fields, true, BROADCAST_RPC_TIMEOUT)
-                .map_err(CustodyBridgeError::into_service_error)?
+            self.broadcast_wallet_op_durable(
+                plan,
+                (&proposal_id, &attempt_id),
+                "safeTxExecute",
+                safe_fields,
+                None,
+            )?
         } else if is_ppv2 {
             let pp_kind = match op {
                 "ppv2.deposit" => "deposit",
@@ -4053,6 +4099,7 @@ impl DesktopService {
                 })?
                 .to_owned();
             let mut pp_fields = Map::new();
+            let op_id_ref = op_id.clone();
             pp_fields.insert("opId".into(), json!(op_id));
             pp_fields.insert("planSha256".into(), json!(plan_sha));
             pp_fields.insert("ownerAuthenticated".into(), json!(true));
@@ -4060,13 +4107,13 @@ impl DesktopService {
                 "explicitRagequitAck".into(),
                 json!(pp_kind == "ragequit_public_exit"),
             );
-            self.call_wallet_op(
+            self.broadcast_wallet_op_durable(
+                plan,
+                (&proposal_id, &attempt_id),
                 "privacyPoolsExecute",
                 pp_fields,
-                true,
-                BROADCAST_RPC_TIMEOUT,
-            )
-            .map_err(CustodyBridgeError::into_service_error)?
+                Some(&op_id_ref),
+            )?
         } else {
             let target_bytes = parse_eip55_or_hex_address(&plan.target_display)
                 .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
@@ -4112,39 +4159,20 @@ impl DesktopService {
             let binding_val = preview.get("binding").cloned().ok_or_else(|| {
                 ServiceError::Worker("Sidecar clearSignPreview missing review binding.".into())
             })?;
-            let mut tx_fields = Map::new();
-            match self.maybe_sign_with_hardware(
+            match self.sign_and_broadcast_built_tx(
                 plan,
                 (&proposal_id, &attempt_id),
-                hardware_device,
-                hardware_signature_hex,
-                &binding_val,
-                (Some(&tx_val), None),
-            )? {
-                HardwareSignStep::ProceedSoftware => {}
-                HardwareSignStep::ProceedHardware {
-                    signature_hex,
-                    signer_address,
-                    packets_hex,
-                } => {
-                    hw_packets = packets_hex;
-                    tx_fields.insert("hardwareSignatureHex".into(), json!(signature_hex));
-                    tx_fields.insert("hardwareSignerAddress".into(), json!(signer_address));
-                }
-                HardwareSignStep::AwaitingSignature(outcome) => return Ok(outcome),
-            }
-            tx_fields.insert("tx".into(), tx_val);
-            tx_fields.insert("binding".into(), binding_val);
-            tx_fields.insert("allowMainnet".into(), json!(plan.is_mainnet));
-            tx_fields.insert("riskAcknowledged".into(), json!(true));
-            tx_fields.insert("securityProfile".into(), json!(sec_profile));
-            self.call_wallet_op(
                 "eip1559SignAndBroadcast",
-                tx_fields,
-                true,
-                BROADCAST_RPC_TIMEOUT,
-            )
-            .map_err(CustodyBridgeError::into_service_error)?
+                sec_profile,
+                (hardware_device, hardware_signature_hex),
+                (tx_val, binding_val),
+            )? {
+                Ok((val, pkts)) => {
+                    hw_packets = pkts;
+                    val
+                }
+                Err(outcome) => return Ok(outcome),
+            }
         };
 
         let raw_status = resp
@@ -4214,7 +4242,7 @@ impl DesktopService {
             hardware_packets_hex: hw_packets,
             summary,
         };
-        self.persist_clear_sign_dispatch_outcome(plan, &outcome);
+        self.persist_clear_sign_dispatch_outcome(plan, &outcome)?;
         Ok(outcome)
     }
 
@@ -4319,7 +4347,7 @@ impl DesktopService {
                     hw.vendor, hw.model
                 ),
             };
-            self.persist_clear_sign_dispatch_outcome(plan, &outcome);
+            self.persist_clear_sign_dispatch_outcome(plan, &outcome)?;
             Ok(HardwareSignStep::AwaitingSignature(outcome))
         }
     }
@@ -4689,7 +4717,7 @@ impl DesktopService {
             self.call_wallet_op("activityHistory", Map::new(), true, DEFAULT_RPC_TIMEOUT)
                 .map_err(CustodyBridgeError::into_service_error)?
         };
-        if let Some(obs) = extract_reconcile_observations(attempt, &reply) {
+        if let Some(obs) = extract_reconcile_observations(attempt, plan, &reply) {
             return Ok(Some(LiveStatusPoll {
                 observations: obs,
                 chain_instance: reply
@@ -4897,8 +4925,56 @@ fn map_status_str_to_tx(status_str: &str) -> (TxStatus, bool, &'static str) {
     }
 }
 
+fn parse_observed_fee(
+    val: &Value,
+    attempt: &AttemptRecord,
+    plan: &ReviewPlanV1,
+    zcash: bool,
+) -> Option<AssetAmount> {
+    let keys: &[&str] = if zcash {
+        &["actualFeeZat", "feeZatoshis"]
+    } else {
+        &["actualFeeWei", "feeChargedWei"]
+    };
+    let atomic = keys.iter().find_map(|k| match val.get(*k)? {
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(s.clone())
+        }
+        Value::Number(n) if zcash => n.as_u64().map(|u| u.to_string()),
+        _ => None,
+    })?;
+    let mut template = attempt
+        .reserved_fee
+        .clone()
+        .or_else(|| plan.max_fees.first().cloned())
+        .unwrap_or_else(|| {
+            if zcash {
+                AssetAmount {
+                    chain_ref: plan.chain_context.caip2.clone(),
+                    asset_id: format!("{}/slip44:133", plan.chain_context.caip2),
+                    display_symbol: Some("ZEC".into()),
+                    decimals: 8,
+                    atomic_decimal: "0".into(),
+                    precision: PrecisionProvenance::VerifiedOnChainMetadata,
+                }
+            } else {
+                AssetAmount {
+                    chain_ref: plan.chain_context.caip2.clone(),
+                    asset_id: format!("{}/slip44:60", plan.chain_context.caip2),
+                    display_symbol: Some("ETH".into()),
+                    decimals: 18,
+                    atomic_decimal: "0".into(),
+                    precision: PrecisionProvenance::VerifiedOnChainMetadata,
+                }
+            }
+        });
+    template.atomic_decimal = atomic;
+    Some(template)
+}
+
 fn extract_reconcile_observations(
     attempt: &AttemptRecord,
+    plan: &ReviewPlanV1,
     reply: &Value,
 ) -> Option<Vec<TxObservation>> {
     let mut known_refs: BTreeSet<String> = attempt
@@ -4946,7 +5022,9 @@ fn extract_reconcile_observations(
                 status: tx_status,
                 status_message: msg.to_owned(),
                 block_ref: None,
-                fee_charged: None,
+                fee_charged: (tx_status != TxStatus::Expired)
+                    .then(|| parse_observed_fee(entry, attempt, plan, false))
+                    .flatten(),
                 principal_settled: tx_status == TxStatus::Confirmed,
                 receipt_verified: verified,
             });
@@ -4989,7 +5067,9 @@ fn extract_reconcile_observations(
                 status: tx_status,
                 status_message: msg.to_owned(),
                 block_ref: None,
-                fee_charged: None,
+                fee_charged: (tx_status != TxStatus::Expired)
+                    .then(|| parse_observed_fee(row, attempt, plan, false))
+                    .flatten(),
                 principal_settled: tx_status == TxStatus::Confirmed,
                 receipt_verified: verified,
             });
@@ -5060,6 +5140,12 @@ fn interpret_live_dispatch_reply(
             }
         }
         if !obs.is_empty() {
+            if obs.len() == 1
+                && obs[0].status != TxStatus::Expired
+                && let Some(fee) = parse_observed_fee(val, attempt, plan, true)
+            {
+                obs[0].fee_charged = Some(fee);
+            }
             return LiveAttemptDispatchResult::Observations {
                 observations: obs,
                 chain_instance: observed_instance,
@@ -5153,27 +5239,9 @@ fn interpret_live_dispatch_reply(
         ),
     };
 
-    let fee_charged = val
-        .get("actualFeeWei")
-        .or_else(|| val.get("feeChargedWei"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        .map(|wei| {
-            let mut template = attempt
-                .reserved_fee
-                .clone()
-                .or_else(|| plan.max_fees.first().cloned())
-                .unwrap_or(AssetAmount {
-                    chain_ref: plan.chain_context.caip2.clone(),
-                    asset_id: format!("{}/slip44:60", plan.chain_context.caip2),
-                    display_symbol: Some("ETH".into()),
-                    decimals: 18,
-                    atomic_decimal: "0".into(),
-                    precision: PrecisionProvenance::VerifiedOnChainMetadata,
-                });
-            template.atomic_decimal = wei.to_owned();
-            template
-        });
+    let fee_charged = (tx_status != TxStatus::Expired)
+        .then(|| parse_observed_fee(val, attempt, plan, false))
+        .flatten();
 
     let block_ref = val
         .get("blockRef")

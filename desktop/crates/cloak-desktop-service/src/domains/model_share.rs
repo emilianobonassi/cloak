@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::Arc;
 
 use cloak_core::local_models_studio::{ArtifactProvenance, PinnedArtifactStore};
 use cloak_core::models::detect_system_memory_gib;
@@ -56,7 +56,7 @@ use crate::domains::workspace_agent::runtime::{
     OffRuntimeServiceHandle, imported_model_labels, inspect_imported_model,
 };
 use crate::domains::workspace_agent::{WorkspaceAgentSnapshot, sha256_hex};
-use crate::service::{DesktopService, ServiceInner, wire_to_profile};
+use crate::service::{DesktopService, wire_to_profile};
 
 #[derive(Clone)]
 struct ServiceShareSlot {
@@ -64,24 +64,14 @@ struct ServiceShareSlot {
     policy_sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-type ServiceShareRegistry = Vec<(Weak<Mutex<ServiceInner>>, ServiceShareSlot)>;
-
-static SERVICE_SHARE_MANAGERS: OnceLock<Mutex<ServiceShareRegistry>> = OnceLock::new();
+static SERVICE_SHARE_MANAGERS: crate::service::ServiceSlotMap<ServiceShareSlot> =
+    crate::service::ServiceSlotMap::new();
 
 fn share_slot_for_service(svc: &DesktopService) -> ServiceShareSlot {
-    let target = Arc::downgrade(&svc.inner);
-    let registry = SERVICE_SHARE_MANAGERS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|(weak, _)| weak.strong_count() > 0);
-    if let Some((_, slot)) = guard.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
-        return slot.clone();
-    }
-    let slot = ServiceShareSlot {
+    SERVICE_SHARE_MANAGERS.get_or_init(svc, |_| ServiceShareSlot {
         manager: Arc::new(ShareRuntimeManager::default()),
         policy_sync_lock: Arc::new(tokio::sync::Mutex::new(())),
-    };
-    guard.push((target, slot.clone()));
-    slot
+    })
 }
 
 /// Returns true only when external direct model transfers (HTTPS / confined P2P / seeding)

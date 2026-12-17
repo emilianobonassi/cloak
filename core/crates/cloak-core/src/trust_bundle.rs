@@ -404,6 +404,24 @@ fn blake2b_512(data: &[u8]) -> [u8; 64] {
     out
 }
 
+/// Encodes `bytes` as standard padded Base64.
+pub fn encode_standard_base64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Decodes standard padded Base64 after stripping ASCII whitespace, rejecting empty input.
+pub fn decode_standard_base64(raw: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let clean: Vec<u8> = raw.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Err("Empty base64 input.".into());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(clean)
+        .map_err(|e| format!("Invalid base64 input: {e}"))
+}
+
 fn decode_minisign_text(raw: &str) -> Result<Vec<String>, String> {
     use base64::Engine as _;
     let t = raw.trim();

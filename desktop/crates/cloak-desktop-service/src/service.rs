@@ -604,3 +604,46 @@ pub(crate) fn broadcast_save_ack(g: &mut ServiceInner, ack: ThreadSaveAck) {
         },
     );
 }
+
+type ServiceSlotEntries<T> = Vec<(std::sync::Weak<std::sync::Mutex<ServiceInner>>, T)>;
+
+pub(crate) struct ServiceSlotMap<T>(std::sync::OnceLock<std::sync::Mutex<ServiceSlotEntries<T>>>);
+
+impl<T: Clone> ServiceSlotMap<T> {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    pub(crate) fn prune(&self) {
+        if let Some(reg) = self.0.get() {
+            let mut g = reg.lock().unwrap_or_else(|e| e.into_inner());
+            g.retain(|(weak, _)| weak.strong_count() > 0);
+        }
+    }
+
+    pub(crate) fn get(&self, svc: &DesktopService) -> Option<T> {
+        let reg = self.0.get()?;
+        let target = Arc::downgrade(&svc.inner);
+        let g = reg.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter()
+            .find(|(weak, _)| std::sync::Weak::ptr_eq(weak, &target))
+            .map(|(_, s)| s.clone())
+    }
+
+    pub(crate) fn get_or_init(&self, svc: &DesktopService, init: impl FnOnce(&Path) -> T) -> T {
+        let target = Arc::downgrade(&svc.inner);
+        let data_dir = svc.data_dir();
+        let reg = self.0.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let mut g = reg.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|(weak, _)| weak.strong_count() > 0);
+        if let Some((_, slot)) = g
+            .iter()
+            .find(|(weak, _)| std::sync::Weak::ptr_eq(weak, &target))
+        {
+            return slot.clone();
+        }
+        let slot = init(&data_dir);
+        g.push((target, slot.clone()));
+        slot
+    }
+}

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -95,45 +95,33 @@ struct ServiceKvSlot {
     secrets_broker: Arc<Mutex<Option<SecretsBrokerSlot>>>,
 }
 
-type ServiceKvRegistry = Vec<(Weak<Mutex<ServiceInner>>, Arc<ServiceKvSlot>)>;
-
-static SERVICE_KV_SLOTS: OnceLock<Mutex<ServiceKvRegistry>> = OnceLock::new();
+static SERVICE_KV_SLOTS: crate::service::ServiceSlotMap<Arc<ServiceKvSlot>> =
+    crate::service::ServiceSlotMap::new();
 
 fn prune_dead_service_kv_slots() {
-    if let Some(registry) = SERVICE_KV_SLOTS.get() {
-        let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|(weak, _)| weak.strong_count() > 0);
-    }
+    SERVICE_KV_SLOTS.prune();
 }
 
 fn kv_slot_for_service(svc: &DesktopService) -> Arc<ServiceKvSlot> {
-    let target = Arc::downgrade(&svc.inner);
-    let data_dir = svc.data_dir();
-    let registry = SERVICE_KV_SLOTS.get_or_init(|| Mutex::new(Vec::new()));
-    let mut guard = registry.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|(weak, _)| weak.strong_count() > 0);
-    if let Some((_, slot)) = guard.iter().find(|(weak, _)| Weak::ptr_eq(weak, &target)) {
-        return Arc::clone(slot);
-    }
-    let requested = read_requested_kv_sealed_readonly(&data_dir);
-    let slot = Arc::new(ServiceKvSlot {
-        kv: Arc::new(Mutex::new(KvCacheOwnerState {
-            data_dir,
-            requested_sealed_persist: requested,
-            active_mode: KvCacheMode::Ephemeral,
-            cache: None,
-            session_key_generation: 1,
-            last_error: None,
-        })),
-        kv_op_lock: Arc::new(Mutex::new(())),
-        shred_in_flight: Arc::new(AtomicBool::new(false)),
-        inference_policy_lock: Arc::new(Mutex::new(())),
-        inference_policy: Arc::new(Mutex::new(None)),
-        import_lock: Arc::new(Mutex::new(())),
-        secrets_broker: Arc::new(Mutex::new(None)),
-    });
-    guard.push((target, Arc::clone(&slot)));
-    slot
+    SERVICE_KV_SLOTS.get_or_init(svc, |data_dir| {
+        let requested = read_requested_kv_sealed_readonly(data_dir);
+        Arc::new(ServiceKvSlot {
+            kv: Arc::new(Mutex::new(KvCacheOwnerState {
+                data_dir: data_dir.to_path_buf(),
+                requested_sealed_persist: requested,
+                active_mode: KvCacheMode::Ephemeral,
+                cache: None,
+                session_key_generation: 1,
+                last_error: None,
+            })),
+            kv_op_lock: Arc::new(Mutex::new(())),
+            shred_in_flight: Arc::new(AtomicBool::new(false)),
+            inference_policy_lock: Arc::new(Mutex::new(())),
+            inference_policy: Arc::new(Mutex::new(None)),
+            import_lock: Arc::new(Mutex::new(())),
+            secrets_broker: Arc::new(Mutex::new(None)),
+        })
+    })
 }
 
 struct AtomicFlagResetGuard<'a> {

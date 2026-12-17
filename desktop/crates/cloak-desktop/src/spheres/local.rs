@@ -37,46 +37,12 @@ use cloak_ui_kit::{
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Default)]
-struct LocalDefaultPageInitGlobal {
-    initialized: BTreeSet<String>,
-    bound_windows: BTreeMap<String, (WindowId, Subscription)>,
-}
-
-impl Global for LocalDefaultPageInitGlobal {}
+cloak_ui_kit::impl_window_store_global!(LocalDefaultPageInitGlobal, bool);
 
 fn ensure_local_default_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
-    let live_id = window.window_handle().window_id();
-    if cx
-        .try_global::<LocalDefaultPageInitGlobal>()
-        .and_then(|g| g.bound_windows.get(window_id))
-        .is_some_and(|(id, _)| *id == live_id)
-    {
-        return;
-    }
-    let key = window_id.to_owned();
-    let sub = cx.on_window_closed(move |cx, closed_id| {
-        if closed_id == live_id && cx.has_global::<LocalDefaultPageInitGlobal>() {
-            let k = key.clone();
-            cx.defer(move |cx| {
-                if cx.has_global::<LocalDefaultPageInitGlobal>() {
-                    cx.update_global::<LocalDefaultPageInitGlobal, ()>(|g, _| {
-                        if g.bound_windows
-                            .get(&k)
-                            .is_some_and(|(id, _)| *id == closed_id)
-                        {
-                            g.bound_windows.remove(&k);
-                            g.initialized.remove(&k);
-                        }
-                    });
-                }
-            });
-        }
-    });
-    let g = cx.default_global::<LocalDefaultPageInitGlobal>();
-    g.bound_windows.insert(window_id.to_owned(), (live_id, sub));
+    cloak_ui_kit::ensure_global_window_eviction::<bool, LocalDefaultPageInitGlobal>(
+        window_id, window, cx,
+    );
 }
 
 impl WorkspaceWindow {
@@ -176,11 +142,11 @@ impl WorkspaceWindow {
         let was_first_visit = !self.service.is_fixture_mode()
             && !cx
                 .try_global::<LocalDefaultPageInitGlobal>()
-                .is_some_and(|g| g.initialized.contains(&self.window_id));
+                .is_some_and(|g| g.inner.read_for(&self.window_id));
         if was_first_visit {
-            cx.default_global::<LocalDefaultPageInitGlobal>()
-                .initialized
-                .insert(self.window_id.clone());
+            *cx.default_global::<LocalDefaultPageInitGlobal>()
+                .inner
+                .entry_mut(&self.window_id) = true;
         }
         let first_open_default_models = was_first_visit && routed_page.is_none();
 

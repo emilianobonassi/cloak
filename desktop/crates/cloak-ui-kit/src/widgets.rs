@@ -1248,9 +1248,15 @@ impl<T: Default + Clone> WindowStateStore<T> {
     pub fn read_for(&self, window_id: &str) -> T {
         self.windows.get(window_id).cloned().unwrap_or_default()
     }
+}
+
+impl<T: Default> WindowStateStore<T> {
     pub fn entry_mut(&mut self, window_id: &str) -> &mut T {
         self.windows.entry(window_id.to_owned()).or_default()
     }
+}
+
+impl<T> WindowStateStore<T> {
     pub fn add_subscription(&mut self, window_id: &str, sub: Subscription) {
         self.window_subs
             .entry(window_id.to_owned())
@@ -1269,14 +1275,45 @@ impl<T: Default + Clone> WindowStateStore<T> {
     }
 }
 
-pub trait WindowStoreGlobal<T: Default + Clone + 'static>: Global + Default + 'static {
+pub trait WindowStoreGlobal<T: 'static>: Global + Default + 'static {
     fn store(&self) -> &WindowStateStore<T>;
     fn store_mut(&mut self) -> &mut WindowStateStore<T>;
 }
 
+#[macro_export]
+macro_rules! impl_window_store_global {
+    ($vis:vis $name:ident, $val:ty) => {
+        #[derive(Default)]
+        $vis struct $name {
+            $vis inner: $crate::WindowStateStore<$val>,
+        }
+        impl gpui_kit::Global for $name {}
+        impl $crate::WindowStoreGlobal<$val> for $name {
+            fn store(&self) -> &$crate::WindowStateStore<$val> {
+                &self.inner
+            }
+            fn store_mut(&mut self) -> &mut $crate::WindowStateStore<$val> {
+                &mut self.inner
+            }
+        }
+    };
+}
+
 pub fn ensure_global_window_eviction<T, G>(window_id: &str, window: &mut Window, cx: &mut App)
 where
-    T: Default + Clone + 'static,
+    T: 'static,
+    G: WindowStoreGlobal<T>,
+{
+    ensure_global_window_eviction_with::<T, G>(window_id, window, cx, |_, _| {});
+}
+
+pub fn ensure_global_window_eviction_with<T, G>(
+    window_id: &str,
+    window: &mut Window,
+    cx: &mut App,
+    on_evict: impl Fn(&mut T, &mut App) + Clone + 'static,
+) where
+    T: 'static,
     G: WindowStoreGlobal<T>,
 {
     let live_id = window.window_handle().window_id();
@@ -1288,33 +1325,48 @@ where
         return;
     }
     let (win_key, close_key) = (window_id.to_owned(), window_id.to_owned());
+    let on_close = on_evict.clone();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
         if closed_id == live_id {
             let key = close_key.clone();
+            let cb = on_close.clone();
             cx.defer(move |cx| {
-                if cx.has_global::<G>() {
-                    cx.update_global::<G, ()>(|g, _| {
+                let removed = if cx.has_global::<G>() {
+                    cx.update_global::<G, Option<T>>(|g, _| {
                         let s = g.store_mut();
                         if s.bound_windows.get(&key) == Some(&closed_id) {
-                            s.windows.remove(&key);
                             s.bound_windows.remove(&key);
                             s.window_subs.remove(&key);
+                            s.windows.remove(&key)
+                        } else {
+                            None
                         }
-                    });
+                    })
+                } else {
+                    None
+                };
+                if let Some(mut val) = removed {
+                    cb(&mut val, cx);
                 }
             });
         }
     });
     let s = cx.default_global::<G>().store_mut();
-    if s.bound_windows
+    let prev_removed = if s
+        .bound_windows
         .get(&win_key)
         .is_some_and(|&prev| prev != live_id)
     {
-        s.windows.remove(&win_key);
         s.window_subs.remove(&win_key);
-    }
+        s.windows.remove(&win_key)
+    } else {
+        None
+    };
     s.bound_windows.insert(win_key.clone(), live_id);
     s.window_subs.entry(win_key).or_default().push(close_sub);
+    if let Some(mut val) = prev_removed {
+        on_evict(&mut val, cx);
+    }
 }
 
 const QR_QUIET_MODULES: usize = 4;
