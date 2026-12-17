@@ -11,7 +11,7 @@
 //! - Honest offline readiness checks
 
 use crate::spheres::local::content_tools::{
-    ClampedPreviewCard, bordered_alert_card, read_input_trimmed, ws_cb,
+    ClampedPreviewCard, bordered_alert_card, read_input_raw, read_input_trimmed, ws_cb,
 };
 use crate::spheres::local::library::{CitationTarget, verify_citation_freshness};
 use crate::spheres::local::registry::{
@@ -574,8 +574,10 @@ impl WorkspaceWindow {
                 ui.recipes_editing_id.clone(),
             )
         };
-        let title = read_input_trimmed(&title_in, cx);
-        let phrases = parse_phrases_field(&read_input_trimmed(&phrases_in, cx));
+        let saved_title_raw = read_input_raw(&title_in, cx);
+        let saved_phrases_raw = read_input_raw(&phrases_in, cx);
+        let title = saved_title_raw.trim().to_owned();
+        let phrases = parse_phrases_field(saved_phrases_raw.trim());
         let svc = self.service.clone();
         let replacing_bg = replacing_id.clone();
         let expected_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, _| {
@@ -595,6 +597,19 @@ impl WorkspaceWindow {
                     Ok::<_, String>((saved, shelf))
                 })
                 .await;
+            let locked = weak_self
+                .read_with(cx, |this, cx| this.session.read(cx).locked)
+                .unwrap_or(true);
+            let live_title_raw = title_clear
+                .as_ref()
+                .map(|inp| inp.read_with(cx, |st, _| st.value().to_string()))
+                .unwrap_or_default();
+            let live_phrases_raw = phrases_clear
+                .as_ref()
+                .map(|inp| inp.read_with(cx, |st, _| st.value().to_string()))
+                .unwrap_or_default();
+            let inputs_unchanged =
+                live_title_raw == saved_title_raw && live_phrases_raw == saved_phrases_raw;
             let mut cleared = false;
             let _ = weak_ent.update(cx, |s, cx| {
                 if s.recipes_mutate_gen != expected_gen {
@@ -602,18 +617,25 @@ impl WorkspaceWindow {
                 }
                 match res {
                     Ok((saved, shelf)) => {
-                        cleared = true;
                         s.recipes_shelf = shelf;
                         s.recipes_shelf_error = None;
-                        s.recipes_selected_id = saved.id.clone();
-                        s.recipes_editing_id = None;
-                        s.recipes_tab = RecipesSubTab::RunRecipe;
                         s.invalidate_recipes_scoped_state();
-                        s.status_notice = Some(format!(
-                            "Saved recipe '{}' ({}) to recipes.sqlite3.",
-                            saved.title,
-                            human_plural(saved.phrases.len(), "phrase", "phrases")
-                        ));
+                        if !locked && inputs_unchanged && s.recipes_editing_id == replacing_id {
+                            cleared = true;
+                            s.recipes_selected_id = saved.id.clone();
+                            s.recipes_editing_id = None;
+                            s.recipes_tab = RecipesSubTab::RunRecipe;
+                            s.status_notice = Some(format!(
+                                "Saved recipe '{}' ({}) to recipes.sqlite3.",
+                                saved.title,
+                                human_plural(saved.phrases.len(), "phrase", "phrases")
+                            ));
+                        } else {
+                            s.status_notice = Some(format!(
+                                "Saved recipe '{}' — kept your newer edits in the editor.",
+                                saved.title
+                            ));
+                        }
                     }
                     Err(err) => {
                         s.status_notice = Some(err);
@@ -623,6 +645,11 @@ impl WorkspaceWindow {
             });
             if cleared {
                 let _ = win_handle.update(cx, |_, window, cx| {
+                    let still_same = read_input_raw(&title_clear, cx) == saved_title_raw
+                        && read_input_raw(&phrases_clear, cx) == saved_phrases_raw;
+                    if !still_same {
+                        return;
+                    }
                     if let Some(inp) = title_clear.as_ref() {
                         inp.update(cx, |st, cx| st.set_value("", window, cx));
                     }
