@@ -14,12 +14,11 @@ use cloak_core::pearl::{
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy, RedactionMap};
 use cloak_core::provider_registry::{CloudPrivacyTag, RuntimePrivacyContext};
 use cloak_core::security_profile::SecurityProfile;
-use cloak_ui_kit::{WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction};
+use cloak_ui_kit::ensure_global_window_eviction;
 use gpui_kit::component::input::InputState;
-use gpui_kit::{App, Entity, Global, Subscription, Window};
+use gpui_kit::{App, Entity, Subscription, Window};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -244,57 +243,7 @@ pub struct VaultDiskReport {
     pub corrupt_details: Vec<String>,
 }
 
-#[cfg(unix)]
-fn is_valid_owned_tor_socket(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt as _;
-    cloak_core::storage::reject_symlink_path(path).is_ok()
-        && cloak_core::storage::unix_socket_owned_by_self(path)
-        && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
-}
-
-/// Discovers a live managed Tor SOCKS5 proxy without ever hardcoding port 9050.
-pub(super) fn discover_live_tor_proxy_in(data_dir: &Path, tor_available: bool) -> Option<String> {
-    if !tor_available {
-        return None;
-    }
-    if let Some(port) = std::env::var("CLOAK_TOR_SOCKS_PORT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)
-    {
-        return Some(format!("socks5h://127.0.0.1:{port}"));
-    }
-    #[cfg(unix)]
-    {
-        if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && is_valid_owned_tor_socket(Path::new(s)))
-        {
-            return Some(unix);
-        }
-        let mut candidates = vec![
-            cloak_core::tor::default_tor_unix_socket_path(&data_dir.join("run")),
-            cloak_core::tor::default_tor_unix_socket_path(data_dir),
-            cloak_core::tor::default_tor_unix_socket_path(&data_dir.join("tor")),
-        ];
-        if data_dir == cloak_core::storage::default_data_dir() {
-            candidates.push(cloak_core::tor::default_tor_unix_socket_path(
-                &cloak_core::storage::default_runtime_dir(),
-            ));
-        }
-        for sock in candidates {
-            if is_valid_owned_tor_socket(&sock)
-                && let Some(s) = sock.to_str()
-            {
-                return Some(s.to_owned());
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = data_dir;
-    None
-}
+pub(super) use cloak_desktop_service::discover_managed_tor_endpoint_in as discover_live_tor_proxy_in;
 
 /// Masks a stored secret so raw API key characters never appear in UI, logs, or notices.
 pub(super) fn mask_secret_hint(raw: &str) -> String {
@@ -978,20 +927,8 @@ impl CloudUiState {
     }
 }
 
-/// GPUI global map holding per-window `CloudUiState` + eviction subscriptions.
-#[derive(Default)]
-pub struct CloudSphereGlobal(pub WindowStateStore<CloudUiState>);
-
-impl Global for CloudSphereGlobal {}
-
-impl WindowStoreGlobal<CloudUiState> for CloudSphereGlobal {
-    fn store(&self) -> &WindowStateStore<CloudUiState> {
-        &self.0
-    }
-    fn store_mut(&mut self) -> &mut WindowStateStore<CloudUiState> {
-        &mut self.0
-    }
-}
+// GPUI global map holding per-window `CloudUiState` + eviction subscriptions.
+cloak_ui_kit::impl_window_store_global!(tuple pub CloudSphereGlobal, CloudUiState);
 
 impl CloudSphereGlobal {
     pub fn read_for(&self, window_id: &str) -> CloudUiState {

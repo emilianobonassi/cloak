@@ -2085,23 +2085,6 @@ impl RadialCommandWheelGeometry {
         (radius * rad.cos(), radius * rad.sin())
     }
 
-    pub fn clamped_panel_origin(
-        cursor: (f64, f64),
-        panel_size: (f64, f64),
-        frame: (f64, f64, f64, f64),
-        margin: f64,
-    ) -> (f64, f64) {
-        let (fx, fy, fw, fh) = frame;
-        let min_x = fx + margin;
-        let max_x = min_x.max(fx + fw - panel_size.0 - margin);
-        let min_y = fy + margin;
-        let max_y = min_y.max(fy + fh - panel_size.1 - margin);
-        (
-            (cursor.0 - panel_size.0 / 2.0).clamp(min_x, max_x),
-            (cursor.1 - panel_size.1 / 2.0).clamp(min_y, max_y),
-        )
-    }
-
     pub fn sector_for_degrees(deg: f64) -> WheelSector {
         if !deg.is_finite() {
             return WheelSector::Ask;
@@ -2318,19 +2301,6 @@ impl PermissionHudController {
         Some((cur.id, decision))
     }
 
-    pub fn deny_all_on_lock(&mut self, mgr: &mut TransientWindowManager) -> Vec<String> {
-        let mut denied = Vec::new();
-        if let Some(a) = self.active.take() {
-            denied.push(a.id);
-        }
-        while let Some(q) = self.queue.pop_front() {
-            denied.push(q.id);
-        }
-        self.generation = self.generation.saturating_add(1);
-        mgr.hide(TransientSurfaceKind::PermissionHud, self.window_gen.take());
-        denied
-    }
-
     fn advance(&mut self, mgr: &mut TransientWindowManager) {
         self.generation = self.generation.saturating_add(1);
         if let Some(next) = self.queue.pop_front() {
@@ -2420,28 +2390,6 @@ pub struct PopOutChatState {
 }
 
 impl PopOutChatState {
-    pub fn toggle_pop_out(
-        &mut self,
-        thread_id: &str,
-        unsaved_thread: bool,
-        mgr: &mut TransientWindowManager,
-    ) -> bool {
-        let trimmed = thread_id.trim();
-        if trimmed.is_empty() {
-            return false;
-        }
-        if self.popped_out_thread_id.as_deref() == Some(trimmed) {
-            self.dock(mgr);
-            false
-        } else {
-            self.popped_out_thread_id = Some(trimmed.to_owned());
-            self.unsaved_thread = unsaved_thread;
-            self.active_stream_owner = Some(format!("popout:{trimmed}"));
-            self.visibility_generation = mgr.show(TransientSurfaceKind::PopOutChat, true);
-            true
-        }
-    }
-
     pub fn dock(&mut self, mgr: &mut TransientWindowManager) {
         if let Some(tid) = self.popped_out_thread_id.take() {
             self.active_stream_owner = Some(format!("main:{tid}"));

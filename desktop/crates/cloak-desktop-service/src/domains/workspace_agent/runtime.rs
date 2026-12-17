@@ -38,7 +38,6 @@ use cloak_core::storage::{
 };
 use cloak_core::task_grant::GrantCaller;
 #[cfg(unix)]
-use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::vault::WalletKind;
 use cloak_core::{
     EncryptedCredentialStore, NormalizedTokenUsage, PrivacyShield, RedactionMap, SpendLedger,
@@ -1031,52 +1030,6 @@ fn load_provider_wallet_readonly(
 
 /// Discovers a genuinely live managed Tor SOCKS5 proxy (TCP or Unix socket).
 /// Unconditionally returns `None` when `tor_available == false` and NEVER hardcodes port `9050`.
-fn discover_live_tor_proxy(
-    workspace_root: &Path,
-    readonly_host_dir: Option<&Path>,
-    tor_available: bool,
-) -> Option<String> {
-    if !tor_available {
-        return None;
-    }
-    if let Some(port) = std::env::var("CLOAK_TOR_SOCKS_PORT")
-        .ok()
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .filter(|&p| p > 0)
-    {
-        return Some(format!("socks5h://127.0.0.1:{port}"));
-    }
-    #[cfg(unix)]
-    {
-        if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| {
-                let p = Path::new(s);
-                !s.is_empty() && p.exists() && reject_symlink_path(p).is_ok()
-            })
-        {
-            return Some(unix);
-        }
-        let ro_dedup = readonly_host_dir.filter(|ro| *ro != workspace_root);
-        for dir in [Some(workspace_root), ro_dedup].into_iter().flatten() {
-            let sock = default_tor_unix_socket_path(dir);
-            if sock.exists()
-                && reject_symlink_path(&sock).is_ok()
-                && let Some(s) = sock.to_str()
-            {
-                return Some(s.to_owned());
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (workspace_root, readonly_host_dir);
-    None
-}
-
-/// Resolves a live Tor SOCKS5 proxy string (including macOS/Linux Unix domain sockets via
-/// `UnixTorBridge` and `socks5h://localhost:<port>`) into a loopback TCP `SocketAddr` for
-/// `NearRoute::Tor`. Caller MUST keep the returned `TorSocksResolver` alive until the call ends.
 fn resolve_tor_socket_addr(proxy: &str) -> Result<(TorSocksResolver, SocketAddr), String> {
     let resolver = TorSocksResolver::new(Some(proxy.to_owned()));
     let url = resolver.resolve_proxy_url("Managed Tor SOCKS5 proxy is not active.")?;
@@ -1646,7 +1599,7 @@ pub(crate) fn prepare_ask_dispatch(
     let wants_tor = route_wants_tor(door_route, provider_def, def, input.profile, &settings);
     let tor_required = provider_def.tor_support == TorSupportPolicy::Required;
     let tor_proxy = if wants_tor {
-        let Some(proxy) = discover_live_tor_proxy(
+        let Some(proxy) = crate::domains::door_gateway::discover_live_tor_proxy(
             input.workspace_root,
             input.readonly_host_dir,
             input.tor_available,

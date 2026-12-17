@@ -19,9 +19,7 @@ use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Duration, Utc};
 use cloak_core::security_profile::SecurityProfile;
 #[cfg(unix)]
-use cloak_core::storage::reject_symlink_path;
 #[cfg(unix)]
-use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_desktop_service::DesktopService;
 use cloak_desktop_service::domains::yukon::{
     ActiveYukonFetch, YukonCheckoutInspectReply, YukonCheckoutInspectRequest, YukonFetchEvent,
@@ -553,34 +551,8 @@ impl YukonPanelView {
     }
 
     fn live_tor_proxy(&self, sess: &AppSession) -> Option<String> {
-        if !sess.tor_available {
-            return None;
-        }
-        if let Some(port) = std::env::var("CLOAK_TOR_SOCKS_PORT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .filter(|&p| p > 0)
-        {
-            return Some(format!("socks5h://127.0.0.1:{port}"));
-        }
-        #[cfg(unix)]
-        {
-            if let Some(unix) = std::env::var("CLOAK_TOR_SOCKS_UNIX")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| {
-                    let p = std::path::Path::new(s);
-                    !s.is_empty() && p.exists() && reject_symlink_path(p).is_ok()
-                })
-            {
-                return Some(unix);
-            }
-            let sock = default_tor_unix_socket_path(&self.service.data_dir());
-            if sock.exists() && reject_symlink_path(&sock).is_ok() {
-                return sock.to_str().map(str::to_owned);
-            }
-        }
-        None
+        self.service
+            .discover_managed_tor_endpoint(sess.tor_available)
     }
 
     fn is_rate_limited(&self) -> bool {

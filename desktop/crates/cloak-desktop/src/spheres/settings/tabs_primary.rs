@@ -1283,49 +1283,12 @@ impl WorkspaceWindow {
                 h_flex()
                     .gap_1()
                     .flex_wrap()
-                    .child(self.action_btn(
+                    .children(self.render_door_toggle_and_restart(
                         "settings-toggle-pause",
                         door_toggle_label,
                         BtnStyle::Default,
-                        in_break_ui || sess.offline_session_enforced || door.suspended,
-                        |this, _, cx| {
-                            let snap = this.service.door_gateway_snapshot();
-                            let cfg = if snap.running {
-                                DoorGatewayConfig {
-                                    paused: Some(true),
-                                    ..DoorGatewayConfig::default()
-                                }
-                            } else {
-                                DoorGatewayConfig {
-                                    enabled: Some(true),
-                                    paused: Some(false),
-                                    port: Some(this.settings_door_port(cx)),
-                                    ..DoorGatewayConfig::default()
-                                }
-                            };
-                            this.apply_door_config_from_ui(cfg, None, cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.action_btn(
                         "settings-door-restart",
-                        "Restart",
-                        BtnStyle::Ghost,
                         in_break_ui || sess.offline_session_enforced || door.suspended,
-                        |this, _, cx| {
-                            let port = this.settings_door_port(cx);
-                            this.apply_door_config_from_ui(
-                                DoorGatewayConfig {
-                                    enabled: Some(true),
-                                    paused: Some(false),
-                                    port: Some(port),
-                                    restart: true,
-                                    ..DoorGatewayConfig::default()
-                                },
-                                Some(format!("Restarted CloakDoor on localhost:{port}.")),
-                                cx,
-                            );
-                        },
                         cx,
                     ))
                     .child(self.action_btn(

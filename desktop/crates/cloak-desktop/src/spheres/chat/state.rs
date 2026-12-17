@@ -7,10 +7,7 @@ use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::domains::voice::VoiceDomainSnapshot;
 use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot};
-use cloak_ui_kit::{
-    INPUT_MAX_NAME, INPUT_MAX_PATH, WindowStateStore, WindowStoreGlobal, capped_input,
-    ensure_global_window_eviction,
-};
+use cloak_ui_kit::{INPUT_MAX_NAME, INPUT_MAX_PATH, capped_input, ensure_global_window_eviction};
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -44,20 +41,7 @@ impl Default for ChatSidebarPref {
     }
 }
 
-#[derive(Default)]
-struct ChatSidebarPrefGlobal(WindowStateStore<ChatSidebarPref>);
-
-impl Global for ChatSidebarPrefGlobal {}
-
-impl WindowStoreGlobal<ChatSidebarPref> for ChatSidebarPrefGlobal {
-    fn store(&self) -> &WindowStateStore<ChatSidebarPref> {
-        &self.0
-    }
-
-    fn store_mut(&mut self) -> &mut WindowStateStore<ChatSidebarPref> {
-        &mut self.0
-    }
-}
+cloak_ui_kit::impl_window_store_global!(tuple ChatSidebarPrefGlobal, ChatSidebarPref);
 
 pub(crate) fn load_sidebar_open(window_id: &str, window: &mut Window, cx: &mut App) -> bool {
     ensure_global_window_eviction::<ChatSidebarPref, ChatSidebarPrefGlobal>(window_id, window, cx);

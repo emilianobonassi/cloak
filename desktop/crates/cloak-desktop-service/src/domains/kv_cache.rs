@@ -911,28 +911,6 @@ impl DocumentRecipe {
         })
     }
 
-    pub fn parse_draft(raw: &str) -> Result<Self, String> {
-        let trimmed = raw.trim();
-        let candidate = if let Some(after) = trimmed.strip_prefix("```") {
-            let body = after.split_once('\n').map_or(after, |(_, rest)| rest);
-            body.rfind("```").map_or(body, |end| &body[..end]).trim()
-        } else if let (Some(open), Some(close)) = (trimmed.find('{'), trimmed.rfind('}'))
-            && open < close
-        {
-            &trimmed[open..=close]
-        } else {
-            trimmed
-        };
-        if candidate.len() > 12_000 {
-            return Err("The drafted recipe is too large (max 12 KB).".into());
-        }
-        let parsed: StoredRecipeWire = serde_json::from_str(candidate).map_err(|_| {
-            "Draft must be a JSON object with only \"title\" and \"phrases\" (1–12 items)."
-                .to_owned()
-        })?;
-        Self::validate(&parsed.title, parsed.phrases)
-    }
-
     pub fn drafting_prompt(brief: &str) -> String {
         format!(
             "Draft a local document-review recipe for this brief.\n{brief}\n\n\

@@ -891,6 +891,73 @@ impl WorkspaceWindow {
         out
     }
 
+    pub(super) fn render_door_toggle_and_restart(
+        &self,
+        toggle_id: &'static str,
+        toggle_label: &'static str,
+        toggle_style: BtnStyle,
+        restart_id: &'static str,
+        disabled: bool,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        use cloak_desktop_service::domains::door_gateway::DoorGatewayConfig;
+        [
+            self.action_btn(
+                toggle_id,
+                toggle_label,
+                toggle_style,
+                disabled,
+                |this, _, cx| {
+                    if this.is_any_break_ui_active(cx) {
+                        return;
+                    }
+                    let snap = this.service.door_gateway_snapshot();
+                    let cfg = if snap.running {
+                        DoorGatewayConfig {
+                            paused: Some(true),
+                            ..DoorGatewayConfig::default()
+                        }
+                    } else {
+                        DoorGatewayConfig {
+                            enabled: Some(true),
+                            paused: Some(false),
+                            port: Some(this.settings_door_port(cx)),
+                            ..DoorGatewayConfig::default()
+                        }
+                    };
+                    this.apply_door_config_from_ui(cfg, None, cx);
+                },
+                cx,
+            )
+            .into_any_element(),
+            self.action_btn(
+                restart_id,
+                "Restart",
+                BtnStyle::Ghost,
+                disabled,
+                |this, _, cx| {
+                    if this.is_any_break_ui_active(cx) {
+                        return;
+                    }
+                    let port = this.settings_door_port(cx);
+                    this.apply_door_config_from_ui(
+                        DoorGatewayConfig {
+                            enabled: Some(true),
+                            paused: Some(false),
+                            port: Some(port),
+                            restart: true,
+                            ..DoorGatewayConfig::default()
+                        },
+                        Some(format!("Restarted CloakDoor on localhost:{port}.")),
+                        cx,
+                    );
+                },
+                cx,
+            )
+            .into_any_element(),
+        ]
+    }
+
     pub(super) fn action_btn(
         &self,
         id: impl Into<ElementId>,

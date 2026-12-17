@@ -459,33 +459,6 @@ impl DesktopService {
         })
     }
 
-    /// Saves an approved entry losslessly across Swift 500-char and Rust 1,200-char boundaries.
-    pub fn add_lossless_preference(
-        &self,
-        category: AiProfileCategory,
-        text: &str,
-        scope: PreferenceScope,
-    ) -> Result<LosslessSaveOutcome, ServiceError> {
-        let scrubbed = scrub_and_validate_text(text, "preference")?;
-        self.commit_preferences(|proposed| {
-            if scrubbed.chars().count() <= MAX_SHORT_PREFERENCE_CHARS {
-                let item = PreferenceItem::new_approved(
-                    category,
-                    &scrubbed,
-                    scope,
-                    PreferenceSource::Manual,
-                )?;
-                proposed.add_or_update_item(item.clone());
-                Ok(LosslessSaveOutcome::ShortItem(item))
-            } else {
-                let guide =
-                    build_lossless_guide(&scrubbed, category, scope, PreferenceStatus::Approved);
-                proposed.upsert_guide(guide.clone());
-                Ok(LosslessSaveOutcome::LongGuide(guide))
-            }
-        })
-    }
-
     /// Saves a session-only preference ("Just this chat") in memory ONLY — never persisted on disk.
     pub fn save_just_this_chat_preference(
         &self,
@@ -610,32 +583,6 @@ impl DesktopService {
             } else {
                 p.enabled_categories.remove(&category);
             }
-            Ok(())
-        })
-    }
-
-    /// Field-scoped scope toggle for a saved preference item.
-    pub fn set_preference_item_scope(
-        &self,
-        id: Uuid,
-        scope: PreferenceScope,
-        allowed: bool,
-    ) -> Result<(), ServiceError> {
-        self.commit_rev(|p| {
-            let item = p
-                .items
-                .iter_mut()
-                .find(|i| i.id == id)
-                .ok_or_else(|| PreferencesError::NotFound(id.to_string()))?;
-            if allowed {
-                item.scopes.insert(scope);
-            } else {
-                item.scopes.remove(&scope);
-                if scope == PreferenceScope::ShareableExternal {
-                    item.approved_share_targets.clear();
-                }
-            }
-            item.updated_at = Utc::now();
             Ok(())
         })
     }

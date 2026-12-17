@@ -978,7 +978,7 @@ impl WorkspaceWindow {
                 h_flex()
                     .gap_1()
                     .flex_wrap()
-                    .child(self.action_btn(
+                    .children(self.render_door_toggle_and_restart(
                         "settings-adv-door-toggle",
                         door_toggle_label,
                         if door.running {
@@ -986,51 +986,8 @@ impl WorkspaceWindow {
                         } else {
                             BtnStyle::Primary
                         },
-                        in_break_ui || policy.offline || door.suspended,
-                        |this, _, cx| {
-                            if this.is_any_break_ui_active(cx) {
-                                return;
-                            }
-                            let snap = this.service.door_gateway_snapshot();
-                            let cfg = if snap.running {
-                                DoorGatewayConfig {
-                                    paused: Some(true),
-                                    ..DoorGatewayConfig::default()
-                                }
-                            } else {
-                                DoorGatewayConfig {
-                                    enabled: Some(true),
-                                    paused: Some(false),
-                                    port: Some(this.settings_door_port(cx)),
-                                    ..DoorGatewayConfig::default()
-                                }
-                            };
-                            this.apply_door_config_from_ui(cfg, None, cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.action_btn(
                         "settings-adv-door-restart",
-                        "Restart",
-                        BtnStyle::Ghost,
                         in_break_ui || policy.offline || door.suspended,
-                        |this, _, cx| {
-                            if this.is_any_break_ui_active(cx) {
-                                return;
-                            }
-                            let port = this.settings_door_port(cx);
-                            this.apply_door_config_from_ui(
-                                DoorGatewayConfig {
-                                    enabled: Some(true),
-                                    paused: Some(false),
-                                    port: Some(port),
-                                    restart: true,
-                                    ..DoorGatewayConfig::default()
-                                },
-                                Some(format!("Restarted CloakDoor on localhost:{port}.")),
-                                cx,
-                            );
-                        },
                         cx,
                     )),
                 cx,

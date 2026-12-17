@@ -65,7 +65,6 @@ use cloak_core::taskmarket::{
     TaskmarketDispatchError, dispatch_taskmarket_action, task_link_target,
 };
 #[cfg(unix)]
-use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_platform::chrome::CloakDestination;
 #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
@@ -1080,33 +1079,22 @@ impl WorkWorkbenchView {
 
     /// Reads an actually live managed Tor SOCKS port or Unix socket path — NEVER hardcodes `9050`.
     pub(crate) fn live_managed_tor_endpoint(&self) -> (Option<u16>, Option<String>) {
-        let port = std::env::var("CLOAK_TOR_SOCKS_PORT")
-            .ok()
-            .and_then(|v| v.trim().parse::<u16>().ok())
-            .filter(|&p| p > 0);
-        let env_u = std::env::var("CLOAK_TOR_SOCKS_UNIX")
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty() && Path::new(s).exists());
-        #[cfg(unix)]
-        let data_u = self
-            .service
-            .db_path()
-            .parent()
-            .map(default_tor_unix_socket_path)
-            .filter(|p| p.exists())
-            .and_then(|p| p.to_str().map(str::to_owned));
-        #[cfg(not(unix))]
-        let data_u: Option<String> = None;
-        (port, env_u.or(data_u))
+        let Some(uri) = self.service.discover_managed_tor_endpoint(true) else {
+            return (None, None);
+        };
+        if let Some(p) = uri
+            .strip_prefix("socks5h://127.0.0.1:")
+            .or_else(|| uri.strip_prefix("socks5://127.0.0.1:"))
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            (Some(p), None)
+        } else {
+            (None, Some(uri))
+        }
     }
 
     pub(crate) fn live_tor_proxy_uri(&self, tor_ok: bool) -> Option<String> {
-        if !tor_ok {
-            return None;
-        }
-        let (port, unix) = self.live_managed_tor_endpoint();
-        port.map(|p| format!("socks5h://127.0.0.1:{p}")).or(unix)
+        self.service.discover_managed_tor_endpoint(tor_ok)
     }
 
     pub(crate) fn data_dir(&self) -> Option<PathBuf> {

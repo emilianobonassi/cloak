@@ -24,12 +24,9 @@ use cloak_core::state::{ConnectedAppRecord, DEFAULT_DOOR_PORT};
 use cloak_core::storage;
 use cloak_desktop_service::DesktopService;
 use cloak_platform::chrome::CloakDestination;
-use cloak_ui_kit::{
-    NoticeTone, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
-    format_usd_micros,
-};
+use cloak_ui_kit::{NoticeTone, ensure_global_window_eviction, format_usd_micros};
 use gpui_kit::component::input::InputState;
-use gpui_kit::{App, BackgroundExecutor, ClipboardItem, Context, Entity, Global, Window, WindowId};
+use gpui_kit::{App, BackgroundExecutor, ClipboardItem, Context, Entity, Window, WindowId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -883,19 +880,7 @@ pub fn clear_clipboard_if_matches(
     }
 }
 
-#[derive(Default)]
-pub struct AppsSphereGlobal(pub WindowStateStore<AppsUiState>);
-
-impl Global for AppsSphereGlobal {}
-
-impl WindowStoreGlobal<AppsUiState> for AppsSphereGlobal {
-    fn store(&self) -> &WindowStateStore<AppsUiState> {
-        &self.0
-    }
-    fn store_mut(&mut self) -> &mut WindowStateStore<AppsUiState> {
-        &mut self.0
-    }
-}
+cloak_ui_kit::impl_window_store_global!(tuple pub AppsSphereGlobal, AppsUiState);
 
 impl AppsSphereGlobal {
     pub fn ensure_window_eviction(window_id: &str, window: &mut Window, cx: &mut App) {

@@ -21,11 +21,10 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     parse_eur_cents, validate_aztec_revolut_handoff, validate_iban_mod97,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, QrMatrix, WindowStateStore, WindowStoreGlobal, act_btn,
-    action_group, banner, btn, btn_pair, col, encode_qr, end_truncate,
-    ensure_global_window_eviction, format_usd_micros, grouped_rows, header_bar, human_plural,
-    kv_sub, metrics_rows, middle_truncate, pick, qr_code_card, quiet_value, row_wrap,
-    selectable_row, status_pill, window_mount_hook, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, QrMatrix, act_btn, action_group, banner, btn, btn_pair, col,
+    encode_qr, end_truncate, ensure_global_window_eviction, format_usd_micros, grouped_rows,
+    header_bar, human_plural, kv_sub, metrics_rows, middle_truncate, pick, qr_code_card,
+    quiet_value, row_wrap, selectable_row, status_pill, window_mount_hook, wrap_bar,
 };
 use gpui_kit::component::{
     button::Button,
@@ -55,20 +54,7 @@ fn qr_display_blocked(st: &PrivateFundsUiState, sess: &AppSession) -> bool {
         || sess.security_profile == SecurityProfile::LocalOnly
 }
 
-#[derive(Default)]
-struct PrivateFundsQrGlobal(WindowStateStore<Option<PrivateFundsQrSlot>>);
-
-impl Global for PrivateFundsQrGlobal {}
-
-impl WindowStoreGlobal<Option<PrivateFundsQrSlot>> for PrivateFundsQrGlobal {
-    fn store(&self) -> &WindowStateStore<Option<PrivateFundsQrSlot>> {
-        &self.0
-    }
-
-    fn store_mut(&mut self) -> &mut WindowStateStore<Option<PrivateFundsQrSlot>> {
-        &mut self.0
-    }
-}
+cloak_ui_kit::impl_window_store_global!(tuple PrivateFundsQrGlobal, Option<PrivateFundsQrSlot>);
 use wallet_clear_sign_core::{
     SAFE_MULTISEND_CALL_ONLY_V141_HEX, SafeTxInputCore, format_exact_decimal,
 };

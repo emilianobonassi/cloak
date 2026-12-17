@@ -794,20 +794,7 @@ where
     }
 }
 
-#[derive(Default)]
-struct GlobalBreakUiStore(WindowStateStore<BreakUiMode>);
-
-impl Global for GlobalBreakUiStore {}
-
-impl WindowStoreGlobal<BreakUiMode> for GlobalBreakUiStore {
-    fn store(&self) -> &WindowStateStore<BreakUiMode> {
-        &self.0
-    }
-
-    fn store_mut(&mut self) -> &mut WindowStateStore<BreakUiMode> {
-        &mut self.0
-    }
-}
+crate::impl_window_store_global!(tuple GlobalBreakUiStore, BreakUiMode);
 
 /// Registers window-close eviction for a window's single global `BreakUiMode` slot.
 pub fn bind_break_ui_window_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
@@ -1294,6 +1281,19 @@ macro_rules! impl_window_store_global {
             }
             fn store_mut(&mut self) -> &mut $crate::WindowStateStore<$val> {
                 &mut self.inner
+            }
+        }
+    };
+    (tuple $vis:vis $name:ident, $val:ty) => {
+        #[derive(Default)]
+        $vis struct $name($vis $crate::WindowStateStore<$val>);
+        impl gpui_kit::Global for $name {}
+        impl $crate::WindowStoreGlobal<$val> for $name {
+            fn store(&self) -> &$crate::WindowStateStore<$val> {
+                &self.0
+            }
+            fn store_mut(&mut self) -> &mut $crate::WindowStateStore<$val> {
+                &mut self.0
             }
         }
     };

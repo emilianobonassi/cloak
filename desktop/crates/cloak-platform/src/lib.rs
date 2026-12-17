@@ -1226,76 +1226,6 @@ pub struct PkceHandoffStore {
 }
 
 impl PkceHandoffStore {
-    pub fn ingest_deep_link(&self, raw_url: &str) -> Result<String, PlatformError> {
-        let trimmed = raw_url.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > MAX_DEEP_LINK_BYTES
-            || trimmed.chars().any(|c| c.is_control())
-            || trimmed.contains("..")
-        {
-            return Err(PlatformError::InvalidInput("invalid deep link URL".into()));
-        }
-        let (_, rest) = split_cloak_url_scheme(trimmed).ok_or_else(|| {
-            PlatformError::InvalidInput(
-                "only cloak://, cloak-dev://, and cloak-dev-<letter>:// schemes allowed".into(),
-            )
-        })?;
-        let without_frag = rest.split('#').next().unwrap_or("");
-        let (route, query) = without_frag.split_once('?').unwrap_or((without_frag, ""));
-        let segs: Vec<String> = route
-            .trim_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        if segs.len() != 3
-            || segs[0] != "oauth"
-            || !matches!(segs[1].as_str(), "orbio" | "monerium" | "openrouter")
-            || segs[2] != "callback"
-        {
-            return Err(PlatformError::InvalidInput(
-                "not an allowlisted OAuth PKCE callback route".into(),
-            ));
-        }
-        let (mut code, mut state, mut error) = (None, None, None);
-        for pair in query.split('&').filter(|p| !p.is_empty()) {
-            let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-            let k = percent_decode(raw_k).to_ascii_lowercase();
-            let v = percent_decode(raw_v);
-            if v.is_empty() {
-                continue;
-            }
-            match k.as_str() {
-                "code" if code.is_none() => code = Some(v),
-                "state" if state.is_none() => state = Some(v),
-                "error" if error.is_none() => error = Some(v),
-                _ => {}
-            }
-        }
-        if code.is_none() && error.is_none() {
-            return Err(PlatformError::InvalidInput(
-                "OAuth callback missing code or error parameter".into(),
-            ));
-        }
-        let provider = segs[1].clone();
-        let now = now_unix_secs();
-        let cb = PkceDeepLinkCallback {
-            provider: provider.clone(),
-            code,
-            state,
-            error,
-            received_at_unix: now,
-            ttl_secs: DEFAULT_PKCE_TTL_SECS,
-        };
-        let mut g = self
-            .pending
-            .lock()
-            .map_err(|_| PlatformError::Storage("pkce store poisoned".into()))?;
-        g.retain(|_, v| !v.is_expired(now));
-        g.insert(provider.clone(), cb);
-        Ok(provider)
-    }
-
     pub fn take(&self, provider: &str) -> Option<PkceDeepLinkCallback> {
         let now = now_unix_secs();
         let mut g = self.pending.lock().ok()?;
@@ -1479,43 +1409,6 @@ pub(crate) fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((h << 4) | l);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Streaming zero-dependency FIPS 180-4 SHA-256 digest used for migration verification,

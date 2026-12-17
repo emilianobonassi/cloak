@@ -24,7 +24,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     PrivateClearSignPlan, PrivateFundsRailId, PrivateTransportPolicy, SealBackupGate,
     contains_banking_pii_or_secret,
 };
-use cloak_ui_kit::{BreakUiMode, WindowStateStore, WindowStoreGlobal};
+use cloak_ui_kit::BreakUiMode;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 use wallet_clear_sign_core::{
@@ -1407,19 +1407,7 @@ impl PrivateFundsUiState {
     }
 }
 
-#[derive(Default)]
-pub struct PrivateFundsUiRegistry(pub WindowStateStore<PrivateFundsUiState>);
-
-impl Global for PrivateFundsUiRegistry {}
-
-impl WindowStoreGlobal<PrivateFundsUiState> for PrivateFundsUiRegistry {
-    fn store(&self) -> &WindowStateStore<PrivateFundsUiState> {
-        &self.0
-    }
-    fn store_mut(&mut self) -> &mut WindowStateStore<PrivateFundsUiState> {
-        &mut self.0
-    }
-}
+cloak_ui_kit::impl_window_store_global!(tuple pub PrivateFundsUiRegistry, PrivateFundsUiState);
 
 pub fn ensure_window_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
     cloak_ui_kit::ensure_global_window_eviction_with::<PrivateFundsUiState, PrivateFundsUiRegistry>(

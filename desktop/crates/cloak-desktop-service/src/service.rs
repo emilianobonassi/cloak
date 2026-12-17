@@ -226,6 +226,7 @@ impl DesktopService {
             device_id,
         };
         svc.init_door_gateway();
+        #[cfg(any(test, feature = "fixture-pilot"))]
         if !is_fresh {
             svc.reconcile_on_startup()?;
         }

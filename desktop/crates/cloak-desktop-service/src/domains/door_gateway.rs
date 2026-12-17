@@ -27,6 +27,8 @@ use cloak_core::storage::{
     write_owner_only_atomically,
 };
 #[cfg(unix)]
+use cloak_core::storage::{default_data_dir, default_runtime_dir, unix_socket_owned_by_self};
+#[cfg(unix)]
 use cloak_core::tor::default_tor_unix_socket_path;
 use cloak_core::tor::{TorManager, TorState, locate_tor_binary};
 use cloak_core::{
@@ -552,6 +554,7 @@ fn open_credentials_non_mutating(data_dir: &Path, fixture_mode: bool) -> Encrypt
 #[cfg(unix)]
 fn is_non_symlink_unix_socket(path: &Path) -> bool {
     reject_symlink_path(path).is_ok()
+        && unix_socket_owned_by_self(path)
         && fs::symlink_metadata(path)
             .ok()
             .is_some_and(|m| m.file_type().is_socket())
@@ -577,7 +580,12 @@ fn extract_unix_socket_path(raw: &str) -> Option<&str> {
 
 /// Discovers a candidate managed Tor SOCKS5 proxy (TCP env or Unix domain socket).
 /// Unconditionally returns `None` when `tor_available == false` and never hardcodes port `9050`.
-fn discover_live_tor_proxy(
+/// Discovers a candidate managed Tor SOCKS5 proxy for background tasks holding only `data_dir`.
+pub fn discover_managed_tor_endpoint_in(data_dir: &Path, tor_available: bool) -> Option<String> {
+    discover_live_tor_proxy(data_dir, None, tor_available)
+}
+
+pub(crate) fn discover_live_tor_proxy(
     data_dir: &Path,
     readonly_host_dir: Option<&Path>,
     tor_available: bool,
@@ -614,11 +622,20 @@ fn discover_live_tor_proxy(
         }
         let ro_dedup = readonly_host_dir.filter(|ro| *ro != data_dir);
         for dir in [Some(data_dir), ro_dedup].into_iter().flatten() {
-            let sock = default_tor_unix_socket_path(dir);
-            if is_non_symlink_unix_socket(&sock)
-                && let Some(s) = sock.to_str()
-            {
-                return Some(s.to_owned());
+            let mut candidates = vec![
+                default_tor_unix_socket_path(&dir.join("run")),
+                default_tor_unix_socket_path(dir),
+                default_tor_unix_socket_path(&dir.join("tor")),
+            ];
+            if dir == default_data_dir() {
+                candidates.push(default_tor_unix_socket_path(&default_runtime_dir()));
+            }
+            for sock in candidates {
+                if is_non_symlink_unix_socket(&sock)
+                    && let Some(s) = sock.to_str()
+                {
+                    return Some(s.to_owned());
+                }
             }
         }
     }
@@ -2111,6 +2128,27 @@ impl DesktopService {
             .get()
             .map(|rt| Arc::clone(&rt.surplus_gate))
             .unwrap_or_else(|| Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    pub fn discover_managed_tor_endpoint(&self, tor_available: bool) -> Option<String> {
+        if !tor_available {
+            return None;
+        }
+        let (rt, data_dir, ro) = {
+            let g = self.inner.lock().expect("service lock");
+            (
+                g.door_gateway.get(),
+                g.db_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from(".")),
+                g.readonly_host_dir.clone(),
+            )
+        };
+        match rt {
+            Some(rt) => rt.discover_tor_proxy(tor_available),
+            None => discover_live_tor_proxy(&data_dir, ro.as_deref(), tor_available),
+        }
     }
 
     pub fn door_route_settings(&self) -> cloak_door::CloudRouteSettings {
