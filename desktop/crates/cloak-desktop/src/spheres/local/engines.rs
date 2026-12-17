@@ -22,6 +22,9 @@ use crate::spheres::local::state::{StudioToolTab, local_ui_entity};
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::app_platform::read_bounded_json;
+use cloak_core::darkbloom_mcp::{
+    LoopbackHttpLimits, LoopbackHttpResponse, loopback_http_request_raw,
+};
 use cloak_core::local_ai_power::{
     AppleSiliconLoraPlan, estimate_apple_silicon_lora_plan, render_mlx_lora_config_yaml,
 };
@@ -43,6 +46,9 @@ use cloak_core::storage::{
     read_bounded_regular_file_if_present, reject_symlink_path, spawn_managed_child, user_home_dir,
     with_file_lock, write_owner_only_atomically,
 };
+use cloak_desktop_service::{
+    HealthProbeInfo, classify_server_tag, identify_from_health, qualify_server_caveats,
+};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, btn, card_box, col, end_truncate,
     format_bytes, grouped_rows, human_plural, input_bar, inset_text_box, kv_sub, middle_truncate,
@@ -59,8 +65,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::io::{BufRead, BufReader, Read};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -302,16 +308,6 @@ fn external_loopback_locality_note(kind: &str) -> String {
          (remote plugins or proxies configured in this server may leave this device)."
             .into()
     }
-}
-
-fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
-    let clean = raw.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split(['-', '+', ' ']).next()?;
-    let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next().unwrap_or("0").parse().ok()?;
-    Some((major, minor, patch))
 }
 
 fn normalize_cap_token(raw: &str) -> String {
@@ -664,26 +660,6 @@ fn apply_llama_server_props_metadata(evidence: &mut [TargetEvidence], root: &Val
 // 2. Bounded, Cancellable, Zero-Redirect Loopback HTTP/1.1 Probe
 // ============================================================================
 
-struct LoopbackHttpResponse {
-    status: u16,
-    server_header: Option<String>,
-    mlx_version_header: Option<String>,
-    body: Vec<u8>,
-}
-
-fn decode_chunked_body(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
-    cloak_core::darkbloom_mcp::decode_chunked_body_bounded(raw, max_bytes).ok()
-}
-
-struct ParsedHttpHeaders {
-    header_end: usize,
-    status: u16,
-    chunked: bool,
-    content_length: Option<usize>,
-    server_header: Option<String>,
-    mlx_version_header: Option<String>,
-}
-
 fn loopback_http_request(
     addr: SocketAddr,
     method: &str,
@@ -693,150 +669,24 @@ fn loopback_http_request(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Option<LoopbackHttpResponse> {
-    let now = Instant::now();
-    if !addr.ip().is_loopback()
-        || !path.starts_with('/')
-        || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' ' | 0))
-        || cancel.load(Ordering::Acquire)
-        || now >= deadline
-    {
-        return None;
-    }
-    let remaining = deadline.saturating_duration_since(now);
-    let mut stream =
-        TcpStream::connect_timeout(&addr, PROBE_CONNECT_TIMEOUT.min(remaining)).ok()?;
-    let _ = stream.set_read_timeout(Some(PROBE_READ_SLICE.min(remaining)));
-    let _ = stream.set_write_timeout(Some(PROBE_IO_TIMEOUT.min(remaining)));
-    let host_hdr = match addr.ip() {
-        IpAddr::V4(v4) => format!("{v4}:{}", addr.port()),
-        IpAddr::V6(v6) => format!("[{v6}]:{}", addr.port()),
+    let limits = LoopbackHttpLimits {
+        max_header_bytes: MAX_HTTP_HEADER_BYTES,
+        max_body_bytes,
+        connect_timeout: PROBE_CONNECT_TIMEOUT,
+        read_slice: PROBE_READ_SLICE,
+        reject_redirects: true,
+        deadline: deadline.min(Instant::now() + PROBE_IO_TIMEOUT),
     };
-    let payload = body.unwrap_or(&[]);
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: application/json\r\n\
-         Connection: close\r\n"
-    );
-    if !payload.is_empty() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-    if !payload.is_empty() {
-        stream.write_all(payload).ok()?;
-    }
-    let max_total = max_body_bytes.saturating_add(MAX_HTTP_HEADER_BYTES);
-    let deadline = deadline.min(Instant::now() + PROBE_IO_TIMEOUT);
-    let mut raw = Vec::new();
-    let mut hdr_info: Option<ParsedHttpHeaders> = None;
-    let mut buf = [0u8; 4096];
-    loop {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return None;
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len().saturating_add(n) > max_total {
-                    return None;
-                }
-                raw.extend_from_slice(&buf[..n]);
-                if hdr_info.is_none()
-                    && let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    if he > MAX_HTTP_HEADER_BYTES {
-                        return None;
-                    }
-                    let hdr_txt = String::from_utf8_lossy(&raw[..he]);
-                    let mut lines = hdr_txt.lines();
-                    let status_line = lines.next()?;
-                    let mut sp = status_line.split_whitespace();
-                    if !sp.next()?.starts_with("HTTP/1.") {
-                        return None;
-                    }
-                    let status: u16 = sp.next()?.parse().ok()?;
-                    if (300..400).contains(&status) {
-                        return None;
-                    }
-                    let (mut chunked, mut cl, mut srv_h, mut mlx_h) = (false, None, None, None);
-                    for line in lines {
-                        let Some((k, v)) = line.split_once(':') else {
-                            continue;
-                        };
-                        let val = v.trim();
-                        if k.eq_ignore_ascii_case("transfer-encoding")
-                            && val.to_ascii_lowercase().contains("chunked")
-                        {
-                            chunked = true;
-                        } else if k.eq_ignore_ascii_case("content-length") {
-                            let parsed: usize = val.parse().ok()?;
-                            if parsed > max_body_bytes || cl.is_some_and(|prev| prev != parsed) {
-                                return None;
-                            }
-                            cl = Some(parsed);
-                        } else if k.eq_ignore_ascii_case("server") {
-                            srv_h = Some(val.to_string());
-                        } else if k.eq_ignore_ascii_case("x-mlx-serve-version") {
-                            mlx_h = Some(val.to_string());
-                        }
-                    }
-                    if chunked && cl.is_some() {
-                        return None;
-                    }
-                    hdr_info = Some(ParsedHttpHeaders {
-                        header_end: he,
-                        status,
-                        chunked,
-                        content_length: cl,
-                        server_header: srv_h,
-                        mlx_version_header: mlx_h,
-                    });
-                } else if hdr_info.is_none() && raw.len() >= MAX_HTTP_HEADER_BYTES {
-                    return None;
-                }
-                if let Some(h) = &hdr_info {
-                    let body_len = raw.len().saturating_sub(h.header_end + 4);
-                    if !h.chunked && h.content_length.is_some_and(|need| body_len >= need) {
-                        break;
-                    }
-                    if h.chunked
-                        && raw.ends_with(b"\r\n\r\n")
-                        && decode_chunked_body(&raw[h.header_end + 4..], max_body_bytes).is_some()
-                    {
-                        break;
-                    }
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return None,
-        }
-    }
-    let h = hdr_info?;
-    let slice = raw.get(h.header_end + 4..)?;
-    let decoded = if h.chunked {
-        decode_chunked_body(slice, max_body_bytes)?
-    } else if let Some(need) = h.content_length {
-        slice.get(..need)?.to_vec()
-    } else if slice.len() > max_body_bytes {
-        return None;
-    } else {
-        slice.to_vec()
-    };
-    Some(LoopbackHttpResponse {
-        status: h.status,
-        server_header: h.server_header,
-        mlx_version_header: h.mlx_version_header,
-        body: decoded,
-    })
+    loopback_http_request_raw(
+        addr,
+        method,
+        path,
+        &[("Accept", "application/json")],
+        body.unwrap_or(&[]),
+        limits,
+        Some(cancel),
+    )
+    .ok()
 }
 
 fn fetch_loopback_json(
@@ -851,13 +701,6 @@ fn fetch_loopback_json(
         return None;
     }
     serde_json::from_slice(&resp.body).ok()
-}
-
-#[derive(Debug, Default)]
-struct HealthProbeInfo {
-    status: Option<String>,
-    version: Option<String>,
-    body_json: Option<Value>,
 }
 
 fn probe_server_health(
@@ -909,27 +752,6 @@ fn probe_server_health(
         version,
         body_json,
     }
-}
-
-fn classify_server_tag(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "tensorfold" => Some("TensorFold"),
-        "mlx-serve" | "mlx_serve" => Some("mlx-serve"),
-        "omlx" => Some("oMLX"),
-        "mlx-exl3" | "mlx_exl3" | "exl3" => Some("mlx-exl3"),
-        "vllm" => Some("vLLM"),
-        "sglang" => Some("SGLang"),
-        _ => None,
-    }
-}
-
-fn identify_from_health(health: &HealthProbeInfo) -> Option<&'static str> {
-    let json = health.body_json.as_ref()?;
-    let tag = json
-        .get("server")
-        .or_else(|| json.get("engine"))
-        .and_then(Value::as_str)?;
-    classify_server_tag(tag)
 }
 
 fn is_cuda_basalt(props: &Value) -> bool {
@@ -985,105 +807,6 @@ fn identify_server(
         ),
         other => (classify_server_tag(other).unwrap_or(hint), None),
     }
-}
-
-fn qualify_server_caveats(
-    kind: &str,
-    root: &Value,
-    health: &HealthProbeInfo,
-) -> (Option<String>, Vec<String>) {
-    let mut caveats = vec!["External · Unverified".to_string()];
-    let mut version = health.version.clone().or_else(|| {
-        root.get("server_version")
-            .or_else(|| root.get("version"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
-    if version.is_none()
-        && let Some(rows) = root.get("data").and_then(Value::as_array)
-    {
-        version = rows
-            .iter()
-            .find_map(|r| r.get("server_version").and_then(Value::as_str))
-            .map(str::to_string);
-    }
-    match kind {
-        "mlx-serve" => {
-            if matches!(health.status.as_deref(), Some("warming" | "loading")) {
-                caveats.push("Warming model (HTTP 503) — wait for /health 200".into());
-            }
-            if let Some(ver) = version.as_deref()
-                && let Some(triple) = parse_semver_triple(ver)
-                && triple < (26, 12, 4)
-            {
-                caveats.push(format!(
-                    "Upgrade mlx-serve {ver} to v26.12.4+ (fixes #1752 >32K KV prefix bug)"
-                ));
-            }
-            let hj = health.body_json.as_ref();
-            let has_int8_experts = hj
-                .and_then(|v| v.get("int8_experts"))
-                .and_then(Value::as_bool)
-                == Some(true)
-                || root
-                    .get("data")
-                    .and_then(Value::as_array)
-                    .is_some_and(|rows| {
-                        rows.iter()
-                            .any(|r| r.get("int8_experts").and_then(Value::as_bool) == Some(true))
-                    });
-            if has_int8_experts {
-                caveats.push("Lossy INT8+Experts mode active".into());
-            }
-            if hj.and_then(|v| v.get("recall")).and_then(Value::as_bool) == Some(true) {
-                caveats.push("Disk recall persistence enabled".into());
-            }
-            if hj
-                .and_then(|v| v.get("strict_model_ids"))
-                .and_then(Value::as_bool)
-                == Some(false)
-            {
-                caveats.push("Non-strict model IDs (may substitute default model)".into());
-            }
-        }
-        "oMLX" => {
-            let hj = health.body_json.as_ref();
-            let disk_cache = hj
-                .and_then(|v| {
-                    v.get("disk_cache")
-                        .or_else(|| v.pointer("/prefix_cache/disk_cache"))
-                })
-                .and_then(Value::as_bool)
-                .or_else(|| root.get("disk_cache").and_then(Value::as_bool))
-                .or_else(|| {
-                    hj.and_then(|v| {
-                        v.get("kv_cache_mode")
-                            .or_else(|| v.pointer("/prefix_cache/mode"))
-                    })
-                    .and_then(Value::as_str)
-                    .and_then(|m| {
-                        match m.trim().to_ascii_lowercase().as_str() {
-                            "ram_only" | "ram" | "memory" | "none" => Some(false),
-                            "disk" | "hybrid" | "ssd" => Some(true),
-                            _ => None,
-                        }
-                    })
-                });
-            match disk_cache {
-                Some(false) => caveats.push("RAM-Only KV".into()),
-                Some(true) => caveats.push(
-                    "Disk KV spill enabled — disable disk prefix cache for private prompts".into(),
-                ),
-                None => caveats.push("Prefix cache posture unverified".into()),
-            }
-        }
-        "mlx-exl3" => {
-            caveats.push("Preview · EXL3 Greedy Verifier (not exact distribution)".into());
-            caveats.push("Text-Only (no tools or response_format)".into());
-        }
-        _ => {}
-    }
-    (version, caveats)
 }
 
 fn read_darkbloom_local_base_url() -> Option<(SocketAddr, String)> {

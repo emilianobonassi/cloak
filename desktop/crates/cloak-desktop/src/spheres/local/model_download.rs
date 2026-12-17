@@ -472,6 +472,7 @@ mod tests {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         hits_bg.fetch_add(1, Ordering::SeqCst);
                         let body = payload.clone();
                         let stop_conn = Arc::clone(&stop_bg);
@@ -796,6 +797,15 @@ mod tests {
         chunk_delay: Option<Duration>,
         slow_suffix: Option<&'static str>,
     ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
+        spawn_loopback_range_server_gated(files, chunk_delay, slow_suffix, None)
+    }
+
+    fn spawn_loopback_range_server_gated(
+        files: std::collections::HashMap<String, Vec<u8>>,
+        chunk_delay: Option<Duration>,
+        slow_suffix: Option<&'static str>,
+        slow_gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    ) -> (String, Arc<AtomicUsize>, Arc<AtomicBool>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind range loopback");
         let addr = listener.local_addr().expect("local addr");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -808,9 +818,11 @@ mod tests {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         hits_bg.fetch_add(1, Ordering::SeqCst);
                         let files_c = files.clone();
                         let stop_conn = Arc::clone(&stop_bg);
+                        let gate_conn = slow_gate.clone();
                         std::thread::spawn(move || {
                             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -886,13 +898,33 @@ mod tests {
                                 return;
                             }
                             if let Some(d) = delay {
-                                for chunk in body.chunks(512) {
+                                for (idx, chunk) in body.chunks(512).enumerate() {
                                     if stop_conn.load(Ordering::Relaxed)
                                         || stream.write_all(chunk).is_err()
                                     {
                                         return;
                                     }
                                     let _ = stream.flush();
+                                    if idx == 0
+                                        && let Some(ref gate) = gate_conn
+                                    {
+                                        let (lock, cv) = &**gate;
+                                        let deadline =
+                                            std::time::Instant::now() + Duration::from_secs(2);
+                                        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        while !*g && !stop_conn.load(Ordering::Relaxed) {
+                                            let rem = deadline.saturating_duration_since(
+                                                std::time::Instant::now(),
+                                            );
+                                            if rem.is_zero() {
+                                                break;
+                                            }
+                                            let (ng, _) = cv
+                                                .wait_timeout(g, rem)
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            g = ng;
+                                        }
+                                    }
                                     std::thread::sleep(d);
                                 }
                             } else {
@@ -1041,10 +1073,12 @@ mod tests {
         files_map.insert("weights.gguf".to_owned(), f1_bytes.clone());
         files_map.insert("mmproj.gguf".to_owned(), f2_bytes.clone());
 
-        let (slow_f2_url, _, stop_slow) = spawn_loopback_range_server(
+        let slow_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (slow_f2_url, _, stop_slow) = spawn_loopback_range_server_gated(
             files_map.clone(),
             Some(Duration::from_millis(20)),
             Some("mmproj.gguf"),
+            Some(Arc::clone(&slow_gate)),
         );
         let dir = tempfile::tempdir().expect("tempdir");
         let models_dir = dir.path().join("models");
@@ -1077,10 +1111,15 @@ mod tests {
         while let Ok(ev) = rx1.recv_blocking() {
             match ev {
                 ModelDownloadEvent::Progress(p)
-                    if !cancelled && p.overall_bytes_downloaded >= f1_bytes.len() as u64 =>
+                    if !cancelled
+                        && (p.file_index == 1
+                            || p.overall_bytes_downloaded >= f1_bytes.len() as u64) =>
                 {
                     active1.request_cancel();
                     cancelled = true;
+                    let (lock, cv) = &*slow_gate;
+                    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    cv.notify_all();
                 }
                 ModelDownloadEvent::Progress(_) => {}
                 ModelDownloadEvent::Finished(out) => {
@@ -1090,7 +1129,11 @@ mod tests {
                 }
             }
         }
-        assert!(cancelled);
+        stop_slow.store(true, Ordering::Relaxed);
+        let (lock, cv) = &*slow_gate;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+        assert!(cancelled, "expected cancel during file 2, got {out1:?}");
         let Some(ModelDownloadOutcome::Cancelled { status: st1 }) = out1 else {
             panic!("expected Cancelled outcome on multi-file, got {out1:?}");
         };

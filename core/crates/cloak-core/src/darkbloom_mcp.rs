@@ -7,10 +7,11 @@
 //! `autopilot_models`) are strictly blocked unless Security Profile is `PrivateCloud` and
 //! `offline_session_enforced` is `false`.
 
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -639,6 +640,7 @@ pub fn validate_model_id(raw: &str) -> Result<String, (u16, &'static str, String
     Ok(trimmed.to_string())
 }
 
+#[cfg(test)]
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     decode_chunked_body_bounded(raw, MAX_HTTP_RESPONSE_BYTES)
 }
@@ -679,6 +681,205 @@ pub fn decode_chunked_body_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LoopbackHttpLimits {
+    pub max_header_bytes: usize,
+    pub max_body_bytes: usize,
+    pub connect_timeout: Duration,
+    pub read_slice: Duration,
+    pub reject_redirects: bool,
+    pub deadline: Instant,
+}
+
+#[derive(Debug)]
+pub struct LoopbackHttpResponse {
+    pub status: u16,
+    pub server_header: Option<String>,
+    pub mlx_version_header: Option<String>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum LoopbackHttpError {
+    InvalidPath,
+    Cancelled,
+    Unreachable,
+    Io,
+    Timeout,
+    TooLarge,
+    Malformed(&'static str),
+    Redirect,
+    Chunked(String),
+}
+
+pub fn loopback_http_request_raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    limits: LoopbackHttpLimits,
+    cancel: Option<&AtomicBool>,
+) -> Result<LoopbackHttpResponse, LoopbackHttpError> {
+    let deadline = limits.deadline;
+    let now = Instant::now();
+    if !addr.ip().is_loopback()
+        || !path.starts_with('/')
+        || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' ' | 0))
+    {
+        return Err(LoopbackHttpError::InvalidPath);
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(LoopbackHttpError::Cancelled);
+    }
+    if now >= deadline {
+        return Err(LoopbackHttpError::Timeout);
+    }
+    let rem = deadline.saturating_duration_since(now);
+    let mut stream = TcpStream::connect_timeout(&addr, limits.connect_timeout.min(rem))
+        .map_err(|_| LoopbackHttpError::Unreachable)?;
+    let _ = stream.set_read_timeout(Some(limits.read_slice.min(rem)));
+    let _ = stream.set_write_timeout(Some(rem));
+    let host = match addr.ip() {
+        IpAddr::V4(v4) => format!("{v4}:{}", addr.port()),
+        IpAddr::V6(v6) => format!("[{v6}]:{}", addr.port()),
+    };
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !body.is_empty() {
+        req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| if body.is_empty() { Ok(()) } else { stream.write_all(body) })
+        .and_then(|_| stream.flush())
+        .map_err(|_| LoopbackHttpError::Io)?;
+    let max_total = limits.max_body_bytes.saturating_add(limits.max_header_bytes);
+    let mut raw = Vec::new();
+    let mut hdr: Option<(usize, u16, bool, Option<usize>, Option<String>, Option<String>)> = None;
+    let mut buf = [0u8; 8192];
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(LoopbackHttpError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(LoopbackHttpError::Timeout);
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > max_total {
+                    return Err(LoopbackHttpError::TooLarge);
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if hdr.is_none()
+                    && let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    if he > limits.max_header_bytes {
+                        return Err(LoopbackHttpError::TooLarge);
+                    }
+                    let txt = String::from_utf8_lossy(&raw[..he]);
+                    let mut lines = txt.lines();
+                    let mut sp = lines.next().unwrap_or("").split_whitespace();
+                    if !sp.next().is_some_and(|p| p.starts_with("HTTP/1.")) {
+                        return Err(LoopbackHttpError::Malformed("Malformed HTTP status line."));
+                    }
+                    let status: u16 = sp
+                        .next()
+                        .and_then(|c| c.parse().ok())
+                        .ok_or(LoopbackHttpError::Malformed("Malformed HTTP status code."))?;
+                    if limits.reject_redirects && (300..400).contains(&status) {
+                        return Err(LoopbackHttpError::Redirect);
+                    }
+                    let (mut chunked, mut cl, mut srv, mut mlx) = (false, None, None, None);
+                    for l in lines {
+                        let Some((k, v)) = l.split_once(':') else { continue };
+                        let val = v.trim();
+                        if k.eq_ignore_ascii_case("transfer-encoding")
+                            && val.to_ascii_lowercase().contains("chunked")
+                        {
+                            chunked = true;
+                        } else if k.eq_ignore_ascii_case("content-length") {
+                            let parsed: usize = val
+                                .parse()
+                                .map_err(|_| LoopbackHttpError::Malformed("Invalid Content-Length header."))?;
+                            if parsed > limits.max_body_bytes {
+                                return Err(LoopbackHttpError::TooLarge);
+                            }
+                            if cl.is_some_and(|prev| prev != parsed) {
+                                return Err(LoopbackHttpError::Malformed("Conflicting Content-Length headers."));
+                            }
+                            cl = Some(parsed);
+                        } else if k.eq_ignore_ascii_case("server") {
+                            srv = Some(val.to_string());
+                        } else if k.eq_ignore_ascii_case("x-mlx-serve-version") {
+                            mlx = Some(val.to_string());
+                        }
+                    }
+                    if chunked && cl.is_some() {
+                        return Err(LoopbackHttpError::Malformed("Both Transfer-Encoding and Content-Length set."));
+                    }
+                    hdr = Some((he, status, chunked, cl, srv, mlx));
+                } else if hdr.is_none() && raw.len() >= limits.max_header_bytes {
+                    return Err(LoopbackHttpError::TooLarge);
+                }
+                if let Some((he, _, chunked, cl, _, _)) = &hdr {
+                    let body_len = raw.len().saturating_sub(he + 4);
+                    if !chunked && cl.is_some_and(|need| body_len >= need) {
+                        break;
+                    }
+                    if *chunked
+                        && raw.ends_with(b"\r\n\r\n")
+                        && decode_chunked_body_bounded(&raw[he + 4..], limits.max_body_bytes).is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
+            Err(_) => return Err(LoopbackHttpError::Io),
+        }
+    }
+    let (he, status, chunked, cl, server_header, mlx_version_header) =
+        hdr.ok_or(LoopbackHttpError::Malformed("Malformed HTTP response."))?;
+    let slice = &raw[he + 4..];
+    let out = if chunked {
+        decode_chunked_body_bounded(slice, limits.max_body_bytes).map_err(LoopbackHttpError::Chunked)?
+    } else if let Some(need) = cl {
+        slice.get(..need).ok_or(LoopbackHttpError::Malformed("Truncated HTTP response."))?.to_vec()
+    } else if slice.len() > limits.max_body_bytes {
+        return Err(LoopbackHttpError::TooLarge);
+    } else {
+        slice.to_vec()
+    };
+    Ok(LoopbackHttpResponse { status, server_header, mlx_version_header, body: out })
+}
+
+pub fn map_darkbloom_http_error(err: LoopbackHttpError) -> (u16, &'static str, String) {
+    match err {
+        LoopbackHttpError::InvalidPath => (400, "invalid_control_path", "Invalid Darkbloom control API path.".into()),
+        LoopbackHttpError::Cancelled => (499, "darkbloom_cancelled", "Request cancelled.".into()),
+        LoopbackHttpError::Unreachable => {
+            (503, "darkbloom_unreachable", "Could not connect to Darkbloom local control API on 127.0.0.1.".into())
+        }
+        LoopbackHttpError::Io => {
+            (503, "darkbloom_io_error", "Failed communicating with local Darkbloom control API.".into())
+        }
+        LoopbackHttpError::Timeout => {
+            (504, "darkbloom_timeout", "Timed out waiting for local Darkbloom control API.".into())
+        }
+        LoopbackHttpError::TooLarge => {
+            (502, "darkbloom_response_too_large", "Darkbloom response exceeded 2 MiB limit.".into())
+        }
+        LoopbackHttpError::Chunked(msg) => (502, "darkbloom_bad_response", format!("Invalid chunked response: {msg}")),
+        LoopbackHttpError::Malformed(msg) => (502, "darkbloom_bad_response", msg.into()),
+        LoopbackHttpError::Redirect => (502, "darkbloom_bad_response", "Unexpected redirect.".into()),
+    }
+}
+
 fn loopback_json_request(
     conn: &ConnectionFile,
     method: &str,
@@ -686,72 +887,33 @@ fn loopback_json_request(
     body: Option<&Value>,
 ) -> Result<Value, (u16, &'static str, String)> {
     debug_assert!(path.starts_with("/control/v1/"));
-    if !path.starts_with("/control/v1/")
-        || path.bytes().any(|b| b == b'\r' || b == b'\n' || b == b' ' || b == 0)
-    {
+    if !path.starts_with("/control/v1/") {
         return Err((400, "invalid_control_path", "Invalid Darkbloom control API path.".into()));
     }
-
-    let addr = SocketAddr::from(([127, 0, 0, 1], conn.port));
-    let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|_| {
-        (503, "darkbloom_unreachable", "Could not connect to Darkbloom's local control API on 127.0.0.1.".into())
-    })?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-
     let payload = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| (400, "invalid_request", e.to_string()))?,
         None => Vec::new(),
     };
-
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nAccept: application/json\r\nConnection: close\r\n",
-        conn.port, conn.token
-    );
-    if !payload.is_empty() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    req.push_str("\r\n");
-
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| if payload.is_empty() { Ok(()) } else { stream.write_all(&payload) })
-        .map_err(|_| (503, "darkbloom_io_error", "Failed to write request to local Darkbloom control API.".into()))?;
-
-    let mut raw = Vec::new();
-    stream
-        .take((MAX_HTTP_RESPONSE_BYTES + 65_536) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|_| (504, "darkbloom_timeout", "Timed out waiting for local Darkbloom control API.".into()))?;
-
-    let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err((502, "darkbloom_bad_response", "Malformed HTTP response from local Darkbloom control API.".into()));
+    let auth = format!("Bearer {}", conn.token);
+    let limits = LoopbackHttpLimits {
+        max_header_bytes: 65_536,
+        max_body_bytes: MAX_HTTP_RESPONSE_BYTES,
+        connect_timeout: CONNECT_TIMEOUT,
+        read_slice: Duration::from_millis(200),
+        reject_redirects: false,
+        deadline: Instant::now() + IO_TIMEOUT,
     };
-    let header_text = String::from_utf8_lossy(&raw[..header_end]);
-    let mut lines = header_text.lines();
-    let status_line = lines.next().unwrap_or("");
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(502);
-    let is_chunked = lines.any(|l| {
-        l.split_once(':')
-            .is_some_and(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"))
-    });
-
-    let body_slice = &raw[header_end + 4..];
-    let body_bytes = if is_chunked {
-        decode_chunked_body(body_slice)
-            .map_err(|e| (502, "darkbloom_bad_response", format!("Invalid chunked response: {e}")))?
-    } else if body_slice.len() > MAX_HTTP_RESPONSE_BYTES {
-        return Err((502, "darkbloom_response_too_large", "Darkbloom response exceeded 2 MiB limit.".into()));
-    } else {
-        body_slice.to_vec()
-    };
+    let resp = loopback_http_request_raw(
+        SocketAddr::from(([127, 0, 0, 1], conn.port)),
+        method,
+        path,
+        &[("Authorization", auth.as_str()), ("Accept", "application/json")],
+        &payload,
+        limits,
+        None,
+    )
+    .map_err(map_darkbloom_http_error)?;
+    let (status, body_bytes) = (resp.status, resp.body);
 
     if !(200..300).contains(&status) {
         let parsed = serde_json::from_slice::<Value>(&body_bytes).ok();

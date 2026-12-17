@@ -993,26 +993,8 @@ impl PopOutChatWindow {
             .as_ref()
             .map(|s| s.security_profile)
             .unwrap_or(SecurityProfile::LocalOnly);
-        if offline {
-            return ("Strict Offline".into(), PrivacyBadgeTone::LocalOnly);
-        }
-        if let Some(lock) = &thread.locked_route {
-            let tone = if lock.is_cloud {
-                PrivacyBadgeTone::PrivateCloud
-            } else {
-                PrivacyBadgeTone::LocalOnly
-            };
-            return (lock.privacy_label.clone(), tone);
-        }
-        match profile {
-            SecurityProfile::LocalOnly => ("On this device".into(), PrivacyBadgeTone::LocalOnly),
-            SecurityProfile::AnonCloud => {
-                ("Anonymous cloud".into(), PrivacyBadgeTone::AnonymousTor)
-            }
-            SecurityProfile::PrivateCloud => {
-                ("Cloud allowed".into(), PrivacyBadgeTone::PrivateCloud)
-            }
-        }
+        let door = self.service.door_gateway_snapshot();
+        super::build_posture_summary_for(Some(thread), None, profile, offline, &door, false)
     }
 }
 

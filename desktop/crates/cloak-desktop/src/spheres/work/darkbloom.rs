@@ -8,6 +8,9 @@ use super::state::{Cx, WorkWorkbenchView};
 use crate::state::{AppSession, CloakSphere};
 use cloak_core::app_platform::{DomainMcpCallContext, read_bounded_json};
 use cloak_core::darkbloom_mcp::dispatch_darkbloom_mcp_tool;
+use cloak_core::darkbloom_mcp::{
+    LoopbackHttpLimits, loopback_http_request_raw, map_darkbloom_http_error,
+};
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::{reject_symlink_path, write_owner_only_atomically};
@@ -27,8 +30,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::io::{ErrorKind, Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1562,10 +1564,6 @@ fn load_verified_loopback_conn(
     Ok(conn)
 }
 
-fn decode_chunked_http(raw: &[u8]) -> Result<Vec<u8>, String> {
-    cloak_core::darkbloom_mcp::decode_chunked_body_bounded(raw, MAX_LOOPBACK_HTTP_BYTES)
-}
-
 fn scrub_conn_text(raw: &str, token: &str) -> String {
     let trimmed = raw.trim();
     if token.is_empty() {
@@ -1582,191 +1580,40 @@ fn loopback_control_json(
     body: Option<&Value>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, (u16, &'static str, String)> {
-    let bad_path = !path.starts_with("/control/v1/")
-        || path.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' ' | 0));
-    if bad_path {
+    if !path.starts_with("/control/v1/") {
         return Err((
             400,
             "invalid_control_path",
             "Invalid Darkbloom control API path.".into(),
         ));
     }
-    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-        return Err((499, "darkbloom_cancelled", "Request cancelled.".into()));
-    }
-    let addr = SocketAddr::from(([127, 0, 0, 1], conn.port));
-    let mut stream = TcpStream::connect_timeout(&addr, LOOPBACK_CONNECT_TIMEOUT).map_err(|_| {
-        (
-            503,
-            "darkbloom_unreachable",
-            "Could not connect to Darkbloom local control API on 127.0.0.1.".into(),
-        )
-    })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = stream.set_write_timeout(Some(LOOPBACK_IO_TIMEOUT));
     let payload = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| (400, "invalid_request", e.to_string()))?,
         None => Vec::new(),
     };
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n\
-         Accept: application/json\r\nConnection: close\r\n",
-        conn.port, conn.token
-    );
-    if !payload.is_empty() {
-        req.push_str(&format!(
-            "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .and_then(|_| {
-            if payload.is_empty() {
-                Ok(())
-            } else {
-                stream.write_all(&payload)
-            }
-        })
-        .map_err(|_| {
-            (
-                503,
-                "darkbloom_io_error",
-                "Failed writing request to local Darkbloom control API.".into(),
-            )
-        })?;
-    let max_total = MAX_LOOPBACK_HTTP_BYTES + 65_536;
-    let deadline = Instant::now() + LOOPBACK_IO_TIMEOUT;
-    let mut raw = Vec::new();
-    let mut hdr_info: Option<(usize, u16, bool, Option<usize>)> = None;
-    let mut buf = [0u8; 8192];
-    loop {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err((499, "darkbloom_cancelled", "Request cancelled.".into()));
-        }
-        if Instant::now() >= deadline {
-            return Err((
-                504,
-                "darkbloom_timeout",
-                "Timed out waiting for local Darkbloom control API.".into(),
-            ));
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if raw.len().saturating_add(n) > max_total {
-                    return Err((
-                        502,
-                        "darkbloom_response_too_large",
-                        "Darkbloom response exceeded 2 MiB limit.".into(),
-                    ));
-                }
-                raw.extend_from_slice(&buf[..n]);
-                if hdr_info.is_none()
-                    && let Some(he) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    let hdr_txt = String::from_utf8_lossy(&raw[..he]);
-                    let mut lines = hdr_txt.lines();
-                    let status: u16 = lines
-                        .next()
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse::<u16>().ok())
-                        .unwrap_or(502);
-                    let (mut chunked, mut cl) = (false, None);
-                    for l in lines {
-                        if let Some((k, v)) = l.split_once(':') {
-                            if k.eq_ignore_ascii_case("transfer-encoding")
-                                && v.to_ascii_lowercase().contains("chunked")
-                            {
-                                chunked = true;
-                            } else if k.eq_ignore_ascii_case("content-length") {
-                                let parsed = v.trim().parse::<usize>().map_err(|_| {
-                                    (
-                                        502,
-                                        "darkbloom_bad_response",
-                                        "Invalid Content-Length header from Darkbloom.".into(),
-                                    )
-                                })?;
-                                if parsed > MAX_LOOPBACK_HTTP_BYTES {
-                                    return Err((
-                                        502,
-                                        "darkbloom_response_too_large",
-                                        "Darkbloom response exceeded 2 MiB limit.".into(),
-                                    ));
-                                }
-                                cl = Some(parsed);
-                            }
-                        }
-                    }
-                    hdr_info = Some((he, status, chunked, cl));
-                }
-                if let Some((he, _, chunked, cl)) = hdr_info {
-                    let body_len = raw.len().saturating_sub(he + 4);
-                    if !chunked && cl.is_some_and(|need| body_len >= need) {
-                        break;
-                    }
-                    if chunked
-                        && raw.ends_with(b"\r\n\r\n")
-                        && decode_chunked_http(&raw[he + 4..]).is_ok()
-                    {
-                        break;
-                    }
-                }
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => {
-                return Err((
-                    503,
-                    "darkbloom_io_error",
-                    "Failed reading response from local Darkbloom control API.".into(),
-                ));
-            }
-        }
-    }
-    let Some((hdr_end, status, chunked, content_len)) = hdr_info else {
-        return Err((
-            502,
-            "darkbloom_bad_response",
-            "Malformed HTTP response from local Darkbloom control API.".into(),
-        ));
+    let auth = format!("Bearer {}", conn.token);
+    let limits = LoopbackHttpLimits {
+        max_header_bytes: 65_536,
+        max_body_bytes: MAX_LOOPBACK_HTTP_BYTES,
+        connect_timeout: LOOPBACK_CONNECT_TIMEOUT,
+        read_slice: Duration::from_millis(200),
+        reject_redirects: false,
+        deadline: Instant::now() + LOOPBACK_IO_TIMEOUT,
     };
-    let slice = &raw[hdr_end + 4..];
-    let body_bytes = if chunked {
-        decode_chunked_http(slice).map_err(|e| {
-            (
-                502,
-                "darkbloom_bad_response",
-                format!("Invalid chunked response: {e}"),
-            )
-        })?
-    } else if let Some(need) = content_len {
-        if slice.len() < need {
-            return Err((
-                502,
-                "darkbloom_bad_response",
-                "Truncated HTTP response from local Darkbloom control API.".into(),
-            ));
-        }
-        slice[..need].to_vec()
-    } else if slice.len() > MAX_LOOPBACK_HTTP_BYTES {
-        return Err((
-            502,
-            "darkbloom_response_too_large",
-            "Darkbloom response exceeded 2 MiB limit.".into(),
-        ));
-    } else {
-        slice.to_vec()
-    };
+    let resp = loopback_http_request_raw(
+        SocketAddr::from(([127, 0, 0, 1], conn.port)),
+        method,
+        path,
+        &[
+            ("Authorization", auth.as_str()),
+            ("Accept", "application/json"),
+        ],
+        &payload,
+        limits,
+        cancel,
+    )
+    .map_err(map_darkbloom_http_error)?;
+    let (status, body_bytes) = (resp.status, resp.body);
     if !(200..300).contains(&status) {
         let parsed = serde_json::from_slice::<Value>(&body_bytes).ok();
         let detail = parsed

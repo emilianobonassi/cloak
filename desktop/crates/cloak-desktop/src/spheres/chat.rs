@@ -1199,24 +1199,42 @@ fn build_posture_summary(
     door: &DoorGatewaySnapshot,
     narrow_320: bool,
 ) -> (String, PrivacyBadgeTone) {
+    build_posture_summary_for(
+        thread,
+        grant,
+        sess.security_profile,
+        sess.offline_session_enforced,
+        door,
+        narrow_320,
+    )
+}
+
+pub(super) fn build_posture_summary_for(
+    thread: Option<&ConversationThread>,
+    grant: Option<&ProjectGrant>,
+    security_profile: SecurityProfile,
+    offline_session_enforced: bool,
+    door: &DoorGatewaySnapshot,
+    narrow_320: bool,
+) -> (String, PrivacyBadgeTone) {
     let effective_route = thread
         .and_then(|t| t.locked_route.as_ref().map(|l| l.route_id.as_str()))
         .or_else(|| thread.map(|t| t.selected_route_id.as_str()))
         .unwrap_or("local");
     let paranoid_label;
     let base = if door.paranoid.enabled {
-        let tone = if sess.offline_session_enforced {
+        let tone = if offline_session_enforced {
             PrivacyBadgeTone::LocalOnly
         } else {
             PrivacyBadgeTone::AnonymousTor
         };
-        paranoid_label = if sess.offline_session_enforced {
+        paranoid_label = if offline_session_enforced {
             "Paranoid · Offline · RAM only".to_owned()
         } else {
             format!("Paranoid · {}", door.paranoid.status.pill_label)
         };
         (paranoid_label.as_str(), tone)
-    } else if sess.offline_session_enforced {
+    } else if offline_session_enforced {
         ("Strict Offline", PrivacyBadgeTone::LocalOnly)
     } else if effective_route == "external_local" {
         // PRD §7.3.5: Distinguish built-in on-device engine from an external loopback server.
@@ -1228,7 +1246,7 @@ fn build_posture_summary(
             ("On this device", PrivacyBadgeTone::LocalOnly)
         }
     } else {
-        match sess.security_profile {
+        match security_profile {
             SecurityProfile::LocalOnly => ("On this device", PrivacyBadgeTone::LocalOnly),
             SecurityProfile::AnonCloud => ("Anonymous cloud", PrivacyBadgeTone::AnonymousTor),
             SecurityProfile::PrivateCloud => ("Cloud allowed", PrivacyBadgeTone::PrivateCloud),

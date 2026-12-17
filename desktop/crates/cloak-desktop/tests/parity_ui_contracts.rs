@@ -971,6 +971,9 @@ fn cloud_and_work_route_contracts(cx: &mut TestAppContext) {
                 Some(CloakDestination::Work { sub, item_id: None })
             );
             assert!(window.find(dom_id).visible(), "{dom_id}");
+            if sub == WorkSubRoute::Darkbloom && !mac_silicon {
+                assert!(window.find("darkbloom-nonhost-actions").visible());
+            }
         });
         for &id in ids {
             assert!(
@@ -978,15 +981,9 @@ fn cloud_and_work_route_contracts(cx: &mut TestAppContext) {
                 "unknown {id}"
             );
             assert!(seen_work.insert(id.to_owned()));
-            if sub == WorkSubRoute::Darkbloom && !mac_silicon {
-                emit_inapplicable(
-                    id,
-                    "Darkbloom MLX host requires macOS Apple Silicon (MacOsAppleSiliconHostOnly); unavailable state verified.",
-                    tid,
-                );
-            } else {
-                emit_pass(id, tid);
-            }
+            // Darkbloom's Idle Earn page renders across all OSes (with darkbloom-nonhost-actions
+            // when Apple Silicon MLX hosting is unavailable); MLX hosting is tracked separately.
+            emit_pass(id, tid);
         }
     }
     assert_eq!(seen_work.len(), 17);

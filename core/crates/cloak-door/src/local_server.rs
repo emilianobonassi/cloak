@@ -546,10 +546,10 @@ async fn read_response_bounded(mut resp: reqwest::Response, max_bytes: usize) ->
 }
 
 #[derive(Debug, Default)]
-struct HealthProbeInfo {
-    status: Option<String>,
-    version: Option<String>,
-    body_json: Option<Value>,
+pub struct HealthProbeInfo {
+    pub status: Option<String>,
+    pub version: Option<String>,
+    pub body_json: Option<Value>,
 }
 
 async fn probe_server_health(http: &Client, base: &str) -> HealthProbeInfo {
@@ -608,7 +608,7 @@ async fn identify_server(http: &Client, base: &str, hint: &'static str, models: 
     }
 }
 
-fn classify_server_tag(raw: &str) -> Option<&'static str> {
+pub fn classify_server_tag(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tensorfold" => Some("TensorFold"),
         "mlx-serve" | "mlx_serve" => Some("mlx-serve"),
@@ -620,13 +620,13 @@ fn classify_server_tag(raw: &str) -> Option<&'static str> {
     }
 }
 
-fn identify_from_health(health: &HealthProbeInfo) -> Option<&'static str> {
+pub fn identify_from_health(health: &HealthProbeInfo) -> Option<&'static str> {
     let json = health.body_json.as_ref()?;
     let tag = json.get("server").or_else(|| json.get("engine")).and_then(Value::as_str)?;
     classify_server_tag(tag)
 }
 
-fn qualify_server_caveats(kind: &str, root: &Value, health: &HealthProbeInfo) -> (Option<String>, Vec<String>) {
+pub fn qualify_server_caveats(kind: &str, root: &Value, health: &HealthProbeInfo) -> (Option<String>, Vec<String>) {
     let mut caveats = vec!["External · Unverified".to_string()];
     let mut version = health.version.clone().or_else(|| {
         root.get("server_version").or_else(|| root.get("version")).and_then(Value::as_str).map(str::to_string)

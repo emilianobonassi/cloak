@@ -48,8 +48,8 @@ use gpui_kit::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{BufRead as _, BufReader, Read as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
@@ -1024,45 +1024,29 @@ enum HttpProbeOutcome {
 }
 
 fn probe_loopback_http_path(port: u16, path: &str, timeout: Duration) -> HttpProbeOutcome {
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let Ok(mut s) = TcpStream::connect_timeout(&addr, timeout) else {
-        return HttpProbeOutcome::Unreachable;
+    use cloak_core::darkbloom_mcp::{
+        LoopbackHttpError, LoopbackHttpLimits, loopback_http_request_raw,
     };
-    let _ = s.set_read_timeout(Some(timeout));
-    let _ = s.set_write_timeout(Some(timeout));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if s.write_all(req.as_bytes()).is_err() || s.flush().is_err() {
-        return HttpProbeOutcome::NotReady;
-    }
-    let mut buf = [0u8; 96];
-    let mut total = 0usize;
-    while total < buf.len() {
-        match s.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                total += n;
-                if buf[..total].contains(&b'\n') {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let mut parts = std::str::from_utf8(&buf[..total])
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("")
-        .split_whitespace();
-    let ok = parts.next().is_some_and(|p| p.starts_with("HTTP/1."))
-        && parts
-            .next()
-            .and_then(|c| c.parse::<u16>().ok())
-            .is_some_and(|c| (200..400).contains(&c));
-    if ok {
-        HttpProbeOutcome::Ready
-    } else {
-        HttpProbeOutcome::NotReady
+    let limits = LoopbackHttpLimits {
+        max_header_bytes: 16 * 1024,
+        max_body_bytes: 64 * 1024,
+        connect_timeout: timeout,
+        read_slice: timeout,
+        reject_redirects: false,
+        deadline: Instant::now() + timeout,
+    };
+    match loopback_http_request_raw(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        "GET",
+        path,
+        &[],
+        &[],
+        limits,
+        None,
+    ) {
+        Ok(resp) if (200..400).contains(&resp.status) => HttpProbeOutcome::Ready,
+        Err(LoopbackHttpError::Unreachable) => HttpProbeOutcome::Unreachable,
+        _ => HttpProbeOutcome::NotReady,
     }
 }
 
