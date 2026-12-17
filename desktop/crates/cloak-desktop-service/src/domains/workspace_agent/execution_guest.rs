@@ -2513,7 +2513,7 @@ impl ExecutionGuestController {
             if reason != "completed" {
                 self.push_frame_tag("cancel");
             }
-            self.push_frame_tag("destroy (writable layer wiped)");
+            self.push_frame_tag("session closed");
             self.destroyed_sessions_count = self.destroyed_sessions_count.saturating_add(1);
         }
     }
