@@ -93,6 +93,14 @@ struct PrivateCloudPane: View {
                         #endif
                         case .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
                             if let spec = Self.compatMeta[activeProvider] { compatSections(providerID: spec.id, keychain: spec.kc, route: spec.route, running: running, note: spec.note) }
+                        case .gray:
+                            GrayPane(
+                                mode: .cloud,
+                                settings: settings,
+                                supervisor: supervisor,
+                                isVisible: activeProvider == .gray,
+                                showFunds: showFunds
+                            )
                         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
                         case .orbio: if let orb = BreakUIStore.shared.cloudOrbioMode ?? AppDelegate.current?.orbioMode { OrbioPane(orbio: orb, settings: settings, supervisor: supervisor) }
                         case .openGradient: if let og = BreakUIStore.shared.cloudOpenGradientMode ?? AppDelegate.current?.openGradientMode { OpenGradientPane(og: og, settings: settings) }
@@ -361,7 +369,7 @@ struct PrivateCloudPane: View {
         guard settings.effectiveSecurityProfile.allowsAnyCloud else { return }
         let running = supervisor.phase == .running, tokenReady = !settings.tokenTor || running
         switch activeProvider {
-        case .wallets, .blackthorn, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .chutes:
+        case .wallets, .blackthorn, .pearl, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .gray, .chutes:
             break
         case .boundless: guard settings.walletTermsAccepted else { return }; Task { await wallet.ensureLoaded(); if tokenReady { await wallet.refresh() } }
         case .near: nearMode.traces.refreshAsync(); Task { await nearMode.refreshModels() }

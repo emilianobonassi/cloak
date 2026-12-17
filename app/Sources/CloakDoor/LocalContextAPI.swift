@@ -501,6 +501,7 @@ enum LocalContextAPI {
                 || sci.hasPrefix("cloak_notebook_")
                 || sci.hasPrefix("cloak_arkhai_")
                 || sci.hasPrefix("cloak_malibu_")
+                || sci.hasPrefix("cloak_gray_")
                 || sci.hasPrefix("cloak_yukon_")
                 || sci.hasPrefix("cloak_darkbloom_")
                 || sci.hasPrefix("cloak_swarm_")

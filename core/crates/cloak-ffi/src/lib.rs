@@ -22,6 +22,7 @@ macro_rules! ffi_params {
 
 mod blackthorn;
 mod dispatch;
+mod gray;
 mod handles;
 mod pqc;
 
@@ -426,7 +427,7 @@ mod tests {
 
     #[test]
     fn provider_registry_prime_catalog_openrouter_and_grants_ffi_roundtrip() {
-        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 21);
+        assert_eq!(call_ok("providers.list_definitions", json!({})).as_array().unwrap().len(), 22);
         let bt_dir = tempfile::tempdir().unwrap();
         let bt_status = call_ok(
             "blackthorn.status",
@@ -523,6 +524,62 @@ mod tests {
                 "offlineSessionEnforced": false,
                 "torRunning": false
             }),
+        );
+        let g_dir = tempfile::tempdir().unwrap();
+        let g_st = call_ok(
+            "gray.status",
+            json!({
+                "dataDir": g_dir.path(),
+                "securityProfile": "privateCloud",
+                "hasApiKey": false
+            }),
+        );
+        assert_eq!(g_st["mcpToolCount"], 4);
+        assert!(!g_dir.path().join("gray").exists(), "gray.status must be side-effect free");
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let g_saved = call_ok(
+            "gray.save_config",
+            json!({
+                "dataDir": g_dir.path(),
+                "routingMode": "interactive",
+                "trustedHosts": true,
+                "excludeRelayChanges": true,
+                "viaTor": true,
+                "pinRef": pin
+            }),
+        );
+        assert_eq!(g_saved["viaTor"], true);
+        assert_eq!(g_saved["pinRef"], pin);
+        // Persisted viaTor cannot be downgraded to direct HTTPS without Tor proxy.
+        call_err(
+            "gray.refresh_catalog",
+            json!({
+                "dataDir": g_dir.path(),
+                "securityProfile": "privateCloud",
+                "viaTor": false
+            }),
+        );
+        let g_val = call_ok(
+            "gray.validate_v29",
+            json!({
+                "baseUrl": "https://api.example.com/v1",
+                "protocol": "open_ai_chat",
+                "authHeader": "authorization"
+            }),
+        );
+        assert_eq!(g_val["readyToConnect"], true);
+        let g_bad = call_ok(
+            "gray.validate_v29",
+            json!({
+                "baseUrl": "https://api.example/v1",
+                "protocol": "open_ai_chat",
+                "authHeader": "authorization"
+            }),
+        );
+        assert_eq!(g_bad["readyToConnect"], false);
+        call_err(
+            "gray.validate_v29",
+            json!({ "baseUrl": "https://api.example.com/gray_key_secret" }),
         );
         let prime_m = call_ok("providers.privacy_matrix", json!({ "providerId": "prime_inference" }));
         assert!(prime_m["localSpendCapDisclaimer"].as_str().unwrap().contains("enforced locally") && !prime_m["modes"].as_array().unwrap().is_empty());

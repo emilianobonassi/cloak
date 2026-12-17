@@ -76,12 +76,14 @@ fn mode_first_taxonomy_prevents_false_unions_and_upstream_leakage() {
     assert!(!provider_matches_tags(&bt, &[CloudPrivacyTag::Standard]));
     assert!(!provider_matches_tags(&bt, &[CloudPrivacyTag::Unlinkable]));
 
-    // Boundless (Tor off), OpenRouter (ZDR off), Prime, DeepInfra, AkashML are Standard.
-    for id in ["boundless", "openrouter", "prime_inference", "deepinfra", "akashml", "malibu"] {
+    // Boundless (Tor off), OpenRouter (ZDR off), Prime, DeepInfra, AkashML, Malibu, Gray are Standard.
+    for id in ["boundless", "openrouter", "prime_inference", "deepinfra", "akashml", "malibu", "gray"] {
         let m = modes_of(id);
         assert!(provider_matches_tags(&m, &[CloudPrivacyTag::Standard]), "{id} should match Standard");
         assert!(!provider_matches_tags(&m, &[CloudPrivacyTag::Zdr]), "{id} must not claim ZDR by default");
     }
+    assert_eq!(reg.get("gray").unwrap().privacy_matrix.verification_status, VerificationStatus::ProofReceivedUnverified);
+    assert_eq!(reg.get("gray").unwrap().privacy_matrix.plaintext_access, PlaintextAccess::ServingHostOnly);
     assert_eq!(reg.get("akashml").unwrap().privacy_matrix.retention_policy.kind, RetentionPolicyKind::TransientWithErrorLogException { days: 30 });
 
     // Enabling Tor + OpenRouter ZDR + Venice All Tiers dynamically updates enforced tags.

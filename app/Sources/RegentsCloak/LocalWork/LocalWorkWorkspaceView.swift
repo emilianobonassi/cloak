@@ -355,6 +355,25 @@ struct LocalWorkWorkspaceView: View {
             )
         case .pearl:
             PearlWorkspaceView(settings: settings, supervisor: supervisor, isVisible: isVisible)
+        case .gray:
+            GrayPane(
+                mode: .work,
+                settings: settings,
+                supervisor: supervisor,
+                isVisible: isVisible,
+                onOpenCloudSettings: {
+                    AppDelegate.current?.settingsSelection.cloudProvider = .gray
+                    AppDelegate.current?.showMain(
+                        sphere: .cloudAndCredits,
+                        returnTo: .init(
+                            sphere: .localWork,
+                            localWorkTabRaw: LocalWorkTab.gray.rawValue,
+                            label: "Gray.ai"
+                        )
+                    )
+                },
+                onExternalURL: { confirmExternalURL = $0 }
+            )
         }
     }
 

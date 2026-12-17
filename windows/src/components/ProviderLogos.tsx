@@ -25,6 +25,7 @@ const ASSETS: Partial<Record<IntegrationLogoId, LogoAssetSpec>> = {
   deepinfra: { file: "deepinfra.svg" },
   akashml: { file: "akashml.svg", mono: true },
   malibu: { file: "malibu.png", tile: "round" },
+  gray: { file: "gray.svg", tile: "round" },
   pearl: { file: "pearl.svg", mono: true },
   darkbloom: { file: "darkbloom.svg" },
   antseed: { file: "antseed.svg", mono: true },

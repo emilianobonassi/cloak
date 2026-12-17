@@ -57,6 +57,8 @@ extension Chat {
             case .phala: "\(tokenRoute) · hardware-checked Phala gateway"
             case .blackthorn:
                 "Localhost bridge (127.0.0.1:\(settings.blackthornPort)) · GPU-only CC + 3-party MPC"
+            case .gray:
+                "\(settings.grayViaTor ? "Tor" : "Direct HTTPS") · MegaETH Gray.ai (Intel TDX gateway)"
             case .boundless: "\(tokenRoute) · Boundless\(settings.boundlessAttribution ? " · User-Agent: Cloak" : "")"
             default:
                 "\((activePay == .primeInference ? settings.primeTor : tokenUsesTor(for: conversation)) ? "Tor" : "Direct HTTPS") · \(activePay.title)"
@@ -85,6 +87,11 @@ extension Chat {
                 CloudSpendingSummary(
                     method: "Arcium Blackthorn API key",
                     detail: "Billed to your Blackthorn account via local E2EE bridge (127.0.0.1:\(settings.blackthornPort))."
+                )
+            case .gray:
+                CloudSpendingSummary(
+                    method: "MegaETH Gray.ai API key (gCREDIT)",
+                    detail: "Prepaid gCREDIT on MegaETH chain 4326 (1 gCREDIT = $1.00 USD; verify x-receipt-id via gray-lane-verify)."
                 )
             case .boundless: CloudSpendingSummary(method: "Tempo USDC.e wallet (Boundless)", detail: "Paid per request from your local Tempo deposit.")
             default: CloudSpendingSummary(method: activePay.title, detail: activePay.pickerSubtitle)

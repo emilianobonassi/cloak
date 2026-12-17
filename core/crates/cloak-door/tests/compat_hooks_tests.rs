@@ -216,3 +216,66 @@ fn malibu_hooks_enforce_n_equals_1_quota_mapping_and_opt_in_attribution_gate() {
     assert_eq!(busy_err.code, "malibu_no_ready_host");
     assert!(compat_postprocess(DoorRoute::Malibu, &cloud_cfg, 200, true, b"not-json").is_err());
 }
+
+#[test]
+fn gray_hooks_inject_routing_header_usage_and_extract_tdx_receipt_evidence() {
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let cfg = CloudRouteSettings {
+        gray_routing_mode: cloak_core::GrayRoutingMode::Interactive,
+        gray_trusted_hosts: true,
+        gray_exclude_relay_changes: true,
+        gray_via_tor: false,
+        gray_pin_ref: Some(pin.into()),
+        security_profile: SecurityProfile::PrivateCloud,
+        ..Default::default()
+    };
+    let req = compat_prepare_request(
+        DoorRoute::Gray,
+        &cfg,
+        "/chat/completions",
+        "POST",
+        Some(json!({ "model": "", "messages": [{"role": "user", "content": "hi"}], "stream": true })),
+    )
+    .unwrap();
+    assert_eq!(req.url, "https://api.gray.ai/v1/chat/completions");
+    let body = req.body.as_ref().unwrap();
+    assert_eq!(body["model"], json!("deepseek/deepseek-v4.1-flash"));
+    assert_eq!(body["stream_options"]["include_usage"], json!(true));
+    assert_eq!(req.headers.get("x-gray-client").map(String::as_str), Some("other-agent"));
+    let routing: serde_json::Value =
+        serde_json::from_str(req.headers.get("x-gray-routing").unwrap()).unwrap();
+    assert_eq!(routing["mode"], json!("interactive"));
+    assert_eq!(routing["trusted_hosts"], json!(true));
+    assert_eq!(routing["relay_changes"], json!("exclude"));
+    assert_eq!(routing["only"], json!([pin]));
+
+    // x-receipt-id is recorded honestly as ProofReceivedUnverified (never inline verified).
+    let hdrs = BTreeMap::from([("x-receipt-id".into(), "rcpt_tdx_demo_001".into())]);
+    let (_, ev) = compat_postprocess_with_evidence(
+        DoorRoute::Gray,
+        &cfg,
+        200,
+        false,
+        &hdrs,
+        br#"{"id":"chatcmpl-1","choices":[]}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        ev,
+        EvidenceStatus::ProofReceivedUnverified { ref kind, ref note }
+            if kind == "gray_tdx_receipt" && note.contains("rcpt_tdx_demo_001")
+    ));
+
+    // HTTP 402 maps to gray_insufficient_credits; 302 refuses redirect; 400 maps cleanly.
+    let err402 = compat_postprocess(
+        DoorRoute::Gray,
+        &cfg,
+        402,
+        false,
+        br#"{"error":{"code":"insufficient_credits","message":"balance empty"}}"#,
+    )
+    .unwrap_err();
+    assert_eq!(err402.code, "gray_insufficient_balance");
+    let err302 = compat_postprocess(DoorRoute::Gray, &cfg, 302, false, b"").unwrap_err();
+    assert_eq!(err302.code, "redirect_refused");
+}

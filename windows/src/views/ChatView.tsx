@@ -59,7 +59,7 @@ type BoxBack = NonNullable<RewordStop["back"]>;
 type ReadyReview = Extract<ChatTurnReview, { state: "ready" }>;
 const COMPAT_ROUTES = [
   "pearl", "blackthorn", "prime_inference", "openrouter", "engy", "deepinfra", "akashml",
-  "malibu", "antseed", "chutes", "orbio_incognito", "orbio_gateway",
+  "malibu", "gray", "antseed", "chutes", "orbio_incognito", "orbio_gateway",
   "opengradient_private", "opengradient_verified",
 ] as const;
 type CompatRoute = (typeof COMPAT_ROUTES)[number];
@@ -85,6 +85,7 @@ const SUGGESTED_PROVIDER: Record<Exclude<CloudRoute, "venice">, string> = {
   akashml: "AkashML · Direct cloud (30-day error log note)",
   malibu: "Malibu · Apple Silicon pool (1M free tokens/day, API key)",
   blackthorn: "Arcium Blackthorn · GPU-only CC + 3-party MPC (no CPU TEE)",
+  gray: "MegaETH Gray.ai · Intel TDX gateway (gCREDIT on MegaETH; hosts see plaintext)",
   antseed: "Antseed P2P · Local buyer proxy (127.0.0.1:8377), Base USDC deposit",
   chutes: "Chutes · Cloud inference with your API key",
   orbio_incognito: "Orbio Incognito · Encrypted private chat", orbio_gateway: "Orbio Gateway · Standard cloud sign-in",

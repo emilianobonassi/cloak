@@ -144,6 +144,14 @@ impl Parity070State {
             DoorRoute::DeepInfra => ("DeepInfra direct account", Some("Direct serving host (no gateway)".into()), false),
             DoorRoute::AkashMl => ("AkashML direct account", Some("Transient with up to 30-day error-log exception".into()), false),
             DoorRoute::Malibu => ("Malibu API key (1M free tokens/day)", Some("Apple Silicon pool; hosts see plaintext, no compute integrity proofs".into()), false),
+            DoorRoute::Gray => (
+                "Gray.ai gCREDIT (MegaETH)",
+                Some(concat!(
+                    "Intel TDX gateway · serving hosts see plaintext · ",
+                    "receipts verifiable via gray-lane-verify"
+                ).into()),
+                false,
+            ),
             DoorRoute::Antseed => (
                 "Antseed Base USDC buyer deposit",
                 Some("Local P2P buyer (127.0.0.1:8377); serving peers read prompt plaintext".into()),

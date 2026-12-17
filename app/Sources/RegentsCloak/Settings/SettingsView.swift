@@ -74,10 +74,13 @@ struct SettingsView: View {
     struct CloudPrivacyTaxonomy {
         struct Context: Encodable, Hashable {
             let torRunning, tokenTor, nearTor, orbioTor, primeTor, surplusRequireZdr, veniceAllTiers, openrouterRequireZdr, engyRequireZdr, primeShowGateway, chutesE2eeEnabled: Bool
+            let grayTor, grayTrustedHosts: Bool
             @MainActor init(settings: AppSettings, torRunning: Bool) {
                 self.torRunning = torRunning; self.tokenTor = settings.tokenTor; self.nearTor = settings.nearTor; self.orbioTor = settings.orbioTor; self.primeTor = settings.primeTor
                 self.surplusRequireZdr = settings.surplusRequireZDR; self.veniceAllTiers = settings.veniceAllTiers; self.openrouterRequireZdr = settings.openrouterRequireZDR
                 self.engyRequireZdr = settings.engyRequireZDR; self.primeShowGateway = settings.primeShowGatewayModels; self.chutesE2eeEnabled = settings.chutesE2EEEnabled
+                self.grayTor = settings.grayViaTor
+                self.grayTrustedHosts = settings.grayTrustedHosts
             }
         }
         struct Mode: Decodable, Identifiable, Hashable { let id, label: String; let runnable: Bool; let enforcedTags, upstreamTags: [CloudPrivacyTag]; let nonPrivacyBadge, caveat: String?; var enforcedSet: Set<CloudPrivacyTag> { Set(enforcedTags) } }
@@ -114,14 +117,15 @@ struct SettingsView: View {
             case .anonymous: [.zkapi]
             case .attested: [.near, .phala, .blackthorn, .orbio]
             case .zdrAndOblivious: [.openGradient, .venice, .surplus]
-            case .directAndGateway: [.pearl, .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl, .malibu]
+            case .directAndGateway:
+                [.pearl, .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl, .malibu, .gray]
             }
         }
     }
 
     enum CloudProviderTab: String, CaseIterable, Identifiable {
         case wallets, near, phala, blackthorn, boundless, venice, surplus, pearl, primeInference
-        case openRouter, engy, deepInfra, akashMl, malibu, chutes, orbio, openGradient, zkapi
+        case openRouter, engy, deepInfra, akashMl, malibu, gray, chutes, orbio, openGradient, zkapi
         var id: Self { self }
         private typealias Meta = (title: String, symbol: String, url: String?, tax: String)
         private var meta: Meta {
@@ -131,6 +135,7 @@ struct SettingsView: View {
             case .near: ("NEAR AI", "cpu", "https://cloud.near.ai", "near")
             case .phala: ("Phala", "memorychip", "https://phala.com", "phala")
             case .blackthorn: ("Blackthorn", "lock.shield", "https://www.arcium.com/blackthorn", "blackthorn")
+            case .gray: ("Gray.ai", "shield.lefthalf.filled", "https://gray.ai", "gray")
             case .surplus: ("Surplus", "chart.line.downtrend.xyaxis", "https://surplusintelligence.ai", "surplus")
             case .venice: ("Venice", "bolt.shield", "https://venice.ai", "venice")
             case .zkapi: ("Anon Inference", "theatermasks", "https://zkapi.openanonymity.ai", "zkapi")
@@ -152,13 +157,13 @@ struct SettingsView: View {
         var taxonomyID: String { meta.tax }
         static let allProviders: [CloudProviderTab] = [
             .zkapi, .near, .venice, .orbio, .phala, .blackthorn, .openGradient, .surplus,
-            .pearl, .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl, .malibu,
+            .pearl, .boundless, .engy, .openRouter, .primeInference, .deepInfra, .chutes, .akashMl, .malibu, .gray,
         ]
         func isAllowed(in profile: SecurityProfile) -> Bool {
             switch self {
             case .wallets: profile.allowsAnyCloud
             case .boundless, .surplus, .venice, .phala, .blackthorn, .pearl, .primeInference, .openRouter, .engy,
-                 .deepInfra, .akashMl, .malibu, .chutes, .orbio, .openGradient:
+                 .deepInfra, .akashMl, .malibu, .gray, .chutes, .orbio, .openGradient:
                 profile.allowsTokenInference
             case .near: profile.allowsNear
             case .zkapi: profile.allowsZkAPI

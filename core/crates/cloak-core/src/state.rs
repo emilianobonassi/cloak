@@ -427,6 +427,16 @@ pub struct CloakConfig {
     #[serde(default = "default_true_flag")]
     pub blackthorn_require_attestation: bool,
     #[serde(default)]
+    pub gray_routing_mode: crate::gray::GrayRoutingMode,
+    #[serde(default = "default_true_flag")]
+    pub gray_trusted_hosts: bool,
+    #[serde(default)]
+    pub gray_exclude_relay_changes: bool,
+    #[serde(default)]
+    pub gray_via_tor: bool,
+    #[serde(default)]
+    pub gray_pin_ref: Option<String>,
+    #[serde(default)]
     pub offline_session_enforced: bool,
     #[serde(default)]
     pub paranoid_mode_enabled: bool,
@@ -594,6 +604,11 @@ impl Default for CloakConfig {
             blackthorn_port: default_blackthorn_port(),
             blackthorn_tor: false,
             blackthorn_require_attestation: true,
+            gray_routing_mode: crate::gray::GrayRoutingMode::Standard,
+            gray_trusted_hosts: true,
+            gray_exclude_relay_changes: false,
+            gray_via_tor: false,
+            gray_pin_ref: None,
             offline_session_enforced: false,
             paranoid_mode_enabled: false,
             paranoid_saved_posture: None,

@@ -69,6 +69,8 @@
         { "url": "https://docs.arcium.com/blackthorn/*" },
         { "url": "https://github.com/arcium-hq/blackthorn-transparency" },
         { "url": "https://github.com/arcium-hq/blackthorn-transparency/*" },
+        { "url": "https://gray.ai" },
+        { "url": "https://gray.ai/*" },
         { "url": "https://zkapi.openanonymity.ai" },
         { "url": "https://chutes.ai" },
         { "url": "https://opengradient.ai" },

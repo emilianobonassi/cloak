@@ -1075,6 +1075,11 @@ pub struct CloudRouteSettings {
     pub blackthorn_port: u16,
     pub blackthorn_tor: bool,
     pub blackthorn_require_attestation: bool,
+    pub gray_routing_mode: cloak_core::GrayRoutingMode,
+    pub gray_trusted_hosts: bool,
+    pub gray_exclude_relay_changes: bool,
+    pub gray_via_tor: bool,
+    pub gray_pin_ref: Option<String>,
     pub spend_policy: SpendPolicy,
     pub security_profile: cloak_core::SecurityProfile,
 }
@@ -1090,6 +1095,8 @@ impl Default for CloudRouteSettings {
             blackthorn_port: cloak_core::BLACKTHORN_DEFAULT_PORT,
             blackthorn_tor: false,
             blackthorn_require_attestation: true,
+            gray_routing_mode: cloak_core::GrayRoutingMode::Standard, gray_trusted_hosts: true,
+            gray_exclude_relay_changes: false, gray_via_tor: false, gray_pin_ref: None,
             spend_policy: SpendPolicy::enabled_defaults(), security_profile: cloak_core::SecurityProfile::LocalOnly, } } }
 impl CloudRouteSettings {
     pub fn from_config(cfg: &CloakConfig) -> Self { Self { near_tor: cfg.firewall_snapshot.near_tor, near_require_signature: cfg.firewall_snapshot.near_require_signature,
@@ -1103,6 +1110,9 @@ impl CloudRouteSettings {
             pearl_residency: cfg.pearl_residency, pearl_custom_base_url: cfg.pearl_custom_base_url.clone(), pearl_tor: cfg.pearl_tor,
             blackthorn_port: cfg.blackthorn_port, blackthorn_tor: cfg.blackthorn_tor,
             blackthorn_require_attestation: cfg.blackthorn_require_attestation,
+            gray_routing_mode: cfg.gray_routing_mode, gray_trusted_hosts: cfg.gray_trusted_hosts,
+            gray_exclude_relay_changes: cfg.gray_exclude_relay_changes, gray_via_tor: cfg.gray_via_tor,
+            gray_pin_ref: cfg.gray_pin_ref.clone(),
             spend_policy: cfg.spend_policy.clone(), security_profile: cfg.security_profile(), } } }
 enum VenicePayer { Key(String), Wallet { address: String, key: WalletSigningKey } }
 /// The helper for `service` (NEAR or Phala), so a missing helper is named for the service asked.
@@ -1223,6 +1233,7 @@ impl CompositeUpstreamAdapter {
                 | DoorRoute::OrbioGateway
                 | DoorRoute::Pearl
                 | DoorRoute::Blackthorn
+                | DoorRoute::Gray
         )
     }
     fn map_orbio_err(e: cloak_core::OrbioError) -> DoorFailure {
@@ -1247,7 +1258,17 @@ impl CompositeUpstreamAdapter {
         if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
             return crate::openai_compat::CompatTransport::direct();
         }
-        let via_tor = if route == DoorRoute::PrimeInference { s.prime_tor } else if route == DoorRoute::Pearl { s.pearl_tor } else if matches!(route, DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito) { s.orbio_tor } else { s.token_tor }; if via_tor {
+        let via_tor = if route == DoorRoute::PrimeInference {
+            s.prime_tor
+        } else if route == DoorRoute::Pearl {
+            s.pearl_tor
+        } else if route == DoorRoute::Gray {
+            s.gray_via_tor
+        } else if matches!(route, DoorRoute::OrbioGateway | DoorRoute::OrbioIncognito) {
+            s.orbio_tor
+        } else {
+            s.token_tor
+        }; if via_tor {
             Ok(crate::openai_compat::CompatTransport::via_sender(self.venice_sender(true).await?, identity, true)) } else if let Ok(sender) = self.venice_sender(false).await {
             Ok(crate::openai_compat::CompatTransport::via_sender(sender, identity, false))
         } else {

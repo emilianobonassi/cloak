@@ -36,6 +36,7 @@ pub const COMPILED_ALLOWED_ORIGINS: &[(&str, &[&str])] = &[
             "https://bt-api.arcium.com",
         ],
     ),
+    ("gray", &["https://api.gray.ai", "https://gray.ai"]),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -44,7 +45,7 @@ pub enum ProviderId {
     Local, Near, Venice, Tempo, Surplus, Zkapi,
     PrimeInference, OpenRouter, Engy, DeepInfra, AkashMl, Malibu, Antseed, Chutes,
     OrbioIncognito, OrbioGateway,
-    OpenGradientPrivate, OpenGradientVerified, Phala, Pearl, Blackthorn,
+    OpenGradientPrivate, OpenGradientVerified, Phala, Pearl, Blackthorn, Gray,
     #[serde(untagged)] Custom(String),
 }
 
@@ -59,6 +60,7 @@ impl ProviderId {
             Self::OpenGradientPrivate => "opengradient_private",
             Self::OpenGradientVerified => "opengradient_verified", Self::Phala => "phala", Self::Pearl => "pearl",
             Self::Blackthorn => "blackthorn",
+            Self::Gray => "gray",
             Self::Custom(s) => s.as_str(),
         }
     }
@@ -76,6 +78,7 @@ impl ProviderId {
             DoorRoute::OpenGradientPrivate => Self::OpenGradientPrivate,
             DoorRoute::OpenGradientVerified => Self::OpenGradientVerified, DoorRoute::Phala => Self::Phala, DoorRoute::Pearl => Self::Pearl,
             DoorRoute::Blackthorn => Self::Blackthorn,
+            DoorRoute::Gray => Self::Gray,
         }
     }
     pub fn door_route(&self) -> Option<DoorRoute> {
@@ -92,6 +95,7 @@ impl ProviderId {
             Self::OpenGradientPrivate => DoorRoute::OpenGradientPrivate,
             Self::OpenGradientVerified => DoorRoute::OpenGradientVerified, Self::Phala => DoorRoute::Phala, Self::Pearl => DoorRoute::Pearl,
             Self::Blackthorn => DoorRoute::Blackthorn,
+            Self::Gray => DoorRoute::Gray,
             Self::Custom(_) => return None,
         })
     }
@@ -107,6 +111,7 @@ impl ProviderId {
             "opengradient_verified" | "opengradientverified" | "og_x402" => Self::OpenGradientVerified, "phala" => Self::Phala,
             "pearl" | "pearl_inference" => Self::Pearl,
             "blackthorn" | "arcium" | "arcium_blackthorn" => Self::Blackthorn,
+            "gray" | "gray_ai" | "grayai" | "megaeth_gray" => Self::Gray,
             other => Self::Custom(other.to_string()),
         }
     }
@@ -237,9 +242,27 @@ pub struct BundledPrivacyTaxonomy { #[serde(default)] pub tags: Vec<PrivacyTagMe
 pub struct RuntimePrivacyContext {
     pub tor_running: bool, pub token_tor: bool, pub near_tor: bool, pub orbio_tor: bool, pub prime_tor: bool,
     pub surplus_require_zdr: bool, pub venice_all_tiers: bool, pub openrouter_require_zdr: bool, pub engy_require_zdr: bool, pub prime_show_gateway: bool, pub chutes_e2ee_enabled: bool,
+    pub gray_tor: bool,
+    pub gray_trusted_hosts: bool,
 }
 impl Default for RuntimePrivacyContext {
-    fn default() -> Self { Self { tor_running: false, token_tor: true, near_tor: false, orbio_tor: false, prime_tor: false, surplus_require_zdr: true, venice_all_tiers: false, openrouter_require_zdr: false, engy_require_zdr: true, prime_show_gateway: true, chutes_e2ee_enabled: false } }
+    fn default() -> Self {
+        Self {
+            tor_running: false,
+            token_tor: true,
+            near_tor: false,
+            orbio_tor: false,
+            prime_tor: false,
+            surplus_require_zdr: true,
+            venice_all_tiers: false,
+            openrouter_require_zdr: false,
+            engy_require_zdr: true,
+            prime_show_gateway: true,
+            chutes_e2ee_enabled: false,
+            gray_tor: false,
+            gray_trusted_hosts: true,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
 pub struct EvaluatedProviderMode {
@@ -325,13 +348,16 @@ impl ProviderRegistry {
                     Some("notSurplusRequireZdr") => !ctx.surplus_require_zdr, Some("engyRequireZdr") => ctx.engy_require_zdr,
                     Some("notEngyRequireZdr") => !ctx.engy_require_zdr, Some("openrouterRequireZdr") => ctx.openrouter_require_zdr,
                     Some("notOpenrouterRequireZdr") => !ctx.openrouter_require_zdr, Some("primeShowGateway") => ctx.prime_show_gateway,
+                    Some("grayTrustedHosts") => ctx.gray_trusted_hosts, Some("notGrayTrustedHosts") => !ctx.gray_trusted_hosts,
                     _ => m.runnable_by_default,
                 };
                 if spec.provider_id == "chutes" && m.id == "https" && ctx.chutes_e2ee_enabled { runnable = false; }
                 let tor_active = match m.tor_gate.as_str() {
                     "required" => { if !ctx.tor_running { runnable = false; } ctx.tor_running }
                     "tokenTor" => ctx.token_tor && ctx.tor_running, "nearTor" => ctx.near_tor && ctx.tor_running,
-                    "orbioTor" => ctx.orbio_tor && ctx.tor_running, "primeTor" => ctx.prime_tor && ctx.tor_running, _ => false,
+                    "orbioTor" => ctx.orbio_tor && ctx.tor_running, "primeTor" => ctx.prime_tor && ctx.tor_running,
+                    "grayTor" => ctx.gray_tor && ctx.tor_running,
+                    _ => false,
                 };
                 let enforced: Vec<CloudPrivacyTag> = if runnable {
                     let mut s: Vec<CloudPrivacyTag> = m.base_enforced_tags.iter().copied().filter(|t| *t != CloudPrivacyTag::Standard).collect();
@@ -482,6 +508,18 @@ impl ProviderRegistry {
         items.push(entry("darkbloom", IntegrationSphere::Work, "Earn & Compute", "Darkbloom", "Serve idle Apple Silicon compute privately and earn rewards.", Some("https://darkbloom.dev"), true, false, MACOS_ONLY, &["earn", "idle", "compute", "gpu"]));
         items.push(entry("antseed", IntegrationSphere::Work, "Earn & Compute", "Antseed", "Peer-to-peer Colony inference marketplace for buying and selling compute.", Some("https://antseed.ai"), true, false, ALL_PLATFORMS, &["colony", "p2p", "seller", "compute"]));
         items.push(entry("malibu_host", IntegrationSphere::Work, "Earn & Compute", "Malibu", "Host Apple Silicon MLX inference on Malibu and monitor live pool capacity.", Some("https://malibu.tech/host"), true, false, MACOS_ONLY, &["malibu", "macprovider", "mlx", "host", "earn", "compute", "glm"]));
+        items.push(entry(
+            "gray_provider",
+            IntegrationSphere::Work,
+            "Earn & Compute",
+            "MegaETH Gray.ai",
+            "Connect an HTTPS Direct API (Standard v2.9) or BYOC enclave to supply inference on Gray and earn gCREDIT on MegaETH.",
+            Some("https://gray.ai/docs/api-provider-guide"),
+            true,
+            true,
+            ALL_PLATFORMS,
+            &["gray", "megaeth", "usdm", "gcredit", "direct-api", "byoc", "bedrock", "provide", "earn"],
+        ));
         items.push(entry(
             "visa",
             IntegrationSphere::Work,

@@ -76,7 +76,7 @@ struct WalletsPane: View {
         }
     }
     private static let compatKeychains: [(SettingsView.CloudProviderTab, ProviderKeychain)] = [
-        (.pearl, .pearl), (.blackthorn, .blackthorn), (.chutes, .chutes), (.primeInference, .prime),
+        (.pearl, .pearl), (.blackthorn, .blackthorn), (.gray, .gray), (.chutes, .chutes), (.primeInference, .prime),
         (.openRouter, .openrouter), (.engy, .engy), (.deepInfra, .deepinfra), (.akashMl, .akashml),
         (.malibu, .malibu), (.phala, .phala),
     ]
@@ -321,6 +321,7 @@ struct WalletsPane: View {
         case .deepInfra: "Direct OpenAI-compatible host"; case .akashMl: "Direct AkashML host · API key"; case .malibu: "Apple Silicon pool · 1M free tokens/day"
         case .pearl: "Prepaid USD · Dynamic /models · Global/EU"
         case .blackthorn: "GPU-only CC + 3-party MPC · No CPU TEE"
+        case .gray: "Intel TDX gateway · gCREDIT on MegaETH"
         }
     }
 
@@ -342,7 +343,7 @@ struct WalletsPane: View {
             if AppDelegate.current?.phalaMode.proof != nil { return .state("Verified", .ready) }
             if AppDelegate.current?.phalaMode.checkStop != nil { return .state("Check failed", .attention) }
             return compatStatus(.phala)
-        case .pearl, .blackthorn, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu:
+        case .pearl, .blackthorn, .gray, .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu:
             return compatStatus(provider)
         }
     }

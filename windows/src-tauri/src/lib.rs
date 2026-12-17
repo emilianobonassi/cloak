@@ -66,6 +66,7 @@ mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod 
 mod blackthorn;
 mod malibu;
 mod offline_data; mod orbio; mod parity_070; mod pearl; mod phone_companion; mod pins; mod platform_io;
+mod gray;
 mod monerium;
 mod recipes; mod regents_account; mod rewording; mod science; mod session_log; mod shielded_hw;
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod tacit; mod taskmarket_auth; mod trust_proofs;
@@ -773,6 +774,7 @@ impl CloakRuntime {
             DoorRoute::PrimeInference => !cfg.prime_tor,
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => !cfg.orbio_tor,
             DoorRoute::Pearl => !cfg.pearl_tor,
+            DoorRoute::Gray => !cfg.gray_via_tor,
             DoorRoute::Venice | DoorRoute::Surplus | DoorRoute::OpenRouter | DoorRoute::Engy
             | DoorRoute::DeepInfra | DoorRoute::AkashMl | DoorRoute::Malibu | DoorRoute::Chutes | DoorRoute::Phala
             | DoorRoute::OpenGradientPrivate | DoorRoute::OpenGradientVerified => !sw.token_tor,
@@ -2379,6 +2381,7 @@ fn prepare_cloud_request(request: &ChatTurnRequest, cfg: &CloakConfig, turn: &Pr
             DoorRoute::PrimeInference => cfg.prime_tor,
             DoorRoute::OrbioIncognito | DoorRoute::OrbioGateway => cfg.orbio_tor,
             DoorRoute::Pearl => cfg.pearl_tor,
+            DoorRoute::Gray => cfg.gray_via_tor,
             _ => fw.token_tor,
         },
         message: protected_prompt(&protected.data).ok_or_else(unreadable_message)?,
@@ -2472,6 +2475,7 @@ async fn resolve_compat_route_auth(
         DoorRoute::PrimeInference => cfg.prime_tor,
         DoorRoute::OrbioGateway => cfg.orbio_tor,
         DoorRoute::Pearl => cfg.pearl_tor,
+        DoorRoute::Gray => cfg.gray_via_tor,
         _ => cfg.firewall_snapshot.token_tor,
     };
     let key = if route == DoorRoute::OrbioGateway {
@@ -2819,7 +2823,8 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
         | DoorRoute::Chutes
         | DoorRoute::OrbioGateway
         | DoorRoute::Pearl
-        | DoorRoute::Blackthorn) => {
+        | DoorRoute::Blackthorn
+        | DoorRoute::Gray) => {
             let pid = route.as_str();
             let (via_tor, key) = match resolve_compat_route_auth(rt, cfg, route).await {
                 Ok(v) => v,
@@ -2841,6 +2846,7 @@ async fn dispatch_cloud_route(ctx: &CloudTurnCtx<'_>, on_reply: &Channel<String>
             if route == DoorRoute::OrbioGateway { base.push("Standard Cloud Gateway (not Incognito attested)"); }
             if route == DoorRoute::AkashMl { base.push("Transient · 30d error-log exception"); }
             if route == DoorRoute::Malibu { base.push("Apple Silicon pool · weight hashes only (no compute proof)"); }
+            if route == DoorRoute::Gray { base.push("Intel TDX gateway · serving hosts see plaintext"); }
             if route == DoorRoute::Pearl {
                 base.push(cfg.pearl_residency.label());
                 base.push(cloak_core::load_pearl_state(&rt.data_dir).profile.store_prompts.honesty_label());
@@ -3045,6 +3051,7 @@ fn record_cloud_usage_receipt(rt: &CloakRuntime, turn_id: &str, route: DoorRoute
         DoorRoute::DeepInfra => (FK::AccountCredit, CS::Unknown, nz, "DeepInfra"),
         DoorRoute::AkashMl => (FK::AccountCredit, CS::Unknown, nz, "AkashML"),
         DoorRoute::Malibu => (FK::AccountCredit, CS::Unknown, nz, "Malibu"),
+        DoorRoute::Gray => (FK::AccountCredit, CS::Unknown, nz, "Gray.ai gCREDIT"),
         DoorRoute::Antseed => (FK::WalletPayment, CS::Unknown, nz, "Antseed P2P (Base USDC)"),
         DoorRoute::Chutes => (FK::AccountCredit, CS::Unknown, nz, "Chutes (SN64)"),
         DoorRoute::OrbioIncognito => (FK::AccountCredit, CS::Unknown, nz, "Orbio Incognito (Attested)"),
@@ -3612,7 +3619,8 @@ rt_cmds! { async
             | DoorRoute::Chutes
             | DoorRoute::OrbioGateway
             | DoorRoute::Pearl
-            | DoorRoute::Blackthorn) => {
+            | DoorRoute::Blackthorn
+            | DoorRoute::Gray) => {
                 let (via_tor, api_key) = resolve_compat_route_auth(rt, &cfg, route).await?;
                 if via_tor && rt.vm_sender().is_none() { return Err(AppError::Runtime(format!("Start Cloak to load {} models over Tor.", route.display_name()))); }
                 let tr = if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
@@ -4248,6 +4256,7 @@ async fn get_provider_privacy_taxonomy(runtime: State<'_, Arc<CloakRuntime>>) ->
         surplus_require_zdr: cfg.surplus_require_zdr, venice_all_tiers: cfg.venice_all_tiers,
         openrouter_require_zdr: cfg.openrouter_require_zdr, engy_require_zdr: cfg.engy_require_zdr,
         prime_show_gateway: cfg.prime_show_gateway_models, chutes_e2ee_enabled: cfg.chutes_e2ee_enabled,
+        gray_tor: cfg.gray_via_tor, gray_trusted_hosts: cfg.gray_trusted_hosts,
     };
     Ok(serde_json::to_value(cloak_core::ProviderRegistry::bundled().evaluate_taxonomy(&ctx)).unwrap_or_else(|_| json!({})))
 }
@@ -5077,7 +5086,7 @@ tauri_async_cmd!(open_main_window(app: AppHandle, screen: String) -> Result<(), 
     "chat" | "local" | "local-models" | "library" | "websites" | "voice" | "inbox" | "profile" | "projects" | "offline"
     | "cloud" | "zkapi" | "apps" | "agentHome" | "activity" | "permissions" | "secrets-broker" | "memory"
     | "privateFunds" | "shieldedWallet" | "local-work" | "darkbloom" | "taskmarket" | "yukon"
-    | "arkhai" | "antseed" | "malibu" | "pearl" | "regents" | "regents:gallery" | "regents:today"
+    | "arkhai" | "antseed" | "malibu" | "gray" | "pearl" | "regents" | "regents:gallery" | "regents:today"
     | "regents:keyfleet" | "regents:patchbay" | "regents:siwa" | "regents:autolaunch"
     | "regents:techtree" | "regents:chainagent" | "regents:defend" | "regents:protocol"
     | "regents:mobile"
@@ -5872,7 +5881,8 @@ pub fn run() {
             opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
             science::science_action, science::notebooks_action,
             tacit::tacit_action, visa::visa_action, visa::visa_stop, visa::open_visa_url,
-            blackthorn::blackthorn_action, monerium::monerium_action, gnosis_vpn::gnosis_vpn_action,
+            blackthorn::blackthorn_action, gray::gray_action,
+            monerium::monerium_action, gnosis_vpn::gnosis_vpn_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

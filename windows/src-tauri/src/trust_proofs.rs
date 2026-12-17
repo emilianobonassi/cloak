@@ -158,6 +158,12 @@ pub fn build_turn_usage(route: DoorRoute, venice_pays: VenicePays, venice_cost: 
             "Billed to your Arcium Blackthorn credits via encrypted GPU-CC/MPC session (hard HTTP 402 when exhausted).",
             "Turn stopped or failed before Arcium Blackthorn completed.",
         ),
+        DoorRoute::Gray => unresolved(
+            "account_credit",
+            "Gray.ai gCREDIT (MegaETH)",
+            "Billed in gCREDIT (1 gCREDIT = $1.00 USD on MegaETH); verify x-receipt-id with gray-lane-verify.",
+            "Turn stopped or failed before Gray.ai completed.",
+        ),
         DoorRoute::Tempo => unresolved("wallet_payment", "Tempo USDC.e wallet (Boundless)", "Paid from your Tempo USDC.e channel.", "Turn stopped or failed before Boundless settled."),
         DoorRoute::Surplus => unresolved("wallet_payment", "Surplus Intelligence (Base USDC / API key)", "Routed through Surplus Intelligence (see per-turn routing receipt).", "Turn stopped or failed before Surplus Intelligence settled."),
         DoorRoute::Zkapi => unresolved("wallet_payment", "Ethereum ETH deposit (zkAPI)", "Deducted from your 30-day zkAPI ETH deposit.", "Turn stopped or failed before zkAPI settled."),

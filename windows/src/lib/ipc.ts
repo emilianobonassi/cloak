@@ -268,6 +268,7 @@ export const cloakIpc = {
     rpc("open_visa_url", { url, agentConnected }),
   blackthornAction: actionRpc("blackthorn_action"),
   gnosisVpnAction: actionRpc("gnosis_vpn_action"),
+  grayAction: actionRpc("gray_action"),
   secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),
   paranoidAction: actionRpc<Record<string, unknown>>("paranoid_action"),
   setParanoidMode: (enabled: boolean): Promise<T.AppStateSnapshot> => rpc("set_paranoid_mode", { enabled }),

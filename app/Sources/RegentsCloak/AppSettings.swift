@@ -55,6 +55,7 @@ final class AppSettings {
         case lastIMDSection
         case pearlResidency, pearlCustomBaseURL, pearlStorePrompts, pearlTor
         case blackthornPort, blackthornTor, blackthornRequireAttestation
+        case grayRoutingMode, grayTrustedHosts, grayExcludeRelayChanges, grayViaTor, grayPinRef
         case preferredMlxEngine, configuredCloudModels
         case showAgentTooltips
         case paranoidModeEnabled, paranoidSavedProfile, paranoidSavedTokenTor, paranoidSavedCover
@@ -269,7 +270,7 @@ final class AppSettings {
         case .surplus: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Surplus")
         case .tempo: profile.allowsTokenInference ? nil : profile.refusalMessage(for: "Boundless")
         case .primeInference, .openRouter, .engy, .deepInfra, .akashMl, .malibu, .antseed, .chutes,
-             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl, .blackthorn:
+             .orbioIncognito, .orbioGateway, .openGradientPrivate, .openGradientVerified, .phala, .pearl, .blackthorn, .gray:
             profile.allowsTokenInference ? nil : profile.refusalMessage(for: route.providerName)
         }
     }
@@ -343,6 +344,29 @@ final class AppSettings {
     var blackthornRequireAttestation: Bool {
         get { bool(\.blackthornRequireAttestation, .blackthornRequireAttestation, default: true) }
         set { write(\.blackthornRequireAttestation, .blackthornRequireAttestation, newValue) }
+    }
+    var grayRoutingMode: String {
+        get { string(\.grayRoutingMode, .grayRoutingMode, default: "standard") }
+        set { write(\.grayRoutingMode, .grayRoutingMode, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+    var grayTrustedHosts: Bool {
+        get { bool(\.grayTrustedHosts, .grayTrustedHosts, default: true) }
+        set { write(\.grayTrustedHosts, .grayTrustedHosts, newValue) }
+    }
+    var grayExcludeRelayChanges: Bool {
+        get { bool(\.grayExcludeRelayChanges, .grayExcludeRelayChanges) }
+        set { write(\.grayExcludeRelayChanges, .grayExcludeRelayChanges, newValue) }
+    }
+    var grayViaTor: Bool {
+        get { bool(\.grayViaTor, .grayViaTor) }
+        set { write(\.grayViaTor, .grayViaTor, newValue) }
+    }
+    var grayPinRef: String {
+        get { string(\.grayPinRef, .grayPinRef) }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            write(\.grayPinRef, .grayPinRef, trimmed)
+        }
     }
     var boundlessAttribution: Bool {
         get { read(\.boundlessAttribution, Self.boundlessAttribution(in:)) }
@@ -891,6 +915,16 @@ final class AppSettings {
                 reset(key, \.blackthornTor)
             case .blackthornRequireAttestation:
                 reset(key, \.blackthornRequireAttestation)
+            case .grayRoutingMode:
+                reset(key, \.grayRoutingMode)
+            case .grayTrustedHosts:
+                reset(key, \.grayTrustedHosts)
+            case .grayExcludeRelayChanges:
+                reset(key, \.grayExcludeRelayChanges)
+            case .grayViaTor:
+                reset(key, \.grayViaTor)
+            case .grayPinRef:
+                reset(key, \.grayPinRef)
             case .configuredCloudModels: reset(key, \.configuredCloudModels)
             case .paranoidModeEnabled: reset(key, \.paranoidModeEnabled)
             case .paranoidSavedProfile, .paranoidSavedTokenTor, .paranoidSavedCover, .paranoidSavedNeverReword, .paranoidSavedReview, .paranoidSavedBoundlessAttribution, .paranoidSavedDoorPayment:
@@ -955,11 +989,12 @@ enum DoorPayment: String, CaseIterable, Identifiable, Sendable {
 enum PayProvider: String, CaseIterable, Identifiable, Sendable {
     case venice, surplus, boundless, phala
     case orbioIncognito, orbioGateway, openGradientPrivate, openGradientVerified
-    case primeInference, openRouter, engy, deepInfra, akashMl, malibu, chutes, pearl, blackthorn
+    case primeInference, openRouter, engy, deepInfra, akashMl, malibu, gray, chutes, pearl, blackthorn
     var id: Self { self }
     var isCompat: Bool { ![.venice, .surplus, .boundless, .phala].contains(self) }
     var usesOrbioTor: Bool { self == .orbioIncognito || self == .orbioGateway }
     var usesPearlTor: Bool { self == .pearl }
+    var usesGrayTor: Bool { self == .gray }
     var usesTokenTor: Bool { !isCompat || self == .openGradientPrivate || self == .openGradientVerified }
     private typealias Meta = (route: Door.MacRoute, tab: SettingsView.CloudProviderTab, kc: ProviderKeychain?, model: String, title: String, short: String, sub: String)
     private var meta: Meta {
@@ -978,6 +1013,16 @@ enum PayProvider: String, CaseIterable, Identifiable, Sendable {
         case .deepInfra: (.deepInfra, .deepInfra, .deepinfra, "deepseek-ai/DeepSeek-V3", "DeepInfra", "DeepInfra", "Direct OpenAI host · API key")
         case .akashMl: (.akashMl, .akashMl, .akashml, "Meta-Llama-3-3-70B-Instruct", "AkashML", "AkashML", "Direct AkashML host · API key")
         case .malibu: (.malibu, .malibu, .malibu, "glm-5.3-flash-uncensored", "Malibu", "Malibu", "1M free tokens/day · API key")
+        case .gray:
+            (
+                .gray,
+                .gray,
+                .gray,
+                "deepseek/deepseek-v4.1-flash",
+                "MegaETH Gray.ai",
+                "Gray.ai",
+                "TDX gateway · gCREDIT on MegaETH"
+            )
         case .chutes: (.chutes, .chutes, .chutes, "deepseek-ai/DeepSeek-V3-0324", "Chutes", "Chutes", "HTTPS serving · API key")
         case .pearl: (.pearl, .pearl, .pearl, "", "Pearl Inference", "Pearl", "Prepaid USD · Dynamic /models")
         case .blackthorn:

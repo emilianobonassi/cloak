@@ -45,6 +45,7 @@ pub enum DoorRoute {
     Phala,
     Pearl,
     Blackthorn,
+    Gray,
 }
 
 type RouteMeta = (
@@ -71,7 +72,7 @@ impl DoorRoute {
         Self::PrimeInference, Self::OpenRouter, Self::Engy, Self::DeepInfra, Self::AkashMl, Self::Malibu, Self::Antseed, Self::Chutes,
         Self::OrbioIncognito, Self::OrbioGateway,
         Self::OpenGradientPrivate, Self::OpenGradientVerified, Self::Phala, Self::Pearl,
-        Self::Blackthorn,
+        Self::Blackthorn, Self::Gray,
     ];
 
     /// Parses any canonical route slug (`as_str`) or documented CLI alias into a [`DoorRoute`].
@@ -89,6 +90,7 @@ impl DoorRoute {
             "orbio" => Some(Self::OrbioIncognito),
             "opengradient" => Some(Self::OpenGradientPrivate),
             "arcium" | "arcium_blackthorn" => Some(Self::Blackthorn),
+            "gray_ai" | "grayai" | "megaeth_gray" => Some(Self::Gray),
             _ => None,
         }
     }
@@ -203,6 +205,17 @@ impl DoorRoute {
                     "(127.0.0.1:8000 -> bt-api.arcium.com; hard HTTP 402 when exhausted)."
                 ),
             ),
+            Self::Gray => (
+                "gray",
+                "MegaETH Gray.ai",
+                "Gray.ai",
+                "MegaETH Gray.ai · Confidential TEE Market",
+                "MegaETH Gray.ai",
+                "api.gray.ai",
+                true,
+                "Gray API key (gCREDIT)",
+                "Prepaid gCREDIT on MegaETH chain 4326 (1 gCREDIT = $1.00 USD; failed turns never charged).",
+            ),
         }
     }
 
@@ -299,7 +312,8 @@ impl SecurityProfile {
             | DoorRoute::OpenGradientVerified
             | DoorRoute::Phala
             | DoorRoute::Pearl
-            | DoorRoute::Blackthorn => {
+            | DoorRoute::Blackthorn
+            | DoorRoute::Gray => {
                 self.allows_token_inference()
             }
         }
@@ -583,7 +597,7 @@ mod tests {
             DoorRoute::DeepInfra, DoorRoute::AkashMl, DoorRoute::Malibu, DoorRoute::Antseed, DoorRoute::Chutes,
             DoorRoute::OrbioIncognito, DoorRoute::OrbioGateway,
             DoorRoute::OpenGradientPrivate, DoorRoute::OpenGradientVerified, DoorRoute::Phala,
-            DoorRoute::Pearl, DoorRoute::Blackthorn,
+            DoorRoute::Pearl, DoorRoute::Blackthorn, DoorRoute::Gray,
         ] {
             assert!(!local.allows_route(blocked) && local.route_refusal(blocked).is_some(), "LocalOnly must block {blocked:?}");
             assert!(!anon.allows_route(blocked) && anon.route_refusal(blocked).is_some(), "AnonCloud must block {blocked:?}");

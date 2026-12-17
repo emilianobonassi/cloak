@@ -575,6 +575,7 @@ pub fn dispatch(op: &str, params: Value) -> FfiResult {
         "providers" | "prime" | "catalog" | "openrouter" => dispatch_providers(op, params),
         "pearl" => dispatch_pearl(op, params),
         "blackthorn" => crate::blackthorn::dispatch(op, params, effective_science_policy),
+        "gray" => crate::gray::dispatch(op, params, effective_science_policy, ffi_runtime()),
         "opengradient" => dispatch_opengradient(op, params),
         "taskmarket" => dispatch_taskmarket(op, params),
         "bio" | "molecule" | "science" => dispatch_science(op, params),

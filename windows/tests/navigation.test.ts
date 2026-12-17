@@ -61,10 +61,12 @@ test("Cloud AI tabs filter live by security profile", () => {
     allowedCloudTabsForProfile("privateCloud"),
     [
       "wallets", "near", "phala", "blackthorn", "boundless", "venice", "surplus", "pearl",
-      "prime_inference", "openrouter", "engy", "deepinfra", "akashml", "malibu", "chutes",
-      "orbio", "opengradient", "zkapi",
+      "prime_inference", "openrouter", "engy", "deepinfra", "akashml", "malibu", "gray",
+      "chutes", "orbio", "opengradient", "zkapi",
     ],
   );
+  assert.equal(resolveCloudTab("gray", "anonCloud"), "wallets");
+  assert.equal(resolveCloudTab("gray", "privateCloud"), "gray");
   assert.equal(resolveCloudTab("malibu", "anonCloud"), "wallets");
   assert.equal(resolveCloudTab("malibu", "privateCloud"), "malibu");
   assert.equal(resolveCloudTab("pearl", "anonCloud"), "wallets");

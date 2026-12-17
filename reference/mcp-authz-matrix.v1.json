@@ -215,6 +215,14 @@
       "explicitRemoteAllowlist": [],
       "requiresProposalForMutations": true,
       "reviewedBy": "gnosis-vpn-private-rail"
+    },
+    {
+      "domainId": "gray",
+      "prefixes": ["cloak_gray_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "megaeth-gray-gpui"
     }
   ]
 }

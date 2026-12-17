@@ -31,6 +31,7 @@ import { CloudProviderLogo } from "../components/ProviderLogos";
 import { SurplusProviderSection } from "../components/SurplusProviderSection";
 import { OpenGradientSection } from "../components/OpenGradientSection";
 import { BlackthornCloudPanel } from "../components/BlackthornCloudPanel";
+import { GrayPanel } from "../components/GrayPanel";
 import { VeniceAccountCreditSection } from "../components/VeniceAccountCreditSection";
 import { WalletTermsGateCard, WalletTermsModal } from "../components/TermsGate";
 
@@ -303,6 +304,10 @@ export function PrivateCloudView({
     deepinfra: { rail: "Direct OpenAI-compatible host · API key", status: compatStatus("deepinfra") },
     akashml: { rail: "Direct AkashML host · API key", status: compatStatus("akashml") },
     malibu: { rail: "Apple Silicon pool · 1M free/day · API key", status: compatStatus("malibu") },
+    gray: {
+      rail: "Intel TDX gateway · gCREDIT on MegaETH",
+      status: creds?.configuredProviders?.includes("gray") ? pill("green", "Key saved") : mutedNote("Not set"),
+    },
   };
   const modesFor = (id: Exclude<CloudProviderTab, "wallets">) => taxonomy?.providers.find((p) => p.providerId === id)?.modes ?? [];
   const displayModeFor = (id: Exclude<CloudProviderTab, "wallets">) => { const r = modesFor(id).filter((m) => m.runnable); return (selectedTags.length ? r.find((m) => selectedTags.every((t) => m.enforcedTags.includes(t))) : r[0]) ?? r[0] ?? null; };
@@ -560,6 +565,21 @@ export function PrivateCloudView({
                 onCredentialsUpdated(u);
               }}
               onStateUpdated={onStateUpdated}
+              onAnnounce={onAnnounce}
+            />
+          )}
+          {activeTab === "gray" && (
+            <GrayPanel
+              mode="cloud"
+              state={state}
+              creds={creds}
+              torRunning={torRunning}
+              isVisible={activeTab === "gray"}
+              modes={modesFor("gray")}
+              onCredentialsUpdated={(u) => {
+                setCreds(u);
+                onCredentialsUpdated(u);
+              }}
               onAnnounce={onAnnounce}
             />
           )}
