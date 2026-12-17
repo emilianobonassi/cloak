@@ -60,7 +60,7 @@ macro_rules! rt_cmds {
     (emit $($n:ident ($($a:ident : $t:ty),*) -> $r:ty, |$app:ident, $rt:ident| $b:expr;)*) => { $(tauri_emit_cmd!($n($($a: $t),*) -> $r, |$app, $rt| $b);)* };
 }
 
-mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
+mod agent; mod agent_home_policy; mod agent_tasks; mod attachments; mod chat_history; mod clipboard_guard; pub mod contract;
 mod control; mod cover_traffic; mod diagnostics; mod expiry_care; mod feedback; mod funds; mod opengradient;
 mod library; mod local_memory; mod login_item; mod memory; mod near_traces; mod net_telemetry; mod secrets_broker;
 mod offline_data;
@@ -75,6 +75,7 @@ mod recipes; mod regents_account; mod rewording; mod session_log; mod shielded_h
 mod shielded_phase3; mod shielded_wallet; mod supertonic; mod taskmarket_auth; mod trust_proofs;
 mod wallet_vault; mod websites; mod workspace_agent; mod workspace_media; mod workspace_voice;
 mod zcash_vault; mod zcash_wallet;
+mod visa;
 
 use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 use chrono::Utc;
@@ -272,6 +273,7 @@ pub struct CloakRuntime {
     active_tripwire_reply: Mutex<Option<(String, oneshot::Sender<TripwireDecision>)>>,
     tripwire_gate: tokio::sync::Mutex<()>,
     workspace_runs: recipes::WorkspaceRuns, agent_tasks: agent_tasks::AgentTasks, guest_tor: agent_tasks::GuestTor,
+    pub(crate) project_agent: Arc<cloak_agent_client::AgentService>,
     chat_turns: Mutex<HashMap<Uuid, (DoorRoute, watch::Sender<bool>)>>, chat_identities: Mutex<HashMap<String, (DoorRoute, String, Instant)>>,
     downloads: Mutex<HashMap<String, Option<oneshot::Sender<DownloadStop>>>>, model_stop: Mutex<Option<ModelStopDto>>,
     quick_bar_refusal: Mutex<Option<String>>, update_found: Mutex<Option<String>>, trust_state: trust_proofs::TrustState,
@@ -535,6 +537,7 @@ impl CloakRuntime {
             managed_llama: Arc::new(ManagedLlamaRuntime::new()), tor_manager, helper, zkapi_client: Default::default(), door: Mutex::new(DoorStateDto::Closed),
             door_server: Default::default(), door_nudge: Default::default(), persisted_apps: Mutex::new(loaded_apps), tool_app_links: Default::default(),
             ui_activity: Default::default(), active_tripwire: Default::default(), active_tripwire_reply: Default::default(), tripwire_gate: Default::default(), workspace_runs: Default::default(), agent_tasks: Default::default(),
+            project_agent: agent::new_agent_service(cloak_agent_client::locate_agent_worker_binary()),
             guest_tor: Default::default(), chat_turns: Default::default(), chat_identities: Default::default(), downloads: Default::default(),
             model_stop: Default::default(), quick_bar_refusal: Default::default(), update_found: Default::default(), trust_state: Default::default(),
             expiry_nudge: Default::default(), parity, neural_pii, memory_governor, expiry_schedule: Default::default(), tempo_gate, surplus_gate,
@@ -1116,7 +1119,7 @@ impl CloakRuntime {
         let detected = LocalToolDetector::detect_installed(&self.home_dir, &base_url, &openai_base_url, None, true).into_iter().find(|t| t.id == spec.id)
             .unwrap_or_else(|| DetectedCodingTool { id: spec.id.into(), name: spec.name.into(), path: spec.binaries.first().copied().unwrap_or(spec.id).into(), wired: false, wsl: false });
         let one_time_api_key = generate_app_api_key();
-        let record = ConnectedAppRecord::new(spec.name, &one_time_api_key);
+        let mut record = ConnectedAppRecord::new(spec.name, &one_time_api_key);
         let pin_store = cloak_core::PinnedArtifactStore::open(&self.data_dir);
         let active_spec = pin_store.data.active_artifact_id.as_deref().and_then(|id| pin_store.export_connected_app_spec(id));
         let prime_profile = (spec.id == "prime-agent").then(|| self.current_prime_model_profile(&self.door_state.config()));
@@ -1125,6 +1128,9 @@ impl CloakRuntime {
         let linked = self.tool_app_links.lock().ok().and_then(|m| m.get(spec.id).copied());
         let old_ids: Vec<Uuid> = {
             let mut g = lock_state(&self.persisted_apps)?;
+            if let Some(prev) = g.iter().find(|r| Some(r.id) == linked || r.name == spec.name) {
+                record.policy = prev.policy.clone();
+            }
             let mut old: Vec<Uuid> = g.iter().filter(|r| r.name == spec.name || Some(r.id) == linked).map(|r| r.id).collect();
             for a in self.door_state.list_apps() { if a.name == spec.name && !old.contains(&a.id) { old.push(a.id); } }
             let mut next = g.clone();
@@ -1182,24 +1188,59 @@ impl CloakRuntime {
     pub fn wire_hermes_privacy_internal(&self, options: cloak_core::HermesWireOptions) -> Result<cloak_core::HermesWireOutcome, AppError> {
         let port = self.door_port();
         let (base_url, openai_base_url, mcp_url) = (format!("http://127.0.0.1:{port}"), format!("http://127.0.0.1:{port}/v1"), format!("http://127.0.0.1:{port}/v1/context/mcp"));
-        let existing_key = cloak_core::wired_hermes_api_key(&self.home_dir).filter(|k| self.door_state.list_apps().iter().any(|a| a.name == "Hermes") && !k.is_empty());
+        let existing_key = cloak_core::wired_hermes_api_key_for_profile(options.profile_name.as_deref(), &self.home_dir)
+            .or_else(|| cloak_core::wired_hermes_api_key(&self.home_dir))
+            .filter(|k| {
+                !k.is_empty()
+                    && self
+                        .persisted_apps
+                        .lock()
+                        .ok()
+                        .is_some_and(|apps| apps.iter().any(|r| r.name == "Hermes" && r.matches_key(k)))
+            });
         let api_key = match existing_key {
             Some(k) => k,
             None => {
+                let prev_policy = self
+                    .persisted_apps
+                    .lock()
+                    .ok()
+                    .and_then(|apps| apps.iter().find(|r| r.name == "Hermes").map(|r| r.policy.clone()));
                 let _ = self.remove_apps_matching_tool("hermes", "Hermes")?;
                 let created = self.create_connected_app_internal("Hermes".into())?;
-                if let Ok(id) = Uuid::parse_str(&created.app.id) && let Ok(mut links) = self.tool_app_links.lock() { links.insert("hermes".into(), id); }
+                if let Ok(id) = Uuid::parse_str(&created.app.id) {
+                    if let Some(policy) = prev_policy {
+                        let _ = self.update_app_policy(id, |p| *p = policy);
+                    }
+                    if let Ok(mut links) = self.tool_app_links.lock() {
+                        links.insert("hermes".into(), id);
+                    }
+                }
                 created.one_time_api_key
             }
         };
         let pin_store = cloak_core::PinnedArtifactStore::open(&self.data_dir);
         let active_spec = pin_store.data.active_artifact_id.as_deref().and_then(|id| pin_store.export_connected_app_spec(id));
-        cloak_core::wire_hermes(&options, &base_url, &openai_base_url, &mcp_url, &api_key, &self.home_dir, Some(&self.backups_dir()), cloak_core::TargetShell::current(), active_spec.as_ref())
-            .map_err(logged("apps", AppError::AgentWire))
+        let out = cloak_core::wire_hermes(
+            &options,
+            &base_url,
+            &openai_base_url,
+            &mcp_url,
+            &api_key,
+            &self.home_dir,
+            Some(&self.backups_dir()),
+            cloak_core::TargetShell::current(),
+            active_spec.as_ref(),
+        )
+        .map_err(logged("apps", AppError::AgentWire))?;
+        self.emit_apps_changed();
+        Ok(out)
     }
     pub fn unwire_hermes_privacy_internal(&self, profile_name: Option<String>) -> Result<bool, AppError> {
         let restored = cloak_core::unwire_hermes(profile_name.as_deref(), &self.home_dir, Some(&self.backups_dir())).map_err(logged("apps", AppError::AgentWire))?;
-        let removed = self.remove_apps_matching_tool("hermes", "Hermes")?;
+        let still_wired_elsewhere = cloak_core::wired_hermes_api_key(&self.home_dir).is_some();
+        let removed = if still_wired_elsewhere { false } else { self.remove_apps_matching_tool("hermes", "Hermes")? };
+        self.emit_apps_changed();
         Ok(restored || removed)
     }
     pub fn audit_hermes_cloud_migration_internal(&self, profile_name: Option<String>) -> cloak_core::HermesCloudAuditReport {
@@ -1706,6 +1747,7 @@ async fn sync_model_share_policy(data_dir: &Path, cfg: &CloakConfig) {
 
 fn teardown_restricted_cloud_integrations(app: &AppHandle, runtime: &CloakRuntime) {
     if let Some(sb) = app.try_state::<Arc<secrets_broker::SecretsBrokerManager>>() { sb.on_profile_changed(false); }
+    cloak_core::visa::stop();
     runtime.phone_companion.shutdown();
     runtime.regents_account.clear_pending();
 }
@@ -1863,12 +1905,17 @@ async fn update_firewall_rule(patch: FirewallRulePatch, app: AppHandle, runtime:
 tauri_rt_cmd!(get_neural_pii_status() -> NeuralPiiStatusSnapshot, |rt| Ok(rt.neural_pii.snapshot()));
 tauri_emit_cmd!(download_neural_pii_model() -> NeuralPiiStatusSnapshot, |app, rt| {
     require_clearnet_session(&rt.door_state.config(), "Smart masking model download")?;
-    update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = true)?;
-    rt.neural_pii.download_and_load().await.map_err(AppError::Model)
+    let snap = rt.neural_pii.download_and_load().await.map_err(AppError::Model)?;
+    if matches!(snap.status, cloak_core::NeuralPiiStatus::Ready) {
+        update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = true)?;
+    }
+    Ok(snap)
 });
-tauri_emit_cmd!(remove_neural_pii_model() -> NeuralPiiStatusSnapshot, |_app, rt| {
-    rt.update_and_save_cfg(|cfg| cfg.neural_pii = false)?;
-    let _ = rt.neural_pii.remove_model();
+tauri_emit_cmd!(remove_neural_pii_model() -> NeuralPiiStatusSnapshot, |app, rt| {
+    update_cfg_and_emit(&app, rt, |cfg| cfg.neural_pii = false)?;
+    if let cloak_core::NeuralPiiStatus::Failed { message } = rt.neural_pii.remove_model() {
+        return Err(AppError::Model(message));
+    }
     Ok(rt.neural_pii.snapshot())
 });
 tauri_emit_cmd!(update_spend_policy(patch: SpendPolicyPatch) -> AppStateSnapshot, |_app, rt| {
@@ -2144,16 +2191,35 @@ rt_cmds! { async
         if cfg.door_paused || app_uuid.is_some_and(|id| rt.door_state.list_apps().iter().any(|a| a.id == id && a.policy.is_paused)) {
             return Ok(DoorConnectionCheck { ok: false, status_code: 503, latency_ms: 0, model_count: 0, summary: "Paused · requests blocked".into() });
         }
-        let wired_key = if let Some(tid) = tool_id.filter(|s| !s.trim().is_empty()) {
+        let tool_id_clean = tool_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let wired_key = if let Some(tid) = tool_id_clean.clone() {
             let home = rt.home_dir.clone();
-            tokio::task::spawn_blocking(move || AgentAutoWirer::wired_api_key(&tid, &home)).await.ok().flatten()
+            tokio::task::spawn_blocking(move || {
+                if tid == "hermes" { cloak_core::wired_hermes_api_key(&home) } else { AgentAutoWirer::wired_api_key(&tid, &home) }
+            }).await.ok().flatten()
         } else { None };
+        if tool_id_clean.is_some() && wired_key.is_none() {
+            return Ok(DoorConnectionCheck {
+                ok: false,
+                status_code: 401,
+                latency_ms: 0,
+                model_count: 0,
+                summary: "Key missing in tool config · click Reconnect".into(),
+            });
+        }
         let live = verify_door_connection(port, wired_key.as_deref()).await;
         if !live.ok { return Ok(live); }
         let fw = &cfg.firewall_snapshot;
         let shield = if fw.block_secrets && fw.mask_entities { "Firewall on" } else if fw.block_secrets { "Secrets blocked" } else { "Firewall custom" };
         let models = if live.model_count > 0 { format!(" · {} models", live.model_count) } else { String::new() };
-        Ok(DoorConnectionCheck { ok: true, status_code: live.status_code, latency_ms: live.latency_ms, model_count: live.model_count, summary: format!("Working · {}ms{models} · {shield}", live.latency_ms) })
+        let label = if wired_key.is_some() { "Working" } else { "Reachable (key stored in app)" };
+        Ok(DoorConnectionCheck {
+            ok: true,
+            status_code: live.status_code,
+            latency_ms: live.latency_ms,
+            model_count: live.model_count,
+            summary: format!("{label} · {}ms{models} · {shield}", live.latency_ms),
+        })
     };
 }
 
@@ -2350,8 +2416,15 @@ async fn resolve_compat_route_auth(
     cfg: &CloakConfig,
     route: DoorRoute,
 ) -> Result<(bool, Option<String>), AppError> {
-    if matches!(route, DoorRoute::Antseed | DoorRoute::Blackthorn) {
+    if route == DoorRoute::Antseed {
         return Ok((false, Some(String::new())));
+    }
+    if route == DoorRoute::Blackthorn {
+        let saved = lock_state(&rt.credentials)
+            .ok()
+            .and_then(|c| c.provider_api_key("blackthorn").map(str::to_string))
+            .unwrap_or_default();
+        return Ok((false, Some(saved)));
     }
     let via_tor = match route {
         DoorRoute::PrimeInference => cfg.prime_tor,
@@ -4685,16 +4758,32 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         .map_err(|e| AppError::Runtime(format!("taskmarket open join error: {e}")))??;
     let cfg = rt.door_state.config();
     let live_policy = taskmarket_auth::observe_live_policy(rt, &cfg)?;
-    let (profile, tor_port, tor_unix) = (cfg.effective_security_profile(), rt.tor_manager.socks_addr().map(|a| a.port()), rt.tor_manager.status().unix_socks_path);
-    let effective_port = c.config.tor_socks_port.or(tor_port);
-    if c.config.security_profile != profile || c.config.tor_socks_port != effective_port || c.config.tor_socks_unix_path != tor_unix {
-        c.config.security_profile = profile; c.config.tor_socks_port = effective_port; c.config.tor_socks_unix_path = tor_unix.clone();
+    let (profile, tor_port, tor_unix) = (
+        cfg.effective_security_profile(),
+        rt.tor_manager.socks_addr().map(|a| a.port()),
+        rt.tor_manager.status().unix_socks_path,
+    );
+    let effective_port = tor_port;
+    let profile_changed = c.config.security_profile != profile;
+    if profile_changed
+        || c.config.tor_socks_port != effective_port
+        || c.config.tor_socks_unix_path != tor_unix
+    {
+        c.config.security_profile = profile;
+        c.config.tor_socks_port = effective_port;
+        c.config.tor_socks_unix_path = tor_unix.clone();
+        if profile_changed {
+            c.invalidate_cache();
+        }
         let _ = c.save_config();
     }
     if cloak_core::taskmarket::is_shared_taskmarket_action(action) {
         taskmarket_auth::authorize_shared_action(rt, app, &c, action, &params, &expected_binding, &live_policy).await?;
         let cancel_op_id = (action == "cancel_op").then(|| taskmarket_auth::parse_op_id(&params).ok()).flatten();
-        let corpus = matches!(action, "stage_and_check_artifact" | "abstract_task" | "draft_task_request")
+        let corpus = matches!(
+            action,
+            "stage_and_check_artifact" | "stage_inline_artifact" | "abstract_task" | "draft_task_request"
+        )
             .then(|| build_taskmarket_local_corpus(rt, &cfg))
             .unwrap_or_default();
         let ctx = cloak_core::taskmarket::TaskmarketDispatchCtx {
@@ -4728,7 +4817,8 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
         TaskmarketHostCmd::UpdateConfig(mut p) => {
             if app.is_some() && p.require_biometric_on_financial_ops == Some(false) {
                 return Err(AppError::Vault(format!(
-                    "{} verification is always required for consequential Taskmarket actions and cannot be disabled.",
+                    "{} verification is always required for Taskmarket actions that spend funds \
+                     or change agreements and cannot be turned off.",
                     taskmarket_auth::owner_auth_os_label()
                 )));
             }
@@ -4781,7 +4871,7 @@ pub(crate) async fn run_taskmarket_action_with_app(rt: &CloakRuntime, app: Optio
                 taskmarket_auth::verify_owner_and_recheck_epoch(rt, app_ref, &prompt, &live_policy).await?;
             }
             let pk = load_cloud_wallet_key(rt, &kind, "unsupported Cloak wallet kind")?;
-            tm_val(c.import_dedicated_wallet(pk.to_string())?)
+            tm_val(c.reuse_cloak_wallet(pk.to_string())?)
         }
         TaskmarketHostCmd::BaseTransferTor { source_kind, gas_sponsor_kind, chain_id, to, asset, amount_atomic } => {
             if gas_sponsor_kind.as_deref().is_some_and(|s| !s.trim().is_empty()) {
@@ -5566,7 +5656,9 @@ fn shutdown_app_resources(app: &AppHandle, cancel_imports: bool) {
     if cancel_imports && let Some(i) = app.try_state::<websites::ActiveImport>() { i.cancel_all(); }
     if let Some(rt) = app.try_state::<Arc<CloakRuntime>>() {
         let dir = rt.data_dir.clone();
+        let project_agent = Arc::clone(&rt.project_agent);
         tauri::async_runtime::block_on(async move {
+            let _ = project_agent.clear().await;
             let _ = cloak_model_share::runtime::global_share_runtime().stop_transfers(&dir, None).await;
         });
         rt.shutdown_subprocesses();
@@ -5795,27 +5887,12 @@ pub fn run() {
             parity_070::get_active_permission_prompt, parity_070::respond_permission_prompt, parity_070::preview_permission_hud, parity_070::export_intelligence_backup_v2, parity_070::restore_intelligence_backup_v2,
             regents_account::get_regents_account_state, regents_account::start_regents_device_link, regents_account::poll_regents_device_link, regents_account::cancel_regents_device_link, regents_account::open_regents_device_link_browser, regents_account::refresh_regents_account, regents_account::disconnect_regents_account, regents_account::list_regents_techtree_orders, regents_account::download_regents_techtree_package,
             phone_companion::get_phone_companion_status, phone_companion::create_phone_pairing_invite, phone_companion::approve_phone_pairing, phone_companion::revoke_phone_pairing, phone_companion::stage_phone_guardian_vault, phone_companion::clear_phone_guardian_vault, phone_companion::cancel_phone_approval, phone_companion::ack_phone_transfer,
-            phone_companion::list_mesh_peers,
-            phone_companion::pair_mesh_peer,
-            phone_companion::unpair_mesh_peer,
-            regents_work,
-            regents_agent,
-            regents_companion,
-            open_regents_url,
-            yukon_read,
-            yukon_preflight_scan,
-            yukon_inspect_checkout,
-            yukon_ops,
-            open_yukon_url,
-            taskmarket_action,
-            arkhai_action,
-            agent_home_action,
-            fetch_antscan_marketplace,
-            orbio::orbio_action,
-            opengradient::opengradient_action,
-            pearl::pearl_action,
-            blackthorn::blackthorn_action,
-            secrets_broker::secrets_broker_action,
+            phone_companion::list_mesh_peers, phone_companion::pair_mesh_peer, phone_companion::unpair_mesh_peer,
+            regents_work, regents_agent, regents_companion, open_regents_url, yukon_read, yukon_preflight_scan,
+            yukon_inspect_checkout, yukon_ops, open_yukon_url, taskmarket_action, arkhai_action, agent_home_action,
+            agent::project_agent_action, fetch_antscan_marketplace, orbio::orbio_action,
+            opengradient::opengradient_action, pearl::pearl_action, secrets_broker::secrets_broker_action,
+            visa::visa_action, visa::visa_stop, visa::open_visa_url, blackthorn::blackthorn_action,
         ])
         .build(tauri::generate_context!()).expect("error while building Regents Cloak")
         .run(|app, event| { if let tauri::RunEvent::Exit = event { shutdown_app_resources(app, true); } });

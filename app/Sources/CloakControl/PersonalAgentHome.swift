@@ -502,6 +502,7 @@ public struct WorkProposal: Codable, Equatable, Hashable, Identifiable, Sendable
         "cloak_antseed_propose_action",
         "antseed.payout_link",
         "antseed.value_action",
+        "agent_patch_apply",
     ]
 
     public var requiresApprovalBindingV3: Bool {

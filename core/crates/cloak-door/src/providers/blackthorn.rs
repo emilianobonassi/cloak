@@ -132,7 +132,8 @@ impl OpenAiCompatHooks for BlackthornHooks {
                     },
                     if key_refused {
                         format!(
-                            "Blackthorn rejected your API key. Run `blackthorn login` or update your key from {BLACKTHORN_PORTAL_URL}.{suffix}"
+                            "Blackthorn rejected your API key. Run `blackthorn login` or update \
+                             your key from {BLACKTHORN_PORTAL_URL}.{suffix}"
                         )
                     } else {
                         format!(
@@ -145,7 +146,8 @@ impl OpenAiCompatHooks for BlackthornHooks {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "blackthorn_unavailable",
                 format!(
-                    "Arcium Blackthorn bridge (127.0.0.1:{port}) or GPU engine is busy/unavailable. Ensure `blackthorn serve` is running.{suffix}"
+                    "Arcium Blackthorn bridge (127.0.0.1:{port}) or GPU engine is busy/unavailable. \
+                     Ensure `blackthorn serve` is running.{suffix}"
                 ),
             ),
             _ => DoorFailure::new(

@@ -5,9 +5,20 @@ import test from "node:test";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const readRel = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8");
+const TASKMARKET_UI_FILES = [
+  "src/components/TaskmarketWorkbench.tsx",
+  "src/components/taskmarket/helpers.ts",
+  "src/components/taskmarket/primitives.tsx",
+  "src/components/taskmarket/ExploreTab.tsx",
+  "src/components/taskmarket/WorkAndRequestTabs.tsx",
+  "src/components/taskmarket/Modals.tsx",
+  "src/components/taskmarket/TapAndBountyUI.tsx",
+] as const;
 
-test("Tier B-6: LocalWorkView enforces fail-closed Windows Hello / Linux Polkit with zero Hold-to-Confirm fallback", () => {
-  const view = readRel("src/views/LocalWorkView.tsx");
+test("Tier B-6: TaskmarketWorkbench & LocalWorkView enforce Windows Hello / Linux Polkit with zero Hold-to-Confirm fallback", () => {
+  const view = TASKMARKET_UI_FILES.map(readRel).join("\n");
+  const localWork = readRel("src/views/LocalWorkView.tsx");
+  assert.doesNotMatch(localWork, /HoldToConfirmButton|cloak-tm-hold-confirm|cloak-tm-confirm-input/);
 
   // Hold-to-Confirm & typed CONFIRM fallback MUST be completely removed from Taskmarket approval.
   assert.doesNotMatch(view, /HoldToConfirmButton/);
@@ -67,6 +78,9 @@ test("Tier B-6: Tauri backend enforces fail-closed confirm_owner_for with zero u
     "\"pin_withdrawal\"",
     "\"import_wallet\"",
     "\"apply_reintegration\"",
+    "\"tap_enrol\"",
+    "\"tap_import_key\"",
+    "\"tap_remove_key\"",
   ]) {
     assert.ok(authRs.includes(needle), `taskmarket_auth.rs missing required guard: ${needle}`);
   }

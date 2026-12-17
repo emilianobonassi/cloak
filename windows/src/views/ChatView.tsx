@@ -41,6 +41,7 @@ import { ConfirmModal, Modal, StatusPill } from "../components/Controls";
 import { AlertBanner, CollapsiblePills, DictationButton, ModelProgressStrip, ProgressBar, SubtlePanel } from "../components/primitives";
 import { TaskCard, taskEndTitle } from "../components/TaskCard";
 import { MessageText, Pane, WordingPanes } from "../components/WordingPanes";
+import { AgentView } from "./AgentView";
 
 const ProjectsModal = lazy(() => import("../components/ProjectsModal").then((m) => ({ default: m.ProjectsModal })));
 const CodingAgentQuickstartModal = lazy(() => import("../components/CodingAgentQuickstartModal").then((m) => ({ default: m.CodingAgentQuickstartModal })));
@@ -235,6 +236,7 @@ export function ChatView({
 }: ChatViewProps) {
   const zkapiReady = Boolean(phase3Status?.zkapiReady), cloakRunning = phase3Status?.torState === "running" && phase3Status?.vmState === "running";
   const cloudStop = phase3Status ? firstStop(phase3Status) : null, tempoAvailable = Boolean(credentialsStatus?.senderSidecarAvailable), isLocalProfile = state.securityProfile === "localOnly";
+  const [workspaceTab, setWorkspaceTab] = useState<"chat" | "agent">("chat");
   const [startingAgain, setStartingAgain] = useState(false), [pickedRoute, setPickedRoute] = useState<DoorRoute>(() => (!routeAllowedInProfile(state.defaultRoute, state.securityProfile) || (state.defaultRoute === "tempo" && !tempoAvailable) ? "local" : state.defaultRoute));
   const chat = history.openChat, { messages } = chat, [visibleLimit, setVisibleLimit] = useState(WINDOW_STEP);
   const [readingModels, setReadingModels] = useState(false), sending = chat.pending !== null || readingModels, [starting, setStarting] = useState<string | null>(null);
@@ -730,10 +732,76 @@ export function ChatView({
       <div className="@container flex min-w-0 flex-1 flex-col gap-4">
         <header className="space-y-2 pb-2 border-b border-hairline">
           <div className="flex flex-wrap items-center gap-2">
-            {onToggleDrawer && <button type="button" aria-label={drawerOpen ? "Hide chats sidebar" : "Show chats sidebar"} aria-expanded={drawerOpen} title={`${drawerOpen ? "Hide" : "Show"} chats sidebar (Ctrl+Alt+S)`} onClick={onToggleDrawer} className={`inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[7px] border cursor-pointer transition-colors ${drawerOpen ? "border-strong bg-active text-ink" : "border-hairline bg-card text-sec hover:bg-hover hover:text-ink"}`}><PanelLeft aria-hidden="true" className="h-4 w-4" /></button>}
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-              <CloudProviderPicker state={state} route={route} chatStarted={chatStarted} switchesHere={switchesHere} tempoAvailable={tempoAvailable} credentialsStatus={credentialsStatus} phase3Status={phase3Status} onSelectRoute={chooseRoute} onConfigureProvider={(tab) => onOpenPrivateCloud(tab)} onOpenLocalModels={onOpenLocalModels} />
+            {onToggleDrawer && workspaceTab === "chat" && (
+              <button
+                type="button"
+                aria-label={drawerOpen ? "Hide chats sidebar" : "Show chats sidebar"}
+                aria-expanded={drawerOpen}
+                title={`${drawerOpen ? "Hide" : "Show"} chats sidebar (Ctrl+Alt+S)`}
+                onClick={onToggleDrawer}
+                className={[
+                  "inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center",
+                  "rounded-[7px] border cursor-pointer transition-colors",
+                  drawerOpen
+                    ? "border-strong bg-active text-ink"
+                    : "border-hairline bg-card text-sec hover:bg-hover hover:text-ink",
+                ].join(" ")}
+              >
+                <PanelLeft aria-hidden="true" className="h-4 w-4" />
+              </button>
+            )}
+            <div
+              role="tablist"
+              aria-label="Chat workspace mode"
+              className="inline-flex shrink-0 items-center rounded-[8px] border border-hairline bg-subtle p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={workspaceTab === "chat"}
+                data-testid="chat.tab.chat"
+                onClick={() => setWorkspaceTab("chat")}
+                className={[
+                  "rounded-[6px] px-2.5 py-1 text-[12px] font-medium cursor-pointer transition-colors",
+                  workspaceTab === "chat"
+                    ? "bg-card text-ink shadow-xs"
+                    : "text-sec hover:text-ink",
+                ].join(" ")}
+              >
+                Chat
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={workspaceTab === "agent"}
+                data-testid="chat.tab.agent"
+                onClick={() => setWorkspaceTab("agent")}
+                className={[
+                  "rounded-[6px] px-2.5 py-1 text-[12px] font-medium cursor-pointer transition-colors",
+                  workspaceTab === "agent"
+                    ? "bg-card text-ink shadow-xs"
+                    : "text-sec hover:text-ink",
+                ].join(" ")}
+              >
+                Agent
+              </button>
             </div>
+            {workspaceTab === "chat" && (
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                <CloudProviderPicker
+                  state={state}
+                  route={route}
+                  chatStarted={chatStarted}
+                  switchesHere={switchesHere}
+                  tempoAvailable={tempoAvailable}
+                  credentialsStatus={credentialsStatus}
+                  phase3Status={phase3Status}
+                  onSelectRoute={chooseRoute}
+                  onConfigureProvider={(tab) => onOpenPrivateCloud(tab)}
+                  onOpenLocalModels={onOpenLocalModels}
+                />
+              </div>
+            )}
             <div className="flex flex-wrap shrink-0 items-center gap-1.5">
               {(threadUsage.totalTokens > 0 || threadUsage.costMicroUsd > 0) && <button type="button" onClick={() => onOpenPrivateCloud()} title="Thread usage summary · Open Private Cloud & Cloud Spend Activity" className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-subtle px-2.5 py-1 text-[11px] font-medium tabular-nums text-sec cursor-pointer hover:bg-hover">{threadUsage.totalTokens > 0 && <span>{formatInt(threadUsage.totalTokens)} tok</span>}{threadUsage.costMicroUsd > 0 && <span className="text-ink">{formatMicroUsd(threadUsage.costMicroUsd)}</span>}</button>}
               {route === "near" && nearTraceTurns.length > 0 && <button type="button" disabled={traceBusy} aria-label={chatTraceExported ? "Remove Trace" : "Export Trace"} onClick={() => void handleToggleChatTrace()} title={chatTraceExported ? "Remove this chat's exported trace from the Traces folder" : "Export this NEAR chat as a local trace file"} className="cloak-btn-secondary inline-flex items-center gap-1.5"><Download aria-hidden="true" className="h-3.5 w-3.5" /><span className="hidden @[640px]:inline whitespace-nowrap">{chatTraceExported ? "Remove Trace" : "Export Trace"}</span></button>}
@@ -742,6 +810,7 @@ export function ChatView({
               <button type="button" className="cloak-btn-secondary inline-flex items-center gap-1.5" aria-label="Delete this chat" disabled={!chatStarted || history.busy} title="Delete this chat" onClick={() => setDeleting(chat.id)}><Trash2 aria-hidden="true" className="h-3.5 w-3.5" /><span className="hidden @[640px]:inline whitespace-nowrap">Delete</span></button>
             </div>
           </div>
+          {workspaceTab === "chat" && (
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <Cpu aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted" /><label htmlFor="chat-model-select" className="sr-only">Active model</label>
@@ -756,9 +825,29 @@ export function ChatView({
             {state.securityProfile === "privateCloud" && <button type="button" aria-haspopup="dialog" onClick={() => { setSuggesting(true); setSuggestions(null); cloakIpc.smartPrivateSuggestions().then(setSuggestions, (e: unknown) => { setSuggesting(false); fail(e); }); }} className="inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium leading-snug text-sec cursor-pointer hover:underline"><Sparkles aria-hidden="true" className="h-3 w-3" />Suggestions</button>}
             {(() => { const hint = starting !== null ? `Starting ${starting}…` : chatModel !== undefined ? `Choosing a different model starts a new chat with ${DOOR_ROUTE_META[route].label}.` : server ? "This server may forward requests." : (activeChoice?.detail ?? ""); return <p id="chat-model-hint" title={hint || undefined} dir="auto" className="min-w-0 text-right text-[11.5px] leading-snug text-muted">{hint}</p>; })()}
           </div>
+          )}
         </header>
 
-        <div className="grid min-h-0 flex-1 grid-rows-[1fr_auto] gap-4 overflow-y-auto overscroll-contain @3xl:grid-cols-[1fr_256px] @3xl:grid-rows-1">
+        <div className={workspaceTab === "agent" ? "flex min-h-0 flex-1 flex-col" : "hidden"} aria-hidden={workspaceTab !== "agent"}>
+          <AgentView
+            state={state}
+            catalog={catalog}
+            managed={managed}
+            isVisible={workspaceTab === "agent"}
+            onRefreshState={onRefreshState}
+            onManagedUpdated={setManaged}
+            onOpenLocalModels={onOpenLocalModels}
+            onAnnounce={onAnnounce}
+          />
+        </div>
+
+        <div
+          className={[
+            workspaceTab === "chat" ? "grid" : "hidden",
+            "min-h-0 flex-1 grid-rows-[1fr_auto] gap-4 overflow-y-auto overscroll-contain",
+            "@3xl:grid-cols-[1fr_256px] @3xl:grid-rows-1",
+          ].join(" ")}
+        >
           <div className="flex min-w-0 flex-col gap-3 @3xl:min-h-0">
             <div ref={transcriptRef} onScroll={(e) => { const el = e.currentTarget; nearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 64; }} className={`cloak-card flex-1 overflow-y-auto overscroll-contain p-4 @max-3xl:[contain:size] ${preview ? "@max-3xl:min-h-16" : "@max-3xl:min-h-32"}`} aria-label="Conversation transcript">
               <div className="mx-auto flex min-h-full w-full max-w-[780px] flex-col space-y-3">

@@ -146,13 +146,19 @@ pub fn blackthorn_mcp_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "cloak_blackthorn_list_models",
-            "List verified Arcium Blackthorn confidential GPU models, weights SHA-256 tree digests, context limits, and live bridge models.",
+            concat!(
+                "List verified Arcium Blackthorn confidential GPU models, ",
+                "weights SHA-256 tree digests, context limits, and live bridge models.",
+            ),
             &[],
             json!({}),
         ),
         tool_def(
             "cloak_blackthorn_quote",
-            "Run a zero-spend pre-flight quote and Privacy Shield check for a Blackthorn prompt (context fit, text-only check, and local cap).",
+            concat!(
+                "Run a zero-spend pre-flight quote and Privacy Shield check for a ",
+                "Blackthorn prompt (context fit, text-only check, and local cap).",
+            ),
             &["prompt"],
             json!({
                 "prompt": {"type": "string", "description": "Prompt text to inspect without sending."},
@@ -162,7 +168,10 @@ pub fn blackthorn_mcp_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "cloak_blackthorn_verify",
-            "Inspect the cached GPU-only MPC/CC attestation bundle or deterministically verify a policy text against a transparency statement.",
+            concat!(
+                "Inspect the cached GPU-only MPC/CC attestation bundle or ",
+                "verify a policy text against a transparency statement.",
+            ),
             &[],
             json!({
                 "policy_txt": {"type": "string", "description": "Optional raw /v1/attestation/policy text to verify locally."},

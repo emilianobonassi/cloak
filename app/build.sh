@@ -63,7 +63,6 @@ if [ -z "$pack_mode" ]; then
 fi
 
 identity=$(plutil -extract identity raw app/release.json)
-if [ -n "$dev" ]; then export CLOAK_WORKSPACE_AGENT=1; else unset CLOAK_WORKSPACE_AGENT; fi
 sign() {
 	codesign -s "$identity" -f -o runtime --timestamp "$@"
 }
@@ -126,6 +125,7 @@ fi
 # shellcheck disable=SC2086
 lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_BUILD_JOBS="$build_jobs" ./scripts/build_cloak_ffi.sh release $ffi_extra_flags
 (cd core && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" --bin cloak-share-worker)
+(cd agent-worker && lockf /tmp/cloak-build.lock nice -n 10 cargo build --locked --release -j "$build_jobs" --bin cloak-agent)
 # Unquoted: two words or none.
 # shellcheck disable=SC2086
 lockf /tmp/cloak-build.lock nice -n 10 env CLOAK_FFI_PROFILE=release swift build --package-path app -c release -j "$build_jobs" -Xlinker -dead_strip $darkbloom $wallet_flags
@@ -157,19 +157,17 @@ sign "$app/Contents/Helpers/cloak-wallet"
 install -m 0755 core/target/release/cloak-share-worker "$app/Contents/Helpers/"
 strip -x "$app/Contents/Helpers/cloak-share-worker"
 sign "$app/Contents/Helpers/cloak-share-worker"
+install -m 0755 agent-worker/target/release/cloak-agent "$app/Contents/Helpers/"
+strip -x "$app/Contents/Helpers/cloak-agent"
+sign "$app/Contents/Helpers/cloak-agent"
+mkdir -p "$app/Contents/Resources/Nanocode-Licenses"
+cp agent-worker/THIRD_PARTY_LICENSES/nanocode/LICENSE-APACHE agent-worker/THIRD_PARTY_LICENSES/nanocode/LICENSE-MIT "$app/Contents/Resources/Nanocode-Licenses/"
 if [ -n "$dev" ]; then
-	mkdir -p "$app/Contents/Resources/Nanocode-Licenses"
 	install -m 0755 wallet/target/release/cloak-wallet-testchain "$app/Contents/Helpers/"
 	sign "$app/Contents/Helpers/cloak-wallet-testchain"
-	cp "$bin/cloak-workspace-agent" "$app/Contents/Helpers/"
-	strip -x "$app/Contents/Helpers/cloak-workspace-agent"
-	ditto "$bin/Nanocode_Nanocode.bundle" "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
-	sign "$app/Contents/Helpers/Nanocode_Nanocode.bundle"
-	cp app/.build/checkouts/nanocode-swift/LICENSE-APACHE app/.build/checkouts/nanocode-swift/LICENSE-MIT "$app/Contents/Resources/Nanocode-Licenses/"
 	if compgen -G "app/Sources/RegentsCloak/Dev/Logos/*.png" >/dev/null; then
 		cp app/Sources/RegentsCloak/Dev/Logos/*.png "$app/Contents/Resources/Logos/"
 	fi
-	sign "$app/Contents/Helpers/cloak-workspace-agent"
 fi
 (cd handoff && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "../$app/Contents/MacOS/cloak-handoff" .)
 sign "$app/Contents/MacOS/cloak-handoff"

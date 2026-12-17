@@ -27,6 +27,7 @@ fn tor_socks_proxy_url(rt: &CloakRuntime) -> Option<String> {
     rt.tor_manager
         .socks_addr()
         .map(|addr| format!("socks5h://{addr}"))
+        .or_else(|| rt.tor_manager.status().unix_socks_path)
 }
 
 fn has_blackthorn_key(rt: &CloakRuntime) -> bool {
@@ -151,9 +152,18 @@ pub(crate) async fn blackthorn_action(
             )
             .await
             .map_err(|e| AppError::Runtime(e.to_string()))?;
-            if include_cli {
+            let live_cfg = runtime.door_state.config();
+            let live_profile = live_cfg.effective_security_profile();
+            let live_offline = live_cfg.offline_session_enforced;
+            if live_profile != cloak_core::SecurityProfile::PrivateCloud || live_offline {
+                return Err(AppError::SecurityProfileBlocked(
+                    "Blackthorn attestation check cancelled after posture changed.".into(),
+                ));
+            }
+            // Never invoke external `blackthorn` CLI when Tor routing is enabled.
+            if include_cli && !via_tor {
                 let cli_res = tokio::task::spawn_blocking(move || {
-                    run_blackthorn_cli_verify(profile, offline)
+                    run_blackthorn_cli_verify(live_profile, live_offline)
                 })
                 .await
                 .ok()

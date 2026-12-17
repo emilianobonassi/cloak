@@ -10,7 +10,7 @@ struct BlackthornTests {
         #expect(route.rawValue == "blackthorn")
         #expect(route.isCompatCloud)
         #expect(route.requiresStrictPrivacyBoundary)
-        #expect(route.providerName == "Blackthorn")
+        #expect(route.providerName == "Arcium Blackthorn")
         #expect(route.title.contains("Blackthorn"))
         #expect(route.title.contains("MPC"))
         #expect(Door.MacRoute.allCases.contains(.blackthorn))
@@ -38,20 +38,16 @@ struct BlackthornTests {
         #expect(usage.costSource == .unknown)
     }
 
-    @Test func preChargeClassificationAndRouteTransportDescription() {
+    @Test func preChargeClassification() {
         #expect(
             Door.isDefinitePreChargeFailure(
                 CloakDoor.Failure(403, "offline_session", "offline")
             )
         )
-        let transport = Door.routeTransportDescription(
-            .blackthorn,
-            nearTor: true,
-            tokenTor: true,
-            primeTor: true,
-            orbioTor: true
+        #expect(
+            !Door.isDefinitePreChargeFailure(
+                CloakDoor.Failure(502, "blackthorn_upstream_error", "bridge unreachable")
+            )
         )
-        #expect(transport.contains("Blackthorn"))
-        #expect(transport.contains("MPC"))
     }
 }

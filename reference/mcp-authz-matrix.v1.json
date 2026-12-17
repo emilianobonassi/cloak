@@ -177,6 +177,14 @@
       "reviewedBy": "aztec-action-graph"
     },
     {
+      "domainId": "visa",
+      "prefixes": ["cloak_visa_"],
+      "remoteAllowedByDefault": false,
+      "explicitRemoteAllowlist": [],
+      "requiresProposalForMutations": true,
+      "reviewedBy": "visa-cli-work"
+    },
+    {
       "domainId": "blackthorn",
       "prefixes": ["cloak_blackthorn_"],
       "remoteAllowedByDefault": false,

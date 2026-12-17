@@ -205,7 +205,11 @@ export function BlackthornCloudPanel({
   const modelOptions = useMemo(() => {
     const liveIds = snap?.state.lastBridgeModels ?? [];
     const known = snap?.knownModels ?? [];
-    const out: Array<{ id: string; label: string; detail: string }> = [];
+    const out: Array<{
+      id: string;
+      label: string;
+      detail: string;
+    }> = [];
     const seen = new Set<string>();
     for (const id of liveIds) {
       if (seen.has(id)) continue;
@@ -480,7 +484,13 @@ export function BlackthornCloudPanel({
           <code className="block break-all text-[#D6DCED]">$ {installCmd}</code>
           <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
             <span className="text-[#8E95AB]"># 2. Authenticate and start local GPU-CC sealing bridge</span>
-            <CopyButton value={`blackthorn login && ${serveCmd}`} label="Copy" ariaLabel="Copy Blackthorn serve command" onAnnounce={onAnnounce} size="xs" />
+            <CopyButton
+              value={`blackthorn login && ${serveCmd}`}
+              label="Copy"
+              ariaLabel="Copy Blackthorn serve command"
+              onAnnounce={onAnnounce}
+              size="xs"
+            />
           </div>
           <code className="block break-all text-[#D6DCED]">$ blackthorn login &amp;&amp; {serveCmd}</code>
           <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">

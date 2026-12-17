@@ -118,7 +118,10 @@ pub(crate) fn dispatch(
                     p.tor_socks_proxy.as_deref(),
                 ))
                 .map_err(|e| FfiError::new(e.code(), e.to_string()))?;
+            // Skip invoking the external `blackthorn` CLI when Tor is required so
+            // it can never open a direct clearnet connection bypassing Tor.
             if p.include_cli_verify
+                && !p.via_tor
                 && let Ok(cli_checks) = run_blackthorn_cli_verify(profile, offline)
             {
                 bundle.cli_checks = cli_checks;

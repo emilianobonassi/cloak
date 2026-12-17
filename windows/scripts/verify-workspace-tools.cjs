@@ -4,10 +4,70 @@ const path = require('node:path');
 const {execFile} = require('node:child_process');
 const runProcess = require('node:util').promisify(execFile);
 
+async function withCloudDownloadsEnabled(page, fn) {
+  const openSettings = () => page.locator("aside[aria-label='Primary navigation']")
+    .getByRole('button', {name: 'Settings', exact: true}).click();
+  const state = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('get_app_state'));
+  const priorProfile = state && state.securityProfile ? state.securityProfile : null;
+  const needsSwitch = priorProfile !== 'privateCloud';
+  if (needsSwitch) {
+    await openSettings();
+    const profiles = page.getByRole('radiogroup', {name: 'Allowed connections'});
+    await profiles.getByRole('radio', {name: 'Cloud allowed', exact: true}).click();
+    await profiles.getByRole('radio', {name: 'Cloud allowed', exact: true, checked: true}).waitFor();
+  }
+  try {
+    return await fn();
+  } finally {
+    if (needsSwitch && priorProfile) {
+      const priorLabel = priorProfile === 'anonCloud' ? 'Anonymous Cloud (Tor)' : 'Local PC only';
+      await openSettings();
+      const profiles = page.getByRole('radiogroup', {name: 'Allowed connections'});
+      await profiles.getByRole('radio', {name: priorLabel, exact: true}).click();
+      await profiles.getByRole('radio', {name: priorLabel, exact: true, checked: true}).waitFor();
+    }
+  }
+}
+
+async function ensureModelDownloaded(page, modelName) {
+  const button = name => page.getByRole('button', {name, exact: true});
+  const openModels = async () => {
+    await button('Local').click();
+    await page.getByRole('radio', {name: 'Models', exact: true}).click();
+  };
+  const start = button('Start ' + modelName);
+  const download = button('Download ' + modelName).or(button('Continue ' + modelName)).first();
+  const serving = page.getByText(/^(Serving|Running)$/).first();
+  const fastTab = page.locator('#local-models-tab-fastDecisions')
+    .or(page.getByRole('tab', {name: /^Fast Decisions\b/})).first();
+  const revealModel = async () => {
+    await start.or(serving).or(fastTab).first().waitFor({timeout: 35000});
+    if (!(await start.isVisible()) && !(await serving.isVisible()) && await fastTab.isVisible()) {
+      await fastTab.click();
+    }
+    await start.or(serving).or(download).first().waitFor({timeout: 35000});
+  };
+  await openModels();
+  await revealModel();
+  if (await download.isVisible()) {
+    await withCloudDownloadsEnabled(page, async () => {
+      await openModels();
+      await revealModel();
+      if (await download.isVisible()) {
+        await download.click();
+        await start.waitFor({timeout: 480000});
+      }
+    });
+    await openModels();
+    await start.or(serving).first().waitFor({timeout: 35000});
+  }
+}
+
 // Run in the installed app opened by the Windows standard-user acceptance harness.
 async function runTools({page, app, proofDir, record, chooseNative, assets = __dirname}) {
   const result={checks:[],limitations:[],errors:[]};
   const button = name=>page.getByRole('button',{name,exact:true});
+  const toolTab = name=>page.getByRole('tab',{name,exact:true}).or(page.getByRole('radio',{name,exact:true})).or(button(name)).first();
   const tools = async ()=>{await button('Local').click();await page.getByRole('radio',{name:'Voice & Media',exact:true}).click();};
   async function expectResult(success, section, timeout) {
     const error=page.getByRole('region',{name:section,exact:true}).getByRole('alert');
@@ -29,7 +89,7 @@ async function runTools({page, app, proofDir, record, chooseNative, assets = __d
   const inbox=()=>page.getByRole('region',{name:'Voice Inbox',exact:true});
   const noteTitle='synthetic-voice-input';
   const note=()=>inbox().getByRole('article',{name:noteTitle,exact:true});
-  const openInbox=async()=>{await tools();await button('Voice Inbox').click();};
+  const openInbox=async()=>{await tools();await toolTab('Voice Inbox').click();};
   await check('Windows transcribed a synthetic local English speech WAV into a sealed voice note that survived a reload',async()=>{
     await openInbox();
     const wav=path.join(proofDir,noteTitle+'.wav');
@@ -67,15 +127,12 @@ async function runTools({page, app, proofDir, record, chooseNative, assets = __d
     return {heard,storedAsPlaintext:false};
   });
   await check('Installed model translated an English request into French on the managed loopback runtime',async()=>{
-    await button('Local').click();
-    await page.getByRole('radio',{name:'Models',exact:true}).click();
     const name='SmolLM2 360M Instruct';
-    const download=button('Download '+name), start=button('Start '+name);
-    await page.getByText(name,{exact:true}).first().waitFor({timeout:35000});
-    if(await download.isVisible()){await download.click();await start.waitFor({timeout:480000});}
+    const start=button('Start '+name);
+    await ensureModelDownloaded(page, name);
     if(await start.isVisible()) await start.click();
-    await page.getByText('Serving',{exact:true}).first().waitFor({timeout:120000});
-    await tools();await button('Translate').click();
+    await page.getByText(/^(Serving|Running)$/).first().waitFor({timeout:120000});
+    await tools();await toolTab('Translate').click();
     await page.getByLabel('Text to translate').fill('Good morning. Thank you.');
     await button('Translate offline').click();
     const out=page.getByRole('region',{name:'Translation',exact:true});await expectResult(out,'Offline translation',180000);
@@ -104,7 +161,7 @@ async function runTools({page, app, proofDir, record, chooseNative, assets = __d
     assert.equal(issue,null,'Optional pack staging failed: '+(issue??''));
     const fixtures=path.join(assets,'workspace-media');
     await chooseNative(app,()=>button('Add folder').click(),fixtures,'Select local folder or Obsidian vault');
-    await tools();await button('Media Search').click();
+    await tools();await toolTab('Media Search').click();
     await chooseNative(app,()=>button('Choose offline media pack').click(),path.join(assets,'qvac-media-v1'),'Choose the Windows offline media pack');
     await expectResult(page.getByText('Offline media pack verified.',{exact:true}),'Media search',120000);
     await page.getByRole('combobox',{name:'Media collection'}).selectOption({label:'workspace-media'});
@@ -143,4 +200,4 @@ async function runTools({page, app, proofDir, record, chooseNative, assets = __d
   },()=>require('./media-worker-diagnostics.cjs').diagnose(assets,proofDir));
   if(result.errors.length) throw Error('Installed workspace checks failed: '+JSON.stringify(result.errors));
 }
-module.exports={runTools};
+module.exports={runTools, withCloudDownloadsEnabled, ensureModelDownloaded};

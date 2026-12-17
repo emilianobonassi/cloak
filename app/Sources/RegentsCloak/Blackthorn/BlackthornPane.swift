@@ -348,7 +348,6 @@ struct BlackthornPane: View {
                     )
                 )
                 Toggle(
-                    "Require verified attestation",
                     isOn: Binding(
                         get: { settings.blackthornRequireAttestation },
                         set: { next in
@@ -361,7 +360,14 @@ struct BlackthornPane: View {
                             }
                         }
                     )
-                )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Require verified attestation")
+                        Text("Flags readiness when live GPU-CC and Sigstore checks have not passed.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 LabeledContent("Bridge port (127.0.0.1)") {
                     TextField("8000", text: $portDraft)
                         .textFieldStyle(.roundedBorder)
@@ -374,7 +380,9 @@ struct BlackthornPane: View {
                 }
                 HStack {
                     if let spend = store.snapshot?.spend {
-                        Text(verbatim: "Today: \(formatUSD(spend.settledTodayMicroUsd)) · GPU cached: \(spend.totalCachedTokens.formatted()) tok")
+                        let spentLabel = formatUSD(spend.settledTodayMicroUsd)
+                        let cachedLabel = spend.totalCachedTokens.formatted()
+                        Text(verbatim: "Today: \(spentLabel) · GPU cached: \(cachedLabel) tok")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()

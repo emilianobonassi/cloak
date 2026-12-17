@@ -59,7 +59,7 @@ enum WorkspaceAnswer {
 
     static func helper() -> URL? {
         guard Places.isDev else { return nil }
-        let url = Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloak-workspace-agent")
+        let url = Bundle.main.bundleURL.appending(path: "Contents/Helpers/cloak-agent")
         guard (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
               FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
         return url

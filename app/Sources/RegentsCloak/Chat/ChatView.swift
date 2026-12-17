@@ -112,8 +112,14 @@ private struct ChatDetailPane: View {
         }
     }
 
-    @State private var localSheet: LocalSheet?; @State private var deferredLocalSheet: LocalSheet?; @State private var deletingUnreadable: UUID?
-    @State private var nearTab: NearGatewayTab = .chat; @State private var retryingKeychain = false
+    private enum ChatWorkspaceTab: String, CaseIterable { case chat, agent }
+    @State private var localSheet: LocalSheet?
+    @State private var deferredLocalSheet: LocalSheet?
+    @State private var deletingUnreadable: UUID?
+    @State private var nearTab: NearGatewayTab = .chat
+    @State private var retryingKeychain = false
+    @State private var workspaceTab: ChatWorkspaceTab = .chat
+    @State private var agentStore = CloakAgentStore()
 
     private var activeConversation: Conversation? { fixedConversationID.flatMap { id in chat.conversations.first { $0.id == id } } ?? chat.selected }
     private var kind: Chat.Kind { activeConversation.map(chat.kind(of:)) ?? .llama }
@@ -157,7 +163,20 @@ private struct ChatDetailPane: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) { headerBar; Divider(); content }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            headerBar
+            Divider()
+            if !isPopout && workspaceTab == .agent {
+                AgentView(
+                    chat: chat,
+                    store: agentStore,
+                    isVisible: workspaceTab == .agent,
+                    showLlamaSettings: showLlamaSettings
+                )
+            } else {
+                content
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .sheet(item: activeSheetBinding, onDismiss: {
                 if !chat.showingWallet { chat.requestedWalletTab = nil }
                 if let deferred = deferredLocalSheet { deferredLocalSheet = nil; localSheet = deferred }
@@ -229,9 +248,26 @@ private struct ChatDetailPane: View {
             } else {
                 Button { selection.toggleChatDrawer() } label: { Image(systemName: "sidebar.left").font(.body).foregroundStyle(selection.chatDrawerOpen ? Color.accentColor : .secondary).frame(width: 26, height: 26) }
                     .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).fixedSize().tip(selection.chatDrawerOpen ? "Hide Conversation Sidebar (⌘⌥S)" : "Show Conversation Sidebar (⌘⌥S)").accessibilityLabel(selection.chatDrawerOpen ? "Hide Conversation Sidebar" : "Show Conversation Sidebar")
+                workspaceModeSelector
             }
-            TitlebarModePill(chat: chat, kind: kind, conversation: activeConversation, isPopout: isPopout, showLlamaSettings: showLlamaSettings, showNearSettings: showNearSettings).layoutPriority(1)
-            if chat.isModeAllowed(kind) { ChatProviderModelPicker(chat: chat, kind: kind, isPopout: isPopout, showLlamaSettings: showLlamaSettings).fixedSize() }
+            if isPopout || workspaceTab == .chat {
+                TitlebarModePill(
+                    chat: chat,
+                    kind: kind,
+                    conversation: activeConversation,
+                    isPopout: isPopout,
+                    showLlamaSettings: showLlamaSettings,
+                    showNearSettings: showNearSettings
+                ).layoutPriority(1)
+                if chat.isModeAllowed(kind) {
+                    ChatProviderModelPicker(
+                        chat: chat,
+                        kind: kind,
+                        isPopout: isPopout,
+                        showLlamaSettings: showLlamaSettings
+                    ).fixedSize()
+                }
+            }
             Spacer(minLength: 4); if !isPopout { RegentsAgentsButton() }; NetworkTrafficSigil(compact: isPopout)
             if kind != .llama && chat.settings.securityProfile.allowsAnyCloud {
                 if !isPopout, let usage = activeConversation?.cloudUsageSummary {
@@ -259,6 +295,36 @@ private struct ChatDetailPane: View {
                     .buttonStyle(.tactile(cornerRadius: 6, pressScale: 0.93)).fixedSize().tip(kind == .llama ? "Manage Local Models" : "Manage Cloud Models & Credits").accessibilityLabel("Model Settings")
             }
         }.padding(.horizontal, 12).frame(height: 42).background(.bar)
+    }
+
+    private var workspaceModeSelector: some View {
+        HStack(spacing: 2) {
+            ForEach(ChatWorkspaceTab.allCases, id: \.self) { tab in
+                let active = workspaceTab == tab
+                Button {
+                    workspaceTab = tab
+                } label: {
+                    Text(tab == .chat ? "Chat" : "Agent")
+                        .font(.caption.weight(active ? .semibold : .medium))
+                        .foregroundStyle(active ? .primary : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(active ? Color(nsColor: .controlBackgroundColor) : .clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(tab == .chat ? "chat.tab.chat" : "chat.tab.agent")
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.06))
+        )
+        .fixedSize()
     }
 
     @ViewBuilder private var phonePairingHeaderButton: some View {

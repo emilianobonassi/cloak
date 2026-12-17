@@ -6,11 +6,12 @@ use std::process::Command;
 use std::time::Duration;
 
 use chrono::Utc;
-use reqwest::{Client, Proxy, redirect::Policy};
+use reqwest::{Client, Response, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::security_profile::SecurityProfile;
+use crate::taskmarket_tempo::TorSocksResolver;
 
 use super::{
     BLACKTHORN_HOST, BLACKTHORN_POLICY_URL, BLACKTHORN_TRANSPARENCY_RAW_BASE,
@@ -44,22 +45,26 @@ pub struct BlackthornBridgeProbe {
     pub detail: String,
 }
 
-fn build_remote_client(tor_socks_proxy: Option<&str>) -> Result<Client, BlackthornError> {
-    let mut builder = Client::builder()
-        .redirect(Policy::none())
-        .timeout(ATTESTATION_TIMEOUT)
-        .user_agent("Regents-Cloak/blackthorn-verifier");
-    if let Some(proxy_url) = tor_socks_proxy {
-        let proxy = Proxy::all(proxy_url).map_err(|e| {
-            BlackthornError::NetworkError(format!("Invalid Tor SOCKS proxy URL: {e}"))
-        })?;
-        builder = builder.proxy(proxy);
-    } else {
-        builder = builder.no_proxy();
+async fn read_bounded_bytes(
+    mut resp: Response,
+    cap: usize,
+    label: &str,
+) -> Result<Vec<u8>, BlackthornError> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| BlackthornError::NetworkError(format!("Reading body from {label}: {e}")))?
+    {
+        if out.len().saturating_add(chunk.len()) > cap {
+            return Err(BlackthornError::VerificationFailed(format!(
+                "Response from {label} exceeded {} KiB safety cap.",
+                cap / 1024
+            )));
+        }
+        out.extend_from_slice(&chunk);
     }
-    builder
-        .build()
-        .map_err(|e| BlackthornError::NetworkError(format!("Failed to build HTTP client: {e}")))
+    Ok(out)
 }
 
 async fn fetch_bounded_text(client: &Client, url: &str) -> Result<String, BlackthornError> {
@@ -75,17 +80,8 @@ async fn fetch_bounded_text(client: &Client, url: &str) -> Result<String, Blackt
             status.as_u16()
         )));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| BlackthornError::NetworkError(format!("Reading body from {url}: {e}")))?;
-    if bytes.len() > MAX_ATTESTATION_BODY_BYTES {
-        return Err(BlackthornError::VerificationFailed(format!(
-            "Response from {url} exceeded {} KiB safety cap.",
-            MAX_ATTESTATION_BODY_BYTES / 1024
-        )));
-    }
-    String::from_utf8(bytes.to_vec()).map_err(|_| {
+    let bytes = read_bounded_bytes(resp, MAX_ATTESTATION_BODY_BYTES, url).await?;
+    String::from_utf8(bytes).map_err(|_| {
         BlackthornError::VerificationFailed(format!("Response from {url} was not valid UTF-8."))
     })
 }
@@ -93,6 +89,9 @@ async fn fetch_bounded_text(client: &Client, url: &str) -> Result<String, Blackt
 /// Fetches the live gateway policy from `https://bt-api.arcium.com/v1/attestation/policy`
 /// and cross-verifies it against `arcium-hq/blackthorn-transparency`'s `statement.json`
 /// and `statement.sigstore.json` through Cloak's Tor/offline-aware client.
+///
+/// Accepts either a loopback SOCKS5 URL (`socks5h://127.0.0.1:...`) or a macOS/Linux
+/// Tor Unix domain socket path via the shared [`TorSocksResolver`].
 pub async fn fetch_and_verify_blackthorn_attestation(
     profile: SecurityProfile,
     offline_session_enforced: bool,
@@ -100,13 +99,15 @@ pub async fn fetch_and_verify_blackthorn_attestation(
     tor_socks_proxy: Option<&str>,
 ) -> Result<BlackthornAttestationBundle, BlackthornError> {
     enforce_blackthorn_network_allowed(profile, offline_session_enforced)?;
-    if via_tor && tor_socks_proxy.is_none() {
-        return Err(BlackthornError::NetworkError(
-            "Tor is enabled for Blackthorn attestation checks, but Tor is not running.".into(),
-        ));
-    }
-    let proxy = if via_tor { tor_socks_proxy } else { None };
-    let client = build_remote_client(proxy)?;
+    let _tor_resolver = TorSocksResolver::new(tor_socks_proxy.map(str::to_string));
+    let client = _tor_resolver.build_http_client(
+        via_tor,
+        ATTESTATION_TIMEOUT,
+        Some("Regents-Cloak/blackthorn-verifier"),
+        "Tor is enabled for Blackthorn attestation checks, but Tor is not running.",
+        BlackthornError::NetworkError,
+        |e| BlackthornError::NetworkError(format!("Failed to build HTTP client: {e}")),
+    )?;
     let policy_txt = fetch_bounded_text(&client, BLACKTHORN_POLICY_URL).await?;
     let policy_sha = compute_policy_sha256(policy_txt.as_bytes());
     let stmt_url = format!("{BLACKTHORN_TRANSPARENCY_RAW_BASE}/{policy_sha}/statement.json");
@@ -171,15 +172,7 @@ pub async fn probe_blackthorn_bridge(
             ),
         });
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| BlackthornError::NetworkError(e.to_string()))?;
-    if bytes.len() > MAX_ATTESTATION_BODY_BYTES {
-        return Err(BlackthornError::VerificationFailed(
-            "Local Blackthorn /v1/models response exceeded safety cap.".into(),
-        ));
-    }
+    let bytes = read_bounded_bytes(resp, MAX_ATTESTATION_BODY_BYTES, &models_url).await?;
     let models = serde_json::from_slice::<Value>(&bytes)
         .ok()
         .and_then(|v| v.get("data").and_then(Value::as_array).cloned())

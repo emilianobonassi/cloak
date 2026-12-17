@@ -7,13 +7,14 @@ enum BrandLogoAsset: String, CaseIterable {
     case near, phala, blackthorn, boundless, venice, surplus, chutes, orbio
     case openGradient = "opengradient", prime, openRouter = "openrouter", pearl, engy
     case deepInfra = "deepinfra", akashMl = "akashml", malibu
-    case darkbloom, darkbloomWordmark = "darkbloom-wordmark", antseed, taskmarket, poidh, arkhai, yukon, bio, molecule, imd
+    case darkbloom, darkbloomWordmark = "darkbloom-wordmark", antseed, taskmarket, visa, poidh
+    case arkhai, yukon, bio, molecule, imd
     case privacyPools = "privacy-pools", railgun, zcash, aztec, techtree
     case tempo, base, qwen, thinkingMachines = "thinking-machines"
     case tacit, seal
 
     private static let templates: Set<Self> = [
-        .boundless, .chutes, .prime, .pearl, .akashMl, .darkbloomWordmark, .antseed,
+        .boundless, .chutes, .prime, .pearl, .akashMl, .darkbloomWordmark, .antseed, .visa,
         .arkhai, .molecule, .privacyPools, .tempo, .base, .qwen, .thinkingMachines,
     ]
     private static let tiled: Set<Self> = [
@@ -27,7 +28,11 @@ enum BrandLogoAsset: String, CaseIterable {
     }
     var fallbackSymbol: String {
         switch self {
-        case .darkbloom: "bolt.fill"; case .antseed: "leaf.fill"; case .malibu: "water.waves"; case .taskmarket: "briefcase.fill"
+        case .darkbloom: "bolt.fill"
+        case .antseed: "leaf.fill"
+        case .malibu: "water.waves"
+        case .taskmarket: "briefcase.fill"
+        case .visa: "creditcard"
         case .poidh: "photo.badge.checkmark"; case .arkhai: "server.rack"; case .yukon: "mountain.2"; case .bio, .molecule: "atom"
         case .imd: "point.3.connected.trianglepath.dotted"
         case .privacyPools, .railgun, .aztec: "lock.shield.fill"

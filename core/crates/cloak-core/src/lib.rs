@@ -111,6 +111,7 @@ pub mod tor;
 pub mod tor_relay;
 pub mod trust_bundle;
 pub mod vault;
+pub mod visa;
 pub(crate) mod work_http;
 pub use work_http::{build_https_download_client, build_strict_loopback_client};
 pub mod yukon;
@@ -160,6 +161,10 @@ pub use antseed_mcp::{
     AntseedJobAllowanceRecord, AntseedOperationalHealthSnapshot, antseed_mcp_tool_definitions,
     collect_antseed_pending_proposals, dispatch_antseed_mcp_tool,
 };
+pub use visa::{
+    VISA_MCP_PROPOSE_TOOLS, VISA_MCP_READ_TOOLS, VisaProposal, collect_visa_pending_proposals,
+    dispatch_visa_mcp_tool, visa_mcp_tool_definitions,
+};
 pub use app_platform::{
     DEFAULT_GUARD_MAX_BYTES, DEFAULT_JOURNAL_MAX_BYTES, DisclosureGuardVerdict, DomainGrant,
     DomainMcpCallContext, DomainMcpDescriptor, EgressDecision, EgressTransport, MAX_GUARD_FINDINGS,
@@ -180,8 +185,9 @@ pub use remote_mcp::{
     REMOTE_MCP_SCIENCE_PROPOSE_TOOLS, REMOTE_MCP_SCIENCE_READ_TOOLS,
     REMOTE_MCP_TASKMARKET_PROPOSE_TOOLS, REMOTE_MCP_TASKMARKET_READ_TOOLS, REMOTE_MCP_TOKEN_PREFIX,
     RemoteMcpCreateOutcome, RemoteMcpLeaseOptions, RemoteMcpLeaseSummary, RemoteMcpStatus,
-    RemoteMcpValidated, create_remote_mcp_lease, forward_mcp_jsonrpc_http, is_remote_mcp_safe_tool,
-    record_remote_mcp_call, remote_mcp_status, revoke_remote_mcp_lease, validate_remote_mcp_token,
+    RemoteMcpValidated, create_remote_mcp_lease, forward_mcp_jsonrpc_http, is_https_url,
+    is_remote_mcp_safe_tool, record_remote_mcp_call, redact_remote_mcp_json_secrets_strict,
+    remote_mcp_status, revoke_remote_mcp_lease, validate_remote_mcp_token,
 };
 pub use arkhai::*;
 pub use notebooks::{
@@ -233,7 +239,7 @@ pub use hermes::{
     is_hermes_context_mcp_wired, is_hermes_wired, read_active_profile,
     record_hermes_remote_mcp_call, redact_remote_mcp_json_secrets, revoke_hermes_remote_mcp_lease,
     unwire_hermes, unwire_hermes_context_mcp, validate_hermes_remote_mcp_token, wire_hermes,
-    wire_hermes_context_mcp, wired_hermes_api_key,
+    wire_hermes_context_mcp, wired_hermes_api_key, wired_hermes_api_key_for_profile,
 };
 pub use attachments::{
     PdfPages, extract_docx_text, extract_odt_text, extract_rtf_text, inspect_image_attachment,
@@ -621,6 +627,7 @@ pub use taskmarket::{
     EventFeedState, EventsPage, EvmSecp256k1Signer, FeeAllowance, FinancialCertainty,
     HEADER_CALLER_ADDRESS, HEADER_CALLER_SIGNATURE, HEADER_IDEMPOTENCY_KEY, HEADER_LEGAL_RECEIPT,
     HEADER_PAYMENT_RECEIPT, HEADER_PAYMENT_RESPONSE, HEADER_PAYMENT_SIGNATURE,
+    ActionBlocker, ActionBlockerSeverity, ActionGraphInput, ActionGraphReport, GoalReadiness,
     HOLDOUT_EXECUTION_BOUNDARY, HoldoutCheckItem, HoldoutCheckResult, HoldoutCheckSpec,
     HoldoutEvalReport, HoldoutSuiteSummary, IntentStatusRecord, IsolatedWorkspace,
     LOCAL_DISCLOSURE_ADVISORY_DISCLAIMER, LegalBundleInfo, LegalChallenge, LegalDocumentSection,
@@ -645,12 +652,12 @@ pub use taskmarket::{
     TaskmarketWalletStatus, UNTRUSTED_SUBMISSION_WARNING, UploadUrlRequest, UploadUrlResponse,
     VALID_ARTIFACT_ROLES, VerificationLevel, WalletBalanceSummary, WalletIdentity, WithdrawalPin,
     WorkerTaskContext, WriteOutcome, apply_clean_room_reintegration, assess_eligibility,
-    bind_clean_room_ids, bind_holdout_suite_task_id, build_create_task_body,
+    assess_eligibility_with_unlock, bind_clean_room_ids, bind_holdout_suite_task_id, build_create_task_body,
     build_isolated_http_client, build_isolated_tor_proxy_url, build_presigned_put_headers,
     canonical_base_url_for_chain, canonical_read_auth_message, canonical_set_withdrawal_v2_message,
     canonical_submit_from_keys_message, canonical_upload_sign_message, check_task_margin_budget,
     classify_economy_turn, collect_private_corpus_from_data_dir,
-    companion_resolve_taskmarket_approval, companion_taskmarket_control,
+    companion_resolve_taskmarket_approval, companion_resolve_taskmarket_approval_with_runtime, companion_taskmarket_control,
     companion_taskmarket_status, companion_taskmarket_task_action, compile_clean_room_abstraction,
     create_isolated_workspace_in, deabstract_submission_in, default_payment_token_contract,
     detect_lora_flywheel_candidates, detect_private_corpus_overlap, dismiss_scout_alert,
@@ -663,18 +670,20 @@ pub use taskmarket::{
     list_holdout_suite_summaries, load_clean_room_dictionary, load_dead_ends,
     load_promoted_adapters, load_scout_alerts, load_sealed_holdout_suite, network_spec_for_chain,
     normalize_artifact_role, parse_advisory_disclosure_reply, parse_rich_task_detail,
-    parse_rich_task_list, parse_rich_task_summary, prepare_category_lora_flywheel,
+    parse_rich_task_detail_with_unlock, parse_rich_task_list, parse_rich_task_summary,
+    parse_rich_task_summary_with_unlock, prepare_category_lora_flywheel,
     promote_category_specialist_adapter, recommend_model_for_task,
     recommend_model_for_task_with_flywheel, recommend_model_for_task_with_pins, record_dead_end,
     record_task_cloud_spend, record_verified_scout_alert, register_task_margin_budget,
-    relay_base_usdc_permit_over_tor, replace_with_boundaries, rollback_category_specialist_adapter,
-    run_local_disclosure_review, run_narrow_checks, save_sealed_holdout_suite,
-    scan_artifact_for_leaks, scan_brief_for_prompt_injection, scan_for_disclosure,
-    scan_submission_bytes_for_safety, scrub_deliverable_metadata, search_playbooks_and_dead_ends,
-    send_base_transfer_over_tor, send_base_transfer_over_tor_sponsored, sha256_hex_bytes,
+    relay_base_usdc_permit_over_tor, replace_with_boundaries, reserve_task_margin_budget,
+    rollback_category_specialist_adapter, run_local_disclosure_review, run_narrow_checks,
+    save_sealed_holdout_suite, scan_artifact_for_leaks, scan_brief_for_prompt_injection,
+    scan_for_disclosure, scan_submission_bytes_for_safety, scrub_deliverable_metadata,
+    search_playbooks_and_dead_ends, send_base_transfer_over_tor,
+    send_base_transfer_over_tor_sponsored, settle_task_margin_reservation, sha256_hex_bytes,
     shared_spend_ledger_path, stage_and_check_artifact, stage_and_check_artifact_bytes,
     stage_and_check_artifact_bytes_with_options, strip_code_comments, task_terms_digest,
-    taskmarket_agent_config_snippet, taskmarket_mcp_tool_definitions,
+    taskmarket_agent_config_snippet, taskmarket_mcp_tool_definitions, unwrap_task_obj,
     validate_actor_payment_match, validate_network_gate, validate_network_gate_with_unix,
     verify_approval_freshness, verify_withdrawal_destination,
 };

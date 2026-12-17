@@ -7,7 +7,7 @@ use tauri_plugin_dialog::DialogExt;
 use super::{CloakRuntime, LocalLoopbackClient, RagFolderDto, workspace_agent};
 
 const LLAMA_SERVER_REL: &str = if cfg!(windows) { "llama-runtime/llama-server.exe" } else { "llama-runtime/llama-server" };
-const WORKSPACE_AGENT_REL: &str = if cfg!(windows) { "workspace-agent/cloak-workspace-agent.exe" } else { "workspace-agent/cloak-workspace-agent" };
+const WORKSPACE_AGENT_REL: &str = if cfg!(windows) { "binaries/cloak-agent.exe" } else { "binaries/cloak-agent" };
 const DEFAULT_RENEWAL: &[&str] = &["renew", "notice of nonrenewal", "roll over", "rolls over", "extends automatically", "automatically extends", "successive terms", "notice of cancellation"];
 
 async fn work<T: Send + 'static>(task: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
@@ -127,11 +127,30 @@ pub async fn library_ask_local(app: AppHandle, runtime: State<'_, Arc<CloakRunti
         if runtime.managed_llama.status() != worker || runtime.door_state.config() != policy { return Err("The model or privacy settings changed. Ask again.".into()); }
         check_sources(&runtime, &folder_id, &root, &hits)
     };
-    let client = err_str(LocalLoopbackClient::new(endpoint))?;
+    let client = Arc::new(err_str(LocalLoopbackClient::new(endpoint))?);
+    let helper = resources.join(WORKSPACE_AGENT_REL);
+    if crate::pins::is_pinned(crate::pins::PINS, crate::pins::AGENT_WORKER) {
+        crate::pins::check(crate::pins::PINS, crate::pins::AGENT_WORKER, Some(&helper))
+            .map_err(|(_, detail)| detail)?;
+    }
     let ids = workspace_agent::select(
-        &resources.join(WORKSPACE_AGENT_REL), question, model, hits.len(), revoked, valid,
+        workspace_agent::SelectionParams {
+            helper: &helper,
+            question,
+            model,
+            count: hits.len(),
+        },
+        revoked,
+        valid,
         || { valid()?; Ok(hits.iter().map(|h| h.snippet.clone()).collect()) },
-        |body: Value| { let client = &client; async move { err_str(serde_json::from_slice(&err_str(client.chat_completions(&err_str(serde_json::to_vec(&body))?).await)?)) } },
+        move |body: Value| {
+            let client = Arc::clone(&client);
+            async move {
+                let bytes = err_str(serde_json::to_vec(&body))?;
+                let raw = err_str(client.chat_completions(&bytes).await)?;
+                err_str(serde_json::from_slice(&raw))
+            }
+        },
     ).await?;
     valid()?;
     ids.iter().map(|id| id.checked_sub(1).and_then(|i| hits.get(i)).cloned().ok_or_else(|| "The agent selected an unknown passage.".into()))

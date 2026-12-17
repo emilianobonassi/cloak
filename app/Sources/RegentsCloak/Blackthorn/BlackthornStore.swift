@@ -191,7 +191,9 @@ final class BlackthornStore {
             let torSocksProxy: String?
             let includeCliVerify: Bool
         }
-        let proxy = torSocket.flatMap { $0.isEmpty ? nil : "socks5h://\($0)" }
+        let proxy = torSocket
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         let params = Params(
             dataDir: dataDir,
             securityProfile: settings.effectiveSecurityProfile.rawValue,
@@ -311,6 +313,8 @@ final class BlackthornStore {
     }
 
     func clearReceipts(settings: AppSettings, torRunning: Bool) async {
+        saveGen &+= 1
+        let gen = saveGen
         busyOp = "clear"
         errorMessage = nil
         do {
@@ -318,11 +322,15 @@ final class BlackthornStore {
                 "blackthorn.clear_receipts",
                 params: CloakFFIDataDirParams(dataDir: dataDir)
             )
+            guard gen == saveGen else { return }
             statusBanner = "Cleared Blackthorn receipt history (daily spend total preserved)."
             await refreshStatus(settings: settings, torRunning: torRunning)
         } catch {
+            guard gen == saveGen else { return }
             errorMessage = error.localizedDescription
         }
-        busyOp = nil
+        if gen == saveGen {
+            busyOp = nil
+        }
     }
 }

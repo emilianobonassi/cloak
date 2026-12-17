@@ -26,6 +26,15 @@ export async function pickAttachmentFiles(): Promise<string[]> {
   const s = await open({ directory: false, multiple: true, title: "Attach files or photos", filters: [{ name: "Supported files & photos", extensions: ["txt", "md", "markdown", "json", "yaml", "yml", "toml", "csv", "log", "xml", "rs", "ts", "tsx", "js", "jsx", "py", "swift", "go", "java", "c", "cpp", "h", "pdf", "docx", "odt", "rtf", "png", "jpg", "jpeg", "webp", "gif", "bmp", ...RECORDING_EXT] }, { name: "All files", extensions: ["*"] }] });
   return typeof s === "string" ? [s] : (s ?? []);
 }
+export async function pickVisaFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  const picked = await open({
+    directory: false,
+    multiple: true,
+    title: "Select files for Visa draft",
+  });
+  return typeof picked === "string" ? [picked] : (picked ?? []);
+}
 
 const toSnake = (s: string) => s.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`);
 const ev = <P>(name: string) => name as unknown as P;
@@ -233,9 +242,14 @@ export const cloakIpc = {
   taskmarketAction: actionRpc("taskmarket_action"),
   arkhaiAction: actionRpc("arkhai_action"),
   agentHomeAction: actionRpc("agent_home_action"),
+  projectAgentAction: actionRpc<unknown>("project_agent_action"),
   orbioAction: actionRpc("orbio_action"),
   opengradientAction: actionRpc("opengradient_action"),
   pearlAction: actionRpc("pearl_action"),
+  visaAction: actionRpc("visa_action"),
+  visaStop: (): Promise<void> => rpc("visa_stop"),
+  openVisaUrl: (url: string, agentConnected: boolean): Promise<void> =>
+    rpc("open_visa_url", { url, agentConnected }),
   blackthornAction: actionRpc("blackthorn_action"),
   secretsBrokerAction: actionRpc<T.SecretsBrokerSnapshotDto>("secrets_broker_action"),
   paranoidAction: actionRpc<Record<string, unknown>>("paranoid_action"),
