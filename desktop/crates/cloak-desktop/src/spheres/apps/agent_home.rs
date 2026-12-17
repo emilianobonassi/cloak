@@ -16,21 +16,15 @@ use super::state::{
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Utc};
 use cloak_core::agent_home::{
-    CapabilityScope, DurableJob, ExecutionReceiptRecord, JobState, Proposal, ProposalStatus,
-    current_runtime_session_id,
+    CapabilityScope, DurableJob, JobState, Proposal, ProposalStatus, current_runtime_session_id,
 };
-use cloak_core::app_platform::{
-    DEFAULT_JOURNAL_MAX_BYTES, PendingProposalItem, PendingProposalStatus,
-    collect_pending_proposals, compute_posture_hash, read_bounded_json,
-};
+use cloak_core::app_platform::{PendingProposalItem, PendingProposalStatus, compute_posture_hash};
 use cloak_core::approval_contract::{
     APPROVAL_BINDING_SCHEMA_VERSION, V3_REQUIRED_OPERATION_IDS, requires_approval_binding_v3,
 };
 use cloak_core::siwa_identity::{SiwaGrantProposal, SiwaGrantProposalStatus};
-use cloak_core::storage;
-use cloak_desktop_service::{
-    AgentHomeOp, AgentHomePosture, PacksFileSnapshot, PolicyEpochFileView, VerifiedAgentHomeOp,
-};
+use cloak_desktop_service::domains::agent_home::AGENT_TURN_OP_ID;
+use cloak_desktop_service::{AgentHomeOp, AgentHomePosture, DesktopService, VerifiedAgentHomeOp};
 use cloak_platform::chrome::{
     CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute, RegentsSubRoute,
     WorkSubRoute,
@@ -44,19 +38,10 @@ use cloak_ui_kit::{
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::rc::Rc;
 use uuid::Uuid;
 use wallet_clear_sign_core::InboxProposalRef;
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SiwaStateSnapshot {
-    #[serde(default)]
-    grant_proposals: Vec<SiwaGrantProposal>,
-}
 
 fn cross_domain_destination(item: &PendingProposalItem) -> Option<CloakDestination> {
     let target = item.target_id.clone();
@@ -307,123 +292,59 @@ fn summarize_durable_job(job: &DurableJob) -> String {
     }
 }
 
-/// Strictly side-effect-free, symlink-safe, size-bounded load of Agent Home disk state.
-/// Never calls `JobJournal::open`, `PolicyEpochStore::open`, or `ProjectContextPackStore::open`
-/// on corrupt files, so zero quarantine files, lockfiles, or directories are ever created on read.
-pub fn load_agent_home_disk_snapshot(
-    data_dir: &Path,
-    stamp: AppsPostureStamp,
-    apps_paused: bool,
-) -> AgentHomeDiskSnapshot {
+pub(super) fn agent_home_snapshot(service: &DesktopService) -> AgentHomeDiskSnapshot {
+    let Some(snapshot) = service.load_agent_home_disk_snapshot() else {
+        return AgentHomeDiskSnapshot::default();
+    };
     let now = Utc::now();
-    let epoch_path = data_dir.join("agent-home").join("policy-epoch.json");
-    let (epoch_view, policy_epoch_error) =
-        match read_bounded_json::<PolicyEpochFileView>(&epoch_path, DEFAULT_JOURNAL_MAX_BYTES) {
-            Ok(Some(v))
-                if v.policy_epoch > 0
-                    && !v.last_dimensions.as_ref().is_some_and(|d| {
-                        d.canonical_hash().ok().as_deref() == Some(v.last_posture_hash.as_str())
-                    }) =>
-            {
-                (
-                    None,
-                    Some(
-                        "policy-epoch.json failed postureHash integrity check (no files were \
-                         modified)."
-                            .into(),
-                    ),
-                )
-            }
-            Ok(opt) => (opt, None),
-            Err(err) => (
-                None,
-                Some(format!(
-                    "Could not read policy-epoch.json safely (no files were modified): {err}"
-                )),
-            ),
-        };
-    let persisted_policy_epoch = epoch_view
-        .as_ref()
-        .filter(|v| v.policy_epoch > 0)
-        .map(|v| v.policy_epoch);
-    let persisted_posture_hash = epoch_view
-        .as_ref()
-        .filter(|v| !v.last_posture_hash.is_empty())
-        .map(|v| v.last_posture_hash.clone());
-    let posture_mismatched = epoch_view
-        .as_ref()
-        .and_then(|v| v.last_dimensions.as_ref())
-        .is_some_and(|d| {
-            d.security_profile != stamp.effective_profile
-                || d.offline_session_enforced != stamp.offline
-                || d.apps_paused != apps_paused
-        });
-    let live_epoch = persisted_policy_epoch.unwrap_or(stamp.policy_epoch);
-
-    let packs_path = data_dir.join("agent-home").join("packs.json");
-    let (packs_snap, packs_error) =
-        match read_bounded_json::<PacksFileSnapshot>(&packs_path, DEFAULT_JOURNAL_MAX_BYTES) {
-            Ok(Some(s)) => (Some(s), None),
-            Ok(None) => (None, None),
-            Err(err) => (
-                None,
-                Some(format!(
-                    "Could not read Project Context Packs safely (no files were modified): {err}"
-                )),
-            ),
-        };
+    let epoch = snapshot.epoch;
+    let persisted_policy_epoch = (epoch.policy_epoch > 0).then_some(epoch.policy_epoch);
+    let live_epoch = persisted_policy_epoch.unwrap_or(snapshot.live.policy_epoch);
+    let persisted_posture_hash =
+        (!epoch.last_posture_hash.is_empty()).then_some(epoch.last_posture_hash);
+    let posture_mismatched = epoch.last_dimensions.is_some_and(|d| {
+        d.security_profile != snapshot.live.effective_profile
+            || d.offline_session_enforced != snapshot.live.offline
+            || d.apps_paused != snapshot.live.apps_paused
+    });
     let mut pack_proposals_by_id: BTreeMap<String, Proposal> = BTreeMap::new();
     let mut approved_proposal_ids: BTreeSet<Uuid> = BTreeSet::new();
-    let packs = match packs_snap {
-        Some(s) => {
-            for p in s.proposals {
-                if p.status == ProposalStatus::Approved {
-                    approved_proposal_ids.insert(p.proposal_id);
-                } else if matches!(p.status, ProposalStatus::Pending | ProposalStatus::Stale) {
-                    pack_proposals_by_id.insert(p.proposal_id.to_string(), p);
-                }
-            }
-            s.packs
-                .into_iter()
-                .map(|pack| {
-                    let sha256 = if pack.pack_sha256.trim().is_empty() {
-                        pack.compute_digest()
-                            .unwrap_or_else(|_| "sha256:uncomputed".into())
-                    } else {
-                        pack.pack_sha256.clone()
-                    };
-                    let scopes_summary = summarize_pack_scopes(&pack);
-                    ContextPackUiRow {
-                        id: pack.project_id.to_string(),
-                        title: pack.name,
-                        version: pack.pack_version,
-                        sha256,
-                        handoff_count: pack.handoff_artifacts.len(),
-                        scopes_summary,
-                    }
-                })
-                .collect()
+    for p in snapshot.context.proposals {
+        if p.status == ProposalStatus::Approved {
+            approved_proposal_ids.insert(p.proposal_id);
+        } else if matches!(p.status, ProposalStatus::Pending | ProposalStatus::Stale) {
+            pack_proposals_by_id.insert(p.proposal_id.to_string(), p);
         }
-        None => Vec::new(),
-    };
-
-    let siwa_path = data_dir.join("siwa").join("state.json");
-    let mut siwa_by_id: BTreeMap<String, SiwaGrantProposal> = BTreeMap::new();
-    let siwa_error =
-        match read_bounded_json::<SiwaStateSnapshot>(&siwa_path, DEFAULT_JOURNAL_MAX_BYTES) {
-            Ok(Some(siwa)) => {
-                for p in siwa.grant_proposals {
-                    if p.status == SiwaGrantProposalStatus::Pending {
-                        siwa_by_id.insert(p.proposal_id.to_string(), p);
-                    }
-                }
-                None
+    }
+    let packs = snapshot
+        .context
+        .packs
+        .into_iter()
+        .map(|pack| {
+            let sha256 = if pack.pack_sha256.trim().is_empty() {
+                pack.compute_digest()
+                    .unwrap_or_else(|_| "sha256:uncomputed".into())
+            } else {
+                pack.pack_sha256.clone()
+            };
+            let scopes_summary = summarize_pack_scopes(&pack);
+            ContextPackUiRow {
+                id: pack.project_id.to_string(),
+                title: pack.name,
+                version: pack.pack_version,
+                sha256,
+                handoff_count: pack.handoff_artifacts.len(),
+                scopes_summary,
             }
-            Ok(None) => None,
-            Err(err) => Some(format!(
-                "Could not read SIWA grant store safely (no files were modified): {err}"
-            )),
-        };
+        })
+        .collect();
+
+    let mut siwa_by_id: BTreeMap<String, SiwaGrantProposal> = BTreeMap::new();
+    for p in snapshot.grant_proposals {
+        if p.status == SiwaGrantProposalStatus::Pending {
+            siwa_by_id.insert(p.proposal_id.to_string(), p);
+        }
+    }
 
     let mut seen_ids = BTreeSet::new();
     let mut proposals = Vec::new();
@@ -448,144 +369,114 @@ pub fn load_agent_home_disk_snapshot(
         }
     }
 
-    // Only call `collect_pending_proposals` when `policy-epoch.json` is valid or absent,
-    // because its internal `PolicyEpochStore::open` would quarantine a corrupted file.
-    if policy_epoch_error.is_none() {
-        let collected =
-            collect_pending_proposals(data_dir, stamp.effective_profile, stamp.offline, live_epoch);
-        for item in collected.items {
-            if !seen_ids.insert(item.id.clone()) {
-                continue;
-            }
-            let action = match cross_domain_destination(&item) {
-                Some(dest) => ProposalActionKind::CrossDomainRoute {
-                    dest,
-                    target_id: item.target_id.clone(),
-                    label: "Open",
-                },
-                None => ProposalActionKind::ReadOnly,
-            };
-            proposals.push(AgentHomeProposalEntry {
-                row: UnifiedProposalRow {
-                    id: item.id,
-                    domain_id: canonical_domain_filter_id(&item.domain_id),
-                    domain_title: item.domain_title,
-                    title: item.title,
-                    exact_effect: item.exact_effect,
-                    proposed_by: item.proposed_by,
-                    status: item.status,
-                    stale_reason: item.stale_reason,
-                    cost_micro_usd: item.cost_micro_usd,
-                    wallet_proposal_id: None,
-                },
-                action,
-            });
+    for item in snapshot.proposals {
+        if !seen_ids.insert(item.id.clone()) {
+            continue;
         }
+        let action = match cross_domain_destination(&item) {
+            Some(dest) => ProposalActionKind::CrossDomainRoute {
+                dest,
+                target_id: item.target_id.clone(),
+                label: "Open",
+            },
+            None => ProposalActionKind::ReadOnly,
+        };
+        proposals.push(AgentHomeProposalEntry {
+            row: UnifiedProposalRow {
+                id: item.id,
+                domain_id: canonical_domain_filter_id(&item.domain_id),
+                domain_title: item.domain_title,
+                title: item.title,
+                exact_effect: item.exact_effect,
+                proposed_by: item.proposed_by,
+                status: item.status,
+                stale_reason: item.stale_reason,
+                cost_micro_usd: item.cost_micro_usd,
+                wallet_proposal_id: None,
+            },
+            action,
+        });
     }
 
-    let jobs_path = data_dir.join("jobs").join("journal.json");
     let current_sid = current_runtime_session_id();
     let mut abandoned_job_count = 0usize;
-    let (jobs, jobs_error) =
-        match read_bounded_json::<Vec<DurableJob>>(&jobs_path, DEFAULT_JOURNAL_MAX_BYTES) {
-            Ok(Some(list)) => {
-                let rows = list
-                    .into_iter()
-                    .map(|job| {
-                        let abandoned = job.owner_session_id.as_deref() != Some(current_sid)
-                            && matches!(job.state, JobState::Running | JobState::StopRequested);
-                        if abandoned {
-                            abandoned_job_count += 1;
-                        }
-                        let short_prefix: String = job.job_id.to_string().chars().take(8).collect();
-                        let summary = summarize_durable_job(&job);
-                        let updated_label = format_relative_age(job.updated_at, now);
-                        let proposal_approved = job
-                            .proposal_id
-                            .is_some_and(|id| approved_proposal_ids.contains(&id));
-                        let can_recover = is_recoverable_handoff_job(
-                            &job.op_id,
-                            job.state,
-                            proposal_approved,
-                            job.checkpoint_json.is_some(),
-                        );
-                        let can_request_stop = matches!(
-                            job.state,
-                            JobState::Running
-                                | JobState::Queued
-                                | JobState::Reconciling
-                                | JobState::SuspendedOnSleep
-                        );
-                        let can_confirm_stop = matches!(
-                            job.state,
-                            JobState::StopRequested | JobState::StopUnconfirmed
-                        );
-                        AgentHomeJobEntry {
-                            row: JobJournalUiRow {
-                                job_id: format!("job-{short_prefix}"),
-                                op_id: job.op_id,
-                                state: job.state,
-                                summary,
-                                updated_label,
-                            },
-                            full_job_id: Some(job.job_id),
-                            proposal_id: job.proposal_id,
-                            can_recover_handoff: can_recover,
-                            can_request_stop,
-                            can_confirm_stop,
-                        }
-                    })
-                    .collect();
-                (rows, None)
+    let jobs = snapshot
+        .jobs
+        .into_iter()
+        .map(|job| {
+            let abandoned = job.owner_session_id.as_deref() != Some(current_sid)
+                && matches!(job.state, JobState::Running | JobState::StopRequested);
+            if abandoned {
+                abandoned_job_count += 1;
             }
-            Ok(None) => (Vec::new(), None),
-            Err(err) => (
-                Vec::new(),
-                Some(format!(
-                    "Could not read Job Journal safely (no files were modified): {err}"
-                )),
-            ),
-        };
-
-    let (receipts, receipts_error) =
-        match storage::reject_symlink_path(&data_dir.join("job-records")) {
-            Err(err) => (
-                Vec::new(),
-                Some(format!(
-                    "Refused symlink execution receipts directory: {err}"
-                )),
-            ),
-            Ok(()) => match ExecutionReceiptRecord::list_verified(data_dir, 12) {
-                Ok(list) => (
-                    list.into_iter()
-                        .map(|e| AgentHomeReceiptRow {
-                            receipt_id: e.receipt.payload.receipt_id.to_string(),
-                            op_id: e.receipt.payload.op_id,
-                            policy_epoch: e.receipt.payload.policy_epoch,
-                            verified: e.verified,
-                            recorded_label: format_relative_age(e.receipt.payload.recorded_at, now),
-                        })
-                        .collect(),
-                    None,
-                ),
-                Err(err) => (
-                    Vec::new(),
-                    Some(format!("Could not verify execution receipts: {err}")),
-                ),
-            },
-        };
+            let short_prefix: String = job.job_id.to_string().chars().take(8).collect();
+            // A journal-only stop request cannot cancel a live conversation worker.
+            let live_turn = job.op_id == AGENT_TURN_OP_ID && job.state == JobState::Running;
+            let summary = if live_turn {
+                "To stop this job, open its conversation in Chat.".into()
+            } else {
+                summarize_durable_job(&job)
+            };
+            let updated_label = format_relative_age(job.updated_at, now);
+            let proposal_approved = job
+                .proposal_id
+                .is_some_and(|id| approved_proposal_ids.contains(&id));
+            let can_recover = is_recoverable_handoff_job(
+                &job.op_id,
+                job.state,
+                proposal_approved,
+                job.checkpoint_json.is_some(),
+            );
+            let can_request_stop = matches!(
+                job.state,
+                JobState::Running
+                    | JobState::Queued
+                    | JobState::Reconciling
+                    | JobState::SuspendedOnSleep
+            );
+            let can_confirm_stop = matches!(
+                job.state,
+                JobState::StopRequested | JobState::StopUnconfirmed
+            );
+            AgentHomeJobEntry {
+                row: JobJournalUiRow {
+                    job_id: format!("job-{short_prefix}"),
+                    op_id: job.op_id,
+                    state: job.state,
+                    summary,
+                    updated_label,
+                },
+                full_job_id: Some(job.job_id),
+                proposal_id: job.proposal_id,
+                can_recover_handoff: can_recover,
+                can_request_stop: can_request_stop && !live_turn,
+                can_confirm_stop,
+            }
+        })
+        .collect();
+    let receipts = snapshot
+        .receipts
+        .into_iter()
+        .map(|e| AgentHomeReceiptRow {
+            receipt_id: e.receipt.payload.receipt_id.to_string(),
+            op_id: e.receipt.payload.op_id,
+            policy_epoch: e.receipt.payload.policy_epoch,
+            verified: e.verified,
+            recorded_label: format_relative_age(e.receipt.payload.recorded_at, now),
+        })
+        .collect();
 
     AgentHomeDiskSnapshot {
         persisted_policy_epoch,
-        policy_epoch_error,
+        policy_epoch_error: snapshot.policy_epoch_error,
         proposals,
         packs,
-        packs_error,
-        siwa_error,
+        packs_error: snapshot.packs_error,
+        siwa_error: snapshot.siwa_error,
         jobs,
-        jobs_error,
+        jobs_error: snapshot.jobs_error,
         receipts,
-        receipts_error,
+        receipts_error: snapshot.receipts_error,
         abandoned_job_count,
     }
 }
@@ -602,9 +493,6 @@ fn posture_for_service(stamp: AppsPostureStamp, apps_paused: bool) -> AgentHomeP
 
 impl WorkspaceWindow {
     pub(crate) fn trigger_agent_home_refresh(&self, cx: &mut Context<Self>) {
-        let sess = self.session.read(cx).clone();
-        let stamp = stamp_from_session(&sess);
-        let apps_paused = sess.apps_paused;
         let Some(my_gen) = ({
             let st = cx
                 .default_global::<AppsSphereGlobal>()
@@ -620,11 +508,7 @@ impl WorkspaceWindow {
         cx.spawn(async move |weak, cx| {
             let snap = cx
                 .background_executor()
-                .spawn(async move {
-                    service.with_agent_home_gate(|data_dir| {
-                        load_agent_home_disk_snapshot(data_dir, stamp, apps_paused)
-                    })
-                })
+                .spawn(async move { agent_home_snapshot(&service) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.update_apps_ui(cx, |st| {
@@ -803,9 +687,7 @@ impl WorkspaceWindow {
                         .spawn(async move {
                             let res =
                                 service.execute_verified_agent_home_op(op, expected, &presence);
-                            let snap = service.with_agent_home_gate(|dir| {
-                                load_agent_home_disk_snapshot(dir, live_stamp, paused_now)
-                            });
+                            let snap = agent_home_snapshot(&service);
                             (res, snap)
                         })
                         .await;
@@ -854,8 +736,6 @@ impl WorkspaceWindow {
             });
             return;
         }
-        let stamp = stamp_from_session(&sess);
-        let apps_paused = sess.apps_paused;
         let pgen_now = self.presence_request_gen;
         let has_pending = self.pending_presence_task.is_some();
         let in_break = self.is_any_break_ui_active(cx);
@@ -886,9 +766,7 @@ impl WorkspaceWindow {
                 .background_executor()
                 .spawn(async move {
                     let res = service.execute_agent_home_op(op);
-                    let snap = service.with_agent_home_gate(|data_dir| {
-                        load_agent_home_disk_snapshot(data_dir, stamp, apps_paused)
-                    });
+                    let snap = agent_home_snapshot(&service);
                     (res, snap)
                 })
                 .await;
@@ -1236,27 +1114,9 @@ impl WorkspaceWindow {
                     human_plural(jobs.len(), "job", "jobs")
                 ),
                 Some(
-                    "Strictly read-only inspection — listing jobs never mutates live records \
-                     into recovery states."
-                        .into(),
+                    "Cloak checks for interrupted jobs at startup.".into(),
                 ),
-                (break_mode == BreakUiMode::Normal && snap.abandoned_job_count > 0).then(|| {
-                    let count = snap.abandoned_job_count;
-                    btn(
-                        "ah-reconcile-abandoned-btn",
-                        format!("Mark {count} Abandoned for Recovery"),
-                        Btn::Ghost,
-                        !can_mutate,
-                        cx.listener(|this, _, _, cx| {
-                            this.dispatch_simple_agent_home_op(
-                                "reconcile".into(),
-                                AgentHomeOp::ReconcileAbandonedJobs,
-                                cx,
-                            );
-                        }),
-                    )
-                    .into_any_element()
-                }),
+                None::<AnyElement>,
                 cx,
             ))
             .when_some(
@@ -1265,6 +1125,13 @@ impl WorkspaceWindow {
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
             )
+            .when(break_mode == BreakUiMode::Normal && snap.abandoned_job_count > 0, |el| {
+                el.child(notice_banner(
+                    NoticeTone::SecurityOrange,
+                    "Some jobs from a previous session could not be marked for recovery. Restart Cloak to try again.",
+                    None, cx,
+                ))
+            })
             .child(self.render_job_journal_group(&jobs, can_mutate, break_mode, cx))
             .child(section_sub(
                 format!(

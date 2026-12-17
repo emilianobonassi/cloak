@@ -9,15 +9,19 @@
 
 use chrono::{DateTime, Utc};
 use cloak_core::agent_home::{
-    DurableJob, JobJournal, PolicyDimensions, PolicyEpochStore, PolicySnapshot, Principal,
-    PrincipalKind, ProjectContextPack, ProjectContextPackStore, Proposal, StagedHandoffPreview,
-    current_runtime_session_id,
+    DurableJob, ExecutionReceiptRecord, JobJournal, JobState, PolicyDimensions, PolicyEpochStore,
+    PolicySnapshot, Principal, PrincipalKind, ProjectContextPack, ProjectContextPackStore,
+    Proposal, StagedHandoffPreview, VerifiedReceiptEntry, current_runtime_session_id,
 };
-use cloak_core::app_platform::{DEFAULT_JOURNAL_MAX_BYTES, read_bounded_json};
+use cloak_core::app_platform::{
+    DEFAULT_JOURNAL_MAX_BYTES, PendingProposalItem, collect_pending_proposals, read_bounded_json,
+};
 use cloak_core::security_profile::{
     ModelTransferSource, SecurityProfile, check_model_transfer_allowed,
 };
-use cloak_core::siwa_identity::{SiwaAgentRecord, SiwaEndpointConfig, SiwaIdentityManager};
+use cloak_core::siwa_identity::{
+    SiwaAgentRecord, SiwaEndpointConfig, SiwaGrantProposal, SiwaIdentityManager,
+};
 use cloak_core::storage;
 use serde::Deserialize;
 use std::fs;
@@ -26,6 +30,8 @@ use uuid::Uuid;
 
 use crate::domains::types::{PresenceEvidence, ServiceEvent, ServiceEventKind};
 use crate::service::{DesktopService, broadcast_event, wire_to_profile};
+
+pub const AGENT_TURN_OP_ID: &str = "cloak_agent_turn";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +48,29 @@ pub struct PolicyEpochFileView {
     pub last_dimensions: Option<PolicyDimensions>,
     #[serde(rename = "updatedAt")]
     pub _updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SiwaStateSnapshot {
+    #[serde(default)]
+    grant_proposals: Vec<SiwaGrantProposal>,
+}
+
+/// One read of the local Agent Home stores. Each section can report a separate read error.
+pub struct AgentHomeSnapshot {
+    pub live: AgentHomePosture,
+    pub epoch: PolicyEpochFileView,
+    pub policy_epoch_error: Option<String>,
+    pub context: PacksFileSnapshot,
+    pub packs_error: Option<String>,
+    pub grant_proposals: Vec<SiwaGrantProposal>,
+    pub siwa_error: Option<String>,
+    pub proposals: Vec<PendingProposalItem>,
+    pub jobs: Vec<DurableJob>,
+    pub jobs_error: Option<String>,
+    pub receipts: Vec<VerifiedReceiptEntry>,
+    pub receipts_error: Option<String>,
 }
 
 /// Expected session/posture snapshot captured when a verified Agent Home action was approved.
@@ -78,7 +107,6 @@ pub enum VerifiedAgentHomeOp {
 /// Non-approval Agent Home mutations serialized by `DesktopService` while unlocked.
 #[derive(Debug, Clone)]
 pub enum AgentHomeOp {
-    ReconcileAbandonedJobs,
     RequestJobStop { job_id: Uuid },
     ConfirmJobStop { job_id: Uuid },
     UpgradeLegacyHandoff { proposal_id: Uuid },
@@ -122,12 +150,43 @@ fn check_packs_store_safe(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn check_job_journal_safe(data_dir: &Path) -> Result<(), String> {
+fn read_jobs(data_dir: &Path) -> Result<Vec<DurableJob>, String> {
     let path = data_dir.join("jobs").join("journal.json");
     reject_store_and_lock_symlink(&path, "job journal")?;
-    let _ = read_bounded_json::<Vec<DurableJob>>(&path, DEFAULT_JOURNAL_MAX_BYTES)
-        .map_err(|e| format!("jobs/journal.json is unreadable or corrupt (left intact): {e}"))?;
+    read_bounded_json(&path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map(Option::unwrap_or_default)
+        .map_err(|e| format!("jobs/journal.json is unreadable or corrupt (left intact): {e}"))
+}
+
+/// The caller holds agent_home_gate through the dispatch decision.
+pub(super) fn save_agent_job(data_dir: &Path, mut job: DurableJob) -> Result<DurableJob, String> {
+    if let Some(previous) = read_jobs(data_dir)?.iter().find(|j| j.job_id == job.job_id) {
+        job.created_at = previous.created_at;
+    }
+    JobJournal::open(data_dir)
+        .and_then(|mut journal| journal.upsert(job))
+        .map_err(|e| e.to_string())
+}
+
+// Called during construction, before the service and its shared gate are published.
+pub(super) fn reconcile_agent_jobs_on_startup(data_dir: &Path) -> Result<(), String> {
+    let session = current_runtime_session_id();
+    if read_jobs(data_dir)?.iter().any(|job| {
+        matches!(job.state, JobState::Running | JobState::StopRequested)
+            && job.owner_session_id.as_deref() != Some(session)
+    }) {
+        JobJournal::open(data_dir)
+            .and_then(|mut journal| journal.reconcile_abandoned_jobs(session, Utc::now()))
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
+}
+
+fn snapshot_section<T: Default>(result: Result<T, String>) -> (T, Option<String>) {
+    match result {
+        Ok(data) => (data, None),
+        Err(error) => (T::default(), Some(error)),
+    }
 }
 
 fn check_siwa_store_safe(data_dir: &Path) -> Result<(), String> {
@@ -239,6 +298,84 @@ impl DesktopService {
         f(&dir)
     }
 
+    /// Never open a synced journal for inspection. Even a read can quarantine malformed JSON.
+    pub fn load_agent_home_disk_snapshot(&self) -> Option<AgentHomeSnapshot> {
+        self.with_agent_home_gate(|dir| {
+            let live =
+                self.with_inner(|g| (!g.meta.locked).then(|| live_posture_from_meta(&g.meta)))?;
+            let (epoch, policy_epoch_error) = snapshot_section(
+                read_bounded_json::<PolicyEpochFileView>(
+                    &dir.join("agent-home/policy-epoch.json"),
+                    DEFAULT_JOURNAL_MAX_BYTES,
+                )
+                .map_err(|e| format!("Could not read policy-epoch.json safely: {e}"))
+                .and_then(|view| {
+                    let epoch = view.unwrap_or_default();
+                    if epoch.policy_epoch > 0
+                        && !epoch.last_dimensions.as_ref().is_some_and(|d| {
+                            d.canonical_hash().ok().as_deref()
+                                == Some(epoch.last_posture_hash.as_str())
+                        })
+                    {
+                        return Err("The saved policy does not match its recorded hash.".into());
+                    }
+                    Ok(epoch)
+                }),
+            );
+            // The core collector reopens the policy store. Skip it on invalid input to avoid quarantine.
+            let proposals = if policy_epoch_error.is_none() {
+                let live_epoch = if epoch.policy_epoch == 0 {
+                    live.policy_epoch
+                } else {
+                    epoch.policy_epoch
+                };
+                collect_pending_proposals(dir, live.effective_profile, live.offline, live_epoch)
+                    .items
+            } else {
+                Vec::new()
+            };
+            let (context, packs_error) = snapshot_section(
+                read_bounded_json::<PacksFileSnapshot>(
+                    &dir.join("agent-home/packs.json"),
+                    DEFAULT_JOURNAL_MAX_BYTES,
+                )
+                .map(Option::unwrap_or_default)
+                .map_err(|e| format!("Could not read Project Context Packs safely: {e}")),
+            );
+            let (siwa, siwa_error) = snapshot_section(
+                read_bounded_json::<SiwaStateSnapshot>(
+                    &dir.join("siwa/state.json"),
+                    DEFAULT_JOURNAL_MAX_BYTES,
+                )
+                .map(Option::unwrap_or_default)
+                .map_err(|e| format!("Could not read SIWA grants safely: {e}")),
+            );
+            let (jobs, jobs_error) = snapshot_section(read_jobs(dir));
+            let (receipts, receipts_error) = snapshot_section(
+                storage::reject_symlink_path(&dir.join("job-records"))
+                    .map_err(|e| format!("Refused symlink execution receipts directory: {e}"))
+                    .and_then(|()| {
+                        ExecutionReceiptRecord::list_verified(dir, 12)
+                            .map_err(|e| format!("Could not verify execution receipts: {e}"))
+                    }),
+            );
+            Some(AgentHomeSnapshot {
+                live,
+                epoch,
+                policy_epoch_error,
+                context,
+                packs_error,
+                grant_proposals: siwa.grant_proposals,
+                siwa_error,
+                proposals,
+                jobs,
+                jobs_error,
+                receipts,
+                receipts_error,
+            })
+        })
+    }
+
     /// Reads local SIWA identities strictly read-only while serialized against Agent Home writes.
     pub fn list_readonly_siwa_identities(&self, max_bytes: u64) -> Vec<SiwaAgentRecord> {
         if self.inner.lock().expect("service lock").meta.locked {
@@ -264,18 +401,51 @@ impl DesktopService {
         })
     }
 
-    fn emit_agent_home_updated(&self, expected_gen: u64, announcement: String) {
+    pub(super) fn finish_agent_job(
+        &self,
+        job_id: Uuid,
+        run_gen: u64,
+        state: JobState,
+    ) -> Result<(), String> {
+        self.with_agent_home_gate(|dir| {
+            let mut job = read_jobs(dir)?
+                .into_iter()
+                .find(|j| j.job_id == job_id)
+                .ok_or_else(|| "The Agent job is missing from the journal.".to_owned())?;
+            // An immediate retry may already have reused this ID for a later run.
+            if job
+                .checkpoint_json
+                .as_ref()
+                .and_then(|cp| cp["runGeneration"].as_u64())
+                != Some(run_gen)
+            {
+                return Ok(());
+            }
+            job.state = state;
+            job.updated_at = Utc::now();
+            if state == JobState::Stopped {
+                job.stop_confirmed_at = Some(job.updated_at);
+            }
+            JobJournal::open(dir)
+                .and_then(|mut journal| journal.upsert(job))
+                .map_err(|e| e.to_string())?;
+            let generation = self.with_inner(|g| g.meta.service_generation);
+            self.emit_agent_home_updated(generation, "Agent job updated.".into());
+            Ok(())
+        })
+    }
+
+    pub(super) fn emit_agent_home_updated(&self, expected_gen: u64, announcement: String) {
         let mut g = self.inner.lock().expect("service lock");
         if g.meta.locked || g.meta.service_generation != expected_gen {
             return;
         }
-        let seq = g.ledger.last_audit_seq().unwrap_or(0);
-        let sgen = g.meta.service_generation;
         broadcast_event(
             &mut g,
             ServiceEvent {
-                seq,
-                service_generation: sgen,
+                // File updates do not advance the ledger cursor.
+                seq: 0,
+                service_generation: expected_gen,
                 kind: ServiceEventKind::AgentHomeUpdated { announcement },
             },
         );
@@ -356,7 +526,7 @@ impl DesktopService {
                 ..
             } => {
                 check_packs_store_safe(&data_dir)?;
-                check_job_journal_safe(&data_dir)?;
+                read_jobs(&data_dir)?;
                 let snap = resolve_live_policy_for_mutation(
                     &data_dir,
                     live.effective_profile,
@@ -433,7 +603,7 @@ impl DesktopService {
             }
             VerifiedAgentHomeOp::RecoverHandoff { proposal_id, .. } => {
                 check_packs_store_safe(&data_dir)?;
-                check_job_journal_safe(&data_dir)?;
+                read_jobs(&data_dir)?;
                 let snap = resolve_live_policy_for_mutation(
                     &data_dir,
                     live.effective_profile,
@@ -485,16 +655,8 @@ impl DesktopService {
         };
         let now = Utc::now();
         let msg = match op {
-            AgentHomeOp::ReconcileAbandonedJobs => {
-                check_job_journal_safe(&data_dir)?;
-                let mut journal = JobJournal::open(&data_dir).map_err(|e| e.to_string())?;
-                let moved = journal
-                    .reconcile_abandoned_jobs(current_runtime_session_id(), now)
-                    .map_err(|e| e.to_string())?;
-                format!("Marked {} abandoned job(s) as Reconciling.", moved.len())
-            }
             AgentHomeOp::RequestJobStop { job_id } => {
-                check_job_journal_safe(&data_dir)?;
+                read_jobs(&data_dir)?;
                 let mut journal = JobJournal::open(&data_dir).map_err(|e| e.to_string())?;
                 journal
                     .request_stop(job_id, now)
@@ -502,7 +664,7 @@ impl DesktopService {
                 "Requested stop for durable job.".into()
             }
             AgentHomeOp::ConfirmJobStop { job_id } => {
-                check_job_journal_safe(&data_dir)?;
+                read_jobs(&data_dir)?;
                 let mut journal = JobJournal::open(&data_dir).map_err(|e| e.to_string())?;
                 journal
                     .confirm_stop(job_id, now)
@@ -576,13 +738,28 @@ mod tests {
     #[test]
     fn agent_home_rejects_locked_and_emits_event_on_commit() {
         let dir = tempfile::tempdir().expect("tempdir");
+        let mut journal = JobJournal::open(dir.path()).unwrap();
+        let job_id = Uuid::new_v4();
+        for (id, owner) in [(job_id, None), (Uuid::new_v4(), Some("previous".into()))] {
+            journal
+                .upsert(DurableJob {
+                    job_id: id,
+                    state: JobState::Running,
+                    owner_session_id: owner,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
         let svc = DesktopService::open_production(dir.path(), None).expect("open");
         let sub = svc.subscribe(16);
-
-        let ok = svc
-            .execute_agent_home_op(AgentHomeOp::ReconcileAbandonedJobs)
-            .expect("reconcile while unlocked");
-        assert!(ok.contains("0 abandoned"));
+        let path = dir.path().join("jobs/journal.json");
+        let before = fs::read(&path).unwrap();
+        let jobs = svc.load_agent_home_disk_snapshot().unwrap().jobs;
+        assert_eq!(jobs[0].state, JobState::Reconciling);
+        assert_eq!(jobs[1].state, JobState::Running);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        svc.execute_agent_home_op(AgentHomeOp::RequestJobStop { job_id })
+            .expect("request stop while unlocked");
         let events = match sub.lock().expect("sub").drain_events() {
             DrainOutcome::Events(ev) => ev,
             DrainOutcome::ResyncNeeded { .. } => panic!("unexpected resync"),
@@ -596,7 +773,7 @@ mod tests {
         svc.handle_lifecycle_event(LifecycleEvent::SessionLock)
             .expect("lock");
         let err = svc
-            .execute_agent_home_op(AgentHomeOp::ReconcileAbandonedJobs)
+            .execute_agent_home_op(AgentHomeOp::ConfirmJobStop { job_id })
             .expect_err("must reject while locked");
         assert!(err.contains("Unlock"));
         let err_v = svc
@@ -681,6 +858,18 @@ mod tests {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let svc = DesktopService::open_production(dir.path(), None).expect("open");
+        let jobs = dir.path().join("jobs");
+        assert!(svc.load_agent_home_disk_snapshot().unwrap().jobs.is_empty());
+        assert!(!jobs.exists());
+        fs::create_dir(&jobs).unwrap();
+        fs::write(jobs.join("journal.json"), b"invalid").unwrap();
+        assert!(
+            svc.load_agent_home_disk_snapshot()
+                .unwrap()
+                .jobs_error
+                .is_some()
+        );
+        assert_eq!(fs::read_dir(&jobs).unwrap().count(), 1);
         let barrier = Arc::new(Barrier::new(2));
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_seen = Arc::new(AtomicUsize::new(0));

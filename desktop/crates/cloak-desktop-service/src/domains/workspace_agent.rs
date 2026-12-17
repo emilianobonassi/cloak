@@ -12,6 +12,7 @@ pub mod runtime;
 pub mod saved_chat;
 
 use chrono::Utc;
+use cloak_core::agent_home::{DurableJob, JobState};
 use cloak_core::approval_contract::ApprovalBindingV3;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_door::{ManagedLlamaRuntime, shutdown_near_helper};
@@ -47,6 +48,9 @@ use self::runtime::{
     spawn_agent_turn, spawn_ask_turn,
 };
 use self::saved_chat::{OrphanedRecoveryRecord, SavedChatThreadMeta, hydrate_saved_chat_sidecars};
+use crate::domains::agent_home::{
+    AGENT_TURN_OP_ID, reconcile_agent_jobs_on_startup, save_agent_job,
+};
 use crate::domains::types::ServiceError;
 use crate::service::{
     DesktopService, ServiceInner, broadcast_workspace_update, build_policy_snapshot,
@@ -497,6 +501,8 @@ pub struct ConversationThread {
     pub saved: bool,
     pub pinned: bool,
     pub parent_thread_id: Option<String>,
+    // Only an unsent delegation can reuse its job. The draft fingerprint stays in memory.
+    retry_agent_job: Option<(String, Uuid)>,
     pub thread_generation: u64,
     pub active_run_generation: u64,
     pub selected_route_id: String,
@@ -1371,6 +1377,9 @@ impl WorkspaceAgentState {
         readonly_host_dir: Option<PathBuf>,
         fixture_mode: bool,
     ) -> Self {
+        if reconcile_agent_jobs_on_startup(&workspace_root).is_err() {
+            eprintln!("Cloak could not reconcile interrupted jobs. Check the Job Journal.");
+        }
         let managed_llama = Arc::new(ManagedLlamaRuntime::new());
         let initial_cache = compute_local_models_cache_off_lock(&LocalModelsRefreshInputs {
             workspace_root: workspace_root.clone(),
@@ -2169,6 +2178,7 @@ fn new_empty_thread(
         saved,
         pinned: false,
         parent_thread_id,
+        retry_agent_job: None,
         thread_generation: 1,
         active_run_generation: 1,
         selected_route_id: "local".into(),
@@ -5030,6 +5040,16 @@ impl DesktopService {
 
         let managed_llama = Arc::clone(&g.workspace_agent.managed_llama);
         let allow_approved_external = route_by_id("external_local").is_allowed(profile, offline);
+        let generation = g.meta.service_generation;
+        let preview = grant.disposable_sample && g.workspace_agent.fixture_mode;
+        let thread = g
+            .workspace_agent
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .cloned()
+            .ok_or_else(|| ServiceError::NotFound("active thread".into()))?;
+        drop(g);
         let agent_prepared = prepare_agent_dispatch(
             &route_id,
             model_id.as_deref(),
@@ -5039,10 +5059,108 @@ impl DesktopService {
             &managed_llama,
             &live_local_models,
         );
-
-        match agent_prepared {
-            Ok(prepared) => {
+        let sample = (preview && agent_prepared.is_err())
+            .then(|| stage_disposable_juniper_sample(&grant))
+            .transpose()?;
+        // Compare the captured thread after each unlocked step. A no-op Arc::make_mut
+        // can change the pointer without changing the draft or dispatch inputs.
+        let current = |g: &ServiceInner| {
+            !g.meta.locked
+                && g.meta.service_generation == generation
+                && g.meta.policy_epoch == policy_epoch
+                && g.preferences.revision_counter == pref_audit.preference_revision
+                && g.workspace_agent.grants.get(&grant.id) == Some(&grant)
+                && !g.workspace_agent.gate_store.is_tombstoned(thread_id)
+                && g.workspace_agent.threads.contains(&thread)
+        };
+        let changed = || {
+            ServiceError::ExecutionBlocked(
+                "The conversation or its permissions changed. Review your draft and try again."
+                    .into(),
+            )
+        };
+        let gate = agent_prepared
+            .is_ok()
+            .then(|| self.agent_home_gate.lock().expect("agent_home_gate"));
+        let mut g = self.lock_inner();
+        if !current(&g) {
+            return Err(changed());
+        }
+        match (agent_prepared, sample) {
+            (Ok(prepared), _) => {
                 let pref_rev = pref_audit.preference_revision;
+                let waiting_id = g
+                    .workspace_agent
+                    .saved_chat_meta
+                    .get(thread_id)
+                    .and_then(|m| m.in_flight_waiting_send.as_ref())
+                    .map_or("", |pending| pending.item.id.as_str());
+                let retry_key = format!(
+                    "{}:{waiting_id}:{}:{}",
+                    grant.id,
+                    thread.messages.last().map_or(0, |m| m.id),
+                    sha256_hex(trimmed.as_bytes())
+                );
+                let job_id = thread
+                    .retry_agent_job
+                    .as_ref()
+                    .filter(|(key, _)| key == &retry_key)
+                    .map_or_else(Uuid::new_v4, |(_, id)| *id);
+                drop(g);
+                let now = Utc::now();
+                let saved = save_agent_job(
+                    &workspace_root,
+                    DurableJob {
+                        job_id,
+                        principal_id: self.owner_principal_id,
+                        op_id: AGENT_TURN_OP_ID.into(),
+                        state: JobState::Running,
+                        created_at: now,
+                        updated_at: now,
+                        // Fork ancestry and external task IDs are not durable-job relationships.
+                        checkpoint_json: Some(serde_json::json!({
+                            "threadId": thread_id,
+                            "parentThreadId": thread.parent_thread_id,
+                            "workTaskId": thread.work_task_id,
+                            "projectGrantId": grant.id,
+                            "runGeneration": thread.active_run_generation.saturating_add(1),
+                            "policyEpoch": policy_epoch,
+                        })),
+                        ..Default::default()
+                    },
+                );
+                let mut g = self.lock_inner();
+                if !current(&g) {
+                    drop(g);
+                    if let Ok(mut job) = saved {
+                        job.state = JobState::Cancelled;
+                        job.updated_at = Utc::now();
+                        save_agent_job(&workspace_root, job).map_err(ServiceError::Runtime)?;
+                        self.emit_agent_home_updated(
+                            generation,
+                            "Agent job cancelled before dispatch.".into(),
+                        );
+                    }
+                    return Err(changed());
+                }
+                let restore = restore_unsent.filter(|text| thread.draft.trim() != *text);
+                drop(thread);
+                let t = g
+                    .workspace_agent
+                    .thread_mut_by_id(thread_id)
+                    .expect("current thread");
+                if let Err(err) = saved {
+                    t.retry_agent_job = Some((retry_key, job_id));
+                    return Ok(reject_turn_locked(
+                        &mut g,
+                        thread_id,
+                        policy_epoch,
+                        format!("Could not save the Agent job. Nothing was sent. {err}"),
+                        Some("agent_job_error"),
+                        restore,
+                    ));
+                }
+                t.retry_agent_job = None;
                 let (run_gen, user_msg, asst_msg_id, cancel, dispatched_attachments, snap) =
                     dispatch_async_turn_locked(
                         &mut g,
@@ -5059,9 +5177,13 @@ impl DesktopService {
                         },
                     )?;
                 drop(g);
+                drop(gate);
+                self.emit_agent_home_updated(generation, "Agent job started.".into());
                 spawn_agent_turn(
                     self.runtime_bridge(),
                     AgentTurnTask {
+                        job_id,
+                        retry_key,
                         service: OffRuntimeServiceHandle::new(self.clone()),
                         inner: Arc::downgrade(&self.inner),
                         thread_id: thread_id.to_owned(),
@@ -5086,8 +5208,7 @@ impl DesktopService {
                 })
             }
             // Strictly opt-in Juniper disposable sample ONLY inside explicit fixture mode.
-            Err(_) if grant.disposable_sample && g.workspace_agent.fixture_mode => {
-                let (edits, citations, saw_injection) = stage_disposable_juniper_sample(&grant)?;
+            (Err(_), Some((edits, citations, saw_injection))) => {
                 let user_msg_id = g.workspace_agent.next_msg_id;
                 let asst_msg_id = user_msg_id + 1;
                 g.workspace_agent.next_msg_id += 2;
@@ -5239,7 +5360,7 @@ impl DesktopService {
                     snapshot: Box::new(g.workspace_agent.snapshot(policy_epoch)),
                 })
             }
-            Err(reason) => {
+            (Err(reason), None) => {
                 if let Some(t) = g.workspace_agent.thread_mut_by_id(thread_id) {
                     t.preference_audit = pref_audit;
                     t.cloud_inspector = None;

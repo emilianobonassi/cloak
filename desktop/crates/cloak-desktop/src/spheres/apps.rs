@@ -12,7 +12,7 @@ mod break_ui;
 mod rules;
 mod state;
 
-use self::agent_home::load_agent_home_disk_snapshot;
+use self::agent_home::agent_home_snapshot;
 use self::state::{
     AppsSphereGlobal, AppsSubTab, AppsUiState, effective_door_port, inspect_neural_pii_readonly,
     load_firewall_policy_readonly, load_permission_grants_readonly, load_remote_leases_readonly,
@@ -447,7 +447,7 @@ impl WorkspaceWindow {
     pub(super) fn refresh_apps_disk_state(&self, show_tool_notice: bool, cx: &mut Context<Self>) {
         let sess = self.session.read(cx).clone();
         let stamp = stamp_from_session(&sess);
-        let apps_paused = sess.apps_paused;
+        let service = self.service.clone();
         let door_port = effective_door_port(self.host_readonly.read(cx).host.door_port);
         let data_dir = self.service.data_dir();
         let (scan_gen, lease_gen, fw_gen, neural_gen, perm_gen, ah_gen, profile) = {
@@ -514,8 +514,7 @@ impl WorkspaceWindow {
                         )
                     });
                     let perms = perm_gen.map(|_| load_permission_grants_readonly(&data_dir));
-                    let ah = ah_gen
-                        .map(|_| load_agent_home_disk_snapshot(&data_dir, stamp, apps_paused));
+                    let ah = ah_gen.map(|_| agent_home_snapshot(&service));
                     (tool_scan, policy, neural, leases, perms, ah)
                 })
                 .await;

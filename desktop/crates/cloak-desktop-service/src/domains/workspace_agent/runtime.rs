@@ -17,7 +17,7 @@ use cloak_agent_client::{
     AgentService, AgentServiceConfig, AgentSessionSnapshot, DoorHttpTransport, HostModelTransport,
     SessionPhase, SourceExcerpt, StagedProposal, locate_agent_worker_binary,
 };
-use cloak_core::agent_home::PolicySnapshot;
+use cloak_core::agent_home::{JobState, PolicySnapshot};
 use cloak_core::credentials::WalletSigningKey;
 use cloak_core::models::{CatalogModelSpec, scan_all_installed_models};
 use cloak_core::opengradient::{OpenGradientAuthKind, OpenGradientError};
@@ -3734,6 +3734,8 @@ pub(crate) fn prepare_agent_dispatch(
 }
 
 pub(crate) struct AgentTurnTask {
+    pub job_id: Uuid,
+    pub retry_key: String,
     pub service: OffRuntimeServiceHandle,
     pub inner: Weak<Mutex<ServiceInner>>,
     pub thread_id: String,
@@ -3968,65 +3970,87 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
             policy_epoch: task.policy_epoch,
             asst_msg_id: task.asst_msg_id,
         };
-        match execute_agent_inner(&target, &task, &task.service).await {
+        let outcome = execute_agent_inner(&target, &task, &task.service).await;
+        let service = task.service.clone();
+        let job_id = task.job_id;
+        let run_gen = task.run_gen;
+        let state = match outcome {
             AgentExecOutcome::Stopped(stop_res) => {
+                let confirmed = stop_res.is_ok();
                 confirm_run_stopped(&target, &task.cancel, stop_res);
+                if confirmed {
+                    JobState::Stopped
+                } else {
+                    JobState::StopUnconfirmed
+                }
+            }
+            _ if task.cancel.is_cancelled() => {
+                confirm_run_stopped(
+                    &target,
+                    &task.cancel,
+                    Ok("Confined agent worker and local CloakDoor bridge stopped cleanly."),
+                );
+                JobState::Stopped
             }
             AgentExecOutcome::Completed(snap, obs, upstream_url) => {
-                if task.cancel.is_cancelled() {
-                    confirm_run_stopped(
-                        &target,
-                        &task.cancel,
-                        Ok("Confined agent worker and local CloakDoor bridge stopped cleanly."),
-                    );
-                } else {
-                    commit_agent_success(&target, &task, *snap, obs, upstream_url);
-                }
+                commit_agent_success(&target, &task, *snap, obs, upstream_url);
+                JobState::Completed
             }
             AgentExecOutcome::Failed(reason) => {
-                if task.cancel.is_cancelled() {
-                    confirm_run_stopped(
-                        &target,
-                        &task.cancel,
-                        Ok("Confined agent worker and local CloakDoor bridge stopped cleanly."),
-                    );
-                    return;
-                }
-                let Some(arc) = task.inner.upgrade() else {
-                    return;
-                };
-                let mut g = arc.lock().expect("service lock");
-                remove_cancel_if_matching(&mut g.workspace_agent, &task.thread_id, task.run_gen);
-                if g.workspace_agent.gate_store.is_tombstoned(&task.thread_id)
-                    || g.meta.policy_epoch != task.policy_epoch
-                {
-                    return;
-                }
-                if let Some(t) = g.workspace_agent.thread_mut_by_id(&task.thread_id)
-                    && t.active_run_generation == task.run_gen
-                {
-                    t.remove_messages_from(task.user_msg.id);
-                    restore_unsent_draft(t, &task.prompt);
-                    for att in task.dispatched_attachments {
-                        t.push_unique_attachment(att);
-                    }
-                    t.run_state = AgentRunState::NeedsReview {
-                        reason: reason.clone(),
-                    };
-                    t.log_event("agent_error", reason);
-                    t.updated_at = short_now();
-                    saved_chat::on_run_terminal_locked(
-                        &mut g,
-                        &task.thread_id,
-                        task.run_gen,
-                        None,
-                        saved_chat::RunTerminalKind::NotSent,
-                    );
-                    broadcast_workspace_update(&mut g, Some(task.thread_id));
-                }
+                commit_agent_failure(task, reason);
+                JobState::Failed
             }
+        };
+        let saved = tokio::task::spawn_blocking(move || {
+            service.get().finish_agent_job(job_id, run_gen, state)
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            target.with_live_thread(|t| {
+                t.log_event(
+                    "agent_job_error",
+                    "Could not save the final Agent job status.",
+                );
+                true
+            });
         }
     }));
+}
+
+fn commit_agent_failure(task: AgentTurnTask, reason: String) {
+    let Some(arc) = task.inner.upgrade() else {
+        return;
+    };
+    let mut g = arc.lock().expect("service lock");
+    remove_cancel_if_matching(&mut g.workspace_agent, &task.thread_id, task.run_gen);
+    if g.workspace_agent.gate_store.is_tombstoned(&task.thread_id)
+        || g.meta.policy_epoch != task.policy_epoch
+    {
+        return;
+    }
+    if let Some(t) = g.workspace_agent.thread_mut_by_id(&task.thread_id)
+        && t.active_run_generation == task.run_gen
+    {
+        t.remove_messages_from(task.user_msg.id);
+        restore_unsent_draft(t, &task.prompt);
+        t.retry_agent_job = Some((task.retry_key, task.job_id));
+        for att in task.dispatched_attachments {
+            t.push_unique_attachment(att);
+        }
+        t.run_state = AgentRunState::NeedsReview {
+            reason: reason.clone(),
+        };
+        t.log_event("agent_error", reason);
+        t.updated_at = short_now();
+        saved_chat::on_run_terminal_locked(
+            &mut g,
+            &task.thread_id,
+            task.run_gen,
+            None,
+            saved_chat::RunTerminalKind::NotSent,
+        );
+        broadcast_workspace_update(&mut g, Some(task.thread_id));
+    }
 }
 
 fn proposal_to_staged_patch(
