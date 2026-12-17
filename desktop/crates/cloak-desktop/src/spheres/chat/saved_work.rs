@@ -63,6 +63,12 @@ struct Windows {
 }
 impl Global for Windows {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseIntent {
+    Close,
+    Dock,
+}
+
 pub(crate) struct SavedWork {
     service: DesktopService,
     secondary: bool,
@@ -75,7 +81,7 @@ pub(crate) struct SavedWork {
     carets: BTreeMap<String, Caret>,
     debounce: Option<Task<()>>,
     writing: Option<String>,
-    closing: bool,
+    closing: Option<CloseIntent>,
     submits: BTreeMap<String, Submit>,
     message: Option<String>,
     editing: BTreeMap<String, QuestionEdit>,
@@ -156,7 +162,7 @@ impl SavedWork {
                                     editor.finish_composition(w, cx);
                                     editor.capture(w, cx);
                                     editor.submits.clear();
-                                    editor.closing = false;
+                                    editor.closing = None;
                                     editor.message = None;
                                     if cx.global::<Windows>().review == Some(editor.window) {
                                         cx.global_mut::<Windows>().review = None;
@@ -198,7 +204,7 @@ impl SavedWork {
                 carets: BTreeMap::new(),
                 debounce: None,
                 writing: None,
-                closing: false,
+                closing: None,
                 submits: BTreeMap::new(),
                 message: None,
                 editing: BTreeMap::new(),
@@ -240,7 +246,7 @@ impl SavedWork {
             );
         }
         self.message = None;
-        self.closing = false;
+        self.closing = None;
         self.thread_id = id.to_owned();
         self.view = None;
         self.refresh(w, cx);
@@ -353,7 +359,7 @@ impl SavedWork {
             cx.notify();
             return;
         }
-        self.closing = false;
+        self.closing = None;
         self.displayed = text.clone();
         self.message = None;
         self.submits.remove(&self.thread_id);
@@ -385,7 +391,14 @@ impl SavedWork {
             while let Some((_, submit)) = self.submits.pop_first() {
                 self.dispatch(submit, w, cx);
             }
-            if self.closing && self.close(w, cx) {
+            if let Some(intent) = self.closing.take()
+                && self.prepare_close(intent, w, cx)
+            {
+                // Publish a dock only when the window is actually leaving. A blocked
+                // or cancelled request must not affect a later ordinary close.
+                if intent == CloseIntent::Dock {
+                    super::popout::set_pending_dock(&self.thread_id, true, cx);
+                }
                 w.remove_window();
             }
             return;
@@ -1129,7 +1142,20 @@ impl SavedWork {
 
     /// A pending write closes the window from its completion unless another edit intervenes.
     pub(crate) fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.closing = false;
+        self.prepare_close(CloseIntent::Close, w, cx)
+    }
+
+    pub(super) fn close_for_dock(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.prepare_close(CloseIntent::Dock, w, cx)
+    }
+
+    fn prepare_close(
+        &mut self,
+        intent: CloseIntent,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.closing = None;
         self.capture(w, cx);
         if cx.global::<Windows>().quitting {
             return false;
@@ -1147,7 +1173,7 @@ impl SavedWork {
             }
             cx.global_mut::<Windows>().review = None;
         }
-        if !cfg!(target_os = "macos") && cx.windows().len() == 1 {
+        if intent == CloseIntent::Close && !cfg!(target_os = "macos") && cx.windows().len() == 1 {
             request_quit(self.service.clone(), cx);
             return false;
         }
@@ -1176,7 +1202,7 @@ impl SavedWork {
             return false;
         }
         if self.writing.is_some() || !self.edits.is_empty() {
-            self.closing = true;
+            self.closing = Some(intent);
             self.write_next(w, cx);
             return false;
         }
@@ -1549,7 +1575,7 @@ fn collect_editors(cx: &mut App) -> (bool, Unwritten) {
         let handle = editor.read(cx).window;
         let _ = handle.update(cx, |_, w, cx| {
             editor.update(cx, |e, cx| {
-                e.closing = false;
+                e.closing = None;
                 e.submits.clear();
                 if !e.locked {
                     e.sync(w, cx);

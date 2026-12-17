@@ -94,7 +94,7 @@ impl PopOutChatGlobal {
     }
 }
 
-fn set_pending_dock(thread_id: &str, pending: bool, cx: &mut App) {
+pub(super) fn set_pending_dock(thread_id: &str, pending: bool, cx: &mut App) {
     if cx.has_global::<PopOutChatGlobal>() {
         cx.update_global::<PopOutChatGlobal, _>(|g, _| {
             if let Some(e) = g.entries.get_mut(thread_id) {
@@ -413,17 +413,13 @@ fn dock_thread_from_main(
         return false;
     };
     let mut latest_frame: Option<PersistedWindowFrame> = None;
-    let mut deferred_pending = false;
     let can_close = cx
         .update_window(handle, |_, pop_win, cx| {
-            let (allow, pending) = view
+            let allow = view
                 .update(cx, |v, cx| {
-                    let allow = v.editor.update(cx, |e, cx| e.close(pop_win, cx));
-                    let pending = !allow && v.editor.read(cx).has_local_work(cx);
-                    (allow, pending)
+                    v.editor.update(cx, |e, cx| e.close_for_dock(pop_win, cx))
                 })
-                .unwrap_or((true, false));
-            deferred_pending = pending;
+                .unwrap_or(true);
             if allow {
                 latest_frame = PersistedWindowFrame::capture_windowed(pop_win, cx);
                 let _ = view.update(cx, |v, _| {
@@ -438,7 +434,6 @@ fn dock_thread_from_main(
         })
         .unwrap_or(true);
     if !can_close {
-        set_pending_dock(thread_id, deferred_pending, cx);
         return false;
     }
     if let Some(entry) = cx.update_global::<PopOutChatGlobal, _>(|g, _| g.entries.remove(thread_id))
@@ -920,9 +915,7 @@ impl PopOutChatWindow {
         if self.closed_cleanly {
             return;
         }
-        if !self.editor.update(cx, |e, cx| e.close(window, cx)) {
-            let pending = self.editor.read(cx).has_local_work(cx);
-            set_pending_dock(&self.thread_id, pending, cx);
+        if !self.editor.update(cx, |e, cx| e.close_for_dock(window, cx)) {
             return;
         }
         self.closed_cleanly = true;
