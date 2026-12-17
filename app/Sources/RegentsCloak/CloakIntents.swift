@@ -122,7 +122,9 @@ struct StartCloakIntent: AppIntent {
     static let description = IntentDescription("Starts Cloak's Tor connection, rewriter and sandbox.", categoryName: "Privacy Controls")
     #endif
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         #if CLOAK_GPUI_BRIDGE
         try await dispatch()
@@ -151,7 +153,9 @@ struct PauseCloakIntent: AppIntent {
     )
     #endif
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         #if CLOAK_GPUI_BRIDGE
         try await dispatch()
@@ -172,7 +176,9 @@ struct ToggleCoverTrafficIntent: AppIntent {
     static let title: LocalizedStringResource = "Toggle Cover Traffic"
     static let description = IntentDescription("Turns Cloak's background Tor cover traffic on or off.", categoryName: "Privacy Controls")
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         #if CLOAK_GPUI_BRIDGE
         let status = try await dispatch()
@@ -191,7 +197,9 @@ struct NewPrivateChatIntent: AppIntent {
         categoryName: "Chat"
     )
     static let openAppWhenRun = true
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .foreground }
+    #endif
     @Parameter(title: "Mode") var mode: CloakModeOption?
     static var parameterSummary: some ParameterSummary { Summary("Open a new \(\.$mode) chat in Cloak") }
     @MainActor func perform() async throws -> some IntentResult {
@@ -211,7 +219,9 @@ struct OpenCloakFundsIntent: AppIntent {
         categoryName: "Navigation"
     )
     static let openAppWhenRun = true
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .foreground }
+    #endif
     @MainActor func perform() async throws -> some IntentResult {
         #if CLOAK_GPUI_BRIDGE
         try await dispatch()
@@ -226,7 +236,9 @@ struct TakeCloakTourIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Cloak Welcome"
     static let description = IntentDescription("Opens Cloak's Welcome.", categoryName: "Navigation")
     static let openAppWhenRun = true
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .foreground }
+    #endif
     @MainActor func perform() async throws -> some IntentResult {
         #if CLOAK_GPUI_BRIDGE
         try await dispatch()
@@ -241,7 +253,9 @@ struct OpenCloakSettingsIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Cloak Settings"
     static let description = IntentDescription("Opens Cloak's Settings window.", categoryName: "Navigation")
     static let openAppWhenRun = true
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .foreground }
+    #endif
     @MainActor func perform() async throws -> some IntentResult {
         #if CLOAK_GPUI_BRIDGE
         try await dispatch()
@@ -259,7 +273,9 @@ struct GetCloakStatusIntent: AppIntent {
         categoryName: "Privacy Controls"
     )
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         #if CLOAK_GPUI_BRIDGE
         let status = try await dispatch()
@@ -280,7 +296,9 @@ struct IsCloakRunningIntent: AppIntent {
         categoryName: "Privacy Controls"
     )
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
         #if CLOAK_GPUI_BRIDGE
         let running = try await dispatch()
@@ -298,7 +316,9 @@ struct SwitchSecurityProfileIntent: AppIntent {
         categoryName: "Privacy Controls"
     )
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @Parameter(title: "Security Profile") var profile: CloakSecurityProfileOption
     static var parameterSummary: some ParameterSummary { Summary("Switch Cloak to \(\.$profile)") }
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
@@ -320,7 +340,9 @@ struct ScrubSecretsIntent: AppIntent {
         categoryName: "Privacy Controls"
     )
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @Parameter(title: "Text") var text: String
     static var parameterSummary: some ParameterSummary { Summary("Scrub secrets from \(\.$text)") }
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
@@ -339,7 +361,9 @@ struct OpenQuickBarIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Cloak Quick Bar"
     static let description = IntentDescription("Opens Cloak's Quick Bar over any app.", categoryName: "Chat")
     static let openAppWhenRun = true
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .foreground }
+    #endif
     @MainActor func perform() async throws -> some IntentResult {
         #if CLOAK_GPUI_BRIDGE
         try await dispatch()
@@ -354,7 +378,9 @@ struct UnloadLocalModelsIntent: AppIntent {
     static let title: LocalizedStringResource = "Unload Local Models"
     static let description = IntentDescription("Frees the memory local models are using.", categoryName: "Privacy Controls")
     static let openAppWhenRun = false
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .background }
+    #endif
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         #if CLOAK_GPUI_BRIDGE
         let status = try await dispatch()
@@ -370,7 +396,9 @@ struct OpenVoiceNotesIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Cloak Voice Notes"
     static let description = IntentDescription("Opens Cloak's voice notes, transcribed on this Mac.", categoryName: "Navigation")
     static let openAppWhenRun = true
+    #if compiler(>=6.2)
     @available(macOS 26.0, *) static var supportedModes: IntentModes { .foreground }
+    #endif
     @MainActor func perform() async throws -> some IntentResult {
         #if CLOAK_GPUI_BRIDGE
         try await dispatch()
