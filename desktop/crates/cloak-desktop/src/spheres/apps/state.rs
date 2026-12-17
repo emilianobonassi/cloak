@@ -25,7 +25,7 @@ use cloak_core::storage;
 use cloak_desktop_service::DesktopService;
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
+    NoticeTone, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
     format_usd_micros,
 };
 use gpui_kit::component::input::InputState;
@@ -419,7 +419,6 @@ pub struct ToolScanSnapshot {
 #[derive(Debug, Clone)]
 pub struct AppsUiState {
     pub active_tab: AppsSubTab,
-    pub break_ui_mode: BreakUiMode,
     pub inbox_rail_collapsed: bool,
     pub initial_disk_load_started: bool,
     pub lifecycle_bound_window: Option<WindowId>,
@@ -502,7 +501,6 @@ impl Default for AppsUiState {
             .collect();
         Self {
             active_tab: AppsSubTab::AppsAndRules,
-            break_ui_mode: BreakUiMode::Normal,
             inbox_rail_collapsed: false,
             initial_disk_load_started: false,
             lifecycle_bound_window: None,

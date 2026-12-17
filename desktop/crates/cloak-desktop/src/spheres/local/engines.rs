@@ -3321,20 +3321,22 @@ pub(crate) struct LocalEnginesInputs {
 
 impl LocalEnginesInputs {
     pub(crate) fn init(window: &mut Window, cx: &mut App) -> Self {
-        let mk = |ph: &'static str, init: &'static str, w: &mut Window, cx: &mut App| {
-            let val = init.to_owned();
-            cx.new(|cx| {
-                let mut st = InputState::new(w, cx).placeholder(ph);
-                if !val.is_empty() {
-                    st.set_value(val, w, cx);
-                }
-                st
-            })
-        };
+        let mk =
+            |ph: &'static str, init: &'static str, max_len: usize, w: &mut Window, cx: &mut App| {
+                let val = init.to_owned();
+                cx.new(|cx| {
+                    let mut st = cloak_ui_kit::capped_input(w, cx, ph, max_len);
+                    if !val.is_empty() {
+                        st.set_value(val, w, cx);
+                    }
+                    st
+                })
+            };
         Self {
             custom_endpoint: Some(mk(
                 "Custom loopback URL (e.g. http://127.0.0.1:8800 for oMLX)",
                 "",
+                512,
                 window,
                 cx,
             )),
@@ -3342,31 +3344,35 @@ impl LocalEnginesInputs {
             mlx_model_path: Some(mk(
                 "Absolute path to local MLX snapshot folder (or choose below)...",
                 "",
+                4_096,
                 window,
                 cx,
             )),
             lora_base_model: Some(mk(
                 "Local model folder or Hugging Face repo ID (e.g. mlx-community/Qwen3-4B-4bit)",
                 "",
+                4_096,
                 window,
                 cx,
             )),
             lora_dataset_path: Some(mk(
                 "Path to scrubbed .jsonl file or folder containing train.jsonl...",
                 "",
+                4_096,
                 window,
                 cx,
             )),
             lora_output_dir: Some(mk(
                 "Adapter output folder inside Cloak data dir (e.g. adapters/my-lora)",
                 "adapters/lora-run-1",
+                4_096,
                 window,
                 cx,
             )),
-            lora_rank: Some(mk("4–128", "16", window, cx)),
-            lora_alpha: Some(mk("1–512", "32", window, cx)),
-            lora_epochs: Some(mk("1–20", "3", window, cx)),
-            lora_lr: Some(mk("1e-6–1e-2", "2e-4", window, cx)),
+            lora_rank: Some(mk("4–128", "16", 32, window, cx)),
+            lora_alpha: Some(mk("1–512", "32", 32, window, cx)),
+            lora_epochs: Some(mk("1–20", "3", 32, window, cx)),
+            lora_lr: Some(mk("1e-6–1e-2", "2e-4", 32, window, cx)),
         }
     }
 }
@@ -3694,10 +3700,10 @@ impl WorkspaceWindow {
         if sess.locked {
             return;
         }
-        let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        if ui.break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
+        let ui = local_ui_entity(&self.window_id, cx).read(cx);
         let need_cfg = !ui.engines.config_loaded;
         let scan_due = !ui.engines.scanning_servers
             && ui
@@ -3746,7 +3752,7 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked {
             return;
         }
-        if local_ui_entity(&self.window_id, cx).read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         self.bump_and_spawn_local_bg(
@@ -3775,7 +3781,7 @@ impl WorkspaceWindow {
         self.ensure_local_session_policy_observer(cx);
         let sess = self.session.read(cx).clone();
         let ent = local_ui_entity(&self.window_id, cx);
-        if sess.locked || ent.read(cx).break_ui_mode != BreakUiMode::Normal {
+        if sess.locked || self.is_any_break_ui_active(cx) {
             return;
         }
         if self.service.is_fixture_mode() {
@@ -3837,12 +3843,14 @@ impl WorkspaceWindow {
             let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
             let _ = weak_self.update(cx, |this, cx| {
                 let live = this.session.read(cx);
-                if live.locked || live.service_generation != expected_svc_gen {
+                if live.locked
+                    || live.service_generation != expected_svc_gen
+                    || this.is_any_break_ui_active(cx)
+                {
                     return;
                 }
                 let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.scan_gen != captured_gen || s.break_ui_mode != BreakUiMode::Normal
-                    {
+                    if s.engines.scan_gen != captured_gen {
                         return;
                     }
                     s.engines.scanning_servers = false;
@@ -3866,7 +3874,7 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked || self.service.is_fixture_mode() {
             return;
         }
-        if local_ui_entity(&self.window_id, cx).read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         self.bump_and_spawn_local_bg(
@@ -3902,10 +3910,10 @@ impl WorkspaceWindow {
         }
         let expected_svc_gen = sess.service_generation;
         let ent = local_ui_entity(&self.window_id, cx);
-        let (break_mode, captured_gen, inp) = {
+        let break_mode = self.break_ui_mode(cx);
+        let (captured_gen, inp) = {
             let ui = ent.read(cx);
             (
-                ui.break_ui_mode,
                 ui.engines.mlx_runtime_gen,
                 ui.engines.inputs.mlx_model_path.clone(),
             )
@@ -3934,13 +3942,14 @@ impl WorkspaceWindow {
             let still_valid = weak
                 .read_with(cx, |this, cx| {
                     let live = this.session.read(cx);
-                    !live.locked && live.service_generation == expected_svc_gen
+                    !live.locked
+                        && live.service_generation == expected_svc_gen
+                        && !this.is_any_break_ui_active(cx)
                 })
                 .unwrap_or(false)
                 && weak_ent
                     .read_with(cx, |s, _| {
-                        s.break_ui_mode == BreakUiMode::Normal
-                            && s.engines.mlx_runtime_gen == captured_gen
+                        s.engines.mlx_runtime_gen == captured_gen
                             && !matches!(
                                 s.engines.mlx_phase,
                                 ManagedMlxPhase::Starting { .. } | ManagedMlxPhase::Running { .. }
@@ -3980,7 +3989,7 @@ impl WorkspaceWindow {
                 .find(|x| x.kind == k)
                 .cloned();
             let m = read_input_trimmed(&s.engines.inputs.mlx_model_path, cx);
-            (s.break_ui_mode, k, b, m)
+            (self.break_ui_mode(cx), k, b, m)
         };
         if break_mode != BreakUiMode::Normal {
             return;
@@ -4065,15 +4074,15 @@ impl WorkspaceWindow {
             let installed = weak_self
                 .read_with(cx, |this, cx| {
                     let live = this.session.read(cx);
-                    !live.locked && live.service_generation == expected_svc_gen
+                    !live.locked
+                        && live.service_generation == expected_svc_gen
+                        && !this.is_any_break_ui_active(cx)
                 })
                 .unwrap_or(false)
                 && !cancel.load(Ordering::Acquire)
                 && weak_ent
                     .update(cx, |s, cx| {
-                        if s.engines.mlx_runtime_gen != captured_gen
-                            || s.break_ui_mode != BreakUiMode::Normal
-                        {
+                        if s.engines.mlx_runtime_gen != captured_gen {
                             return false;
                         }
                         if let Some(h) = s.engines.mlx_handle.as_mut() {
@@ -4297,12 +4306,12 @@ impl WorkspaceWindow {
             return;
         }
         let expected_svc_gen = sess.service_generation;
+        if self.is_any_break_ui_active(cx) {
+            return;
+        }
         let ent = local_ui_entity(&self.window_id, cx);
         let (captured_gen, port, cancel) = {
             let s = ent.read(cx);
-            if s.break_ui_mode != BreakUiMode::Normal {
-                return;
-            }
             let Some(handle) = s.engines.mlx_handle.as_ref() else {
                 return;
             };
@@ -4329,12 +4338,14 @@ impl WorkspaceWindow {
             let ts = chrono::Utc::now().format("%H:%M:%S UTC").to_string();
             let _ = weak_self.update(cx, |this, cx| {
                 let live = this.session.read(cx);
-                if live.locked || live.service_generation != expected_svc_gen {
+                if live.locked
+                    || live.service_generation != expected_svc_gen
+                    || this.is_any_break_ui_active(cx)
+                {
                     return;
                 }
                 let _ = weak_ent.update(cx, |s, cx| {
                     if s.engines.mlx_runtime_gen == captured_gen
-                        && s.break_ui_mode == BreakUiMode::Normal
                         && let ManagedMlxPhase::Running {
                             health,
                             last_checked,
@@ -4359,10 +4370,10 @@ impl WorkspaceWindow {
         if sess.locked {
             return;
         }
-        let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        if ui.break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
+        let ui = local_ui_entity(&self.window_id, cx).read(cx);
         let need_jobs = !ui.engines.lora_jobs_loaded;
         let need_probe = !ui.engines.lora_toolchain.probed && !ui.engines.lora_probing;
         if need_jobs {
@@ -4393,7 +4404,7 @@ impl WorkspaceWindow {
     fn trigger_lora_toolchain_probe(&self, cx: &mut Context<Self>) {
         let sess = self.session.read(cx).clone();
         let ent = local_ui_entity(&self.window_id, cx);
-        if sess.locked || ent.read(cx).break_ui_mode != BreakUiMode::Normal {
+        if sess.locked || self.is_any_break_ui_active(cx) {
             return;
         }
         if self.service.is_fixture_mode() {
@@ -4429,13 +4440,14 @@ impl WorkspaceWindow {
             }
             let _ = weak_self.update(cx, |this, cx| {
                 let live = this.session.read(cx);
-                if live.locked || live.service_generation != expected_svc_gen {
+                if live.locked
+                    || live.service_generation != expected_svc_gen
+                    || this.is_any_break_ui_active(cx)
+                {
                     return;
                 }
                 let _ = weak_ent.update(cx, |s, cx| {
-                    if s.engines.lora_probe_gen != captured_gen
-                        || s.break_ui_mode != BreakUiMode::Normal
-                    {
+                    if s.engines.lora_probe_gen != captured_gen {
                         return;
                     }
                     s.engines.lora_probing = false;
@@ -4456,10 +4468,10 @@ impl WorkspaceWindow {
         }
         let expected_svc_gen = sess.service_generation;
         let ent = local_ui_entity(&self.window_id, cx);
-        let (break_mode, captured_gen, inp) = {
+        let break_mode = self.break_ui_mode(cx);
+        let (captured_gen, inp) = {
             let ui = ent.read(cx);
             (
-                ui.break_ui_mode,
                 ui.engines.lora_run_gen,
                 ui.engines.inputs.lora_dataset_path.clone(),
             )
@@ -4493,14 +4505,14 @@ impl WorkspaceWindow {
             let still_valid = weak
                 .read_with(cx, |this, cx| {
                     let live = this.session.read(cx);
-                    !live.locked && live.service_generation == expected_svc_gen
+                    !live.locked
+                        && live.service_generation == expected_svc_gen
+                        && !this.is_any_break_ui_active(cx)
                 })
                 .unwrap_or(false)
                 && weak_ent
                     .read_with(cx, |s, _| {
-                        s.break_ui_mode == BreakUiMode::Normal
-                            && s.engines.lora_run_gen == captured_gen
-                            && !s.engines.lora_run.running
+                        s.engines.lora_run_gen == captured_gen && !s.engines.lora_run.running
                     })
                     .unwrap_or(false);
             if !still_valid {
@@ -4523,7 +4535,7 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked {
             return;
         }
-        if local_ui_entity(&self.window_id, cx).read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         self.bump_and_spawn_local_bg(
@@ -4580,7 +4592,7 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked {
             return;
         }
-        if local_ui_entity(&self.window_id, cx).read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         let (_, validated) = self.read_validated_lora_form(cx);
@@ -4643,11 +4655,11 @@ impl WorkspaceWindow {
             return;
         }
         let ent = local_ui_entity(&self.window_id, cx);
-        let (break_mode, toolchain, schema, already_running) = {
+        let break_mode = self.break_ui_mode(cx);
+        let (toolchain, schema, already_running) = {
             let s = ent.read(cx);
             let ds_raw = read_input_trimmed(&s.engines.inputs.lora_dataset_path, cx);
             (
-                s.break_ui_mode,
                 s.engines.lora_toolchain.clone(),
                 s.engines
                     .matching_dataset_preview(&ds_raw)
@@ -4855,15 +4867,15 @@ impl WorkspaceWindow {
             let accepted = weak_self
                 .read_with(cx, |this, cx| {
                     let live = this.session.read(cx);
-                    !live.locked && live.service_generation == expected_svc_gen
+                    !live.locked
+                        && live.service_generation == expected_svc_gen
+                        && !this.is_any_break_ui_active(cx)
                 })
                 .unwrap_or(false)
                 && !cancel.load(Ordering::Acquire)
                 && weak_ent
                     .update(cx, |s, cx| {
-                        if s.engines.lora_run_gen != captured_gen
-                            || s.break_ui_mode != BreakUiMode::Normal
-                        {
+                        if s.engines.lora_run_gen != captured_gen {
                             return false;
                         }
                         if let Some(h) = s.engines.lora_run_handle.as_mut() {
@@ -5142,7 +5154,7 @@ impl WorkspaceWindow {
         });
         if let Some(jid) = active_id
             && !self.session.read(cx).locked
-            && ent.read(cx).break_ui_mode == BreakUiMode::Normal
+            && !self.is_any_break_ui_active(cx)
         {
             self.bump_and_spawn_local_bg(
                 true,
@@ -5171,7 +5183,7 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let fixture = self.service.is_fixture_mode();
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let break_mode = ui.break_ui_mode;
+        let break_mode = self.break_ui_mode(cx);
         let scanning = break_mode == BreakUiMode::Normal && ui.engines.scanning_servers;
         let servers = if break_mode == BreakUiMode::Normal {
             ui.engines.discovered_servers.clone()
@@ -5837,7 +5849,7 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let fixture = self.service.is_fixture_mode();
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let break_mode = ui.break_ui_mode;
+        let break_mode = self.break_ui_mode(cx);
         let probing = break_mode == BreakUiMode::Normal && ui.engines.lora_probing;
         let toolchain = if break_mode == BreakUiMode::Normal {
             ui.engines.lora_toolchain.clone()

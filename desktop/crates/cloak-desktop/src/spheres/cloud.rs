@@ -18,9 +18,9 @@ use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BrandLogo, BreakUiMode, LucideIcon, NoticeTone, PrivacyBadgeTone, brand_logo, break_ui_toolbar,
-    card_box, dev_preview_banner, icon_choice_btn, lucide_icon, notice_banner, privacy_pill,
-    quiet_value, window_mount_hook, zk_api_circle_mark,
+    BrandLogo, BreakUiMode, LucideIcon, NoticeTone, PrivacyBadgeTone, brand_logo, card_box,
+    dev_preview_banner, icon_choice_btn, lucide_icon, notice_banner, privacy_pill, quiet_value,
+    window_mount_hook, zk_api_circle_mark,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -257,9 +257,9 @@ impl WorkspaceWindow {
                 CloudSphereGlobal::ensure_window_eviction(&win_id_evict, window, cx);
             }))
             .child(self.render_cloud_header_bar(&ui, &tabs, cx))
-            .when(ui.break_ui_mode != BreakUiMode::Normal, |el| {
+            .when(self.break_ui_mode(cx) != BreakUiMode::Normal, |el| {
                 el.child(div().px_4().pt_2().child(dev_preview_banner(
-                    ui.break_ui_mode,
+                    self.break_ui_mode(cx),
                     "Synthetic preview fixture data is displayed (not live account balances or spend).",
                     cx,
                 )))
@@ -327,7 +327,6 @@ impl WorkspaceWindow {
         tabs: &[CloudTab],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let show_break_ui = cfg!(any(debug_assertions, test, feature = "fixture-pilot"));
         let active_provider = match ui.active_tab {
             CloudTab::Provider(k) => Some(k),
             _ => None,
@@ -436,16 +435,6 @@ impl WorkspaceWindow {
                     .when(tabs.is_empty(), |row| {
                         row.child(quiet_value(
                             "Cloud providers paused in current privacy mode",
-                            cx,
-                        ))
-                    })
-                    .when(show_break_ui, |row| {
-                        row.child(break_ui_toolbar(
-                            "cloud",
-                            ui.break_ui_mode,
-                            cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                                this.update_cloud_ui(cx, |st| st.break_ui_mode = *mode);
-                            }),
                             cx,
                         ))
                     }),

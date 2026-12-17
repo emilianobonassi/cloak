@@ -303,13 +303,10 @@ impl WorkspaceWindow {
         if !ui_ent.read(cx).local_models_dir_scanned {
             self.refresh_local_models_disk_status(cx);
         }
+        let break_mode = self.break_ui_mode(cx);
         let ui = ui_ent.read(cx);
-        let (break_mode, narrow_320, active_cat, active_studio) = (
-            ui.break_ui_mode,
-            ui.narrow_320_preview,
-            ui.model_category,
-            ui.studio_tab,
-        );
+        let (narrow_320, active_cat, active_studio) =
+            (ui.narrow_320_preview, ui.model_category, ui.studio_tab);
         let blocked_label = ui.blocked_download_label.clone();
         let return_link = ui.return_deep_link;
         let active_dl = ui.active_download.as_ref().map(ActiveModelDownload::view);
@@ -679,7 +676,11 @@ impl WorkspaceWindow {
                             if thinking_budget == 0 {
                                 "Off (0 tokens)".into()
                             } else {
-                                format!("{thinking_budget} tokens")
+                                cloak_ui_kit::human_plural(
+                                    thinking_budget as usize,
+                                    "token",
+                                    "tokens",
+                                )
                             }
                         ),
                         wrap_bar().gap_1().children(
@@ -809,9 +810,9 @@ impl WorkspaceWindow {
             self.sync_swarm_policy_and_refresh_async(policy_effect.downgraded_active, cx);
         }
 
+        let break_mode = self.break_ui_mode(cx);
         let ui = ui_ent.read(cx);
-        let (break_mode, narrow_320, transport, seeding_on, upload_kib, cow_cross_seed) = (
-            ui.break_ui_mode,
+        let (narrow_320, transport, seeding_on, upload_kib, cow_cross_seed) = (
             ui.narrow_320_preview,
             ui.swarm_transport,
             ui.swarm_seeding_enabled,

@@ -33,7 +33,6 @@ use cloak_desktop_service::{
     PersistedImportedModel, RecipeComparisonReport, RecipeReadinessCheckItem, RecipeRunResult,
     SecretsBrokerRuntimeSnapshot,
 };
-use cloak_ui_kit::BreakUiMode;
 use gpui_kit::component::VirtualListScrollHandle;
 use gpui_kit::component::diff::{DiffFile, DiffMode, DiffState};
 use gpui_kit::component::input::InputState;
@@ -312,7 +311,6 @@ pub(crate) struct LocalUiState {
     pub last_online_allowed: bool,
 
     // Dev-only /break-ui controls
-    pub break_ui_mode: BreakUiMode,
     pub narrow_320_preview: bool,
     pub show_agent_details: bool,
 
@@ -534,7 +532,6 @@ impl Default for LocalUiState {
             last_synced_deep_link: None,
             last_policy_epoch: 0,
             last_online_allowed: false,
-            break_ui_mode: BreakUiMode::Normal,
             narrow_320_preview: false,
             show_agent_details: false,
             download_gen: 1,
@@ -1058,10 +1055,10 @@ pub(crate) fn build_document_diff(doc: &NotebookDocument) -> (String, String) {
     let source = render_marimo_source(&doc.title, &doc.dependencies, &doc.cells);
     let rel_path = format!("notebooks/{}/notebook.py", doc.document_id);
     let label = format!(
-        "Saved Notebook · {} (rev {} · {} cells)",
+        "Saved Notebook · {} (rev {} · {})",
         doc.title,
         doc.local_document_revision,
-        doc.cells.len()
+        cloak_ui_kit::human_plural(doc.cells.len(), "cell", "cells")
     );
     (label, format_source_as_unified_diff(&rel_path, &source))
 }
@@ -1074,9 +1071,9 @@ pub(crate) fn build_template_preview_diff(template_slug: &str) -> (String, Strin
     let source = render_marimo_source(kind.default_title(), &deps, &cells);
     let rel_path = format!("template-preview/{}.py", kind.id());
     let label = format!(
-        "Template Preview (unsaved) · {} ({} cells)",
+        "Template Preview (unsaved) · {} ({})",
         kind.default_title(),
-        cells.len()
+        cloak_ui_kit::human_plural(cells.len(), "cell", "cells")
     );
     (label, format_source_as_unified_diff(&rel_path, &source))
 }
@@ -1129,85 +1126,110 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         return;
     }
 
-    let mk = |ph: &'static str, w: &mut Window, cx: &mut App| {
-        cx.new(|cx| InputState::new(w, cx).placeholder(ph))
+    let mk = |ph: &'static str, max_len: usize, w: &mut Window, cx: &mut App| {
+        cx.new(|cx| cloak_ui_kit::capped_input(w, cx, ph, max_len))
     };
-    let capture_input = mk("Remember that I want the change first...", window, cx);
+    let capture_input = mk(
+        "Remember that I want the change first...",
+        4_096,
+        window,
+        cx,
+    );
     let pending_guide_edit_input = mk(
         "Review or edit full-length proposal before saving...",
+        16_384,
         window,
         cx,
     );
     let onefold_path_input = mk(
         "Choose or paste a Onefold folder path (imported read-only)...",
+        4_096,
         window,
         cx,
     );
     let swarm_filter_input = mk(
         "Search OpenFace offline witness catalog (Nemotron, Qwen, DeepSeek)...",
+        256,
         window,
         cx,
     );
-    let rag_filter_input = mk("Search approved local folders & citations...", window, cx);
+    let rag_filter_input = mk(
+        "Search approved local folders & citations...",
+        256,
+        window,
+        cx,
+    );
     let website_url_input = mk(
         "https://docs.example.org/guide (import & preview offline Markdown)",
+        2_048,
         window,
         cx,
     );
-    let website_search_input = mk("Search saved offline website snapshots...", window, cx);
+    let website_search_input = mk("Search saved offline website snapshots...", 256, window, cx);
     let website_question_input = mk(
         "Ask Local AI about this saved page (e.g. What are the main points?)...",
+        4_096,
         window,
         cx,
     );
     let bench_endpoint_input = mk(
         "Loopback endpoint (default http://127.0.0.1:8742, localhost, or [::1])",
+        512,
         window,
         cx,
     );
     let bench_model_input = mk(
         "Optional model ID (leave blank to auto-discover via /v1/models)",
+        256,
         window,
         cx,
     );
     let inbox_note_input = mk(
         "Capture a local note into Private Inbox (saved to private-inbox/items.json)...",
+        8_192,
         window,
         cx,
     );
     let legacy_import_path_input = mk(
         "Optional legacy 0.11.5 data folder (blank uses default OS Cloak path)",
+        4_096,
         window,
         cx,
     );
     let notebook_import_path_input = mk(
         "Local .ipynb or .py file path to import as a read-only marimo notebook...",
+        4_096,
         window,
         cx,
     );
     let studio_local_path_input = mk(
         "Absolute path to a local .gguf file or MLX snapshot directory...",
+        4_096,
         window,
         cx,
     );
     let studio_hf_repo_input = mk(
         "Hugging Face repo (e.g. Qwen/Qwen3-8B-GGUF or mlx-community/Qwen3-8B-4bit)",
+        256,
         window,
         cx,
     );
     let studio_hf_search_input = mk(
         "Search Hugging Face GGUF / MLX repos (Private cloud only)...",
+        256,
         window,
         cx,
     );
     let recipes_brief_input = mk(
         "Describe clauses to find with fictional terms (e.g. auto-renewal and 30-day notice)...",
+        2_048,
         window,
         cx,
     );
-    let recipes_title_input = mk("Recipe title (e.g. Lease Notice Check)", window, cx);
+    let recipes_title_input = mk("Recipe title (e.g. Lease Notice Check)", 256, window, cx);
     let recipes_phrases_input = mk(
         "1–12 search phrases separated by commas or newlines (e.g. renew, nonrenewal, 30 days)",
+        1_024,
         window,
         cx,
     );

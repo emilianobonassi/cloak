@@ -171,6 +171,7 @@ const SUPPORT_LINKS: &[(&str, &str, &str, &str, &str)] = &[
 ];
 
 const WORST_CASE_FEEDBACK: &str = concat!(
+    "👩🏽‍💻 Priya · Đặng Thị Ngọc Hân · <script>alert(1)</script> **bold**\nLine two — ",
     "Contact bartholomew.fitzgerald@northwind-industries-holdings.example.com ",
     "with sk-ant-api03-secret1234567890abcdef1234567890abcdef"
 );
@@ -251,10 +252,6 @@ impl WorkspaceWindow {
         SettingsGlobal::attach_parent_if_missing(window_id, parent, cx);
     }
 
-    pub(crate) fn is_settings_break_ui_active_readonly(window_id: &str, cx: &App) -> bool {
-        SettingsGlobal::is_break_ui_active_for(window_id, cx)
-    }
-
     pub(crate) fn settings_show_agent_tooltips_for(
         window_id: &str,
         db_path: &std::path::Path,
@@ -275,10 +272,10 @@ impl WorkspaceWindow {
         db_path: &std::path::Path,
         cx: &mut App,
     ) -> (bool, bool, bool, bool) {
-        let (st, prefs) = SettingsGlobal::ensure(window_id, db_path, cx);
+        let (_, prefs) = SettingsGlobal::ensure(window_id, db_path, cx);
         let completed = prefs.onboarding_completed;
         let dismissed = prefs.tour_dismissed;
-        let break_ui = st.break_ui_mode != BreakUiMode::Normal;
+        let break_ui = cloak_ui_kit::break_ui_mode_for(window_id, cx) != BreakUiMode::Normal;
         let load_err = SettingsGlobal::has_load_error(db_path, cx);
         (completed, dismissed, break_ui, load_err)
     }
@@ -381,8 +378,9 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let sess = self.session.read(cx).clone();
         let db_path = self.service.db_path();
+        let break_mode = self.break_ui_mode(cx);
         let (st, _) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let (break_mode, bundle) = (st.break_ui_mode, st.d.verified_bundle.clone());
+        let bundle = st.d.verified_bundle.clone();
         let door = self.service.door_gateway_snapshot();
         let port = door.bound_port.unwrap_or(door.configured_port);
         let door_label = door_gateway_short_status(&door);
@@ -622,10 +620,10 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let store = self.host_readonly.read(cx).clone();
         let db_path = self.service.db_path();
+        let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let (prefs, inputs, break_mode) = (prefs.clone(), st.inputs.clone(), st.break_ui_mode);
-        let in_break_ui =
-            break_mode != BreakUiMode::Normal || self.chat_break_ui_mode != BreakUiMode::Normal;
+        let (prefs, inputs) = (prefs.clone(), st.inputs.clone());
+        let in_break_ui = break_mode != BreakUiMode::Normal;
         let door = self.service.door_gateway_snapshot();
         let active_port = door.bound_port.unwrap_or(door.configured_port);
         let door_label = door_gateway_short_status(&door);
@@ -1656,9 +1654,9 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let sess = self.session.read(cx).clone();
         let db_path = self.service.db_path();
+        let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let (break_mode, narrow_preview, mig_platform, mig_dev_ns) = (
-            st.break_ui_mode,
+        let (narrow_preview, mig_platform, mig_dev_ns) = (
             st.d.narrow_preview_320,
             st.migration_platform,
             st.migration_dev_namespace,
@@ -1739,7 +1737,7 @@ impl WorkspaceWindow {
                 .map(|m| (m, m.id().to_owned(), m.label())),
             break_mode,
             cx,
-            |this, mode, _, cx| this.update_settings_ui(cx, |s| s.set_break_ui_mode(mode)),
+            |this, mode, _, cx| this.set_break_ui_mode(mode, cx),
         );
         let mig_rows = self.render_developer_migration_rows(
             narrow,
@@ -1783,7 +1781,10 @@ impl WorkspaceWindow {
                     ws_agent.thread_summaries.len(),
                     self.active_sphere.full_title()
                 ),
-                quiet_value(format!("{chat_chunks} chunks"), cx),
+                quiet_value(
+                    cloak_ui_kit::human_plural(chat_chunks as usize, "chunk", "chunks"),
+                    cx,
+                ),
                 cx,
             ),
         ];
@@ -1888,13 +1889,14 @@ impl WorkspaceWindow {
                 "settings-tab-developer",
                 "Runtime Diagnostics",
                 format!(
-                    "Epoch {} · Gen {} · Rev {} · {chat_chunks} chunks · {staged_count}/{} helpers",
+                    "Epoch {} · Gen {} · Rev {} · {} · {staged_count}/{} helpers",
                     sess.policy_epoch,
                     sess.service_generation,
                     sess.accounting_revision,
+                    cloak_ui_kit::human_plural(chat_chunks as usize, "chunk", "chunks"),
                     DEV_HELPER_SPECS.len(),
                 ),
-                Some(break_mode.label().into()),
+                cloak_ui_kit::SHOW_BREAK_UI.then(|| break_mode.label().into()),
                 cx,
             ))
             .child(settings_section(
@@ -1918,37 +1920,39 @@ impl WorkspaceWindow {
                 session_log_rows,
                 cx,
             ))
-            .child(settings_section(
-                "settings-group-break-ui",
-                "BreakUI Worst-Case Stress Mode (Dev-Only)",
-                Some(
-                    "Swaps realistic worst-case, empty, singular, and 1,050-row virtualized datasets at the data boundary."
-                        .into(),
-                ),
-                [
-                    wide_row(
-                        narrow,
-                        "Active Dataset Fixture",
-                        &format!("Current mode: {}", break_mode.label()),
-                        break_btns,
-                        cx,
+            .when(cloak_ui_kit::SHOW_BREAK_UI, |el| {
+                el.child(settings_section(
+                    "settings-group-break-ui",
+                    "BreakUI Worst-Case Stress Mode (Dev-Only)",
+                    Some(
+                        "Swaps realistic worst-case, empty, singular, and 1,050-row virtualized datasets at the data boundary."
+                            .into(),
                     ),
-                    row(
-                        narrow,
-                        "320px Narrow Pane Stress Preview",
-                        "Tests worst-case stacked layout without clipping or horizontal scroll.",
-                        self.ui_switch(
-                            "dev-narrow-320",
-                            narrow_preview,
-                            "320px narrow pane stress preview",
-                            |s, v| s.d.narrow_preview_320 = v,
+                    [
+                        wide_row(
+                            narrow,
+                            "Active Dataset Fixture",
+                            &format!("Current mode: {}", break_mode.label()),
+                            break_btns,
                             cx,
                         ),
-                        cx,
-                    ),
-                ],
-                cx,
-            ))
+                        row(
+                            narrow,
+                            "320px Narrow Pane Stress Preview",
+                            "Tests worst-case stacked layout without clipping or horizontal scroll.",
+                            self.ui_switch(
+                                "dev-narrow-320",
+                                narrow_preview,
+                                "320px narrow pane stress preview",
+                                |s, v| s.d.narrow_preview_320 = v,
+                                cx,
+                            ),
+                            cx,
+                        ),
+                    ],
+                    cx,
+                ))
+            })
             .child(settings_section(
                 "settings-group-migration",
                 "Lossless Legacy Migration Dry-Run Inspector",
@@ -1982,12 +1986,9 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let db_path = self.service.db_path();
+        let break_mode = self.break_ui_mode(cx);
         let (st, _) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let (break_mode, inputs, scrubbed) = (
-            st.break_ui_mode,
-            st.inputs.clone(),
-            st.d.feedback_scrubbed.clone(),
-        );
+        let (inputs, scrubbed) = (st.inputs.clone(), st.d.feedback_scrubbed.clone());
         let fixture_draft: Option<&'static str> = match break_mode {
             BreakUiMode::WorstCase => Some(WORST_CASE_FEEDBACK),
             BreakUiMode::Empty => Some(""),

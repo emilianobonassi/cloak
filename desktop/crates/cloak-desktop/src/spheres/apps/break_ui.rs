@@ -5,7 +5,10 @@ use super::state::{PermissionGrantUiRow, RemoteLeaseUiRow};
 use cloak_core::agent_home::JobState;
 use cloak_core::app_platform::PendingProposalStatus;
 use cloak_core::permissions::{ContextPermissionScope, PermissionDuration};
-use cloak_ui_kit::{BreakUiMode, WORST_EMAIL, WORST_HASH, WORST_NAME, pick, pipe_parse};
+use cloak_ui_kit::{
+    BreakUiMode, WORST_EMAIL, WORST_HASH, WORST_MARKUP, WORST_MULTILINE, WORST_NAME,
+    WORST_SHORT_NAME, WORST_SUFFIX_NAME, WORST_VIETNAMESE, WORST_ZWJ_EMOJI, pick, pipe_parse,
+};
 use std::collections::BTreeSet;
 
 /// All 19 canonical Agent Home MCP domains (17 core + Zama + Arcium Blackthorn).
@@ -217,9 +220,9 @@ pub fn build_unified_proposals(
                 "prop-wc-2",
                 ("aztec_zkmoney", "Aztec zk.money"),
                 (
-                    "Jo · Shielded note reconciliation (PolicyEpoch mismatch)".into(),
-                    "Re-prepare shielded approval under current epoch.".into(),
-                    "Hermes (Remote MCP Lease)",
+                    format!("{WORST_SHORT_NAME} · Shielded note reconciliation (PolicyEpoch mismatch)"),
+                    format!("Re-prepare shielded approval · {WORST_MARKUP} · {WORST_MULTILINE}"),
+                    WORST_SUFFIX_NAME,
                 ),
                 S::Stale,
                 Some(format!("Prepared under stale epoch; current is {policy_epoch}.")),
@@ -229,7 +232,7 @@ pub fn build_unified_proposals(
                 "prop-wc-3",
                 ("science_bio_mol", "Bio & Molecule"),
                 (
-                    "Stage BioEmu2-MLX conformational ensemble (日本語ラボ)".into(),
+                    format!("{WORST_ZWJ_EMOJI} · {WORST_VIETNAMESE} · BioEmu2-MLX (日本語ラボ)"),
                     "Local draft room only · Rights not computed by Cloak.".into(),
                     "marimo Notebook Agent",
                 ),

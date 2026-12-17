@@ -2643,7 +2643,7 @@ impl WorkWorkbenchView {
         let host = is_apple_silicon_host(self.service.platform_capabilities());
         let ok = self.is_visible
             && self.active_tab == WorkTabId::Darkbloom
-            && self.break_ui_mode == BreakUiMode::Normal
+            && self.break_ui_mode(cx) == BreakUiMode::Normal
             && host
             && !s.locked
             && self.is_network_allowed(s)
@@ -2765,7 +2765,7 @@ impl WorkWorkbenchView {
                     .is_some_and(|l| posture_eq(&l, cap));
                 let ok = this.is_visible
                     && this.active_tab == WorkTabId::Darkbloom
-                    && this.break_ui_mode == BreakUiMode::Normal
+                    && this.break_ui_mode(cx) == BreakUiMode::Normal
                     && live;
                 if !ok {
                     return cx.notify();
@@ -2785,7 +2785,7 @@ impl WorkWorkbenchView {
         let host = is_apple_silicon_host(self.service.platform_capabilities());
         if !self.is_visible
             || self.active_tab != WorkTabId::Darkbloom
-            || self.break_ui_mode != BreakUiMode::Normal
+            || self.break_ui_mode(cx) != BreakUiMode::Normal
             || !host
         {
             return;
@@ -2800,7 +2800,7 @@ impl WorkWorkbenchView {
             self.darkbloom.cancel_in_flight();
             self.darkbloom.clear_cached_telemetry();
             self.darkbloom.stale_reason = Some("Session locked — unlock Cloak first.".into());
-            self.sync_tab_rows(WorkTabId::Darkbloom);
+            self.sync_tab_rows(WorkTabId::Darkbloom, cx);
             return self.fail(msg, cx);
         }
         let Some(data) = self.data_dir() else {
@@ -2824,7 +2824,7 @@ impl WorkWorkbenchView {
                 this.live_darkbloom_lease_state().kind,
                 LeaseKind::Running(_)
             );
-            this.sync_tab_rows(WorkTabId::Darkbloom);
+            this.sync_tab_rows(WorkTabId::Darkbloom, cx);
             cx.notify();
         };
         self.spawn_db_slot(false, &snap, Some(cancel), work, done, cx);
@@ -2892,7 +2892,7 @@ impl WorkWorkbenchView {
         let cap = self.darkbloom.detected_ram_cap_gb().unwrap_or(512);
         self.darkbloom.settings = next.sanitized(cap);
         self.darkbloom.draft_revision = self.darkbloom.draft_revision.saturating_add(1);
-        let note = if self.break_ui_mode != BreakUiMode::Normal {
+        let note = if self.break_ui_mode(cx) != BreakUiMode::Normal {
             format!("{msg} BreakUI preview draft (not saved).")
         } else if self.darkbloom.has_unsaved_changes() {
             format!("{msg} Unsaved draft — click Save to Darkbloom to apply.")
@@ -2929,7 +2929,7 @@ impl WorkWorkbenchView {
         if !self.is_visible
             || self.active_tab != WorkTabId::Darkbloom
             || !host
-            || self.break_ui_mode != BreakUiMode::Normal
+            || self.break_ui_mode(cx) != BreakUiMode::Normal
         {
             return;
         }
@@ -2969,7 +2969,7 @@ impl WorkWorkbenchView {
 
     fn save_darkbloom_settings_to_daemon(&mut self, cx: &mut Cx) {
         self.darkbloom.pending_confirm = None;
-        if self.break_ui_mode != BreakUiMode::Normal {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
             return;
         }
         let lk = "Unlock Cloak before saving Darkbloom settings.";
@@ -3128,7 +3128,7 @@ impl WorkWorkbenchView {
         {
             return;
         }
-        if self.break_ui_mode == BreakUiMode::Normal
+        if self.break_ui_mode(cx) == BreakUiMode::Normal
             && let Err(e) = self.can_switch(&id)
         {
             return self.fail(e, cx);
@@ -3171,7 +3171,7 @@ impl WorkWorkbenchView {
                 if snap.locked {
                     return self.fail("Unlock Cloak before switching models.", cx);
                 }
-                if self.break_ui_mode != BreakUiMode::Normal {
+                if self.break_ui_mode(cx) != BreakUiMode::Normal {
                     let m = format!("BreakUI preview: Switch Model confirmed for {id}.");
                     return self.succeed(m, cx);
                 }
@@ -3198,7 +3198,7 @@ impl WorkWorkbenchView {
         let Some((snap, data, home, ctx)) = self.db_ready(lk, cx) else {
             return;
         };
-        if self.break_ui_mode != BreakUiMode::Normal {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
             let kind = pick(dry, "dry-run", "live switch");
             return self.succeed(format!("BreakUI preview: {kind} simulated for {id}."), cx);
         }
@@ -3229,19 +3229,16 @@ impl WorkWorkbenchView {
             return;
         };
         let (wire, lbl, _) = op.wire();
+        let break_mode = self.break_ui_mode(cx);
         let dl = match &op {
             ApOp::Pin(id) | ApOp::Unpin(id) => {
-                if self.break_ui_mode == BreakUiMode::Normal {
+                if break_mode == BreakUiMode::Normal {
                     self.has_dl(id)
                 } else {
-                    build_break_ui_preview(
-                        self.break_ui_mode,
-                        cloud_on(&snap),
-                        self.darkbloom.insights_30d,
-                    )
-                    .models
-                    .iter()
-                    .any(|m| m.id == *id && m.downloaded)
+                    build_break_ui_preview(break_mode, cloud_on(&snap), self.darkbloom.insights_30d)
+                        .models
+                        .iter()
+                        .any(|m| m.id == *id && m.downloaded)
                 }
             }
             _ => true,
@@ -3250,7 +3247,7 @@ impl WorkWorkbenchView {
             let e = format!("Autopilot '{lbl}' requires Cloud allowed with Offline Session off.");
             return self.fail(e, cx);
         }
-        if self.break_ui_mode != BreakUiMode::Normal {
+        if break_mode != BreakUiMode::Normal {
             return self.succeed(format!("BreakUI preview: Autopilot '{lbl}' gated."), cx);
         }
         let st = self.darkbloom.telemetry.status.as_ref();
@@ -3495,10 +3492,10 @@ impl WorkWorkbenchView {
 
     fn render_macos(&self, s: &AppSession, cx: &mut Cx) -> AnyElement {
         let net_ok = self.is_network_allowed(s);
-        let norm = self.break_ui_mode == BreakUiMode::Normal;
-        let prev = (!norm).then(|| {
-            build_break_ui_preview(self.break_ui_mode, net_ok, self.darkbloom.insights_30d)
-        });
+        let break_mode = self.break_ui_mode(cx);
+        let norm = break_mode == BreakUiMode::Normal;
+        let prev = (!norm)
+            .then(|| build_break_ui_preview(break_mode, net_ok, self.darkbloom.insights_30d));
         let empty = DarkbloomTelemetry::default();
         let live_ok = !norm
             || (self.darkbloom.stale_reason.is_none() && self.darkbloom.connection_error.is_none());
@@ -3666,7 +3663,7 @@ impl WorkWorkbenchView {
             row_sub("Serving Mode", m_sub, m_btns, cx),
             self.db_bool(DbBool::Handoff, s.locked, cx),
         ];
-        if self.break_ui_mode == BreakUiMode::Normal
+        if self.break_ui_mode(cx) == BreakUiMode::Normal
             && let Some((ok, h, d)) = &self.darkbloom.last_control_note
         {
             ctrl.push(kv_sub(
@@ -3765,7 +3762,7 @@ impl WorkWorkbenchView {
             row_sub("Quick Navigation", nav_d, nav, cx),
         ];
         let busy_r =
-            s.locked || self.darkbloom.probe.busy || self.break_ui_mode != BreakUiMode::Normal;
+            s.locked || self.darkbloom.probe.busy || self.break_ui_mode(cx) != BreakUiMode::Normal;
         let (gt_tone, gt, gd, cta): (T, String, String, Option<AnyElement>) = if s.locked {
             (
                 T::SecurityOrange,
@@ -3958,7 +3955,7 @@ impl WorkWorkbenchView {
     }
 
     fn render_setup(&self, s: &AppSession, lease: &DarkbloomLease, cx: &mut Cx) -> Div {
-        let norm = self.break_ui_mode == BreakUiMode::Normal;
+        let norm = self.break_ui_mode(cx) == BreakUiMode::Normal;
         let chk = db_p(
             C::Refresh(1, false),
             s.locked || self.darkbloom.probe.busy || !norm,
@@ -4104,11 +4101,12 @@ impl WorkWorkbenchView {
             .child(strip)
             .child(quiet_value(note, cx));
         let ap_r = self.render_autopilot_row(s, st, net_ok, cx);
+        let is_normal = self.break_ui_mode(cx) == BreakUiMode::Normal;
         let note_el = self
             .darkbloom
             .last_control_note
             .as_ref()
-            .filter(|_| self.break_ui_mode == BreakUiMode::Normal);
+            .filter(|_| is_normal);
         let out = col()
             .child(sec(4, [ap_r], cx))
             .when_some(note_el, |c, (ok, h, d)| {
@@ -4135,9 +4133,7 @@ impl WorkWorkbenchView {
                 ))
                 .into_any_element();
         }
-        if self.break_ui_mode == BreakUiMode::Normal
-            && let Some(err) = &tel.models_error
-        {
+        if is_normal && let Some(err) = &tel.models_error {
             return out
                 .child(banner(
                     T::SecurityOrange,
@@ -4273,7 +4269,7 @@ impl WorkWorkbenchView {
             );
             let b = db_b(
                 C::Refresh(2, false),
-                self.darkbloom.probe.busy || self.break_ui_mode != BreakUiMode::Normal,
+                self.darkbloom.probe.busy || self.break_ui_mode(cx) != BreakUiMode::Normal,
                 cx,
             );
             return col()
@@ -4285,7 +4281,7 @@ impl WorkWorkbenchView {
             let _ = ww.update(cx, |this, cx| {
                 if this.darkbloom.insights_30d != w {
                     this.darkbloom.insights_30d = w;
-                    if this.break_ui_mode == BreakUiMode::Normal {
+                    if this.break_ui_mode(cx) == BreakUiMode::Normal {
                         this.refresh_darkbloom_state(cx);
                     } else {
                         cx.notify();
@@ -4313,7 +4309,7 @@ impl WorkWorkbenchView {
                 [("Account Not Linked", d, "Not linked")],
                 cx,
             ));
-        } else if self.break_ui_mode == BreakUiMode::Normal
+        } else if self.break_ui_mode(cx) == BreakUiMode::Normal
             && let Some(err) = &tel.earnings_error
         {
             out = out.child(banner(
@@ -4395,7 +4391,10 @@ impl WorkWorkbenchView {
                 ));
             }
             if days.len() > max_d {
-                let ed = format!("All {} days included in {win} totals.", days.len());
+                let ed = format!(
+                    "All {} included in {win} totals.",
+                    cloak_ui_kit::human_plural(days.len(), "day", "days")
+                );
                 kvs.push((
                     "Earlier Days".into(),
                     ed,
@@ -4568,17 +4567,16 @@ impl WorkWorkbenchView {
             let cool = self.render_cooling(hw, tel.cooling.as_ref(), cx);
             out = out.child(self.render_hw_strip(hw, cx)).child(cool);
         } else {
+            let is_normal = self.break_ui_mode(cx) == BreakUiMode::Normal;
             let d = if st.is_some_and(st_run) {
-                let e = (self.break_ui_mode == BreakUiMode::Normal)
-                    .then(|| tel.hardware_error.clone())
-                    .flatten();
+                let e = is_normal.then(|| tel.hardware_error.clone()).flatten();
                 e.unwrap_or_else(|| "No hardware counters returned.".into())
             } else {
                 "GPU, power, DRAM, and fan counters come from loopback API.".into()
             };
             let b = db_b(
                 C::Refresh(3, false),
-                s.locked || self.darkbloom.probe.busy || self.break_ui_mode != BreakUiMode::Normal,
+                s.locked || self.darkbloom.probe.busy || !is_normal,
                 cx,
             );
             let t = "Apple Silicon Telemetry Unavailable";
@@ -4748,7 +4746,7 @@ impl WorkWorkbenchView {
         }
         sr.push(self.db_bool(DbBool::AutoUpdate, lk, cx));
         sr.push(self.db_bool(DbBool::Preload, lk, cx));
-        let norm = self.break_ui_mode == BreakUiMode::Normal;
+        let norm = self.break_ui_mode(cx) == BreakUiMode::Normal;
         let connected = norm && self.darkbloom.is_live_connected();
         let dirty = self.darkbloom.has_unsaved_changes();
         let ctrl_busy = self.darkbloom.control.busy;

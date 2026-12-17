@@ -5,7 +5,10 @@ use crate::spheres::local::catalog::{
     ModelCategoryTab, OfflinePackGroup,
 };
 pub(crate) use cloak_ui_kit::WORST_NAME as WORST_LONG_NAME;
-use cloak_ui_kit::{BreakUiMode, WORST_EMAIL, WORST_URL, pick, pipe_parse};
+use cloak_ui_kit::{
+    BreakUiMode, WORST_EMAIL, WORST_MARKUP, WORST_MULTILINE, WORST_SHORT_NAME, WORST_SUFFIX_NAME,
+    WORST_URL, WORST_VIETNAMESE, WORST_ZWJ_EMOJI, pick, pipe_parse,
+};
 
 pub(crate) const WORST_REPO_ID: &str =
     "northwind-holdings-research/DeepSeek-V4.1-Flash-1214-Distilled-GGUF-Q4_K_XL-v2.0.3-rev9f8e";
@@ -142,7 +145,7 @@ pub(crate) fn apply_models_break_ui(
             ),
             (
                 "worst-short-name",
-                "Jo".into(),
+                WORST_SHORT_NAME.into(),
                 C::EverydayAgentic,
                 (
                     "MLX",
@@ -150,7 +153,7 @@ pub(crate) fn apply_models_break_ui(
                     "main",
                     "https://huggingface.co/a/b/tree/main",
                     "MIT",
-                    "Minimal 2-char name check.".into(),
+                    format!("1-char name check · {WORST_ZWJ_EMOJI} · {WORST_VIETNAMESE}"),
                 ),
                 (0.4, 1.0, 8, 4_096),
                 (true, false, 0, false, false, false, false),
@@ -182,7 +185,7 @@ pub(crate) fn apply_models_break_ui(
                     "pending-pin-mlx",
                     WORST_URL,
                     "MIT",
-                    "Offline protein sampling 320px card check.".into(),
+                    format!("{WORST_SUFFIX_NAME} · {WORST_MARKUP} · {WORST_MULTILINE}"),
                 ),
                 (2.0, 10.7, 16, 0),
                 (false, false, 0, false, false, false, false),
@@ -625,7 +628,10 @@ pub(crate) fn websites_for_mode(
                 (
                     format!("https://docs.example.org/guide-{i:04}/"),
                     format!("Offline Docs #{:04}", i + 1),
-                    format!("Saved · {} pages", (i % 60) + 1),
+                    format!(
+                        "Saved · {}",
+                        cloak_ui_kit::human_plural((i % 60) + 1, "page", "pages")
+                    ),
                 )
             })
             .collect(),

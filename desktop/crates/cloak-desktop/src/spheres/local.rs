@@ -18,6 +18,7 @@ mod websites;
 
 pub(crate) use break_ui::WORST_LONG_NAME;
 pub(crate) use content_tools::reject_windows_reparse_points;
+pub(crate) use notebooks::{notebook_trust_label, runtime_kind_label};
 pub(crate) use registry::{adaptive_row, render_virtual_rows};
 pub(crate) use state::{ensure_local_inputs, local_ui_entity};
 
@@ -30,8 +31,8 @@ use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::{CloakDestination, LocalSubRoute};
 use cloak_preferences::PreferenceStatus;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, agent_details_strip, break_ui_toolbar, icon_choice_btn, notice_banner,
-    pick, quiet_value, v_choice, v_ghost, window_mount_hook,
+    BreakUiMode, NoticeTone, SHOW_BREAK_UI, agent_details_strip, icon_choice_btn, notice_banner,
+    pick, quiet_value, v_choice, v_ghost, v_toggle, window_mount_hook,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -181,7 +182,6 @@ impl WorkspaceWindow {
         let (
             active_page,
             notice,
-            break_mode,
             narrow_320,
             show_spec,
             inbox_n,
@@ -227,7 +227,6 @@ impl WorkspaceWindow {
             (
                 st.active_page,
                 st.status_notice.clone(),
-                st.break_ui_mode,
                 st.narrow_320_preview,
                 st.show_agent_details,
                 inbox_n,
@@ -367,12 +366,6 @@ impl WorkspaceWindow {
                         .child(self.render_local_active_page(active_page, cx)),
                 ),
             )
-            .when(
-                cfg!(any(debug_assertions, feature = "fixture-pilot")),
-                |el| {
-                    el.child(self.render_local_break_ui_bar(break_mode, narrow_320, show_spec, cx))
-                },
-            )
     }
 
     fn render_local_active_page(&self, page: LocalPage, cx: &mut Context<Self>) -> AnyElement {
@@ -399,82 +392,60 @@ impl WorkspaceWindow {
         }
     }
 
-    fn render_local_break_ui_bar(
-        &self,
-        active_mode: BreakUiMode,
-        narrow_320: bool,
-        show_spec: bool,
+    pub(crate) fn on_local_break_ui_mode_changed(
+        &mut self,
+        prev: BreakUiMode,
+        next: BreakUiMode,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let entity = cx.entity().downgrade();
+    ) {
+        let Some(ent) = cx
+            .try_global::<state::LocalWorkspaceGlobal>()
+            .and_then(|g| g.windows.get(&self.window_id).cloned())
+        else {
+            return;
+        };
+        let resume_studio = ent.update(cx, |s, cx| {
+            if next != BreakUiMode::Normal {
+                s.engines.on_enter_break_ui();
+            }
+            cx.notify();
+            (prev != BreakUiMode::Normal
+                && next == BreakUiMode::Normal
+                && s.active_page == LocalPage::Models)
+                .then_some(s.studio_tab)
+        });
+        match resume_studio {
+            Some(StudioToolTab::LocalServers) => self.maybe_auto_refresh_local_engines(cx),
+            Some(StudioToolTab::LoraSpeculative) => self.maybe_probe_lora_studio(cx),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn render_local_dev_toggles(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (show_spec, narrow_320) = cx
+            .try_global::<state::LocalWorkspaceGlobal>()
+            .and_then(|g| g.windows.get(&self.window_id))
+            .map_or((false, false), |ent| {
+                let s = ent.read(cx);
+                (s.show_agent_details, s.narrow_320_preview)
+            });
         h_flex()
-            .id("local-break-ui-chrome")
-            .w_full()
-            .min_w_0()
-            .px_3()
-            .py_1p5()
-            .gap_1p5()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .bg(cx.theme().secondary)
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(break_ui_toolbar(
-                "local",
-                active_mode,
-                move |mode, _, cx| {
-                    let m = *mode;
-                    let _ = entity.update(cx, |this, cx| {
-                        let resume_studio =
-                            local_ui_entity(&this.window_id, cx).update(cx, |s, cx| {
-                                let prev = s.break_ui_mode;
-                                s.break_ui_mode = m;
-                                if m != BreakUiMode::Normal {
-                                    s.engines.on_enter_break_ui();
-                                }
-                                cx.notify();
-                                (prev != BreakUiMode::Normal
-                                    && m == BreakUiMode::Normal
-                                    && s.active_page == LocalPage::Models)
-                                    .then_some(s.studio_tab)
-                            });
-                        match resume_studio {
-                            Some(StudioToolTab::LocalServers) => {
-                                this.maybe_auto_refresh_local_engines(cx);
-                            }
-                            Some(StudioToolTab::LoraSpeculative) => {
-                                this.maybe_probe_lora_studio(cx);
-                            }
-                            _ => {}
-                        }
-                        cx.notify();
-                    });
-                },
+            .gap_1()
+            .child(v_toggle(
+                "local-break-ui-agent-spec",
+                pick(show_spec, "Agent Spec: ON", "Agent Spec"),
+                show_spec,
+                |t, cx| t.update_local_ui(cx, |s| s.show_agent_details = !s.show_agent_details),
                 cx,
             ))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(v_choice(
-                        "local-break-ui-agent-spec",
-                        pick(show_spec, "Agent Spec: ON", "Agent Spec"),
-                        show_spec,
-                        |t, cx| {
-                            t.update_local_ui(cx, |s| s.show_agent_details = !s.show_agent_details)
-                        },
-                        cx,
-                    ))
-                    .child(v_choice(
-                        "local-break-ui-320px",
-                        pick(narrow_320, "320px: ON", "320px pane"),
-                        narrow_320,
-                        |t, cx| {
-                            t.update_local_ui(cx, |s| s.narrow_320_preview = !s.narrow_320_preview)
-                        },
-                        cx,
-                    )),
-            )
+            .child(v_toggle(
+                "local-break-ui-320px",
+                pick(narrow_320, "320px: ON", "320px pane"),
+                narrow_320,
+                |t, cx| t.update_local_ui(cx, |s| s.narrow_320_preview = !s.narrow_320_preview),
+                cx,
+            ))
+            .into_any_element()
     }
 }
 
@@ -498,7 +469,7 @@ const fn local_page_for_sub_route(sub: LocalSubRoute) -> LocalPage {
         LocalSubRoute::Recipes => LocalPage::Recipes,
         LocalSubRoute::Voice => LocalPage::Voice,
         LocalSubRoute::Media => {
-            if cfg!(any(debug_assertions, feature = "fixture-pilot")) {
+            if SHOW_BREAK_UI {
                 LocalPage::Media
             } else {
                 LocalPage::Voice

@@ -318,9 +318,10 @@ pub fn allowances_for_mode(base: &[AllowanceItem], mode: BreakUiMode) -> Vec<All
 pub fn rail_rows_for_mode(
     st: &PrivateFundsUiState,
     rail: PrivateFundsRailId,
+    mode: BreakUiMode,
 ) -> Vec<PrivateListRow> {
     let h = st.privacy_shield_hidden;
-    let raw = match st.break_ui_mode {
+    let raw = match mode {
         BreakUiMode::Empty => Vec::new(),
         BreakUiMode::Normal => live_honest_rows(st, rail, h),
         BreakUiMode::One => one_sample_row(rail, h),

@@ -2,16 +2,18 @@
 //! `ApprovalBindingV3` review model, isolated Taskmarket chat drafts, Visa Tempo
 //! collision guard, Pearl durable UTC spend ledger, and dev-only `/break-ui` datasets.
 
+use crate::spheres::local::{notebook_trust_label, runtime_kind_label};
 use cloak_core::app_platform::MalibuHostProposal;
 use cloak_core::arkhai::{
-    AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiProposalStatus, format_usd_cents,
+    AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiEvidenceState, ArkhaiProposalStatus,
+    format_usd_cents,
 };
 use cloak_core::imd::CachedImdSnapshot;
 use cloak_core::imd::paid_flow::ImdRequestProposal;
 use cloak_core::notebooks::{NotebookDocument, NotebookPublishStatus};
 use cloak_core::pearl::{PearlResidency, PearlUsageReceipt};
 use cloak_core::poidh::{PoidhFeedItem, PoidhOpRecord, PoidhOpStatus};
-use cloak_core::science::{ScienceOpPhase, ScienceOperation};
+use cloak_core::science::{ScienceOpKind, ScienceOpPhase, ScienceOperation, SciencePrivacyProfile};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::spend_guard::parse_usd_to_micro;
 use cloak_core::taskmarket::{
@@ -19,11 +21,67 @@ use cloak_core::taskmarket::{
 };
 use cloak_platform::PlatformCapabilities;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, WORST_CJK_RTL, WORST_EMAIL, WORST_NAME, end_truncate, format_bytes,
-    format_usd_micros, human_plural, pick,
+    BreakUiMode, NoticeTone, WORST_CJK_RTL, WORST_EMAIL, WORST_MARKUP, WORST_MULTILINE, WORST_NAME,
+    WORST_SHORT_NAME, WORST_SUFFIX_NAME, WORST_VIETNAMESE, WORST_ZWJ_EMOJI, end_truncate,
+    format_bytes, format_usd_micros, human_plural, pick,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+pub(super) const fn arkhai_evidence_label(state: ArkhaiEvidenceState) -> &'static str {
+    match state {
+        ArkhaiEvidenceState::UnpinnedLocalSimulation => "Local simulation",
+        ArkhaiEvidenceState::Documented => "Documented",
+        ArkhaiEvidenceState::SourceObserved => "Source observed",
+        ArkhaiEvidenceState::LiveVerified => "Live verified",
+    }
+}
+
+const fn science_op_kind_label(kind: ScienceOpKind) -> &'static str {
+    match kind {
+        ScienceOpKind::BiosLiteratureResearch => "Literature research",
+        ScienceOpKind::StageOpenLabsPost => "Stage OpenLabs post",
+        ScienceOpKind::MoleculeStageUpload => "Stage Molecule upload",
+        ScienceOpKind::MoleculeRoleChange => "Molecule role change",
+        ScienceOpKind::LaunchpadAction => "Launchpad action",
+        ScienceOpKind::MoleculeTokenizationProposal => "Tokenization proposal",
+    }
+}
+
+const fn science_op_phase_label(phase: ScienceOpPhase) -> &'static str {
+    match phase {
+        ScienceOpPhase::Prepared => "Prepared",
+        ScienceOpPhase::Approved => "Approved",
+        ScienceOpPhase::ChallengeRequested => "Challenge requested",
+        ScienceOpPhase::PaymentSigned => "Payment signed",
+        ScienceOpPhase::Dispatched => "Dispatched",
+        ScienceOpPhase::Reconciling => "Reconciling",
+        ScienceOpPhase::Completed => "Completed",
+        ScienceOpPhase::Failed => "Failed",
+        ScienceOpPhase::Cancelled => "Cancelled",
+    }
+}
+
+const fn science_privacy_label(profile: SciencePrivacyProfile) -> &'static str {
+    match profile {
+        SciencePrivacyProfile::LocalOnly => "Local only",
+        SciencePrivacyProfile::ResearchNetwork => "Research network",
+        SciencePrivacyProfile::Publish => "Publish",
+        SciencePrivacyProfile::Financial => "Financial",
+        SciencePrivacyProfile::Legal => "Legal",
+    }
+}
+
+const fn poidh_op_status_label(status: PoidhOpStatus) -> &'static str {
+    match status {
+        PoidhOpStatus::Prepared => "Prepared",
+        PoidhOpStatus::Dispatching => "Dispatching",
+        PoidhOpStatus::Submitted => "Submitted",
+        PoidhOpStatus::Confirmed => "Confirmed",
+        PoidhOpStatus::Reverted => "Reverted",
+        PoidhOpStatus::FailedPreSend => "Failed before send",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum WorkTabId {
@@ -709,9 +767,9 @@ impl WorkItemRow {
             (
                 "Stage".into(),
                 format!(
-                    "{stage_label} · {} · {:?}",
+                    "{stage_label} · {} · {}",
                     deal.network.label(),
-                    deal.evidence_state
+                    arkhai_evidence_label(deal.evidence_state)
                 ),
             ),
             (
@@ -839,14 +897,14 @@ impl WorkItemRow {
             tab: WorkTabId::Bio,
             title: doc.title.clone(),
             subtitle: format!(
-                "marimo {} · {} cells · {:?}",
+                "marimo {} · {} · {}",
                 doc.provenance.marimo_version,
-                doc.cells.len(),
-                doc.trust_state
+                human_plural(doc.cells.len(), "cell", "cells"),
+                notebook_trust_label(doc.trust_state)
             ),
             identifier: doc.source_path.to_string_lossy().into_owned(),
             facet: pick(is_bioemu, "BioEmu2", "Evidence").into(),
-            status_label: format!("{:?}", doc.trust_state),
+            status_label: notebook_trust_label(doc.trust_state).into(),
             amount_micro_usd: None,
             amount_display: None,
             chain_id: None,
@@ -855,8 +913,11 @@ impl WorkItemRow {
             supports_isolated_draft: false,
             proposal_operation_id: None,
             detail_notes: vec![
-                ("Runtime".into(), format!("{:?}", doc.runtime_kind)),
-                ("Network".into(), format!("{:?}", doc.network_policy)),
+                (
+                    "Runtime".into(),
+                    runtime_kind_label(doc.runtime_kind).into(),
+                ),
+                ("Network".into(), doc.network_policy.label()),
                 (
                     "Dependencies".into(),
                     if doc.dependencies.is_empty() {
@@ -885,9 +946,9 @@ impl WorkItemRow {
             identifier: op
                 .target_lab_id
                 .clone()
-                .unwrap_or_else(|| format!("science:{:?}", op.kind)),
+                .unwrap_or_else(|| format!("science: {}", science_op_kind_label(op.kind))),
             facet: pick(op.target_lab_id.is_some(), "Molecule Lab", "IP X-Ray").into(),
-            status_label: format!("{:?}", op.phase),
+            status_label: science_op_phase_label(op.phase).into(),
             amount_micro_usd: op.payment_binding.as_ref().map(|b| b.max_cost_micro_usd),
             amount_display: None,
             chain_id: None,
@@ -896,9 +957,12 @@ impl WorkItemRow {
             supports_isolated_draft: false,
             proposal_operation_id: None,
             detail_notes: vec![
-                ("Kind".into(), format!("{:?}", op.kind)),
-                ("Phase".into(), format!("{:?}", op.phase)),
-                ("Privacy".into(), format!("{:?}", op.privacy_profile)),
+                ("Kind".into(), science_op_kind_label(op.kind).into()),
+                ("Phase".into(), science_op_phase_label(op.phase).into()),
+                (
+                    "Privacy".into(),
+                    science_privacy_label(op.privacy_profile).into(),
+                ),
             ],
             public_brief: None,
         }
@@ -963,7 +1027,7 @@ impl WorkItemRow {
                 .clone()
                 .unwrap_or_else(|| op.contract_address.clone()),
             facet: facet.into(),
-            status_label: format!("{:?}", op.status),
+            status_label: poidh_op_status_label(op.status).into(),
             amount_micro_usd: None,
             amount_display: Some(format!("{} ETH", op.value_eth)),
             chain_id: Some(op.chain_id),
@@ -1682,13 +1746,17 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
             flagged_untrusted: false,
             supports_isolated_draft: tab == WorkTabId::Taskmarket,
             proposal_operation_id: Some(format!("{s}.worst_case_review.v3")),
-            detail_notes: vec![("Literal Escaping".into(), "<b>raw-markup</b>".into())],
+            detail_notes: vec![
+                ("Literal Escaping".into(), WORST_MARKUP.into()),
+                ("Multiline".into(), WORST_MULTILINE.into()),
+                ("Suffix".into(), WORST_SUFFIX_NAME.into()),
+            ],
             public_brief: None,
         },
         WorkItemRow {
             id: format!("{s}-wc-2"),
             tab,
-            title: "Jo".into(),
+            title: WORST_SHORT_NAME.into(),
             subtitle: String::new(),
             identifier: "id-1".into(),
             facet: f2.into(),
@@ -1706,7 +1774,7 @@ fn worst_case_rows(tab: WorkTabId) -> Vec<WorkItemRow> {
         WorkItemRow {
             id: format!("{s}-wc-3"),
             tab,
-            title: WORST_CJK_RTL.into(),
+            title: format!("{WORST_ZWJ_EMOJI} · {WORST_VIETNAMESE} · {WORST_CJK_RTL}"),
             subtitle: "12D3KooWR8f4mK9xQ2vP7nL3LongPeerId@qwen3-235b".into(),
             identifier: "peer:non-latin:rtl-03".into(),
             facet: f1.into(),

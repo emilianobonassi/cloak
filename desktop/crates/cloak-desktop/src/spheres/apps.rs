@@ -24,8 +24,8 @@ use cloak_core::storage;
 use cloak_desktop_service::{DispatchFaultInjector, PresenceEvidence};
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, LucideIcon, act_btn, break_ui_toolbar, btn, card_box, dev_preview_banner,
-    end_truncate, icon_choice_btn, middle_truncate, notice_banner, quiet_value, window_mount_hook,
+    BreakUiMode, Btn, LucideIcon, act_btn, btn, card_box, dev_preview_banner, end_truncate,
+    icon_choice_btn, middle_truncate, notice_banner, quiet_value, window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -68,7 +68,6 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let live_gen = self.session.read(cx).service_generation;
         match self.service.open_owner_review(proposal_id) {
             Ok(proj) => {
                 self.cancel_pending_presence_task(Some(cx));
@@ -82,8 +81,9 @@ impl WorkspaceWindow {
                 };
                 self.amount_input
                     .update(cx, |inp, cx| inp.set_value(default_qty, window, cx));
+                self.select_sphere(CloakSphere::Apps, window, cx);
+                let live_gen = self.session.read(cx).service_generation;
                 self.active_review = Some(ReviewSession::new(proj, live_gen));
-                self.active_sphere = CloakSphere::Apps;
                 window.focus(&self.review_heading_focus, cx);
                 cx.notify();
             }
@@ -649,9 +649,9 @@ impl WorkspaceWindow {
                 });
             }))
             .child(self.render_apps_subtab_bar(&ui, items.len(), door_port, cx))
-            .when(ui.break_ui_mode != BreakUiMode::Normal, |el| {
+            .when(self.break_ui_mode(cx) != BreakUiMode::Normal, |el| {
                 el.child(div().px_3().pt_2().child(dev_preview_banner(
-                    ui.break_ui_mode,
+                    self.break_ui_mode(cx),
                     "Synthetic preview fixture data is displayed (not live leases, grants, or activity).",
                     cx,
                 )))
@@ -811,54 +811,41 @@ impl WorkspaceWindow {
                     .gap_2()
                     .items_center()
                     .flex_wrap()
-                    .child(quiet_value(format!("127.0.0.1:{door_port}"), cx))
-                    .when(
-                        cfg!(any(debug_assertions, test, feature = "fixture-pilot")),
-                        |row| {
-                            row.child(break_ui_toolbar(
-                                "apps",
-                                ui.break_ui_mode,
-                                cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                                    let next_mode = *mode;
-                                    let changed = cx
-                                        .try_global::<AppsSphereGlobal>()
-                                        .and_then(|g| g.0.windows.get(&this.window_id))
-                                        .map_or(next_mode != BreakUiMode::Normal, |st| {
-                                            st.break_ui_mode != next_mode
-                                        });
-                                    if !changed {
-                                        return;
-                                    }
-                                    this.cancel_pending_presence_task(Some(cx));
-                                    let clip_now =
-                                        probe_lease_clipboard_if_needed(&this.window_id, cx);
-                                    let mut clear_clip = false;
-                                    this.update_apps_ui(cx, |st| {
-                                        clear_clip = st.should_probe_lease_clipboard()
-                                            && clip_now.as_deref().is_some_and(|c| {
-                                                st.one_time_lease
-                                                    .as_ref()
-                                                    .is_some_and(|b| b.matches_clipboard(c))
-                                            });
-                                        st.break_ui_mode = next_mode;
-                                        st.wipe_sensitive_state();
-                                        st.clear_notice();
-                                    });
-                                    if clear_clip {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            String::new(),
-                                        ));
-                                        let _ = this.service.set_owned_clipboard_secret(None);
-                                    }
-                                    if next_mode == BreakUiMode::Normal {
-                                        this.refresh_apps_disk_state(false, cx);
-                                    }
-                                }),
-                                cx,
-                            ))
-                        },
-                    ),
+                    .child(quiet_value(format!("127.0.0.1:{door_port}"), cx)),
             )
+    }
+
+    pub(crate) fn on_apps_break_ui_mode_changed(
+        &mut self,
+        next_mode: BreakUiMode,
+        cx: &mut Context<Self>,
+    ) {
+        let exists = cx
+            .try_global::<AppsSphereGlobal>()
+            .is_some_and(|g| g.0.windows.contains_key(&self.window_id));
+        if !exists {
+            return;
+        }
+        self.cancel_pending_presence_task(Some(cx));
+        let clip_now = probe_lease_clipboard_if_needed(&self.window_id, cx);
+        let mut clear_clip = false;
+        self.update_apps_ui(cx, |st| {
+            clear_clip = st.should_probe_lease_clipboard()
+                && clip_now.as_deref().is_some_and(|c| {
+                    st.one_time_lease
+                        .as_ref()
+                        .is_some_and(|b| b.matches_clipboard(c))
+                });
+            st.wipe_sensitive_state();
+            st.clear_notice();
+        });
+        if clear_clip {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+            let _ = self.service.set_owned_clipboard_secret(None);
+        }
+        if next_mode == BreakUiMode::Normal && !self.session.read(cx).locked {
+            self.refresh_apps_disk_state(false, cx);
+        }
     }
 
     fn render_apps_inbox_rail(

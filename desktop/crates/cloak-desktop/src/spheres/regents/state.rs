@@ -26,10 +26,10 @@ use cloak_core::regents_account::{
 };
 use cloak_core::regents_work::{self, AgentRequest};
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::siwa_identity::{SiwaEndpointConfig, SiwaIdentityManager};
+use cloak_core::siwa_identity::{SiwaAgentStatus, SiwaEndpointConfig, SiwaIdentityManager};
 use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_desktop_service::DesktopService;
-use cloak_ui_kit::{BreakUiMode, QrMatrix, encode_qr, human_plural};
+use cloak_ui_kit::{BreakUiMode, QrMatrix, capped_input, encode_qr, human_plural};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -370,13 +370,13 @@ impl CompanionUiState {
 pub struct RegentsWorkbenchView {
     pub(crate) workspace: WeakEntity<WorkspaceWindow>,
     pub(crate) workspace_entity_id: EntityId,
+    pub(crate) window_id: String,
     pub(crate) service: DesktopService,
     pub(crate) session: Entity<AppSession>,
     pub(crate) active_slug: RegentsSlug,
     pub(crate) is_visible: bool,
     pub(crate) filter_query: String,
     pub(crate) techtree_lane: &'static str,
-    pub(crate) break_ui_mode: BreakUiMode,
     pub(crate) results_by_slug: BTreeMap<RegentsSlug, Vec<RegentsResultItem>>,
     pub(crate) selected_result_id: Option<String>,
     pub(crate) drafts: BTreeMap<RegentsSlug, RegentsLocalDraft>,
@@ -470,7 +470,12 @@ fn load_readonly_siwa_agents_in(data_dir: &Path) -> Vec<SiwaAgentIdentity> {
             agent_id: rec.agent_id.to_string(),
             name: rec.name,
             address: rec.address,
-            status: format!("{:?}", rec.status),
+            status: match rec.status {
+                SiwaAgentStatus::Active => "Active",
+                SiwaAgentStatus::Paused => "Paused",
+                SiwaAgentStatus::Revoked => "Revoked",
+            }
+            .into(),
             paired: !rec.pairings.is_empty(),
             active_grants_summary: format!("{} · {}", rec.custody_label, rec.subject),
         })
@@ -517,18 +522,25 @@ fn sha256_prefixed(input: &str) -> String {
 impl RegentsWorkbenchView {
     pub fn new(
         workspace: Entity<WorkspaceWindow>,
+        window_id: String,
         service: DesktopService,
         session: Entity<AppSession>,
         _host_readonly: Entity<HostReadOnlyStore>,
         initial_sess: &AppSession,
         cx: &mut Context<Self>,
     ) -> Self {
+        let init_mode = cloak_ui_kit::break_ui_mode_for(&window_id, cx);
         let results_by_slug = RegentsSlug::ALL
             .iter()
-            .map(|&s| (s, build_regents_results(s, BreakUiMode::Normal)))
+            .map(|&s| (s, build_regents_results(s, init_mode)))
             .collect();
-        let live_agents = Vec::new();
-        let selected_siwa_id = None;
+        let techtree_orders = preview_for_mode(init_mode, preview_techtree_orders);
+        let aztec_handoffs = preview_for_mode(init_mode, preview_aztec_zktls_sessions);
+        let live_agents = match init_mode {
+            BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
+            BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge => preview_siwa_agents(),
+        };
+        let selected_siwa_id = live_agents.first().map(|a| a.agent_id.clone());
         let account_state = PkceDeviceLinkState::Disconnected;
         let companion = CompanionUiState::new(service.data_dir());
         let ws_id = workspace.entity_id();
@@ -545,13 +557,13 @@ impl RegentsWorkbenchView {
         Self {
             workspace: workspace.downgrade(),
             workspace_entity_id: ws_id,
+            window_id,
             service,
             session,
             active_slug: RegentsSlug::Gallery,
             is_visible: true,
             filter_query: String::new(),
             techtree_lane: "All lanes",
-            break_ui_mode: BreakUiMode::Normal,
             results_by_slug,
             selected_result_id: None,
             drafts: BTreeMap::new(),
@@ -575,15 +587,15 @@ impl RegentsWorkbenchView {
             orders_abort: RegentsAbortSlot::default(),
             siwa_abort: RegentsAbortSlot::default(),
             account_poll_task: None,
-            techtree_orders: Vec::new(),
+            techtree_orders,
             agents_modal_open: false,
             siwa_agents: live_agents,
             selected_siwa_id,
             companion,
             guardian_vault_staged: false,
             guardian_modal_open: false,
-            mesh_peers: Vec::new(),
-            aztec_handoffs: Vec::new(),
+            mesh_peers: Self::preview_mesh_peers(init_mode),
+            aztec_handoffs,
             expanded_aztec_qr: None,
             staged_aztec_ids: BTreeSet::new(),
             spent_nullifiers: BTreeSet::new(),
@@ -1118,27 +1130,26 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn ensure_mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_input.is_none() {
-            let mk = |ph: &'static str, w: &mut Window, cx: &mut Context<Self>| {
-                cx.new(|cx| InputState::new(w, cx).placeholder(ph))
+            let mk = |ph: &'static str, max: usize, w: &mut Window, cx: &mut Context<Self>| {
+                cx.new(|cx| capped_input(w, cx, ph, max))
             };
             let (search, d_title, d_body, s_name, s_code, g_pass) = (
-                mk("Filter Regents results...", window, cx),
-                mk("Session draft title...", window, cx),
+                mk("Filter Regents results...", 256, window, cx),
+                mk("Session draft title...", 256, window, cx),
                 mk(
                     "Local draft notes (never sent automatically)...",
+                    8_192,
                     window,
                     cx,
                 ),
-                mk("New local agent name...", window, cx),
+                mk("New local agent name...", 128, window, cx),
                 cx.new(|cx| {
-                    InputState::new(window, cx)
+                    capped_input(window, cx, "One-time pairing code from Regents Web", 128)
                         .masked(true)
-                        .placeholder("One-time pairing code from Regents Web")
                 }),
                 cx.new(|cx| {
-                    InputState::new(window, cx)
+                    capped_input(window, cx, "Recovery passphrase (12+ characters)", 256)
                         .masked(true)
-                        .placeholder("Recovery passphrase (12+ characters)")
                 }),
             );
             let sub = |inp: &Entity<InputState>,
@@ -1311,7 +1322,7 @@ impl RegentsWorkbenchView {
                 }
                 this.account_loaded = true;
                 this.account_state = acct_state;
-                if this.break_ui_mode == BreakUiMode::Normal {
+                if this.break_ui_mode(cx) == BreakUiMode::Normal {
                     this.siwa_agents = agents;
                     this.selected_siwa_id = this.siwa_agents.first().map(|a| a.agent_id.clone());
                 }
@@ -1320,7 +1331,7 @@ impl RegentsWorkbenchView {
                     && !this.orders_auto_synced
                     && this.is_visible
                     && !this.regents_via_tor
-                    && this.break_ui_mode == BreakUiMode::Normal
+                    && this.break_ui_mode(cx) == BreakUiMode::Normal
                     && regents_online_allowed(
                         now_sess.security_profile,
                         now_sess.offline_session_enforced,
@@ -1383,7 +1394,7 @@ impl RegentsWorkbenchView {
         cx.notify();
     }
 
-    pub(crate) fn sync_session_posture(&mut self, sess: &AppSession) -> bool {
+    pub(crate) fn sync_session_posture(&mut self, sess: &AppSession, cx: &App) -> bool {
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
         let unlocked_transition = self.last_locked && !sess.locked;
         let changed = sess.security_profile != self.last_profile
@@ -1429,7 +1440,7 @@ impl RegentsWorkbenchView {
                 self.account_loaded = false;
                 self.orders_auto_synced = false;
                 self.account_state = PkceDeviceLinkState::Disconnected;
-                if self.break_ui_mode == BreakUiMode::Normal {
+                if self.break_ui_mode(cx) == BreakUiMode::Normal {
                     self.techtree_orders.clear();
                     self.siwa_agents.clear();
                     self.selected_siwa_id = None;
@@ -1450,7 +1461,7 @@ impl RegentsWorkbenchView {
 
     pub(crate) fn on_session_changed(&mut self, sess: &AppSession, cx: &mut Context<Self>) {
         let was_locked = self.last_locked;
-        let changed = self.sync_session_posture(sess);
+        let changed = self.sync_session_posture(sess, cx);
         if was_locked && !sess.locked {
             self.trigger_account_state_hydration(true, cx);
         }
@@ -1474,12 +1485,29 @@ impl RegentsWorkbenchView {
         cx.notify();
     }
 
-    pub(crate) fn set_break_ui_mode(&mut self, mode: BreakUiMode, cx: &mut Context<Self>) {
-        if self.break_ui_mode == mode {
-            return;
+    pub(crate) fn break_ui_mode(&self, cx: &App) -> BreakUiMode {
+        cloak_ui_kit::break_ui_mode_for(&self.window_id, cx)
+    }
+
+    fn preview_mesh_peers(mode: BreakUiMode) -> Vec<MeshPeerItem> {
+        if mode == BreakUiMode::WorstCase {
+            vec![MeshPeerItem {
+                id: "peer-stress-01".into(),
+                name: "Aleksandra Workstation RTX-4090 (Stress Fixture)".into(),
+                base_url: "https://gpu-rig.northwind-industries.tailnet.ts.net:9443".into(),
+                spki_sha256_pin: "7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a"
+                    .into(),
+                ed25519_pubkey_hex:
+                    "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b".into(),
+                enabled: false,
+            }]
+        } else {
+            Vec::new()
         }
+    }
+
+    pub(crate) fn on_break_ui_mode_changed(&mut self, mode: BreakUiMode, cx: &mut Context<Self>) {
         self.abort_all_remote_ops();
-        self.break_ui_mode = mode;
         for &slug in RegentsSlug::ALL {
             self.results_by_slug
                 .insert(slug, build_regents_results(slug, mode));
@@ -1495,20 +1523,7 @@ impl RegentsWorkbenchView {
             BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge => preview_siwa_agents(),
         };
         self.selected_siwa_id = self.siwa_agents.first().map(|a| a.agent_id.clone());
-        self.mesh_peers = if mode == BreakUiMode::WorstCase {
-            vec![MeshPeerItem {
-                id: "peer-stress-01".into(),
-                name: "Aleksandra Workstation RTX-4090 (Stress Fixture)".into(),
-                base_url: "https://gpu-rig.northwind-industries.tailnet.ts.net:9443".into(),
-                spki_sha256_pin: "7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a"
-                    .into(),
-                ed25519_pubkey_hex:
-                    "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b".into(),
-                enabled: false,
-            }]
-        } else {
-            Vec::new()
-        };
+        self.mesh_peers = Self::preview_mesh_peers(mode);
         self.staged_aztec_ids.clear();
         self.selected_result_id = None;
         self.reset_scroll();
@@ -1521,7 +1536,7 @@ impl RegentsWorkbenchView {
         );
     }
 
-    pub(crate) fn filtered_results(&self) -> Vec<RegentsResultItem> {
+    pub(crate) fn filtered_results(&self, mode: BreakUiMode) -> Vec<RegentsResultItem> {
         let by_lane =
             self.active_slug == RegentsSlug::Techtree && self.techtree_lane != "All lanes";
         self.results_by_slug
@@ -1532,7 +1547,7 @@ impl RegentsWorkbenchView {
                     .filter(|i| {
                         let lane_ok = !by_lane
                             || i.lane.eq_ignore_ascii_case(self.techtree_lane)
-                            || (self.break_ui_mode == BreakUiMode::Normal && i.lane.is_empty());
+                            || (mode == BreakUiMode::Normal && i.lane.is_empty());
                         lane_ok
                             && matches_filter_tokens(
                                 &self.filter_query,
@@ -1855,7 +1870,9 @@ impl RegentsWorkbenchView {
                 match res {
                     Ok((items, ts)) => {
                         let count = items.len();
-                        if slug == RegentsSlug::Siwa && this.break_ui_mode == BreakUiMode::Normal {
+                        if slug == RegentsSlug::Siwa
+                            && this.break_ui_mode(cx) == BreakUiMode::Normal
+                        {
                             this.siwa_agents = load_readonly_siwa_agents(&this.service);
                             this.selected_siwa_id =
                                 this.siwa_agents.first().map(|a| a.agent_id.clone());
@@ -2214,7 +2231,7 @@ impl RegentsWorkbenchView {
                 this.account_busy = false;
                 this.account_state = PkceDeviceLinkState::Disconnected;
                 this.orders_auto_synced = false;
-                if this.break_ui_mode == BreakUiMode::Normal {
+                if this.break_ui_mode(cx) == BreakUiMode::Normal {
                     this.techtree_orders.clear();
                 }
                 match res {
@@ -2234,7 +2251,7 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn refresh_techtree_orders(&mut self, cx: &mut Context<Self>) {
-        if self.break_ui_mode != BreakUiMode::Normal {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
             return self.ok_note(
                 "Switch BreakUI back to Live to fetch real Techtree orders.",
                 cx,
@@ -2365,7 +2382,7 @@ impl RegentsWorkbenchView {
         else {
             return;
         };
-        if self.break_ui_mode != BreakUiMode::Normal {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
             return self.fail(
                 "Preview fixture orders cannot be downloaded; switch BreakUI to Live.",
                 cx,
@@ -2440,9 +2457,9 @@ impl RegentsWorkbenchView {
                         }
                         this.ok_note(
                             format!(
-                                "Downloaded & SHA-256 verified {} ({} bytes, {}…) -> {}",
+                                "Downloaded & SHA-256 verified {} ({}, {}…) -> {}",
                                 dl.filename,
-                                dl.size_bytes,
+                                human_plural(dl.size_bytes, "byte", "bytes"),
                                 &dl.sha256[..12.min(dl.sha256.len())],
                                 dl.saved_path
                             ),

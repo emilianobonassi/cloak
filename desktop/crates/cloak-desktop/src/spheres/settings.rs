@@ -283,13 +283,13 @@ impl WorkspaceWindow {
     fn render_settings_body(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let sess = self.session.read(cx).clone();
         let db_path = self.service.db_path();
+        let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
         let active_tab = st.active_tab;
         let can_back = !st.d.back_stack.is_empty();
         let can_forward = !st.d.forward_stack.is_empty();
         let search_query = st.draft(SettingsInputField::Search).to_owned();
         let focus_handle = st.focus_handle.clone();
-        let break_mode = st.break_ui_mode;
         let narrow_preview = st.d.narrow_preview_320;
         let narrow = narrow_preview || window.viewport_size().width < px(640.);
         let pending_ext =
@@ -300,7 +300,7 @@ impl WorkspaceWindow {
         let status_banner = st.d.status_banner.clone();
         let save_error = st.d.save_error.clone();
         let inputs = st.inputs.clone();
-        let show_tooltips = prefs.show_agent_tooltips;
+        let show_tooltips = !sess.locked && prefs.show_agent_tooltips;
         let door = self.service.door_gateway_snapshot();
         let active_port = door.bound_port.unwrap_or(door.configured_port);
 
@@ -376,9 +376,7 @@ impl WorkspaceWindow {
                             BtnStyle::Ghost,
                             false,
                             |this, _, cx| {
-                                this.update_settings_ui(cx, |s| {
-                                    s.set_break_ui_mode(BreakUiMode::Normal);
-                                });
+                                this.set_break_ui_mode(BreakUiMode::Normal, cx);
                             },
                             cx,
                         )),

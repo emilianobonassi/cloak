@@ -4,7 +4,10 @@
 //! Revolut wire types & `AztecHandoffQRCodec`, and dev-only `/break-ui` fixtures.
 
 use cloak_core::security_profile::SecurityProfile;
-use cloak_ui_kit::{BreakUiMode, WORST_CJK_RTL, WORST_EMAIL, WORST_NAME};
+use cloak_ui_kit::{
+    BreakUiMode, WORST_CJK_RTL, WORST_EMAIL, WORST_MARKUP, WORST_MULTILINE, WORST_NAME,
+    WORST_SHORT_NAME, WORST_SUFFIX_NAME, WORST_VIETNAMESE, WORST_ZWJ_EMOJI,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -670,8 +673,8 @@ pub fn build_regents_results(slug: RegentsSlug, mode: BreakUiMode) -> Vec<Regent
                     id: format!("{s}-wc-1"),
                     kind: "Long Unbreakable".into(),
                     lane: "Skills".into(),
-                    title: format!("{WORST_NAME} · 320px Record"),
-                    detail: format!("{WORST_EMAIL} · <b>literal-html</b>"),
+                    title: format!("{WORST_NAME} · {WORST_SUFFIX_NAME}"),
+                    detail: format!("{WORST_EMAIL} · {WORST_MARKUP} · {WORST_MULTILINE}"),
                     url: "https://regents.sh/techtree/results/sha256:9f2a4c1d8801e5a3".into(),
                     drill_op: Some("publication".into()),
                     drill_input: None,
@@ -681,7 +684,7 @@ pub fn build_regents_results(slug: RegentsSlug, mode: BreakUiMode) -> Vec<Regent
                     id: format!("{s}-wc-2"),
                     kind: "1 item".into(),
                     lane: "Models".into(),
-                    title: "Jo".into(),
+                    title: WORST_SHORT_NAME.into(),
                     detail: String::new(),
                     url: String::new(),
                     drill_op: None,
@@ -692,7 +695,7 @@ pub fn build_regents_results(slug: RegentsSlug, mode: BreakUiMode) -> Vec<Regent
                     id: format!("{s}-wc-3"),
                     kind: "CJK / RTL".into(),
                     lane: "Environments".into(),
-                    title: WORST_CJK_RTL.into(),
+                    title: format!("{WORST_ZWJ_EMOJI} · {WORST_VIETNAMESE} · {WORST_CJK_RTL}"),
                     detail: "Non-Latin diacritics & RTL alignment.".into(),
                     url: "https://regents.sh/cloak".into(),
                     drill_op: None,

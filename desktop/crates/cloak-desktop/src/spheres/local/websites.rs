@@ -1435,7 +1435,7 @@ impl WorkspaceWindow {
         self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let mode = ui_ent.read(cx).break_ui_mode;
+        let mode = self.break_ui_mode(cx);
         if mode == BreakUiMode::Normal {
             self.sync_websites_readonly(false, cx);
         }

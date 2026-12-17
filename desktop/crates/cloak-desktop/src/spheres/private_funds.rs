@@ -16,10 +16,8 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     HEGOTA_DEVNET_CHAIN_ID, PQAI_MAINNET_LOCKED, PrivateClearSignRequest, PrivateFundsRailId,
 };
 use cloak_platform::chrome::{CloakDestination, PrivateFundsSubRoute};
-use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, break_ui_toolbar, dev_preview_banner, notice_banner, window_mount_hook,
-};
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use cloak_ui_kit::{BreakUiMode, NoticeTone, dev_preview_banner, notice_banner, window_mount_hook};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wallet_clear_sign_core::{ReviewPlanV1, SafeTxInputCore, TxStatus, parse_checked_decimal};
@@ -219,7 +217,7 @@ impl WorkspaceWindow {
         let modal_el = self.render_active_private_modal(&st, sess.tor_available, locked_or_off, cx);
         let content_el = self.render_active_rail_content(&st, &sess, &funds, &posture, cx);
         let shared_list_el = st.active_rail.spec().list_heading.map(|heading| {
-            let rows = rail_rows_for_mode(&st, st.active_rail);
+            let rows = rail_rows_for_mode(&st, st.active_rail, self.break_ui_mode(cx));
             self.render_virtualized_rail_rows(
                 &st,
                 heading,
@@ -297,9 +295,9 @@ impl WorkspaceWindow {
                                     .p_3()
                                     .gap_3()
                                     .child(toolbar_el)
-                                    .when(st.break_ui_mode != BreakUiMode::Normal, |el| {
+                                    .when(self.break_ui_mode(cx) != BreakUiMode::Normal, |el| {
                                         el.child(dev_preview_banner(
-                                            st.break_ui_mode,
+                                            self.break_ui_mode(cx),
                                             "Synthetic preview rows & hardware devices shown (not live balances).",
                                             cx,
                                         ))
@@ -334,31 +332,21 @@ impl WorkspaceWindow {
                             ),
                     ),
             )
-            .when(
-                cfg!(any(debug_assertions, test, feature = "fixture-pilot")),
-                |el| {
-                    el.child(
-                        h_flex()
-                            .id("private-break-ui-bar")
-                            .w_full()
-                            .px_3()
-                            .py_1p5()
-                            .justify_end()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().secondary)
-                            .child(break_ui_toolbar(
-                                "pf",
-                                st.break_ui_mode,
-                                cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                                    this.pf_update(cx, |s| s.set_break_ui_mode(*mode));
-                                }),
-                                cx,
-                            )),
-                    )
-                },
-            )
             .into_any_element()
+    }
+
+    pub(crate) fn on_private_funds_break_ui_mode_changed(
+        &mut self,
+        prev: BreakUiMode,
+        next: BreakUiMode,
+        cx: &mut Context<Self>,
+    ) {
+        if cx
+            .try_global::<state::PrivateFundsUiRegistry>()
+            .is_some_and(|g| g.0.windows.contains_key(&self.window_id))
+        {
+            self.pf_update(cx, |s| s.on_break_ui_mode_changed(prev, next));
+        }
     }
 
     pub(super) fn switch_private_rail(

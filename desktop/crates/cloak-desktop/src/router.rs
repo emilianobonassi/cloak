@@ -50,11 +50,11 @@ fn destination_sphere(dest: &CloakDestination) -> Option<CloakSphere> {
     }
 }
 
-fn default_destination_for_sphere(sphere: CloakSphere) -> CloakDestination {
+pub(crate) fn default_destination_for_sphere(sphere: CloakSphere) -> CloakDestination {
     match sphere {
         CloakSphere::Chat => CloakDestination::Chat { item_id: None },
         CloakSphere::Local => CloakDestination::Local {
-            sub: LocalSubRoute::AiProfile,
+            sub: LocalSubRoute::Models,
         },
         CloakSphere::Cloud => CloakDestination::Cloud {
             sub: CloudSubRoute::Overview,
@@ -471,6 +471,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         let prev_sphere = self.active_sphere;
+        self.close_transient_popovers();
         if self.active_sphere == CloakSphere::PrivateFunds
             && target != CloakSphere::PrivateFunds
             && let Ok(ack) = self

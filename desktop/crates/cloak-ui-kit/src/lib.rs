@@ -16,9 +16,12 @@ pub use assets::{
 };
 pub use gpui_kit::assets::IconName as LucideIcon;
 pub use widgets::{
-    Btn, QrMatrix, SphereViewRegistry, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH, WORST_NAME,
-    WORST_URL, WindowStateStore, WindowStoreGlobal, act_btn, action_group, action_row,
-    adaptive_row, banner, break_ui_toolbar, btn, btn_pair, card_box, check_row, choice_btn,
+    Btn, INPUT_MAX_LONG, INPUT_MAX_NAME, INPUT_MAX_PATH, INPUT_MAX_PROMPT, INPUT_MAX_SHORT,
+    QrMatrix, SphereViewRegistry, WORST_CJK_RTL, WORST_EMAIL, WORST_HASH, WORST_MARKUP,
+    WORST_MULTILINE, WORST_NAME, WORST_SHORT_NAME, WORST_SUFFIX_NAME, WORST_URL, WORST_VIETNAMESE,
+    WORST_ZWJ_EMOJI, WindowStateStore, WindowStoreGlobal, act_btn, action_group, action_row,
+    adaptive_row, banner, bind_break_ui_window_eviction, break_ui_mode_for, break_ui_toolbar, btn,
+    btn_pair, cap_input_len, cap_textarea_entity, capped_input, card_box, check_row, choice_btn,
     choice_strip, clamped_sheet, col, compact_label, compact_scroll_tabs, dev_preview_banner,
     empty_group, empty_state_card, encode_qr, ensure_global_window_eviction, grouped_rows,
     header_bar, icon_choice_btn, input_bar, inset_text_box, kv_group, kv_row, kv_sub,
@@ -26,10 +29,13 @@ pub use widgets::{
     modal_frame, muted_card_box, padded_notice, padded_quiet, pick, pipe_parse, progress_bar,
     qr_code_card, row_sub, row_wrap, scroll_pane, section_heading_sm, section_heading_xs,
     section_kv, section_sub, selectable_mono, selectable_row, selectable_text,
-    selectable_vlist_row, sidebar_rail, status_pill, sub_surface, switch_row, v_btn, v_choice,
-    v_ghost, v_primary, v_row_btn, v_scroll, virtual_list_frame, vlist_flex_frame, vlist_row,
-    window_mount_hook, wrap_bar,
+    selectable_vlist_row, set_break_ui_mode_for, sidebar_rail, status_pill, sub_surface,
+    switch_row, toggle_btn, v_btn, v_choice, v_ghost, v_primary, v_row_btn, v_scroll, v_toggle,
+    virtual_list_frame, vlist_flex_frame, vlist_row, window_mount_hook, wrap_bar,
 };
+
+/// Single-source compile-time flag enabling dev-only `/break-ui` tooling and preview datasets.
+pub const SHOW_BREAK_UI: bool = cfg!(any(debug_assertions, feature = "fixture-pilot"));
 
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -41,6 +47,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 /// Dev-only `/break-ui` data-boundary stress mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -220,6 +228,8 @@ pub(crate) fn labeled_stack(title: Div, subtitle: Option<SharedString>, cx: &App
 pub fn privacy_pill(label: impl Into<SharedString>, tone: PrivacyBadgeTone, cx: &App) -> Div {
     h_flex()
         .flex_shrink_0()
+        .max_w_full()
+        .min_w_0()
         .px_2()
         .py_0p5()
         .gap_1()
@@ -230,6 +240,8 @@ pub fn privacy_pill(label: impl Into<SharedString>, tone: PrivacyBadgeTone, cx: 
         .border_color(rgb(tone.accent_hex()))
         .text_xs()
         .text_color(cx.theme().foreground)
+        .whitespace_nowrap()
+        .truncate()
         .child(format!("{} {}", tone.shape_marker(), label.into()))
 }
 
@@ -285,23 +297,7 @@ pub fn settings_row(
     right: impl IntoElement,
     cx: &App,
 ) -> Div {
-    let left = labeled_stack(
-        div().text_sm().font_medium().child(title.into()),
-        subtitle,
-        cx,
-    )
-    .flex_1()
-    .min_w_0();
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .px_3()
-        .py_2p5()
-        .gap_3()
-        .items_start()
-        .justify_between()
-        .child(left)
-        .child(h_flex().flex_shrink_0().items_center().gap_2().child(right))
+    adaptive_row(title, subtitle, right, cx)
 }
 
 /// Renders a disciplined Cloak notice callout (Neutral / InfoBlue / LiveGreen / SecurityOrange / ErrorRed).
@@ -364,6 +360,7 @@ pub fn metric_tile(
     v_flex()
         .flex_1()
         .min_w(px(130.))
+        .max_w_full()
         .p_3()
         .gap_0p5()
         .rounded(px(10.))
@@ -373,8 +370,10 @@ pub fn metric_tile(
         .child(quiet_value(label, cx))
         .child(
             div()
+                .min_w_0()
                 .text_base()
                 .font_semibold()
+                .font_features(FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)])))
                 .text_color(cx.theme().foreground)
                 .child(value.into()),
         )
@@ -563,27 +562,36 @@ pub fn agent_details_strip(
         )
 }
 
-/// Truncates a long identifier, hash, path, or email in the middle so prefix and suffix stay visible.
+/// Truncates a long identifier, hash, path, or email in the middle by Unicode grapheme clusters.
 pub fn middle_truncate(input: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    if chars.len() <= max_chars || max_chars < 5 {
+    if max_chars < 3 {
+        return end_truncate(input, max_chars);
+    }
+    let graphemes: Vec<&str> = input.graphemes(true).collect();
+    if graphemes.len() <= max_chars {
         return input.to_owned();
     }
     let keep_start = (max_chars - 1) / 2;
     let keep_end = max_chars - 1 - keep_start;
-    let mut out: String = chars[..keep_start].iter().collect();
+    let mut out = graphemes[..keep_start].concat();
     out.push('…');
-    out.extend(&chars[chars.len() - keep_end..]);
+    out.push_str(&graphemes[graphemes.len() - keep_end..].concat());
     out
 }
 
-/// Truncates trailing metadata cleanly at char boundaries with an ellipsis.
+/// Truncates trailing metadata cleanly at Unicode grapheme cluster boundaries with an ellipsis.
 pub fn end_truncate(input: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    if chars.len() <= max_chars || max_chars < 2 {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let graphemes: Vec<&str> = input.graphemes(true).collect();
+    if graphemes.len() <= max_chars {
         return input.to_owned();
     }
-    let mut out: String = chars[..max_chars - 1].iter().collect();
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out = graphemes[..max_chars - 1].concat();
     out.push('…');
     out
 }
@@ -615,7 +623,10 @@ pub fn format_bytes(bytes: u64) -> String {
     const KB: u64 = 1024;
     const MB: u64 = 1024 * 1024;
     const GB: u64 = 1024 * 1024 * 1024;
-    if bytes >= GB {
+    const TB: u64 = 1024 * 1024 * 1024 * 1024;
+    if bytes >= TB {
+        format!("{:.1} TB", bytes as f64 / TB as f64)
+    } else if bytes >= GB {
         format!("{:.1} GB", bytes as f64 / GB as f64)
     } else if bytes >= MB {
         format!("{:.1} MB", bytes as f64 / MB as f64)
@@ -628,6 +639,9 @@ pub fn format_bytes(bytes: u64) -> String {
 
 /// Formats integer micro-USD (`1_000_000 = $1.00`) without floating-point drift or double currency tags.
 pub fn format_usd_micros(micros: u64) -> String {
+    if (1..=99).contains(&micros) {
+        return "<$0.0001".to_owned();
+    }
     let dollars = micros / 1_000_000;
     let cents = (micros % 1_000_000) / 10_000;
     let frac = micros % 10_000;

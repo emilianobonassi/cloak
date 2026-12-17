@@ -406,6 +406,7 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         SettingsTab::Advanced,
         "runtime pack vm tor zcash aztec mlx",
     ),
+    #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
     (
         "search.breakui",
         "BreakUI Worst-Case Stress Toggle",
@@ -964,7 +965,6 @@ pub struct SettingsUiState {
     pub focus_handle: FocusHandle,
     pub active_tab: SettingsTab,
     pub host_proto_draft: RemoteHostProtocol,
-    pub break_ui_mode: BreakUiMode,
     pub migration_platform: LegacySourcePlatform,
     pub migration_dev_namespace: bool,
     pub prefs_path: PathBuf,
@@ -1006,7 +1006,6 @@ impl SettingsUiState {
             focus_handle,
             active_tab: SettingsTab::General,
             host_proto_draft: RemoteHostProtocol::Https,
-            break_ui_mode: BreakUiMode::Normal,
             migration_platform: LegacySourcePlatform::current(),
             migration_dev_namespace: true,
             prefs_path,
@@ -1094,11 +1093,8 @@ impl SettingsUiState {
         }
     }
 
-    pub fn set_break_ui_mode(&mut self, mode: BreakUiMode) {
-        if self.break_ui_mode != mode {
-            self.break_ui_mode = mode;
-            self.d.feedback_scrubbed = None;
-        }
+    pub fn on_break_ui_mode_changed(&mut self) {
+        self.d.feedback_scrubbed = None;
     }
 
     /// Handles shortcut chord recording when active; all text inputs use native `InputState`.
@@ -1805,12 +1801,6 @@ impl SettingsGlobal {
             .is_some_and(|g| g.load_error_by_path.contains_key(&pkey))
     }
 
-    pub fn is_break_ui_active_for(window_id: &str, cx: &App) -> bool {
-        cx.try_global::<Self>()
-            .and_then(|g| g.windows.get(window_id))
-            .is_some_and(|st| st.break_ui_mode != BreakUiMode::Normal)
-    }
-
     pub fn attach_parent_if_missing(
         window_id: &str,
         parent: WeakEntity<WorkspaceWindow>,
@@ -1876,6 +1866,16 @@ impl SettingsGlobal {
         });
     }
 
+    pub fn on_break_ui_mode_changed_if_present(window_id: &str, cx: &mut App) {
+        if cx.has_global::<Self>() {
+            cx.update_global::<Self, _>(|g, _| {
+                if let Some(st) = g.windows.get_mut(window_id) {
+                    st.on_break_ui_mode_changed();
+                }
+            });
+        }
+    }
+
     /// Consumes the latest typed `CloakDestination` for `window_id` keyed on monotonic `nav_seq`.
     /// Scoped per-window so navigating Window A never hijacks an independent Window B.
     pub fn consume_latest_destination(window_id: &str, db_path: &Path, cx: &mut App) -> bool {
@@ -1928,7 +1928,8 @@ impl SettingsGlobal {
                 let spec = field.spec();
                 let init = init_drafts[ix].clone();
                 let ent = cx.new(|cx| {
-                    let mut s = InputState::new(window, cx).placeholder(spec.placeholder);
+                    let mut s =
+                        cloak_ui_kit::capped_input(window, cx, spec.placeholder, spec.max_len);
                     if !init.is_empty() {
                         s.set_value(init, window, cx);
                     }
@@ -1966,13 +1967,8 @@ impl SettingsGlobal {
                                 field,
                                 SettingsInputField::DoorPort | SettingsInputField::DailySpendUsd
                             ) {
-                                let in_break = Self::ensure(&wid, &db, cx).0.break_ui_mode
-                                    != BreakUiMode::Normal
-                                    || weak
-                                        .read_with(cx, |v, _| {
-                                            v.chat_break_ui_mode != BreakUiMode::Normal
-                                        })
-                                        .unwrap_or(false);
+                                let in_break = cloak_ui_kit::break_ui_mode_for(&wid, cx)
+                                    != BreakUiMode::Normal;
                                 if in_break {
                                     Self::mutate_ui(&wid, &db, cx, |ui| {
                                         ui.d.status_banner = Some(

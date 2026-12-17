@@ -14,7 +14,7 @@ mod state;
 
 use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::CloakDestination;
-use cloak_ui_kit::SphereViewRegistry;
+use cloak_ui_kit::{BreakUiMode, SphereViewRegistry};
 use gpui_kit::*;
 use state::RegentsWorkbenchView;
 
@@ -22,13 +22,28 @@ pub(crate) fn remove_regents_view(ws_id: EntityId, cx: &mut App) {
     SphereViewRegistry::<RegentsWorkbenchView>::remove(ws_id, cx);
 }
 
+pub(crate) fn notify_regents_break_ui_changed(ws_id: EntityId, next: BreakUiMode, cx: &mut App) {
+    if let Some(view) = SphereViewRegistry::<RegentsWorkbenchView>::get(ws_id, cx) {
+        view.update(cx, |v, cx| v.on_break_ui_mode_changed(next, cx));
+    }
+}
+
 impl WorkspaceWindow {
     fn regents_view(&self, cx: &mut Context<Self>) -> Entity<RegentsWorkbenchView> {
         let (ws_id, ws_entity, svc) = (cx.entity_id(), cx.entity(), self.service.clone());
         let (sess_ent, host_ent) = (self.session.clone(), self.host_readonly.clone());
         let initial_sess = self.session.read(cx).clone();
+        let win_id = self.window_id.clone();
         SphereViewRegistry::get_or_insert(ws_id, cx, |cx| {
-            RegentsWorkbenchView::new(ws_entity, svc, sess_ent, host_ent, &initial_sess, cx)
+            RegentsWorkbenchView::new(
+                ws_entity,
+                win_id,
+                svc,
+                sess_ent,
+                host_ent,
+                &initial_sess,
+                cx,
+            )
         })
     }
 

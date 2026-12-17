@@ -621,6 +621,7 @@ fn ensure_notebook_rt_window_bound(
             .placeholder("Edit Python or Markdown cell code, then stage in Diff or save to disk…")
             .soft_wrap(true)
     });
+    let ta_cap_sub = cloak_ui_kit::cap_textarea_entity(&ta, 262_144, window, cx);
     let close_key = window_id.to_owned();
     let close_svc = service.clone();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
@@ -676,7 +677,7 @@ fn ensure_notebook_rt_window_bound(
     let pending = ent.update(cx, |st, cx| {
         st.bound_window_id = Some(live_id);
         st.edit_cell_textarea = Some(ta.clone());
-        st._window_subs = vec![close_sub, quit_sub];
+        st._window_subs = vec![close_sub, quit_sub, ta_cap_sub];
         cx.notify();
         st.edit_pending_sync.take()
     });
@@ -685,11 +686,20 @@ fn ensure_notebook_rt_window_bound(
     }
 }
 
-fn runtime_kind_label(kind: NotebookRuntimeKind) -> &'static str {
+pub(crate) fn runtime_kind_label(kind: NotebookRuntimeKind) -> &'static str {
     match kind {
         NotebookRuntimeKind::LocalPython => "Local Python",
         NotebookRuntimeKind::SealedVm => "Sealed VM",
         NotebookRuntimeKind::Wasm => "WASM",
+    }
+}
+
+pub(crate) fn notebook_trust_label(trust: NotebookTrustLevel) -> &'static str {
+    match trust {
+        NotebookTrustLevel::SourceOnly => "Source only",
+        NotebookTrustLevel::Wasm => "WebAssembly",
+        NotebookTrustLevel::Sealed => "Sealed VM",
+        NotebookTrustLevel::LocalTrusted => "Local trusted",
     }
 }
 
@@ -1473,8 +1483,8 @@ pub(crate) fn check_notebook_external_launch_readiness(
     }
     if !trust_allows_runtime(doc.trust_state, doc.runtime_kind) {
         return Err(format!(
-            "Notebook trust level ({:?}) does not allow runtime {}.",
-            doc.trust_state,
+            "Notebook trust level ({}) does not allow runtime {}.",
+            notebook_trust_label(doc.trust_state),
             runtime_kind_label(doc.runtime_kind)
         ));
     }
@@ -1618,8 +1628,8 @@ fn spawn_managed_marimo_blocking(
     }
     if !trust_allows_runtime(live.trust_state, live.runtime_kind) {
         return Err(format!(
-            "Trust level {:?} does not allow runtime {}.",
-            live.trust_state,
+            "Trust level {} does not allow runtime {}.",
+            notebook_trust_label(live.trust_state),
             runtime_kind_label(live.runtime_kind)
         ));
     }
@@ -1786,10 +1796,8 @@ impl WorkspaceWindow {
             }
         });
         let ui_sub = cx.observe(&ui_ent, |this, ui, cx| {
-            let (mode, page) = {
-                let s = ui.read(cx);
-                (s.break_ui_mode, s.active_page)
-            };
+            let mode = this.break_ui_mode(cx);
+            let page = ui.read(cx).active_page;
             let rt = notebook_rt_entity(&this.window_id, cx);
             let (changed, digest) = rt.update(cx, |st, _| {
                 if mode != BreakUiMode::Normal {
@@ -1860,7 +1868,7 @@ impl WorkspaceWindow {
             return;
         }
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        if ui_ent.read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
@@ -1898,9 +1906,7 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let live = this.session.read(cx);
-                let normal = weak_ui
-                    .read_with(cx, |u, _| u.break_ui_mode == BreakUiMode::Normal)
-                    .unwrap_or(false);
+                let normal = !this.is_any_break_ui_active(cx) && weak_ui.upgrade().is_some();
                 if live.locked
                     || live.service_generation != expected_svc_gen
                     || !normal
@@ -2062,7 +2068,7 @@ impl WorkspaceWindow {
             (sess.locked, sess.service_generation)
         };
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        if locked || ui_ent.read(cx).break_ui_mode != BreakUiMode::Normal {
+        if locked || self.is_any_break_ui_active(cx) {
             return;
         }
         let inp = ui_ent.read(cx).notebook_import_path_input.clone();
@@ -2088,12 +2094,12 @@ impl WorkspaceWindow {
             let valid = weak
                 .read_with(cx, |this, cx| {
                     let live = this.session.read(cx);
-                    !live.locked && live.service_generation == expected_svc_gen
+                    !live.locked
+                        && live.service_generation == expected_svc_gen
+                        && !this.is_any_break_ui_active(cx)
                 })
                 .unwrap_or(false)
-                && weak_ui
-                    .read_with(cx, |u, _| u.break_ui_mode == BreakUiMode::Normal)
-                    .unwrap_or(false);
+                && weak_ui.upgrade().is_some();
             if !valid {
                 return;
             }
@@ -2156,10 +2162,10 @@ impl WorkspaceWindow {
                     )
                     .map_err(|e| e.to_string())?;
                 let msg = format!(
-                    "Updated '{}' runtime to {} ({:?} · Network: Off).",
+                    "Updated '{}' runtime to {} ({} · Network: Off).",
                     doc.title,
                     runtime_kind_label(doc.runtime_kind),
-                    doc.trust_state
+                    notebook_trust_label(doc.trust_state)
                 );
                 Ok((svc.snapshot(), doc, msg))
             },
@@ -2262,7 +2268,7 @@ impl WorkspaceWindow {
         }
         let expected_svc_gen = sess.service_generation;
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        if ui_ent.read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
@@ -2397,10 +2403,9 @@ impl WorkspaceWindow {
                 if live.locked || live.service_generation != expected_svc_gen {
                     return;
                 }
+                let in_break = this.is_any_break_ui_active(cx);
                 ui_ent.update(cx, |s, ui_cx| {
-                    if s.notebook_mutate_gen != expected_mut_gen
-                        || s.break_ui_mode != BreakUiMode::Normal
-                    {
+                    if s.notebook_mutate_gen != expected_mut_gen || in_break {
                         return;
                     }
                     match res {
@@ -2438,10 +2443,8 @@ impl WorkspaceWindow {
                     Some("Unlock Cloak before starting a managed marimo session.".into());
             });
         }
-        let (mode, sel_doc) = {
-            let s = ui_ent.read(cx);
-            (s.break_ui_mode, s.selected_notebook_doc().cloned())
-        };
+        let mode = self.break_ui_mode(cx);
+        let sel_doc = ui_ent.read(cx).selected_notebook_doc().cloned();
         if mode != BreakUiMode::Normal {
             return;
         }
@@ -2560,11 +2563,10 @@ impl WorkspaceWindow {
                                     )
                                     .is_ok()
                                 && this.active_sphere == CloakSphere::Local
+                                && !this.is_any_break_ui_active(cx)
                         })
                         .unwrap_or(false)
-                    && weak_ui
-                        .read_with(cx, |u, _| u.break_ui_mode == BreakUiMode::Normal)
-                        .unwrap_or(false)
+                    && weak_ui.upgrade().is_some()
             };
             let abort_spawned = |cx: &mut AsyncApp| -> bool {
                 cancel.store(true, Ordering::SeqCst);
@@ -2921,8 +2923,7 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked || self.service.is_fixture_mode() {
             return;
         }
-        let ui_ent = local_ui_entity(&self.window_id, cx);
-        if ui_ent.read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         let rt_ent = notebook_rt_entity(&self.window_id, cx);
@@ -3036,7 +3037,7 @@ impl WorkspaceWindow {
             });
         }
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        if ui_ent.read(cx).break_ui_mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
         let Some(doc) = ui_ent.read(cx).selected_notebook_doc().cloned() else {
@@ -3512,8 +3513,8 @@ impl WorkspaceWindow {
             row_sub(
                 "Runtime & Trust Boundary (Network: Off)",
                 format!(
-                    "Current: {:?} / {} · explicitly approve a runtime before external launch.",
-                    doc.trust_state,
+                    "Current: {} / {} · explicitly approve a runtime before external launch.",
+                    notebook_trust_label(doc.trust_state),
                     runtime_kind_label(doc.runtime_kind)
                 ),
                 rt_btns,
@@ -3559,7 +3560,7 @@ impl WorkspaceWindow {
         self.ensure_content_tools_observers(cx);
         self.ensure_notebook_runtime_observers(cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
-        let mode = ui_ent.read(cx).break_ui_mode;
+        let mode = self.break_ui_mode(cx);
         let sess_snap = self.session.read(cx).clone();
         let locked = sess_snap.locked;
         let is_normal = mode == BreakUiMode::Normal;
@@ -3705,11 +3706,11 @@ impl WorkspaceWindow {
                         format!("nb-doc-meta-{}", doc.document_id),
                         format!("{} (rev {rev}{p_tag})", doc.title),
                         format!(
-                            "{} · {:?} · {} · {} cells",
+                            "{} · {} · {} · {}",
                             doc.document_id,
-                            doc.trust_state,
+                            notebook_trust_label(doc.trust_state),
                             runtime_kind_label(doc.runtime_kind),
-                            doc.cells.len()
+                            cloak_ui_kit::human_plural(doc.cells.len(), "cell", "cells")
                         ),
                         true,
                         sel_b,

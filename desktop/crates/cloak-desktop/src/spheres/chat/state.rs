@@ -7,7 +7,8 @@ use crate::workspace::WorkspaceWindow;
 use cloak_desktop_service::domains::voice::VoiceDomainSnapshot;
 use cloak_desktop_service::{DesktopService, WorkspaceAgentSnapshot};
 use cloak_ui_kit::{
-    BreakUiMode, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
+    INPUT_MAX_NAME, INPUT_MAX_PATH, INPUT_MAX_PROMPT, WindowStateStore, WindowStoreGlobal,
+    capped_input, ensure_global_window_eviction,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
@@ -19,16 +20,26 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Per-window persisted Chat sidebar visibility that survives sphere unmount/remount
-/// (`Chat -> Work -> Chat`) and is evicted automatically when the window closes.
+/// Per-window persisted Chat UI flags surviving sphere unmount/remount (`Chat -> Work -> Chat`)
+/// and evicted automatically when the window closes.
 #[derive(Debug, Clone, Copy)]
 struct ChatSidebarPref {
     open: bool,
+    narrow_preview_320: bool,
+    model_importing: bool,
+    model_import_gen: u64,
+    model_import_svc_gen: u64,
 }
 
 impl Default for ChatSidebarPref {
     fn default() -> Self {
-        Self { open: true }
+        Self {
+            open: true,
+            narrow_preview_320: false,
+            model_importing: false,
+            model_import_gen: 0,
+            model_import_svc_gen: 0,
+        }
     }
 }
 
@@ -59,6 +70,73 @@ pub(crate) fn set_sidebar_open(window_id: &str, open: bool, window: &mut Window,
         .0
         .entry_mut(window_id)
         .open = open;
+}
+
+pub(crate) fn is_chat_narrow_320(window_id: &str, cx: &App) -> bool {
+    cloak_ui_kit::SHOW_BREAK_UI
+        && cx
+            .try_global::<ChatSidebarPrefGlobal>()
+            .is_some_and(|g| g.0.read_for(window_id).narrow_preview_320)
+}
+
+pub(crate) fn toggle_chat_narrow_320(window_id: &str, window: &mut Window, cx: &mut App) {
+    if !cloak_ui_kit::SHOW_BREAK_UI {
+        return;
+    }
+    ensure_global_window_eviction::<ChatSidebarPref, ChatSidebarPrefGlobal>(window_id, window, cx);
+    let entry = cx
+        .default_global::<ChatSidebarPrefGlobal>()
+        .0
+        .entry_mut(window_id);
+    entry.narrow_preview_320 = !entry.narrow_preview_320;
+}
+
+pub(crate) fn is_chat_model_importing(
+    window_id: &str,
+    locked: bool,
+    svc_gen: u64,
+    cx: &App,
+) -> bool {
+    if locked {
+        return false;
+    }
+    cx.try_global::<ChatSidebarPrefGlobal>().is_some_and(|g| {
+        let p = g.0.read_for(window_id);
+        p.model_importing && p.model_import_svc_gen == svc_gen
+    })
+}
+
+pub(crate) fn begin_chat_model_import(
+    window_id: &str,
+    svc_gen: u64,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<u64> {
+    ensure_global_window_eviction::<ChatSidebarPref, ChatSidebarPrefGlobal>(window_id, window, cx);
+    let entry = cx
+        .default_global::<ChatSidebarPrefGlobal>()
+        .0
+        .entry_mut(window_id);
+    if entry.model_importing && entry.model_import_svc_gen == svc_gen {
+        return None;
+    }
+    entry.model_import_gen = entry.model_import_gen.saturating_add(1).max(1);
+    entry.model_import_svc_gen = svc_gen;
+    entry.model_importing = true;
+    Some(entry.model_import_gen)
+}
+
+pub(crate) fn finish_chat_model_import(window_id: &str, import_gen: u64, cx: &mut App) {
+    if !cx.has_global::<ChatSidebarPrefGlobal>() {
+        return;
+    }
+    cx.update_global::<ChatSidebarPrefGlobal, _>(|g, _| {
+        if let Some(entry) = g.0.windows.get_mut(window_id)
+            && entry.model_import_gen == import_gen
+        {
+            entry.model_importing = false;
+        }
+    });
 }
 
 /// Reusable small muted helper label across Chat submodules.
@@ -165,11 +243,7 @@ pub(crate) struct ChatUiState {
     pub show_prefs_strip: bool,
     pub show_model_import: bool,
     pub model_import_gen: u64,
-    pub model_importing: bool,
     pub model_import_session_sub: Option<Subscription>,
-
-    pub break_ui_mode: BreakUiMode,
-    pub narrow_preview_320: bool,
 
     pub ui_generation: u64,
     pub status_toast: Option<(u64, String)>,
@@ -186,18 +260,34 @@ impl ChatUiState {
             cx.new(|cx| MessageScrollerState::new(0, cx).with_uniform_item_height(px(84.)));
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations..."));
+            cx.new(|cx| capped_input(window, cx, "Search conversations...", INPUT_MAX_NAME));
         let rename_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Rename conversation..."));
+            cx.new(|cx| capped_input(window, cx, "Rename conversation...", INPUT_MAX_NAME));
         let folder_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Choose a project folder…"));
-        let steer_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Steer or queue a follow-up..."));
+            cx.new(|cx| capped_input(window, cx, "Choose a project folder…", INPUT_MAX_PATH));
+        let steer_input = cx.new(|cx| {
+            capped_input(
+                window,
+                cx,
+                "Steer or queue a follow-up...",
+                INPUT_MAX_PROMPT,
+            )
+        });
         let excerpt_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Optional reviewed excerpt for the new chat...")
+            capped_input(
+                window,
+                cx,
+                "Optional reviewed excerpt for the new chat...",
+                8_192,
+            )
         });
         let model_import_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Choose a .gguf model file or MLX folder…")
+            capped_input(
+                window,
+                cx,
+                "Choose a .gguf model file or MLX folder…",
+                INPUT_MAX_PATH,
+            )
         });
         Self {
             scroller,
@@ -232,10 +322,7 @@ impl ChatUiState {
             show_prefs_strip: true,
             show_model_import: false,
             model_import_gen: 0,
-            model_importing: false,
             model_import_session_sub: None,
-            break_ui_mode: BreakUiMode::Normal,
-            narrow_preview_320: false,
             ui_generation: 1,
             status_toast: None,
             active_draft_thread_id: String::new(),

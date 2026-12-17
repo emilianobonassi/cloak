@@ -269,7 +269,7 @@ impl WorkspaceWindow {
                 let selected_hw = st.selected_hardware_device();
                 let sidecar_ready = st.wallet_sidecar_ready();
                 let live_custody_path = !self.service.is_fixture_mode()
-                    && !st.is_synthetic_preview_mode()
+                    && !PrivateFundsUiState::is_synthetic_preview_mode(self.break_ui_mode(cx))
                     && sidecar_ready
                     && is_live_custody_clear_sign_op(&plan.operation_kind);
                 let dispatching = st.clear_sign_dispatch_gen.is_some();
@@ -468,6 +468,7 @@ impl WorkspaceWindow {
             }
         };
         let win_id = self.window_id.clone();
+        let is_preview = PrivateFundsUiState::is_synthetic_preview_mode(self.break_ui_mode(cx));
         let live_prep = with_window_state(cx, &win_id, |s| {
             let p = s.clear_sign_plan.clone()?;
             let all_acks = p
@@ -502,7 +503,7 @@ impl WorkspaceWindow {
                 return None;
             }
             let use_live = !svc.is_fixture_mode()
-                && !s.is_synthetic_preview_mode()
+                && !is_preview
                 && s.wallet_sidecar_ready()
                 && is_live_custody_clear_sign_op(&p.operation_kind);
             if !use_live {
@@ -839,10 +840,11 @@ impl WorkspaceWindow {
         st: &PrivateFundsUiState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let break_mode = self.break_ui_mode(cx);
         let scanning = st.hw_scan_gen.is_some();
-        let is_preview = st.is_synthetic_preview_mode();
+        let is_preview = PrivateFundsUiState::is_synthetic_preview_mode(break_mode);
         let (device_count, dev_rows): (usize, Vec<AnyElement>) = if is_preview {
-            let devices = hardware_devices_for_mode(st.break_ui_mode);
+            let devices = hardware_devices_for_mode(break_mode);
             let rows = devices
                 .iter()
                 .map(|d| {
@@ -863,7 +865,7 @@ impl WorkspaceWindow {
                 })
                 .collect();
             (devices.len(), rows)
-        } else if st.break_ui_mode == BreakUiMode::Empty || st.hw_live_devices.is_empty() {
+        } else if break_mode == BreakUiMode::Empty || st.hw_live_devices.is_empty() {
             let (title, detail, tag) = if st.hw_sidecar_staged == Some(false) {
                 (
                     "Custody sidecar not staged",
@@ -1140,9 +1142,10 @@ impl WorkspaceWindow {
         offline_or_local: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let items = allowances_for_mode(&st.allowances, st.break_ui_mode);
+        let break_mode = self.break_ui_mode(cx);
+        let items = allowances_for_mode(&st.allowances, break_mode);
         let total = items.len();
-        let is_preview = st.is_synthetic_preview_mode();
+        let is_preview = PrivateFundsUiState::is_synthetic_preview_mode(break_mode);
         let rows = Arc::new(items);
         let weak_self = cx.weak_entity();
         let scanning = st.allowance_scan_gen.is_some();

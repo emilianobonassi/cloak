@@ -8,11 +8,11 @@ use super::schema::{REGENTS_PRODUCTS, RegentsResultItem, RegentsSlug, regents_on
 use super::state::RegentsWorkbenchView;
 use crate::state::AppSession;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, banner, break_ui_toolbar, btn, btn_pair, card_box,
-    choice_btn, choice_strip, col, compact_scroll_tabs, dev_preview_banner, empty_state_card,
-    end_truncate, human_plural, middle_truncate, notice_banner, pick, quiet_value,
-    regents_crown_mark, regents_crown_tile, row_wrap, section_heading_sm, section_heading_xs,
-    section_sub, selectable_vlist_row, sidebar_rail, virtual_list_frame, wrap_bar,
+    BreakUiMode, Btn, NoticeTone, act_btn, banner, btn, btn_pair, card_box, choice_strip, col,
+    compact_scroll_tabs, dev_preview_banner, empty_state_card, end_truncate, human_plural,
+    middle_truncate, notice_banner, pick, quiet_value, regents_crown_mark, regents_crown_tile,
+    row_wrap, section_heading_sm, section_heading_xs, section_sub, selectable_vlist_row,
+    sidebar_rail, toggle_btn, virtual_list_frame, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -29,14 +29,15 @@ use std::rc::Rc;
 impl Render for RegentsWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        self.sync_session_posture(&sess);
+        self.sync_session_posture(&sess, cx);
         self.ensure_mounted(window, cx);
+        let break_mode = self.break_ui_mode(cx);
         let spec = self.active_slug.spec();
         let online = regents_online_allowed(sess.security_profile, sess.offline_session_enforced);
-        let results = self.filtered_results();
+        let results = self.filtered_results(break_mode);
         let total = self.total_slug_results();
-        let show_break_ui = cfg!(any(debug_assertions, feature = "fixture-pilot"));
         let compact = window.viewport_size().width < px(900.);
+        let rem_scale = (f32::from(window.rem_size()) / 16.0).max(1.0);
 
         h_flex()
             .id("regents-workbench-shell")
@@ -54,10 +55,10 @@ impl Render for RegentsWorkbenchView {
                     .when(!compact, |el| el.p_4().gap_3())
                     .overflow_y_scroll()
                     .when(compact, |c| c.child(self.render_compact_slug_bar(cx)))
-                    .child(self.render_product_header(&sess, online, show_break_ui, cx))
-                    .when(self.break_ui_mode != BreakUiMode::Normal, |el| {
+                    .child(self.render_product_header(&sess, online, cx))
+                    .when(break_mode != BreakUiMode::Normal, |el| {
                         el.child(dev_preview_banner(
-                            self.break_ui_mode,
+                            break_mode,
                             "Showing synthetic preview results — switch to Live for real workspace state.",
                             cx,
                         ))
@@ -95,7 +96,7 @@ impl Render for RegentsWorkbenchView {
                         RegentsSlug::Mobile => el
                             .child(self.render_phone_companion_card(&sess, cx))
                             .child(self.render_product_results_section(
-                                results, total, online, compact, cx,
+                                results, total, online, compact, rem_scale, cx,
                             )),
                         _ => el
                             .child(self.render_product_controls(online, cx))
@@ -103,7 +104,7 @@ impl Render for RegentsWorkbenchView {
                                 c.child(self.render_local_draft_editor(cx))
                             })
                             .child(self.render_product_results_section(
-                                results, total, online, compact, cx,
+                                results, total, online, compact, rem_scale, cx,
                             ))
                             .when(self.active_slug == RegentsSlug::Techtree, |c| {
                                 c.child(self.render_regents_account_card(&sess, cx))
@@ -204,7 +205,6 @@ impl RegentsWorkbenchView {
         &self,
         sess: &AppSession,
         online: bool,
-        show_break_ui: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let spec = self.active_slug.spec();
@@ -260,17 +260,7 @@ impl RegentsWorkbenchView {
                             this.pending_external_url = Some(web_url.to_owned());
                             cx.notify();
                         }),
-                    ))
-                    .when(show_break_ui, |row| {
-                        row.child(break_ui_toolbar(
-                            "regents",
-                            self.break_ui_mode,
-                            cx.listener(|this, mode: &BreakUiMode, _, cx| {
-                                this.set_break_ui_mode(*mode, cx)
-                            }),
-                            cx,
-                        ))
-                    }),
+                    )),
             )
     }
 
@@ -566,6 +556,7 @@ impl RegentsWorkbenchView {
         total: usize,
         online: bool,
         compact: bool,
+        rem_scale: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let count_label = if results.len() == total {
@@ -656,8 +647,9 @@ impl RegentsWorkbenchView {
                         cx,
                     ));
                 }
-                let item_sizes = Rc::new(vec![size(px(0.), px(84.)); results.len()]);
-                let list_h = (results.len().min(6) as f32 * 84.0).max(168.0);
+                let row_h = 84.0 * rem_scale;
+                let item_sizes = Rc::new(vec![size(px(0.), px(row_h)); results.len()]);
+                let list_h = (results.len().min(6) as f32 * row_h).max(168.0 * rem_scale);
                 let results_rc = Rc::new(results);
                 let sel_id = self.selected_result_id.clone();
                 let (title_cap, detail_cap) = if compact { (32, 38) } else { (76, 88) };
@@ -741,7 +733,7 @@ impl RegentsWorkbenchView {
                 cx,
             ))
             .child(btn_pair(
-                choice_btn(
+                toggle_btn(
                     "regents-ask-quote-toggle",
                     pick(
                         self.ask_include_source,

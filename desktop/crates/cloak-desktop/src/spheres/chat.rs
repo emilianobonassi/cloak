@@ -17,6 +17,7 @@ use self::popout::PopOutCommand;
 use self::review::render_review_card;
 use self::sidebar::render_thread_sidebar;
 use self::state::{ChatUiState, ChatViewCtx, load_sidebar_open, set_sidebar_open};
+pub(crate) use self::state::{is_chat_narrow_320, toggle_chat_narrow_320};
 use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::security_profile::SecurityProfile;
@@ -36,9 +37,10 @@ use cloak_desktop_service::{
 };
 use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
 use cloak_ui_kit::{
-    AgentDetailsSpec, BrandLogo, BreakUiMode, ElementTier, LucideIcon, NoticeTone,
-    PrivacyBadgeTone, agent_details_badge, agent_details_tooltip_text, brand_logo, end_truncate,
-    format_bytes, format_thousands, format_usd_micros, lucide_icon, middle_truncate, notice_banner,
+    AgentDetailsSpec, BrandLogo, BreakUiMode, ElementTier, INPUT_MAX_NAME, LucideIcon, NoticeTone,
+    PrivacyBadgeTone, SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text, brand_logo,
+    break_ui_mode_for, capped_input, end_truncate, format_bytes, format_thousands,
+    format_usd_micros, human_plural, input_bar, lucide_icon, middle_truncate, notice_banner,
     privacy_pill, zk_api_circle_mark,
 };
 use gpui_kit::base::{SelectableText, StyledExt as _};
@@ -79,9 +81,9 @@ fn prompt_chat_path_into_input(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let blocked = parent.read(cx).session.read(cx).locked
-        || ui.read(cx).break_ui_mode != BreakUiMode::Normal
-        || parent.update(cx, |p, cx| p.is_any_break_ui_active(cx));
+    let blocked =
+        parent.read(cx).session.read(cx).locked || parent.read(cx).is_any_break_ui_active(cx);
+    let _ = &ui;
     if blocked {
         return;
     }
@@ -95,8 +97,7 @@ fn prompt_chat_path_into_input(
         let display = path.to_string_lossy().into_owned();
         let _ = cx.update_window(win_handle, |_, window, cx| {
             let still_blocked = parent.read(cx).session.read(cx).locked
-                || ui.read(cx).break_ui_mode != BreakUiMode::Normal
-                || parent.update(cx, |p, cx| p.is_any_break_ui_active(cx));
+                || parent.read(cx).is_any_break_ui_active(cx);
             if !still_blocked {
                 input.update(cx, |st, cx| st.set_value(display, window, cx));
                 parent.update(cx, |_, cx| cx.notify());
@@ -170,13 +171,18 @@ impl RenderOnce for ChatSphereSurface {
             set_sidebar_open(&win_id, next, window, cx);
         }
         let find_input = window.use_keyed_state("cloak-chat-guest-find-input", cx, |window, cx| {
-            InputState::new(window, cx).placeholder("Text to find inside selected files...")
+            capped_input(
+                window,
+                cx,
+                "Text to find inside selected files...",
+                INPUT_MAX_NAME,
+            )
         });
         let ws = self.service.workspace_agent_snapshot();
         let voice_snap = self.service.voice_snapshot();
         let sess = self.session.read(cx).clone();
-        let break_mode = ui.read(cx).break_ui_mode;
-        let narrow_320 = ui.read(cx).narrow_preview_320;
+        let break_mode = break_ui_mode_for(&win_id, cx);
+        let narrow_320 = is_chat_narrow_320(&win_id, cx);
         let sidebar_open = ui.read(cx).sidebar_open && !narrow_320;
         let details_open = ui.read(cx).details_open && !narrow_320;
         let show_prefs_strip = ui.read(cx).show_prefs_strip;
@@ -702,7 +708,8 @@ fn render_top_workspace_bar(
     let service = view_ctx.service;
     let parent = view_ctx.parent;
     let ui_read = ui.read(cx);
-    let narrow_320 = ui_read.narrow_preview_320;
+    let win_id = parent.read(cx).window_id.clone();
+    let narrow_320 = is_chat_narrow_320(&win_id, cx);
     let door_snap = service.door_gateway_snapshot();
     let (posture_text, posture_tone) =
         build_posture_summary(thread, grant, sess, &door_snap, narrow_320);
@@ -717,14 +724,13 @@ fn render_top_workspace_bar(
         .unwrap_or_else(|| "No local model".into());
     let details_open = ui_read.details_open;
     let sidebar_open = ui_read.sidebar_open;
-    let break_mode = ui_read.break_ui_mode;
+    let break_mode = break_ui_mode_for(&win_id, cx);
     let paranoid_on = door_snap.paranoid.enabled;
     let active_tid = thread.map(|t| t.id.clone()).unwrap_or_default();
     let is_popped_out = !active_tid.is_empty() && popout::is_thread_popped_out(&active_tid, cx);
-    let win_id = parent.read(cx).window_id.clone();
     let db_path = service.db_path();
     let show_agent_tooltips =
-        WorkspaceWindow::settings_show_agent_tooltips_for(&win_id, &db_path, cx);
+        !sess.locked && WorkspaceWindow::settings_show_agent_tooltips_for(&win_id, &db_path, cx);
     let door_port = door_snap.bound_port.unwrap_or(door_snap.configured_port);
     let models_endpoint = format!("http://127.0.0.1:{door_port}/v1/models");
     let popout_hotkey =
@@ -990,8 +996,7 @@ fn render_top_workspace_bar(
                 })
                 .child({
                     let par = parent.clone();
-                    let in_break = break_mode != BreakUiMode::Normal
-                        || WorkspaceWindow::is_settings_break_ui_active_readonly(&win_id, cx);
+                    let in_break = break_mode != BreakUiMode::Normal;
                     let is_locked = sess.locked;
                     let mut btn = Button::new("chat-paranoid-toggle")
                         .xsmall()
@@ -1049,12 +1054,7 @@ fn render_top_workspace_bar(
                         btn.ghost()
                     };
                     btn
-                })
-                // Dev-only `/break-ui` toggle (never ships in production release builds)
-                .when(
-                    cfg!(any(debug_assertions, feature = "fixture-pilot")),
-                    |el| el.child(render_break_ui_bar(break_mode, narrow_320, ui, parent, cx)),
-                ),
+                }),
         )
 }
 
@@ -1142,67 +1142,6 @@ fn build_posture_summary(
     (end_truncate(&raw, max_len), base.1)
 }
 
-fn render_break_ui_bar(
-    active: BreakUiMode,
-    narrow_320: bool,
-    ui: &Entity<ChatUiState>,
-    parent: &Entity<WorkspaceWindow>,
-    cx: &App,
-) -> Stateful<Div> {
-    h_flex()
-        .id("chat-break-ui-bar")
-        .px_1()
-        .py_0p5()
-        .gap_0p5()
-        .items_center()
-        .rounded_sm()
-        .bg(cx.theme().secondary)
-        .border_1()
-        .border_color(cx.theme().border)
-        .children(BreakUiMode::ALL.iter().copied().map(|mode| {
-            let ui_c = ui.clone();
-            let par_c = parent.clone();
-            let lbl = if mode == BreakUiMode::Huge {
-                "10k rows"
-            } else {
-                mode.label()
-            };
-            let mut b = Button::new(mode.id())
-                .xsmall()
-                .label(lbl)
-                .on_click(move |_, _, cx| {
-                    ui_c.update(cx, |u, cx| {
-                        u.break_ui_mode = mode;
-                        cx.notify();
-                    });
-                    par_c.update(cx, |v, cx| {
-                        v.chat_break_ui_mode = mode;
-                        cx.notify();
-                    });
-                });
-            b = if active == mode {
-                b.primary()
-            } else {
-                b.ghost()
-            };
-            b
-        }))
-        .child({
-            let ui_c = ui.clone();
-            let mut b = Button::new("break-ui-320px")
-                .xsmall()
-                .label("320px")
-                .on_click(move |_, _, cx| {
-                    ui_c.update(cx, |u, cx| {
-                        u.narrow_preview_320 = !u.narrow_preview_320;
-                        cx.notify();
-                    });
-                });
-            b = if narrow_320 { b.primary() } else { b.ghost() };
-            b
-        })
-}
-
 fn render_center_column(
     data: &ChatRenderData,
     thread: Option<&ConversationThread>,
@@ -1211,7 +1150,7 @@ fn render_center_column(
     view_ctx: &ChatViewCtx<'_>,
     cx: &App,
 ) -> Stateful<Div> {
-    if view_ctx.ui.read(cx).break_ui_mode == BreakUiMode::Normal
+    if !view_ctx.parent.read(cx).is_any_break_ui_active(cx)
         && let Some(t) = thread
         && popout::is_thread_popped_out(&t.id, cx)
     {
@@ -1223,7 +1162,7 @@ fn render_center_column(
     let folder_picker_open = ui.read(cx).folder_picker_open;
     let service = view_ctx.service;
     let parent = view_ctx.parent;
-    let in_break_ui = ui.read(cx).break_ui_mode != BreakUiMode::Normal;
+    let in_break_ui = parent.read(cx).is_any_break_ui_active(cx);
     let paranoid_banner = (!in_break_ui)
         .then(|| service.door_gateway_snapshot().paranoid)
         .filter(|p| p.enabled);
@@ -1949,7 +1888,7 @@ fn render_empty_welcome_state(view_ctx: &ChatViewCtx<'_>, cx: &App) -> Stateful<
                             });
                         }),
                 )
-                .when(cfg!(any(debug_assertions, feature = "fixture-pilot")), |el| {
+                .when(SHOW_BREAK_UI, |el| {
                     el.child(
                         Button::new("chat-toggle-missing-model-preview")
                             .xsmall()
@@ -2007,8 +1946,8 @@ fn render_virtualized_transcript(
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
-                        "Virtualized transcript: {} messages (zero pagination footers)",
-                        format_thousands(total as u64)
+                        "Virtualized transcript: {} (zero pagination footers)",
+                        human_plural(total, "message", "messages")
                     )),
             )
         })
@@ -2445,9 +2384,7 @@ fn render_unified_composer(
                             )
                         }),
                 )
-                .when(
-                    cfg!(any(debug_assertions, feature = "fixture-pilot")),
-                    |row| {
+                .when(SHOW_BREAK_UI, |row| {
                         let svc = service.clone();
                         let par = parent.clone();
                         row.child(
@@ -2473,8 +2410,8 @@ fn render_unified_composer(
             let ui_browse = ui.clone();
             let f_inp = folder_inp.clone();
             let f_inp_browse = folder_inp.clone();
-            let browse_disabled = view_ctx.sess.locked
-                || ui.read(cx).break_ui_mode != BreakUiMode::Normal;
+            let browse_disabled =
+                view_ctx.sess.locked || parent.read(cx).is_any_break_ui_active(cx);
             el.child(
                 h_flex()
                     .w_full()
@@ -2921,29 +2858,25 @@ fn render_guest_check_comparison_card(
             let svc = service.clone();
             let par = parent.clone();
             let inp = find_input.clone();
+            let apply_btn = Button::new("chat-guest-find-term-apply")
+                .xsmall()
+                .ghost()
+                .label("Set term")
+                .on_click(move |_, _, cx| {
+                    let term = inp.read(cx).value().to_string();
+                    let _ = svc.workspace_set_guest_check_search_term(&term);
+                    par.update(cx, |_, cx| cx.notify());
+                });
             card.child(
-                h_flex()
+                div()
                     .id("chat-guest-find-term-row")
                     .w_full()
                     .min_w_0()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        Input::new(find_input)
-                            .id("chat-guest-find-term-input")
-                            .flex_1(),
-                    )
-                    .child(
-                        Button::new("chat-guest-find-term-apply")
-                            .xsmall()
-                            .ghost()
-                            .label("Set term")
-                            .on_click(move |_, _, cx| {
-                                let term = inp.read(cx).value().to_string();
-                                let _ = svc.workspace_set_guest_check_search_term(&term);
-                                par.update(cx, |_, cx| cx.notify());
-                            }),
-                    ),
+                    .child(input_bar(
+                        "chat-guest-find-term-input",
+                        Some(find_input),
+                        apply_btn,
+                    )),
             )
         })
         .child(

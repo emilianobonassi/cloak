@@ -16,7 +16,7 @@ mod yukon;
 use crate::state::CloakSphere;
 use crate::workspace::WorkspaceWindow;
 use cloak_platform::chrome::CloakDestination;
-use cloak_ui_kit::SphereViewRegistry;
+use cloak_ui_kit::{BreakUiMode, SphereViewRegistry};
 use gpui_kit::*;
 use state::WorkWorkbenchView;
 
@@ -26,6 +26,12 @@ pub(crate) fn pick<T>(cond: bool, t: T, f: T) -> T {
 
 pub(crate) fn remove_work_view(ws_id: EntityId, cx: &mut App) {
     SphereViewRegistry::<WorkWorkbenchView>::remove(ws_id, cx);
+}
+
+pub(crate) fn notify_work_break_ui_changed(ws_id: EntityId, next: BreakUiMode, cx: &mut App) {
+    if let Some(view) = SphereViewRegistry::<WorkWorkbenchView>::get(ws_id, cx) {
+        view.update(cx, |v, cx| v.on_break_ui_mode_changed(next, cx));
+    }
 }
 
 impl WorkspaceWindow {
@@ -55,7 +61,7 @@ impl WorkspaceWindow {
     ) {
         let view = self.work_view(cx);
         view.update(cx, |v, cx| {
-            v.apply_sub_route(sub, item_id);
+            v.apply_sub_route(sub, item_id, cx);
             v.maybe_auto_refresh_darkbloom_from_session(cx);
             cx.notify();
         });
@@ -71,7 +77,7 @@ impl WorkspaceWindow {
         };
         let view = self.work_view(cx);
         view.update(cx, |v, cx| {
-            v.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref());
+            v.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref(), cx);
             v.maybe_auto_refresh_darkbloom_from_session(cx);
             cx.notify();
         });

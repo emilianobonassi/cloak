@@ -12,7 +12,10 @@ use cloak_desktop_service::{
     StagedPatch, ThreadSidebarSummary, ToolChronologyItem, TurnPreferenceAudit, WorkspaceMessage,
     build_unified_diff,
 };
-use cloak_ui_kit::BreakUiMode;
+use cloak_ui_kit::{
+    BreakUiMode, WORST_CJK_RTL, WORST_EMAIL, WORST_MARKUP, WORST_MULTILINE, WORST_NAME,
+    WORST_SHORT_NAME, WORST_SUFFIX_NAME, WORST_VIETNAMESE, WORST_ZWJ_EMOJI,
+};
 use std::sync::Arc;
 
 /// Projected view data rendered by the Chat & Agent workspace (either Live or BreakUI).
@@ -183,12 +186,9 @@ pub(crate) fn build_worst_case_data(
         BreakUiMode::WorstCase => {
             let mut base = live_active?.as_ref().clone();
             base.id = "thr-breakui-worst".into();
-            base.title = concat!(
-                "Aleksandra Wiśniewska-Kowalczyk · ",
-                "bartholomew.fitzgerald@northwind-industries-holdings.example.com · ",
-                "日本語テスト · مراجعة الملفات"
-            )
-            .into();
+            base.title = format!(
+                "{WORST_SHORT_NAME} · {WORST_ZWJ_EMOJI} · {WORST_VIETNAMESE} · {WORST_NAME} · {WORST_EMAIL} · {WORST_CJK_RTL}"
+            );
             base.saved = false;
             base.pinned = true;
             base.mode = ChatMode::Agent;
@@ -211,13 +211,11 @@ pub(crate) fn build_worst_case_data(
                 WorkspaceMessage {
                     id: 1,
                     role: "user".into(),
-                    content: concat!(
-                        "Please check `bartholomew.fitzgerald@northwind-industries-holdings",
-                        ".example.com` and verify `sha256:9f86d081884c7d659a2feaa0c55ad015",
-                        "a3bf4f1b2b0b822cd15d6c15b0f00a08` across Tiếng Việt, ",
-                        "ภาษาไทย, 日本語, and العربية (مرحبا بالعالم)."
-                    )
-                    .into(),
+                    content: format!(
+                        "{WORST_SUFFIX_NAME} — please check `{WORST_EMAIL}` and verify \
+                         `sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08` \
+                         across {WORST_CJK_RTL}, {WORST_MARKUP}, and {WORST_MULTILINE}."
+                    ),
                     mode: ChatMode::Agent,
                     citations: Vec::new(),
                     streaming: false,

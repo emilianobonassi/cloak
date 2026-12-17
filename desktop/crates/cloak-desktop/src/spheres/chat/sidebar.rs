@@ -35,7 +35,7 @@ pub(crate) fn render_thread_sidebar(
     let renaming_id = ui_read.renaming_thread_id.clone();
     let search_input = ui_read.search_input.clone();
     let rename_input = ui_read.rename_input.clone();
-    let cached_match_ids = (ui_read.break_ui_mode == cloak_ui_kit::BreakUiMode::Normal)
+    let cached_match_ids = (!parent.read(cx).is_any_break_ui_active(cx))
         .then_some(ui_read.search_cache_matched_ids.as_ref())
         .flatten();
 

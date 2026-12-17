@@ -38,13 +38,7 @@ use cloak_ui_kit::{
     settings_group, vlist_flex_frame, vlist_row,
 };
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::component::{
-    ActiveTheme as _,
-    chart::BarChart,
-    h_flex,
-    input::{Input, InputState},
-    v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, chart::BarChart, h_flex, input::Input, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
@@ -984,13 +978,13 @@ impl WorkspaceWindow {
                     return cx.notify();
                 }
                 st.vault_status_note = Some(format!(
-                    "Disk inspect: {} valid, {} corrupt, {} symlink refused · Keystore: {} ({} wallets, {} API keys).",
+                    "Disk inspect: {} valid, {} corrupt, {} symlink refused · Keystore: {} ({}, {}).",
                     report.valid_envelopes,
                     report.corrupt_envelopes,
                     report.symlink_refused,
                     report.keystore_status,
-                    report.local_wallet_count,
-                    report.configured_key_count,
+                    human_plural(report.local_wallet_count, "wallet", "wallets"),
+                    human_plural(report.configured_key_count, "API key", "API keys"),
                 ));
                 st.vault_disk_report = Some(report);
                 cx.notify();
@@ -1326,8 +1320,9 @@ impl WorkspaceWindow {
             self.trigger_bridge_journal_scan(cx);
         }
         let now = Utc::now();
-        let rails = build_rail_balances(ui.break_ui_mode);
-        let events = build_cloud_activity_events(ui.break_ui_mode);
+        let break_mode = self.break_ui_mode(cx);
+        let rails = build_rail_balances(break_mode);
+        let events = build_cloud_activity_events(break_mode);
         let analytics = build_cloud_spend_analytics(&events, ui.analytics_range, None, now);
         let chart_points = build_spend_series(&events, ui.analytics_range, now);
         let dark = cx.theme().is_dark();
@@ -1407,12 +1402,12 @@ impl WorkspaceWindow {
             .child(list_or_notice(
                 rails.is_empty(),
                 pick(
-                    ui.break_ui_mode == BreakUiMode::Normal,
+                    break_mode == BreakUiMode::Normal,
                     "Pending live wallet & credit sync",
                     "No funded cloud rails",
                 ),
                 pick(
-                    ui.break_ui_mode == BreakUiMode::Normal,
+                    break_mode == BreakUiMode::Normal,
                     "No live cloud wallet balances synced yet. Connect a self-custodial rail or API key to inspect balances.",
                     "Configure an API key or fund a self-custodial rail below.",
                 ),
@@ -1917,14 +1912,22 @@ impl WorkspaceWindow {
                                         .vault_passphrase_input;
                                     let p1 = existing.unwrap_or_else(|| {
                                         let a = cx.new(|cx| {
-                                            InputState::new(window, cx)
-                                                .masked(true)
-                                                .placeholder("Recovery passphrase (12+ characters)…")
+                                            cloak_ui_kit::capped_input(
+                                                window,
+                                                cx,
+                                                "Recovery passphrase (12+ characters)…",
+                                                256,
+                                            )
+                                            .masked(true)
                                         });
                                         let b = cx.new(|cx| {
-                                            InputState::new(window, cx)
-                                                .masked(true)
-                                                .placeholder("Confirm recovery passphrase (for export)…")
+                                            cloak_ui_kit::capped_input(
+                                                window,
+                                                cx,
+                                                "Confirm recovery passphrase (for export)…",
+                                                256,
+                                            )
+                                            .masked(true)
                                         });
                                         let st = cx
                                             .default_global::<CloudSphereGlobal>()
@@ -1977,11 +1980,11 @@ impl WorkspaceWindow {
                         };
                         let detail = if rep.corrupt_details.is_empty() {
                             format!(
-                                "Scanned {} · Keystore: {} · {} wallets · {} API keys.",
+                                "Scanned {} · Keystore: {} · {} · {}.",
                                 middle_truncate(&rep.scanned_dir, 46),
                                 rep.keystore_status,
-                                rep.local_wallet_count,
-                                rep.configured_key_count,
+                                human_plural(rep.local_wallet_count, "wallet", "wallets"),
+                                human_plural(rep.configured_key_count, "API key", "API keys"),
                             )
                         } else {
                             format!(
@@ -2058,10 +2061,10 @@ impl WorkspaceWindow {
 
     pub(super) fn render_cloud_activity_tab(
         &self,
-        ui: &CloudUiState,
+        _ui: &CloudUiState,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let evs = Rc::new(build_cloud_activity_events(ui.break_ui_mode));
+        let evs = Rc::new(build_cloud_activity_events(self.break_ui_mode(cx)));
         let count = evs.len();
         v_flex()
             .id("cloud-activity-surface")

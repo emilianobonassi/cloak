@@ -541,12 +541,10 @@ impl WorkspaceWindow {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .child(format!("Cloak Guide ({total_pages} pages)")),
-                    )
+                    .child(div().text_sm().font_semibold().child(format!(
+                        "Cloak Guide ({})",
+                        cloak_ui_kit::human_plural(total_pages, "page", "pages")
+                    )))
                     .child(
                         Button::new("help-close")
                             .xsmall()

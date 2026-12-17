@@ -22,8 +22,10 @@ use cloak_platform::{
 };
 use cloak_preferences::{PreferenceStatus, ResolveRequest};
 use cloak_ui_kit::{
-    AgentDetailsSpec, BreakUiMode, ElementTier, LucideIcon, agent_details_badge,
-    agent_details_tooltip_text, lucide_icon, quiet_value, regents_crown_mark,
+    AgentDetailsSpec, BreakUiMode, ElementTier, INPUT_MAX_LONG, INPUT_MAX_NAME, INPUT_MAX_PATH,
+    LucideIcon, SHOW_BREAK_UI, agent_details_badge, agent_details_tooltip_text,
+    bind_break_ui_window_eviction, break_ui_mode_for, break_ui_toolbar, cap_input_len,
+    capped_input, lucide_icon, quiet_value, regents_crown_mark, set_break_ui_mode_for, toggle_btn,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -98,6 +100,101 @@ pub(crate) fn any_workspace_entity(cx: &App) -> Option<Entity<WorkspaceWindow>> 
         .and_then(|g| g.targets.values().find_map(|(_, weak)| weak.upgrade()))
 }
 
+fn pick_live_workspace_target(
+    cx: &mut App,
+) -> Option<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> {
+    let targets: Vec<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> = cx
+        .try_global::<StartupNativeHotkeysGlobal>()
+        .map(|g| g.targets.values().cloned().collect())
+        .unwrap_or_default();
+    let live: Vec<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> = targets
+        .into_iter()
+        .filter(|(h, weak)| weak.upgrade().is_some() && cx.update_window(*h, |_, _, _| ()).is_ok())
+        .collect();
+    live.iter()
+        .find(|(h, _)| {
+            cx.update_window(*h, |_, w, _| w.is_window_active())
+                .unwrap_or(false)
+        })
+        .or_else(|| live.first())
+        .cloned()
+}
+
+/// Returns whether any `WorkspaceWindow` is already registered and alive (including mid-open
+/// windows whose builder ran before `MainWindowRegistry.active` was populated).
+pub fn has_live_workspace_window(cx: &mut App) -> bool {
+    pick_live_workspace_target(cx).is_some()
+}
+
+#[derive(Default)]
+struct PendingTrayActionGlobal(Option<TrayAction>);
+
+impl Global for PendingTrayActionGlobal {}
+
+type ClosedWindowTrayHandler = Arc<dyn Fn(TrayAction, &mut App) + Send + Sync>;
+
+#[derive(Default)]
+struct ClosedWindowTrayHandlerGlobal(Option<ClosedWindowTrayHandler>);
+
+impl Global for ClosedWindowTrayHandlerGlobal {}
+
+/// Registers (or clears) the foreground callback invoked when a native tray action arrives with
+/// zero live `WorkspaceWindow` instances. Routing through `tray_task` avoids dual-channel races.
+pub fn set_closed_window_tray_handler(handler: Option<ClosedWindowTrayHandler>, cx: &mut App) {
+    if handler.is_none() && !cx.has_global::<ClosedWindowTrayHandlerGlobal>() {
+        return;
+    }
+    cx.default_global::<ClosedWindowTrayHandlerGlobal>().0 = handler;
+}
+
+/// Stores (or clears) a tray action waiting for a reopened `WorkspaceWindow`.
+pub fn set_pending_tray_action(action: Option<TrayAction>, cx: &mut App) {
+    if action.is_none() && !cx.has_global::<PendingTrayActionGlobal>() {
+        return;
+    }
+    cx.default_global::<PendingTrayActionGlobal>().0 = action;
+}
+
+/// Takes and clears any queued tray action for replay after reopening `WorkspaceWindow`.
+pub fn take_pending_tray_action(cx: &mut App) -> Option<TrayAction> {
+    cx.try_global::<PendingTrayActionGlobal>()
+        .and_then(|g| g.0)
+        .and_then(|_| cx.default_global::<PendingTrayActionGlobal>().0.take())
+}
+
+/// Dispatches a native tray action once on the GPUI foreground context, flushing any queued
+/// closed-window action in FIFO order before `action` when a live window exists.
+pub fn dispatch_tray_action_on_app(action: TrayAction, cx: &mut App) {
+    if let Some((target_handle, target_ent)) = pick_live_workspace_target(cx) {
+        let queued = take_pending_tray_action(cx);
+        let _ = cx.update_window(target_handle, |_, window, cx| {
+            let _ = target_ent.update(cx, |this, cx| {
+                if let Some(prev) = queued {
+                    this.dispatch_native_tray_action(prev, window, cx);
+                }
+                this.dispatch_native_tray_action(action, window, cx);
+            });
+        });
+    } else if action == TrayAction::Quit {
+        set_pending_tray_action(None, cx);
+        crate::updater::cancel_active_update(None, cx);
+        teardown_native_tray(cx);
+        if !cfg!(test) {
+            cx.quit();
+        }
+    } else if let Some(handler) = cx
+        .try_global::<ClosedWindowTrayHandlerGlobal>()
+        .and_then(|g| g.0.clone())
+    {
+        handler(action, cx);
+    } else if action == TrayAction::LockNow {
+        set_pending_tray_action(None, cx);
+        crate::updater::cancel_active_update(None, cx);
+    } else {
+        cx.activate(true);
+    }
+}
+
 struct NativeTrayGlobal {
     handle: Option<Arc<NativeTrayHandle>>,
     status: TrayStatus,
@@ -109,6 +206,7 @@ impl Global for NativeTrayGlobal {}
 
 /// Removes the live OS menu bar / system tray handle cleanly on app exit.
 pub fn teardown_native_tray(cx: &mut App) {
+    set_closed_window_tray_handler(None, cx);
     if cx.has_global::<NativeTrayGlobal>() {
         cx.update_global::<NativeTrayGlobal, _>(|g, _| {
             g._task = None;
@@ -279,7 +377,6 @@ pub struct WorkspaceWindow {
     traffic_inspector_open: bool,
     agents_popover_open: bool,
     pub(crate) onboarding: OnboardingState,
-    pub(crate) chat_break_ui_mode: BreakUiMode,
     door_action_gen: u64,
     _subscriptions: Vec<Subscription>,
     _stream_task: Option<Task<()>>,
@@ -346,20 +443,21 @@ impl WorkspaceWindow {
         let host_readonly = cx.new(|_| HostReadOnlyStore::new(host_snap, tray_snap));
 
         let chat_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Draft a local chat message..."));
-        let amount_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Verify exact decimal (e.g. 25.000001)")
-        });
+            cx.new(|cx| capped_input(window, cx, "Draft a local chat message...", INPUT_MAX_LONG));
+        let amount_input =
+            cx.new(|cx| capped_input(window, cx, "Verify exact decimal (e.g. 25.000001)", 64));
         let candidate_input = cx.new(|cx| {
-            let mut st =
-                InputState::new(window, cx).placeholder("Edit preference text before saving...");
+            let mut st = cap_input_len(
+                InputState::new(window, cx).placeholder("Edit preference text before saving..."),
+                INPUT_MAX_PATH,
+            );
             if !initial_candidate_text.is_empty() {
                 st.set_value(initial_candidate_text, window, cx);
             }
             st
         });
         let help_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search Cloak Guide offline..."));
+            cx.new(|cx| capped_input(window, cx, "Search Cloak Guide offline...", INPUT_MAX_NAME));
         let help_catalog = OfflineGuideCatalog::bundled();
         let help_active_key = help_catalog
             .pages
@@ -482,37 +580,7 @@ impl WorkspaceWindow {
             let status = handle.status();
             let tray_task = cx.spawn(async move |_weak, cx| {
                 while let Ok(action) = rx.recv().await {
-                    cx.update(|cx| {
-                        let targets = cx
-                            .try_global::<StartupNativeHotkeysGlobal>()
-                            .map(|g| g.targets.values().cloned().collect::<Vec<_>>())
-                            .unwrap_or_default();
-                        let chosen = targets
-                            .iter()
-                            .find(|(h, _)| {
-                                cx.update_window(*h, |_, w, _| w.is_window_active())
-                                    .unwrap_or(false)
-                            })
-                            .or_else(|| targets.first())
-                            .cloned();
-                        if let Some((target_handle, target_ent)) = chosen {
-                            let _ = cx.update_window(target_handle, |_, window, cx| {
-                                let _ = target_ent.update(cx, |this, cx| {
-                                    this.dispatch_native_tray_action(action, window, cx);
-                                });
-                            });
-                        } else if action == TrayAction::Quit {
-                            crate::updater::cancel_active_update(None, cx);
-                            teardown_native_tray(cx);
-                            if !cfg!(test) {
-                                cx.quit();
-                            }
-                        } else if action == TrayAction::LockNow {
-                            crate::updater::cancel_active_update(None, cx);
-                        } else {
-                            cx.activate(true);
-                        }
-                    });
+                    cx.update(|cx| dispatch_tray_action_on_app(action, cx));
                 }
             });
             cx.set_global(NativeTrayGlobal {
@@ -521,6 +589,12 @@ impl WorkspaceWindow {
                 last_state: Some(initial_state),
                 _task: Some(tray_task),
             });
+        } else if allow_native_tray {
+            let door = service.door_gateway_snapshot();
+            let avail = crate::updater::updater_available_version(cx);
+            let next =
+                build_tray_menu_state_from(&door, session.read(cx), &tray_snap_for_init, avail);
+            apply_native_tray_state(next, cx);
         }
 
         if !cfg!(test)
@@ -617,6 +691,7 @@ impl WorkspaceWindow {
         window.focus(&window_focus, cx);
 
         let initial_reply_seq = service.workspace_completed_assistant_replies();
+        bind_break_ui_window_eviction(&window_id, window, cx);
         let init_db_path = service.db_path();
         Self::bind_settings_window_eviction(
             &window_id,
@@ -680,7 +755,6 @@ impl WorkspaceWindow {
             traffic_inspector_open: false,
             agents_popover_open: false,
             onboarding,
-            chat_break_ui_mode: BreakUiMode::Normal,
             door_action_gen: 0,
             _subscriptions: vec![amount_sub, close_sub],
             _stream_task: Some(stream_task),
@@ -696,16 +770,7 @@ impl WorkspaceWindow {
         let profile_label = self.host_readonly.read(cx).tray.profile_label.clone();
         let avail = crate::updater::updater_available_version(cx);
         let next = build_tray_menu_state_from(&door, sess, &profile_label, avail);
-        let handle = cx.update_global::<NativeTrayGlobal, Option<Arc<NativeTrayHandle>>>(|g, _| {
-            if g.last_state.as_ref() == Some(&next) {
-                return None;
-            }
-            g.last_state = Some(next.clone());
-            g.handle.clone()
-        });
-        if let Some(h) = handle {
-            h.update(&next);
-        }
+        apply_native_tray_state(next, cx);
     }
 
     pub fn dispatch_native_tray_action(
@@ -1049,28 +1114,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn default_destination_for_sphere(sphere: CloakSphere) -> CloakDestination {
-        match sphere {
-            CloakSphere::Chat => CloakDestination::Chat { item_id: None },
-            CloakSphere::Local => CloakDestination::Local {
-                sub: cloak_platform::chrome::LocalSubRoute::Models,
-            },
-            CloakSphere::Cloud => CloakDestination::Cloud {
-                sub: cloak_platform::chrome::CloudSubRoute::Overview,
-            },
-            CloakSphere::Apps => CloakDestination::Apps {
-                sub: AppsSubRoute::AppsAndRules,
-            },
-            CloakSphere::PrivateFunds => CloakDestination::PrivateFunds {
-                sub: cloak_platform::chrome::PrivateFundsSubRoute::Overview,
-            },
-            CloakSphere::Work => {
-                CloakDestination::work(cloak_platform::chrome::WorkSubRoute::Overview)
-            }
-            CloakSphere::Regents => CloakDestination::regents(RegentsSubRoute::Gallery),
-            CloakSphere::Settings => CloakDestination::Settings {
-                sub: SettingsSubRoute::General,
-            },
-        }
+        crate::router::default_destination_for_sphere(sphere)
     }
 
     fn current_sphere_return_dest(&self) -> CloakDestination {
@@ -1559,8 +1603,90 @@ impl WorkspaceWindow {
         self.rail_peek_open = false;
     }
 
-    pub(crate) fn is_any_break_ui_active(&self, cx: &mut App) -> bool {
-        self.chat_break_ui_mode != BreakUiMode::Normal || self.is_settings_break_ui_active(cx)
+    pub(crate) fn break_ui_mode(&self, cx: &App) -> BreakUiMode {
+        break_ui_mode_for(&self.window_id, cx)
+    }
+
+    pub(crate) fn is_any_break_ui_active(&self, cx: &App) -> bool {
+        self.break_ui_mode(cx) != BreakUiMode::Normal
+    }
+
+    pub(crate) fn set_break_ui_mode(&mut self, next: BreakUiMode, cx: &mut Context<Self>) {
+        if !SHOW_BREAK_UI {
+            return;
+        }
+        let prev = set_break_ui_mode_for(&self.window_id, next, cx);
+        if prev == next {
+            return;
+        }
+        let ws_id = cx.entity_id();
+        self.on_apps_break_ui_mode_changed(next, cx);
+        self.on_local_break_ui_mode_changed(prev, next, cx);
+        self.on_private_funds_break_ui_mode_changed(prev, next, cx);
+        self.on_settings_break_ui_mode_changed(cx);
+        crate::spheres::work::notify_work_break_ui_changed(ws_id, next, cx);
+        crate::spheres::regents::notify_regents_break_ui_changed(ws_id, next, cx);
+        cx.notify();
+    }
+
+    fn render_floating_break_ui_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mode = self.break_ui_mode(cx);
+        let pill = h_flex()
+            .id("global-break-ui-pill")
+            .occlude()
+            .max_w_full()
+            .flex_wrap()
+            .gap_1()
+            .px_1()
+            .py_0p5()
+            .items_center()
+            .rounded(px(10.))
+            .bg(cx.theme().background)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_sm()
+            .child(break_ui_toolbar(
+                "global",
+                mode,
+                cx.listener(|this, m: &BreakUiMode, _, cx| {
+                    this.set_break_ui_mode(*m, cx);
+                }),
+                cx,
+            ))
+            .when(
+                !self.help_open && self.active_sphere == CloakSphere::Local,
+                |row| row.child(self.render_local_dev_toggles(cx)),
+            )
+            .when(
+                !self.help_open && self.active_sphere == CloakSphere::Chat,
+                |row| {
+                    let narrow = crate::spheres::chat::is_chat_narrow_320(&self.window_id, cx);
+                    row.child(toggle_btn(
+                        "break-ui-320px",
+                        "320px",
+                        narrow,
+                        cx.listener(|this, _, window, cx| {
+                            crate::spheres::chat::toggle_chat_narrow_320(
+                                &this.window_id,
+                                window,
+                                cx,
+                            );
+                            cx.notify();
+                        }),
+                    ))
+                },
+            );
+        div()
+            .id("global-break-ui-dock")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_2()
+            .flex()
+            .justify_center()
+            .px_3()
+            .child(pill)
+            .into_any_element()
     }
 
     pub(crate) fn bump_door_action_gen(&mut self) -> u64 {
@@ -1742,7 +1868,7 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let hidden = self.settings_hidden_spheres(cx);
         let compact = self.settings_pane_density_compact(cx);
-        let show_agent_tooltips = self.settings_show_agent_tooltips(cx);
+        let show_agent_tooltips = !sess.locked && self.settings_show_agent_tooltips(cx);
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let paranoid_endpoint = format!("http://127.0.0.1:{door_port}/v1/cloak/paranoid/status");
         let rail_w = if compact { px(64.) } else { px(72.) };
@@ -2604,7 +2730,7 @@ impl WorkspaceWindow {
         let wheel_open = self.is_command_wheel_open(cx);
         let quick_bar_open = self.is_quick_bar_open(cx);
         let compact_bar = window.viewport_size().width < px(640.);
-        let show_agent_tooltips = self.settings_show_agent_tooltips(cx);
+        let show_agent_tooltips = !sess.locked && self.settings_show_agent_tooltips(cx);
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let door_mcp_endpoint = format!("http://127.0.0.1:{door_port}/v1/context/mcp");
 
@@ -2789,29 +2915,87 @@ impl WorkspaceWindow {
     }
 }
 
+fn apply_native_tray_state(next: TrayMenuState, cx: &mut App) {
+    let handle = cx.update_global::<NativeTrayGlobal, Option<Arc<NativeTrayHandle>>>(|g, _| {
+        if g.last_state.as_ref() == Some(&next) {
+            return None;
+        }
+        g.last_state = Some(next.clone());
+        g.handle.clone()
+    });
+    if let Some(h) = handle {
+        h.update(&next);
+    }
+}
+
+/// Refreshes the OS menu bar / tray label after a 0-window background `SessionLock`.
+pub fn sync_native_tray_after_lock(
+    door: &DoorGatewaySnapshot,
+    locked: bool,
+    offline_session: bool,
+    security_profile: SecurityProfile,
+    cx: &mut App,
+) {
+    if !cx.has_global::<NativeTrayGlobal>() {
+        return;
+    }
+    let profile_label = cx
+        .try_global::<NativeTrayGlobal>()
+        .and_then(|g| g.last_state.as_ref().map(|s| s.profile_label.clone()))
+        .unwrap_or_default();
+    let avail = crate::updater::updater_available_version(cx);
+    let next = build_tray_menu_state(
+        door,
+        locked,
+        offline_session,
+        security_profile,
+        profile_label,
+        avail,
+    );
+    apply_native_tray_state(next, cx);
+}
+
+fn build_tray_menu_state(
+    door: &DoorGatewaySnapshot,
+    locked: bool,
+    offline_session: bool,
+    security_profile: SecurityProfile,
+    profile_label: String,
+    available_version: Option<String>,
+) -> TrayMenuState {
+    let profile_wire = match security_profile {
+        SecurityProfile::LocalOnly => "localOnly",
+        SecurityProfile::AnonCloud => "anonCloud",
+        SecurityProfile::PrivateCloud => "privateCloud",
+    };
+    let gate = evaluate_signed_updater_gate(profile_wire, offline_session, false);
+    TrayMenuState {
+        door_port: door.bound_port.unwrap_or(door.configured_port),
+        door_running: door.running,
+        door_paused: door.paused,
+        door_suspended: door.suspended,
+        offline_session,
+        locked,
+        update_allowed: gate.check_allowed,
+        available_version,
+        profile_label,
+    }
+}
+
 fn build_tray_menu_state_from(
     door: &DoorGatewaySnapshot,
     sess: &AppSession,
     profile_label: &str,
     available_version: Option<String>,
 ) -> TrayMenuState {
-    let profile_wire = match sess.security_profile {
-        SecurityProfile::LocalOnly => "localOnly",
-        SecurityProfile::AnonCloud => "anonCloud",
-        SecurityProfile::PrivateCloud => "privateCloud",
-    };
-    let gate = evaluate_signed_updater_gate(profile_wire, sess.offline_session_enforced, false);
-    TrayMenuState {
-        door_port: door.bound_port.unwrap_or(door.configured_port),
-        door_running: door.running,
-        door_paused: door.paused,
-        door_suspended: door.suspended,
-        offline_session: sess.offline_session_enforced,
-        locked: sess.locked,
-        update_allowed: gate.check_allowed,
+    build_tray_menu_state(
+        door,
+        sess.locked,
+        sess.offline_session_enforced,
+        sess.security_profile,
+        profile_label.to_owned(),
         available_version,
-        profile_label: profile_label.to_owned(),
-    }
+    )
 }
 
 impl Focusable for WorkspaceWindow {
@@ -3012,6 +3196,9 @@ impl Render for WorkspaceWindow {
                             })),
                     ),
             )
+            .when(SHOW_BREAK_UI, |root| {
+                root.child(self.render_floating_break_ui_bar(cx))
+            })
             .children(self.render_shell_overlays(window, cx))
             .when_some(onboarding_modal, |root, modal| root.child(modal))
     }

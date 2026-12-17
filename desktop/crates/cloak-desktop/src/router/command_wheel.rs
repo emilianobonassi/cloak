@@ -1497,7 +1497,12 @@ impl WorkspaceWindow {
             return existing;
         }
         let ent = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Ask Cloak anything (Enter to send)...")
+            cloak_ui_kit::capped_input(
+                window,
+                cx,
+                "Ask Cloak anything (Enter to send)...",
+                cloak_ui_kit::INPUT_MAX_PROMPT,
+            )
         });
         let sub = cx.subscribe_in(
             &ent,

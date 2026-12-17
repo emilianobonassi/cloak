@@ -527,7 +527,7 @@ pub(crate) fn resolve_page_from_route_alias(alias: &str) -> Option<LocalPage> {
         .iter()
         .find(|spec| spec.deep_link_aliases.iter().any(|a| *a == needle))
         .map(|spec| spec.id)?;
-    if page == LocalPage::Media && !cfg!(any(debug_assertions, feature = "fixture-pilot")) {
+    if page == LocalPage::Media && !cloak_ui_kit::SHOW_BREAK_UI {
         return Some(LocalPage::Voice);
     }
     Some(page)

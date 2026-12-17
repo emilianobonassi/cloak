@@ -14,9 +14,7 @@ use cloak_core::pearl::{
 use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy, RedactionMap};
 use cloak_core::provider_registry::{CloudPrivacyTag, RuntimePrivacyContext};
 use cloak_core::security_profile::SecurityProfile;
-use cloak_ui_kit::{
-    BreakUiMode, WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction,
-};
+use cloak_ui_kit::{WindowStateStore, WindowStoreGlobal, ensure_global_window_eviction};
 use gpui_kit::component::input::InputState;
 use gpui_kit::{App, Entity, Global, Subscription, Window};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -323,7 +321,6 @@ pub struct CloudUiState {
     pub providers_menu_open: bool,
     pub selected_tags: BTreeSet<CloudPrivacyTag>,
     pub analytics_range: ActivityRangeFilter,
-    pub break_ui_mode: BreakUiMode,
     pub refresh_generation: u64,
     pub last_observed_tor: Option<bool>,
     pub last_observed_posture: Option<(u64, u64, SecurityProfile, bool, bool)>,
@@ -422,7 +419,6 @@ impl Default for CloudUiState {
             providers_menu_open: false,
             selected_tags: BTreeSet::new(),
             analytics_range: ActivityRangeFilter::ThirtyDays,
-            break_ui_mode: BreakUiMode::Normal,
             refresh_generation: 1,
             last_observed_tor: None,
             last_observed_posture: None,

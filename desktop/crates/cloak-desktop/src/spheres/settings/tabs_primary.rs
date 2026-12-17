@@ -415,12 +415,8 @@ impl WorkspaceWindow {
             .door_port
     }
 
-    pub(crate) fn is_settings_break_ui_active(&self, cx: &mut App) -> bool {
-        let db_path = self.service.db_path();
-        SettingsGlobal::ensure(&self.window_id, &db_path, cx)
-            .0
-            .break_ui_mode
-            != BreakUiMode::Normal
+    pub(crate) fn on_settings_break_ui_mode_changed(&self, cx: &mut App) {
+        SettingsGlobal::on_break_ui_mode_changed_if_present(&self.window_id, cx);
     }
 
     pub(crate) fn settings_notification_allowed(
@@ -583,8 +579,9 @@ impl WorkspaceWindow {
         let sess = self.session.read(cx).clone();
         let store = self.host_readonly.read(cx).clone();
         let db_path = self.service.db_path();
+        let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let (prefs, break_mode, inputs) = (prefs.clone(), st.break_ui_mode, st.inputs.clone());
+        let (prefs, inputs) = (prefs.clone(), st.inputs.clone());
         let eff = if sess.offline_session_enforced {
             SecurityProfile::LocalOnly
         } else {
@@ -596,8 +593,7 @@ impl WorkspaceWindow {
             prefs.auto_check_updates,
         );
         let door = self.service.door_gateway_snapshot();
-        let in_break_ui =
-            break_mode != BreakUiMode::Normal || self.chat_break_ui_mode != BreakUiMode::Normal;
+        let in_break_ui = break_mode != BreakUiMode::Normal;
         let profile_locked = door.paranoid.enabled || sess.offline_session_enforced || in_break_ui;
         let profile_btns = h_flex().gap_1().flex_wrap().children(
             [
@@ -1626,9 +1622,9 @@ impl WorkspaceWindow {
     ) -> Stateful<Div> {
         let sess = self.session.read(cx).clone();
         let db_path = self.service.db_path();
+        let break_mode = self.break_ui_mode(cx);
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
-        let (break_mode, proto, form_error, inputs) = (
-            st.break_ui_mode,
+        let (proto, form_error, inputs) = (
             st.host_proto_draft,
             st.d.host_form_error.clone(),
             st.inputs.clone(),

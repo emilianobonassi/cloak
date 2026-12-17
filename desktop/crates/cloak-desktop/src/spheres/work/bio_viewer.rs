@@ -2151,7 +2151,7 @@ fn paint_molecule(
 impl WorkWorkbenchView {
     pub(crate) fn browse_bio_structure(&mut self, cx: &mut Cx) {
         let sess = self.session.read(cx);
-        if sess.locked || self.break_ui_mode != BreakUiMode::Normal {
+        if sess.locked || self.break_ui_mode(cx) != BreakUiMode::Normal {
             return;
         }
         let expected_svc_gen = sess.service_generation;
@@ -2192,7 +2192,7 @@ impl WorkWorkbenchView {
                     let live = this.session.read(cx);
                     if live.locked
                         || live.service_generation != expected_svc_gen
-                        || this.break_ui_mode != BreakUiMode::Normal
+                        || this.break_ui_mode(cx) != BreakUiMode::Normal
                         || this.local.bio_viewer.load_gen != expected_gen
                         || cancel.load(Ordering::Acquire)
                     {
@@ -2217,7 +2217,7 @@ impl WorkWorkbenchView {
                 let live = this.session.read(cx);
                 if live.locked
                     || live.service_generation != expected_svc_gen
-                    || this.break_ui_mode != BreakUiMode::Normal
+                    || this.break_ui_mode(cx) != BreakUiMode::Normal
                     || this.local.bio_viewer.load_gen != expected_gen
                     || cancel.load(Ordering::Acquire)
                 {
@@ -2239,7 +2239,7 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn load_bio_sample_caffeine(&mut self, cx: &mut Cx) {
-        if self.session.read(cx).locked || self.break_ui_mode != BreakUiMode::Normal {
+        if self.session.read(cx).locked || self.break_ui_mode(cx) != BreakUiMode::Normal {
             return;
         }
         self.local.bio_viewer.cancel_in_flight();
@@ -2250,7 +2250,7 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn clear_bio_structure(&mut self, cx: &mut Cx) {
-        if self.break_ui_mode != BreakUiMode::Normal {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal {
             return;
         }
         self.local.bio_viewer.clear_and_cancel();
@@ -2279,7 +2279,7 @@ impl WorkWorkbenchView {
         cx: &mut Cx,
     ) -> impl IntoElement {
         let v = &self.local.bio_viewer;
-        let is_normal = self.break_ui_mode == BreakUiMode::Normal;
+        let is_normal = self.break_ui_mode(cx) == BreakUiMode::Normal;
         let actions_disabled = s.locked || v.loading || !is_normal;
         let has_mol = v.molecule.is_some();
         let can_clear = is_normal && (has_mol || v.error.is_some() || v.loading);

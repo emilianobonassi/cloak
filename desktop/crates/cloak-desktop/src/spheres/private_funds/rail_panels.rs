@@ -798,9 +798,10 @@ impl WorkspaceWindow {
         funds: &FundsStore,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let break_mode = self.break_ui_mode(cx);
         let h = st.privacy_shield_hidden;
         let is_prod = st.monerium_env == MoneriumEnvChoice::Production;
-        let mut pos_rows: Vec<AnyElement> = match st.break_ui_mode {
+        let mut pos_rows: Vec<AnyElement> = match break_mode {
             BreakUiMode::Empty => vec![kv_sub(
                 "Observed Local Positions",
                 "Zero custody positions synced.",
@@ -853,7 +854,7 @@ impl WorkspaceWindow {
                 })
                 .collect(),
         };
-        if st.break_ui_mode == BreakUiMode::Normal
+        if break_mode == BreakUiMode::Normal
             && let Some(ref pub_addr) = st.wallet_public_address
             && !pub_addr.trim().is_empty()
         {
@@ -866,7 +867,7 @@ impl WorkspaceWindow {
                 cx,
             ));
         }
-        if st.break_ui_mode == BreakUiMode::Normal
+        if break_mode == BreakUiMode::Normal
             && let Some(first_pos) = funds.positions.first()
             && !first_pos.account_id.trim().is_empty()
         {
@@ -913,7 +914,7 @@ impl WorkspaceWindow {
             ),
             cx,
         ));
-        let summary_val = match st.break_ui_mode {
+        let summary_val = match break_mode {
             BreakUiMode::Empty => "0 positions".into(),
             BreakUiMode::One => "1 preview position".into(),
             BreakUiMode::WorstCase => "999,999,999.999999 USDC".into(),
@@ -1365,7 +1366,7 @@ impl WorkspaceWindow {
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (bal_str, sync_str) = match st.break_ui_mode {
+        let (bal_str, sync_str) = match self.break_ui_mode(cx) {
             BreakUiMode::WorstCase => (
                 format_zatoshis_exact(2_100_000_000_000_000),
                 "3,184,220 / 3,184,500 (99%)".into(),
@@ -1915,13 +1916,15 @@ impl WorkspaceWindow {
                 "Banking PII Guard & Signed QR Pointer",
                 pii_sub,
                 st.aztec_handoff_qr.is_some(),
-                self.sbtn(
+                btn(
                     "aztec-advance-stepper",
                     step_lbl,
-                    true,
+                    Btn::Primary,
                     !p.network_allowed || val.is_err() || st.aztec_needs_reconcile,
-                    PrivateFundsUiState::advance_aztec_stepper,
-                    cx,
+                    cx.listener(|this, _, _, cx| {
+                        let mode = this.break_ui_mode(cx);
+                        this.pf_update(cx, |s| s.advance_aztec_stepper(mode));
+                    }),
                 ),
                 cx,
             ),
@@ -2351,7 +2354,8 @@ impl WorkspaceWindow {
         p: &PrivateFundsPostureDecision,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let bal_str = match st.break_ui_mode {
+        let break_mode = self.break_ui_mode(cx);
+        let bal_str = match break_mode {
             BreakUiMode::WorstCase => "999,999.00 wxHOPR · 9,999.00 xDAI · 999,999 PIX",
             BreakUiMode::One => "1.00 wxHOPR · 1.00 xDAI · 1 PIX",
             _ => "0 wxHOPR · 0 xDAI · 0 PIX (daemon offline)",
@@ -2389,7 +2393,7 @@ impl WorkspaceWindow {
                 }
             }),
         );
-        let exit_ctrl: AnyElement = if !st.is_synthetic_preview_mode() {
+        let exit_ctrl: AnyElement = if !PrivateFundsUiState::is_synthetic_preview_mode(break_mode) {
             quiet_value(
                 pick(
                     st.gnosis_selected_dest.is_empty(),
@@ -2685,7 +2689,7 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let body: AnyElement = match st.signer_sub_tab {
             NativeSignerSubTab::Allowances => {
-                let n = allowances_for_mode(&st.allowances, st.break_ui_mode).len();
+                let n = allowances_for_mode(&st.allowances, self.break_ui_mode(cx)).len();
                 grouped_rows(
                     "signer-allowances-summary",
                     [

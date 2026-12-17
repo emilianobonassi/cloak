@@ -551,8 +551,11 @@ impl PopOutChatWindow {
 
         let focus_handle = cx.focus_handle();
         let input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx)
-                .placeholder("Message in popped-out conversation (Enter to send)...");
+            let mut st = cloak_ui_kit::cap_input_len(
+                InputState::new(window, cx)
+                    .placeholder("Message in popped-out conversation (Enter to send)..."),
+                cloak_ui_kit::INPUT_MAX_LONG,
+            );
             if !initial_draft.is_empty() {
                 st.set_value(initial_draft, window, cx);
             }

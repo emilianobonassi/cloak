@@ -10,8 +10,9 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState, TextareaState},
     switch::Switch,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,6 +29,63 @@ pub const WORST_URL: &str =
 pub const WORST_HASH: &str =
     "sha256:9f4e2a8c7d10b4c6f891a2e554d0c7e138b6a192e5f0d8a3c4b712e904a6c11f";
 pub const WORST_CJK_RTL: &str = "日本語・한국어・Tiếng Việt Kiểm Tra · مرحبا بالعالم";
+pub const WORST_ZWJ_EMOJI: &str = "👩🏽‍💻 Priya";
+pub const WORST_VIETNAMESE: &str = "Đặng Thị Ngọc Hân";
+pub const WORST_SHORT_NAME: &str = "J";
+pub const WORST_SUFFIX_NAME: &str = "Christopher Alexander Montgomery III";
+pub const WORST_MARKUP: &str = "<script>alert(1)</script> **bold**";
+pub const WORST_MULTILINE: &str = "Line one\nLine two";
+
+/// Shared text-field character caps matching single-line and long-form desktop inputs.
+pub const INPUT_MAX_SHORT: usize = 128;
+pub const INPUT_MAX_NAME: usize = 256;
+pub const INPUT_MAX_PATH: usize = 4_096;
+pub const INPUT_MAX_PROMPT: usize = 16_384;
+pub const INPUT_MAX_LONG: usize = 65_536;
+
+/// Rejects single-line edits with embedded line breaks or more than `max_chars` Unicode scalars.
+pub fn cap_input_len(state: InputState, max_chars: usize) -> InputState {
+    state.validate(move |text, _| {
+        !text.contains(['\n', '\r'])
+            && (text.len() <= max_chars || text.chars().count() <= max_chars)
+    })
+}
+
+/// Builds a single-line `InputState` with placeholder, newline rejection, and a character cap.
+pub fn capped_input(
+    window: &mut Window,
+    cx: &mut Context<InputState>,
+    placeholder: impl Into<SharedString>,
+    max_chars: usize,
+) -> InputState {
+    cap_input_len(
+        InputState::new(window, cx).placeholder(placeholder),
+        max_chars,
+    )
+}
+
+/// Clamps a multi-line `TextareaState` entity to `max_chars` Unicode scalars on `InputEvent::Change`
+/// (`gpui-base` only exposes `InputState::validate` on single-line inputs).
+pub fn cap_textarea_entity(
+    textarea: &Entity<TextareaState>,
+    max_chars: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> Subscription {
+    window.subscribe(textarea, cx, move |state, ev: &InputEvent, window, cx| {
+        if !matches!(ev, InputEvent::Change) || state.read(cx).is_composing() {
+            return;
+        }
+        let clipped = {
+            let current = state.read(cx).value();
+            (current.len() > max_chars && current.chars().count() > max_chars)
+                .then(|| current.chars().take(max_chars).collect::<String>())
+        };
+        if let Some(next) = clipped {
+            state.update(cx, |st, cx| st.set_value(next, window, cx));
+        }
+    })
+}
 
 /// Parses pipe-delimited fixture rows with at least `min_cols` fields.
 pub fn pipe_parse<T>(rows: &[&str], min_cols: usize, f: impl Fn(&[&str]) -> T) -> Vec<T> {
@@ -131,7 +189,7 @@ pub fn selectable_vlist_row(
     h_flex()
         .id(id)
         .w_full()
-        .h(px(height_px))
+        .h(rems(height_px / 16.0))
         .min_w_0()
         .px_3()
         .py_2()
@@ -149,9 +207,18 @@ pub fn selectable_vlist_row(
                 .min_w_0()
                 .overflow_hidden()
                 .gap_0p5()
-                .child(div().text_sm().font_medium().child(title))
-                .when_some(sub, |c, s| c.child(quiet_value(s, cx)))
-                .when_some(meta, |c, m| c.child(quiet_value(m, cx))),
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_sm()
+                        .font_medium()
+                        .truncate()
+                        .child(title),
+                )
+                .when_some(sub, |c, s| c.child(quiet_value(s, cx).min_w_0().truncate()))
+                .when_some(meta, |c, m| {
+                    c.child(quiet_value(m, cx).min_w_0().truncate())
+                }),
         )
         .child(v_flex().flex_shrink_0().items_end().gap_1().child(right))
 }
@@ -227,6 +294,7 @@ pub fn v_primary<V: 'static>(
     v_btn(id, label, Btn::Primary, dis, f, cx)
 }
 
+/// Single-choice view-bound pill button (suppresses re-selecting when already active).
 pub fn v_choice<V: 'static>(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -234,14 +302,18 @@ pub fn v_choice<V: 'static>(
     f: impl Fn(&mut V, &mut Context<V>) + 'static,
     cx: &mut Context<V>,
 ) -> Button {
-    v_btn(
-        id,
-        label,
-        if active { Btn::Primary } else { Btn::Ghost },
-        false,
-        f,
-        cx,
-    )
+    choice_btn(id, label, active, cx.listener(move |v, _, _, cx| f(v, cx)))
+}
+
+/// Reversible view-bound toggle pill button (`aria-pressed`, always clickable while active).
+pub fn v_toggle<V: 'static>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    f: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Button {
+    toggle_btn(id, label, active, cx.listener(move |v, _, _, cx| f(v, cx)))
 }
 
 pub fn v_row_btn<V: 'static>(
@@ -269,7 +341,8 @@ pub fn labeled_checkbox(
         .on_change(on_change)
 }
 
-pub fn choice_btn(
+/// Reversible toggle pill button (`toggled` ARIA state, always clickable when active).
+pub fn toggle_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
@@ -281,6 +354,27 @@ pub fn choice_btn(
         if active { Btn::Primary } else { Btn::Ghost },
         on_click,
     )
+    .toggled(active)
+}
+
+/// Single-choice pill button (`aria_selected`, ignores clicks when already active).
+pub fn choice_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    act_btn(
+        id,
+        label,
+        if active { Btn::Primary } else { Btn::Ghost },
+        move |ev, window, cx| {
+            if !active {
+                on_click(ev, window, cx);
+            }
+        },
+    )
+    .aria_selected(active)
 }
 
 /// Segmented pill button with a leading Lucide icon matching Cloak Stable's `SettingsSubTabBar`.
@@ -291,13 +385,25 @@ pub fn icon_choice_btn(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
-    let b = Button::new(id).xsmall().on_click(on_click).child(
-        h_flex()
-            .items_center()
-            .gap_1p5()
-            .child(crate::lucide_icon(icon, 13.0))
-            .child(div().text_xs().font_medium().child(label.into())),
-    );
+    let label: SharedString = label.into();
+    let b = Button::new(id)
+        .xsmall()
+        .accessibility_label(label.clone())
+        .aria_selected(active)
+        .on_click(on_click)
+        .child(
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(div().flex_shrink_0().child(crate::lucide_icon(icon, 13.0)))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
+        );
     if active { b.primary() } else { b.ghost() }
 }
 
@@ -334,7 +440,8 @@ pub fn compact_scroll_tabs<T: Copy + PartialEq + 'static>(
         .id(id)
         .w_full()
         .min_w_0()
-        .h(px(34.))
+        .min_h(rems(2.1))
+        .py_1()
         .flex_shrink_0()
         .items_center()
         .gap_1()
@@ -475,7 +582,13 @@ pub fn header_bar(
 ) -> Div {
     wrap_bar()
         .justify_between()
-        .child(section_header(title, subtitle, cx))
+        .child(
+            section_header(title, subtitle, cx)
+                .w_auto()
+                .flex_1()
+                .min_w(px(160.))
+                .max_w_full(),
+        )
         .when_some(right, |el, r| el.child(r))
 }
 
@@ -545,15 +658,17 @@ pub fn input_bar(
         .min_w_0()
         .gap_2()
         .items_center()
+        .flex_wrap()
         .when_some(input, |el, inp| {
             el.child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(120.))
+                    .max_w_full()
                     .child(Input::new(inp).id(id).w_full()),
             )
         })
-        .child(action)
+        .child(div().flex_shrink_0().child(action))
 }
 
 pub fn progress_bar(pct: u64, cx: &App) -> Div {
@@ -614,6 +729,51 @@ where
     } else {
         build_list(cx).into_any_element()
     }
+}
+
+#[derive(Default)]
+struct GlobalBreakUiStore(WindowStateStore<BreakUiMode>);
+
+impl Global for GlobalBreakUiStore {}
+
+impl WindowStoreGlobal<BreakUiMode> for GlobalBreakUiStore {
+    fn store(&self) -> &WindowStateStore<BreakUiMode> {
+        &self.0
+    }
+
+    fn store_mut(&mut self) -> &mut WindowStateStore<BreakUiMode> {
+        &mut self.0
+    }
+}
+
+/// Registers window-close eviction for a window's single global `BreakUiMode` slot.
+pub fn bind_break_ui_window_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
+    if crate::SHOW_BREAK_UI {
+        ensure_global_window_eviction::<BreakUiMode, GlobalBreakUiStore>(window_id, window, cx);
+    }
+}
+
+/// Returns the active per-window `BreakUiMode` (`BreakUiMode::Normal` when `SHOW_BREAK_UI` is off).
+pub fn break_ui_mode_for(window_id: &str, cx: &App) -> BreakUiMode {
+    if !crate::SHOW_BREAK_UI {
+        return BreakUiMode::Normal;
+    }
+    cx.try_global::<GlobalBreakUiStore>()
+        .map_or(BreakUiMode::Normal, |g| g.0.read_for(window_id))
+}
+
+/// Updates a window's single global `BreakUiMode` slot and returns the previous value.
+pub fn set_break_ui_mode_for(window_id: &str, mode: BreakUiMode, cx: &mut App) -> BreakUiMode {
+    if !crate::SHOW_BREAK_UI {
+        return BreakUiMode::Normal;
+    }
+    let slot = cx
+        .default_global::<GlobalBreakUiStore>()
+        .0
+        .entry_mut(window_id);
+    let prev = *slot;
+    *slot = mode;
+    prev
 }
 
 pub fn break_ui_toolbar(
@@ -697,6 +857,11 @@ pub fn vlist_row(
     right: impl IntoElement,
     cx: &App,
 ) -> Stateful<Div> {
+    let title = title.into();
+    let tip: SharedString = match subtitle.as_deref() {
+        Some(sub) if !sub.is_empty() => format!("{title}\n{sub}").into(),
+        _ => title.clone(),
+    };
     h_flex()
         .id(id)
         .w_full()
@@ -709,6 +874,7 @@ pub fn vlist_row(
         .overflow_hidden()
         .border_b_1()
         .border_color(border_col)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         .child(
             v_flex()
                 .flex_1()
@@ -717,14 +883,14 @@ pub fn vlist_row(
                 .gap_0p5()
                 .child(
                     div()
+                        .min_w_0()
                         .text_xs()
                         .font_medium()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(title.into()),
+                        .truncate()
+                        .child(title),
                 )
                 .when_some(subtitle, |c, s| {
-                    c.child(quiet_value(s, cx).whitespace_nowrap().overflow_hidden())
+                    c.child(quiet_value(s, cx).min_w_0().truncate())
                 }),
         )
         .child(
@@ -739,6 +905,8 @@ pub fn vlist_row(
 pub fn status_pill(label: impl Into<SharedString>, tone: NoticeTone, cx: &App) -> Div {
     div()
         .flex_shrink_0()
+        .max_w_full()
+        .min_w_0()
         .px_2()
         .py_0p5()
         .rounded_sm()
@@ -748,6 +916,8 @@ pub fn status_pill(label: impl Into<SharedString>, tone: NoticeTone, cx: &App) -
         .text_xs()
         .font_medium()
         .text_color(cx.theme().foreground)
+        .whitespace_nowrap()
+        .truncate()
         .child(label.into())
 }
 
@@ -874,6 +1044,11 @@ impl<V: 'static> SphereViewRegistry<V> {
             reg.views.insert(ws_id, created.clone());
         });
         created
+    }
+
+    pub fn get(ws_id: EntityId, cx: &App) -> Option<Entity<V>> {
+        cx.try_global::<Self>()
+            .and_then(|reg| reg.views.get(&ws_id).cloned())
     }
 
     pub fn remove(ws_id: EntityId, cx: &mut App) {

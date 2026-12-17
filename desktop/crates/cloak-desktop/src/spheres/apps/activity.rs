@@ -22,7 +22,7 @@ use cloak_ui_kit::{
 };
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -99,12 +99,7 @@ impl WorkspaceWindow {
     }
 
     fn trigger_revoke_permission_grant(&self, grant_id: String, cx: &mut Context<Self>) {
-        let mode = cx
-            .default_global::<AppsSphereGlobal>()
-            .0
-            .entry_mut(&self.window_id)
-            .break_ui_mode;
-        if mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             self.update_apps_ui(cx, |st| {
                 st.dismissed_preview_ids.insert(grant_id);
             });
@@ -255,12 +250,13 @@ impl WorkspaceWindow {
             fresh
         };
 
+        let break_mode = self.break_ui_mode(cx);
         let mut combined: Vec<LiveActivityRow> = Vec::new();
-        if !matches!(ui.break_ui_mode, BreakUiMode::Empty | BreakUiMode::One) {
+        if !matches!(break_mode, BreakUiMode::Empty | BreakUiMode::One) {
             combined.extend(live_audit_rows);
         }
         let max_seq = combined.iter().map(|r| r.seq).max().unwrap_or(0);
-        combined.extend(build_extra_activity_rows(ui.break_ui_mode, max_seq));
+        combined.extend(build_extra_activity_rows(break_mode, max_seq));
 
         let live_query = ui
             .activity_search_input
@@ -322,8 +318,12 @@ impl WorkspaceWindow {
                         .clone();
                     let inp = existing.unwrap_or_else(|| {
                         let i = cx.new(|cx| {
-                            InputState::new(window, cx)
-                                .placeholder("Filter events by app, tool, or action...")
+                            cloak_ui_kit::capped_input(
+                                window,
+                                cx,
+                                "Filter events by app, tool, or action...",
+                                256,
+                            )
                         });
                         let win_id = this.window_id.clone();
                         let sub = cx.subscribe(&i, move |_, state, ev: &InputEvent, cx| {
@@ -430,13 +430,13 @@ impl WorkspaceWindow {
     ) -> impl IntoElement {
         let matrix = bundled_mcp_matrix();
         let registry = domain_mcp_registry();
-        let display_grants = if ui.break_ui_mode == BreakUiMode::Normal {
+        let break_mode = self.break_ui_mode(cx);
+        let display_grants = if break_mode == BreakUiMode::Normal {
             ui.perm_grants.clone()
         } else {
-            preview_perm_grants(ui.break_ui_mode, &ui.dismissed_preview_ids)
+            preview_perm_grants(break_mode, &ui.dismissed_preview_ids)
         };
-        let disable_revoke =
-            ui.break_ui_mode == BreakUiMode::Normal && (stamp.locked || ui.perm_busy);
+        let disable_revoke = break_mode == BreakUiMode::Normal && (stamp.locked || ui.perm_busy);
 
         v_scroll("apps-permissions-scroll")
             .gap_4()
@@ -462,7 +462,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| ui.perm_grants_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),

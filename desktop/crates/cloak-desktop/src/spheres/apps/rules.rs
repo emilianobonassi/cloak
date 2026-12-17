@@ -598,13 +598,13 @@ impl WorkspaceWindow {
             return None;
         }
         let stamp = stamp_from_session(&sess);
-        let (mode, profile) = {
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            (st.break_ui_mode, st.hermes_profile.clone())
-        };
+        let mode = self.break_ui_mode(cx);
+        let profile = cx
+            .default_global::<AppsSphereGlobal>()
+            .0
+            .entry_mut(&self.window_id)
+            .hermes_profile
+            .clone();
         if mode != BreakUiMode::Normal {
             self.update_apps_ui(cx, |st| {
                 st.set_notice(
@@ -900,6 +900,7 @@ impl WorkspaceWindow {
                     && !live_stamp.offline
                     && live_stamp.effective_profile == SecurityProfile::PrivateCloud;
                 let clip_now = probe_lease_clipboard_if_needed(&this.window_id, cx);
+                let in_break = this.is_any_break_ui_active(cx);
                 let mut clear_prev_clip = false;
                 this.update_apps_ui(cx, |st| {
                     if st.lease_gen != my_gen {
@@ -909,7 +910,7 @@ impl WorkspaceWindow {
                         return;
                     }
                     st.lease_busy = false;
-                    if st.break_ui_mode != BreakUiMode::Normal {
+                    if in_break {
                         if let Ok(ref banner) = res {
                             banner.wipe();
                         }
@@ -956,12 +957,7 @@ impl WorkspaceWindow {
     }
 
     fn trigger_revoke_remote_lease(&self, lease_id: String, cx: &mut Context<Self>) {
-        let mode = cx
-            .default_global::<AppsSphereGlobal>()
-            .0
-            .entry_mut(&self.window_id)
-            .break_ui_mode;
-        if mode != BreakUiMode::Normal {
+        if self.is_any_break_ui_active(cx) {
             self.update_apps_ui(cx, |st| {
                 st.dismissed_preview_ids.insert(lease_id);
             });
@@ -1266,6 +1262,7 @@ impl WorkspaceWindow {
                     return;
                 };
                 let live_stamp = stamp_from_session(this.session.read(cx));
+                let in_break = this.is_any_break_ui_active(cx);
                 let mut should_enable = false;
                 this.update_apps_ui(cx, |st| {
                     if st.neural_pii_gen != my_gen {
@@ -1283,7 +1280,7 @@ impl WorkspaceWindow {
                             let eligible = !live_stamp.locked
                                 && !live_stamp.offline
                                 && live_stamp.effective_profile == SecurityProfile::PrivateCloud
-                                && st.break_ui_mode == BreakUiMode::Normal;
+                                && !in_break;
                             if eligible && !st.firewall_busy {
                                 should_enable = true;
                                 st.set_notice(
@@ -1424,9 +1421,10 @@ impl WorkspaceWindow {
         door_port: u16,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let break_mode = self.break_ui_mode(cx);
         let (offline, incognito_on) = (stamp.offline, !apps_paused);
-        let worst_case = ui.break_ui_mode == BreakUiMode::WorstCase;
-        let can_mutate = !stamp.locked && ui.break_ui_mode == BreakUiMode::Normal;
+        let worst_case = break_mode == BreakUiMode::WorstCase;
+        let can_mutate = !stamp.locked && break_mode == BreakUiMode::Normal;
         let effective_hermes_wired = worst_case || ui.hermes_provider_wired;
         let effective_active_model_routed = !worst_case && ui.hermes_active_model_routed;
         let (pill_text, pill_tone) = ui.hermes_status_pill(
@@ -1436,12 +1434,12 @@ impl WorkspaceWindow {
             offline,
         );
 
-        let display_leases = if ui.break_ui_mode == BreakUiMode::Normal {
+        let display_leases = if break_mode == BreakUiMode::Normal {
             ui.remote_leases.clone()
         } else {
-            preview_remote_leases(ui.break_ui_mode, &ui.dismissed_preview_ids)
+            preview_remote_leases(break_mode, &ui.dismissed_preview_ids)
         };
-        let wired_count = if ui.break_ui_mode == BreakUiMode::Empty {
+        let wired_count = if break_mode == BreakUiMode::Empty {
             0
         } else {
             ui.tools.iter().filter(|t| t.wired).count()
@@ -1549,7 +1547,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| ui.apps_store_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
@@ -1562,7 +1560,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| ui.firewall_policy_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
@@ -1713,11 +1711,11 @@ impl WorkspaceWindow {
         if let Some(audit) = ui.hermes_cloud_audit.as_ref() {
             rows.push(padded_quiet(
                 format!(
-                    "Audit ({} · {} files): {} secret(s), {} PII item(s) — {}",
+                    "Audit ({} · {}): {}, {} — {}",
                     audit.profile_name,
-                    audit.scanned_files,
-                    audit.secret_count,
-                    audit.pii_count,
+                    human_plural(audit.scanned_files, "file", "files"),
+                    human_plural(audit.secret_count, "secret", "secrets"),
+                    human_plural(audit.pii_count, "PII item", "PII items"),
                     audit.summary
                 ),
                 cx,
@@ -1787,7 +1785,7 @@ impl WorkspaceWindow {
             cx,
         ));
 
-        if ui.break_ui_mode == BreakUiMode::Normal
+        if !self.is_any_break_ui_active(cx)
             && let Some(err) = ui.remote_leases_error.as_ref()
         {
             rows.push(padded_notice(
@@ -1907,7 +1905,7 @@ impl WorkspaceWindow {
                 };
                 let scope_note = format_lease_scope_note(ui.lease_meta.get(&lease.id));
                 let disable_revoke =
-                    ui.break_ui_mode == BreakUiMode::Normal && (!p.can_mutate || ui.lease_busy);
+                    !self.is_any_break_ui_active(cx) && (!p.can_mutate || ui.lease_busy);
                 rows.push(action_row(
                     format!(
                         "{} · {}…",
@@ -1915,8 +1913,10 @@ impl WorkspaceWindow {
                         lease.token_prefix.trim_end_matches('…')
                     ),
                     format!(
-                        "{suffix} · {} allowed tools{scope_note} · {} calls · {} secrets scrubbed",
-                        lease.allowed_tool_count, lease.call_count, lease.secrets_redacted
+                        "{suffix} · {}{scope_note} · {} · {} scrubbed",
+                        human_plural(lease.allowed_tool_count, "allowed tool", "allowed tools"),
+                        human_plural(lease.call_count as usize, "call", "calls"),
+                        human_plural(lease.secrets_redacted as usize, "secret", "secrets"),
                     ),
                     (
                         format!("revoke-lease-{lid}"),
@@ -1941,7 +1941,8 @@ impl WorkspaceWindow {
         can_mutate: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let visible_tools: Vec<_> = match ui.break_ui_mode {
+        let break_mode = self.break_ui_mode(cx);
+        let visible_tools: Vec<_> = match break_mode {
             BreakUiMode::Empty => Vec::new(),
             BreakUiMode::One => ui.tools.iter().take(1).collect(),
             _ => ui.tools.iter().collect(),
@@ -1953,7 +1954,7 @@ impl WorkspaceWindow {
                 cx,
             );
         }
-        let worst_case = ui.break_ui_mode == BreakUiMode::WorstCase;
+        let worst_case = break_mode == BreakUiMode::WorstCase;
         let wire_busy = ui.wire_in_flight.is_some();
         let rows: Vec<AnyElement> = visible_tools
             .into_iter()

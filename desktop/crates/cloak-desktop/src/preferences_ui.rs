@@ -303,9 +303,10 @@ impl WorkspaceWindow {
             capture_warning,
             capture_tier,
         ) = {
+            let break_mode = self.break_ui_mode(cx);
             let ui = local_ui_entity(&self.window_id, cx).read(cx);
             (
-                ui.break_ui_mode,
+                break_mode,
                 ui.narrow_320_preview,
                 ui.prefs_scroll.clone(),
                 ui.capture_input.clone(),

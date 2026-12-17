@@ -366,7 +366,6 @@ pub struct PrivateFundsUiState {
     pub rail_sidebar_open: bool,
     pub privacy_shield_hidden: bool,
     pub active_modal: ActivePrivateModal,
-    pub break_ui_mode: BreakUiMode,
     pub ui_generation: u64,
     pub async_op_seq: u64,
     pub last_service_generation: u64,
@@ -497,7 +496,6 @@ impl Default for PrivateFundsUiState {
             rail_sidebar_open: true,
             privacy_shield_hidden: false,
             active_modal: ActivePrivateModal::None,
-            break_ui_mode: BreakUiMode::Normal,
             ui_generation: 1,
             async_op_seq: 1,
             last_service_generation: 0,
@@ -712,17 +710,15 @@ impl PrivateFundsUiState {
         self.error_banner = Some(msg.into());
     }
 
-    pub fn is_synthetic_preview_mode(&self) -> bool {
+    pub fn is_synthetic_preview_mode(mode: BreakUiMode) -> bool {
         matches!(
-            self.break_ui_mode,
+            mode,
             BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge
         )
     }
 
-    pub fn set_break_ui_mode(&mut self, mode: BreakUiMode) {
-        let was_preview = self.is_synthetic_preview_mode();
-        self.break_ui_mode = mode;
-        if was_preview && !self.is_synthetic_preview_mode() {
+    pub fn on_break_ui_mode_changed(&mut self, prev: BreakUiMode, next: BreakUiMode) {
+        if Self::is_synthetic_preview_mode(prev) && !Self::is_synthetic_preview_mode(next) {
             self.reset_aztec_handoff();
             if matches!(
                 self.gnosis_selected_dest.as_str(),
@@ -829,8 +825,8 @@ impl PrivateFundsUiState {
         self.reset_aztec_handoff();
     }
 
-    pub fn advance_aztec_stepper(&mut self) {
-        if !self.is_synthetic_preview_mode() {
+    pub fn advance_aztec_stepper(&mut self, mode: BreakUiMode) {
+        if !Self::is_synthetic_preview_mode(mode) {
             self.reset_aztec_handoff();
             self.set_status(
                 "Handoff inputs passed PII and wire checks. Attach a verified Aztec custody \
@@ -1217,10 +1213,10 @@ impl PrivateFundsUiState {
         wid: String,
         weak_win: WeakEntity<WorkspaceWindow>,
     ) -> Vec<Subscription> {
-        let mk = |ph: &'static str, init: &str, w: &mut Window, cx: &mut App| {
+        let mk = |ph: &'static str, init: &str, max_len: usize, w: &mut Window, cx: &mut App| {
             let val = init.to_owned();
             cx.new(|cx| {
-                let mut st = InputState::new(w, cx).placeholder(ph);
+                let mut st = cloak_ui_kit::capped_input(w, cx, ph, max_len);
                 if !val.is_empty() {
                     st.set_value(val, w, cx);
                 }
@@ -1240,31 +1236,43 @@ impl PrivateFundsUiState {
         let filter = mk(
             "Filter rows, hashes, or exits…",
             &self.filter_query,
+            256,
             window,
             cx,
         );
-        let amount = mk("Exact amount (e.g. 25.00)", init_amt, window, cx);
-        let recipient = mk("IBAN, @revtag, 0x, or .eth…", init_rec, window, cx);
-        let memo = mk("Memo (banking PII blocked)…", &self.memo_draft, window, cx);
+        let amount = mk("Exact amount (e.g. 25.00)", init_amt, 64, window, cx);
+        let recipient = mk("IBAN, @revtag, 0x, or .eth…", init_rec, 256, window, cx);
+        let memo = mk(
+            "Memo (banking PII blocked)…",
+            &self.memo_draft,
+            512,
+            window,
+            cx,
+        );
         let safe_addr = mk(
             "Safe v1.4.1 address (0x…)",
             &self.safe_address_draft,
+            128,
             window,
             cx,
         );
         let seed_import = cx.new(|cx| {
-            let mut st = InputState::new(window, cx)
-                .placeholder("12-word EVM or 24-word Zcash seed phrase…")
-                .masked(true);
+            let mut st = cloak_ui_kit::capped_input(
+                window,
+                cx,
+                "12-word EVM or 24-word Zcash seed phrase…",
+                512,
+            )
+            .masked(true);
             if !self.seed_import_draft.is_empty() {
                 st.set_value(self.seed_import_draft.clone(), window, cx);
             }
             st
         });
         let vault_passphrase = cx.new(|cx| {
-            let mut st = InputState::new(window, cx)
-                .placeholder("Backup passphrase (>= 12 chars)…")
-                .masked(true);
+            let mut st =
+                cloak_ui_kit::capped_input(window, cx, "Backup passphrase (>= 12 chars)…", 256)
+                    .masked(true);
             if !self.vault_passphrase_draft.is_empty() {
                 st.set_value(self.vault_passphrase_draft.clone(), window, cx);
             }
@@ -1273,6 +1281,7 @@ impl PrivateFundsUiState {
         let vault_path = mk(
             "Path to .cloakvault backup file…",
             &self.vault_restore_path_draft,
+            4_096,
             window,
             cx,
         );

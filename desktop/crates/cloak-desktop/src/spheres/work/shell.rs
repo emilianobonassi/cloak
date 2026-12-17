@@ -13,9 +13,9 @@ use super::state::{Cx, TaskDetailIntent, WorkWorkbenchView};
 use crate::state::AppSession;
 use cloak_ui_kit::{
     BrandLogo, BreakUiMode, Btn, LucideIcon, NoticeTone, act_btn, adaptive_row, brand_logo,
-    brand_logo_sized, break_ui_toolbar, btn, choice_btn, dev_preview_banner, empty_state_card,
-    end_truncate, grouped_rows, human_plural, kv_row, lucide_icon, middle_truncate, modal_frame,
-    notice_banner, quiet_value, selectable_vlist_row, sidebar_rail, virtual_list_frame,
+    brand_logo_sized, btn, choice_btn, dev_preview_banner, empty_state_card, end_truncate,
+    grouped_rows, human_plural, kv_row, lucide_icon, middle_truncate, modal_frame, notice_banner,
+    quiet_value, selectable_vlist_row, sidebar_rail, toggle_btn, virtual_list_frame,
     vlist_flex_frame, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
@@ -94,20 +94,21 @@ fn work_nav_active_variant(cx: &App) -> ButtonCustomVariant {
 impl Render for WorkWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
-        self.sync_session_posture(&sess);
+        self.sync_session_posture(&sess, cx);
         self.refresh_live_daemon_dots(&sess, false, false, cx);
         self.ensure_mounted(window, cx);
         self.sync_deep_link(cx);
+        let break_mode = self.break_ui_mode(cx);
         let spec = self.active_tab.spec();
-        let blockers = self.active_blockers(&sess);
-        let filtered = self.filtered_rows();
+        let blockers = self.active_blockers(&sess, cx);
+        let filtered = self.filtered_rows(cx);
         let shown = filtered.len();
         let total = self.total_tab_row_count();
         let caps = self.service.platform_capabilities();
         let honesty = platform_honesty_notice(self.active_tab, caps);
-        let show_bui = cfg!(any(debug_assertions, feature = "fixture-pilot"));
         let vp = window.viewport_size();
         let (compact, short) = (vp.width < px(960.), vp.height < px(700.));
+        let rem_scale = (f32::from(window.rem_size()) / 16.0).max(1.0);
 
         let is_local_refresh = matches!(
             self.active_tab,
@@ -122,9 +123,7 @@ impl Render for WorkWorkbenchView {
         let is_db = self.active_tab == WorkTabId::Darkbloom;
         let busy = self.refresh_busy || (is_db && self.darkbloom.probe.busy);
         let db_dis = is_db
-            && (sess.locked
-                || !is_apple_silicon_host(caps)
-                || self.break_ui_mode != BreakUiMode::Normal);
+            && (sess.locked || !is_apple_silicon_host(caps) || break_mode != BreakUiMode::Normal);
         let dis = busy
             || db_dis
             || (spec.requires_private_cloud_online
@@ -147,14 +146,9 @@ impl Render for WorkWorkbenchView {
             .when(compact, |r| r.overflow_x_scroll())
             .when(!compact, |r| r.flex_wrap())
             .child(div().flex_shrink_0().child(r_btn))
-            .when(show_bui, |row| {
-                let on_m = cx.listener(|t, m: &BreakUiMode, _, cx| t.set_break_ui_mode(*m, cx));
-                let tb = break_ui_toolbar("work", self.break_ui_mode, on_m, cx);
-                row.child(div().flex_shrink_0().child(tb))
-            })
             .into_any_element();
 
-        let body = self.render_split_body(filtered, compact, &sess, cx);
+        let body = self.render_split_body(filtered, compact, rem_scale, &sess, cx);
         let tools = pick(
             spec.mcp_tools_csv.is_empty(),
             "overview read-only",
@@ -175,12 +169,12 @@ impl Render for WorkWorkbenchView {
                 col.child(self.render_compact_tab_bar(&sess, cx))
             })
             .child(self.render_work_header(spec, sub, hdr_acts, &sess, cx))
-            .when(self.break_ui_mode != BreakUiMode::Normal, |el| {
+            .when(break_mode != BreakUiMode::Normal, |el| {
                 let bn = if short {
-                    let t = format!("BreakUI Preview ({})", self.break_ui_mode.label());
+                    let t = format!("BreakUI Preview ({})", break_mode.label());
                     notice_banner(NoticeTone::InfoBlue, t, None, cx)
                 } else {
-                    dev_preview_banner(self.break_ui_mode, b_msg, cx)
+                    dev_preview_banner(break_mode, b_msg, cx)
                 };
                 el.child(bn)
             })
@@ -218,7 +212,7 @@ impl WorkWorkbenchView {
         if let Some(d) = self.proposal_drawer.clone() {
             out.push(self.render_proposal_drawer(&d, sess, cx).into_any_element());
         }
-        if let Some(r) = self.selected_row() {
+        if let Some(r) = self.selected_row(cx) {
             out.push(self.render_selected_row_detail(&r, cx).into_any_element());
         }
         out.push(self.render_domain_panel(sess, cx));
@@ -229,11 +223,12 @@ impl WorkWorkbenchView {
         &self,
         rows: Vec<WorkItemRow>,
         compact: bool,
+        rem_scale: f32,
         sess: &AppSession,
         cx: &mut Cx,
     ) -> AnyElement {
         if compact {
-            let list = self.render_virtualized_list(rows, true, 260.0, cx);
+            let list = self.render_virtualized_list(rows, true, 260.0 * rem_scale, rem_scale, cx);
             return v_flex()
                 .id("work-split-body-stacked")
                 .w_full()
@@ -244,13 +239,13 @@ impl WorkWorkbenchView {
                 .into_any_element();
         }
         if rows.is_empty() {
-            let empty = self.render_virtualized_list(Vec::new(), false, 0.0, cx);
+            let empty = self.render_virtualized_list(Vec::new(), false, 0.0, rem_scale, cx);
             let is_tm = self.active_tab == WorkTabId::Taskmarket;
             let mut col = v_flex().id("work-split-body").w_full().min_w_0().gap_3();
             if let Some(d) = self.proposal_drawer.clone() {
                 col = col.child(self.render_proposal_drawer(&d, sess, cx));
             }
-            if let Some(r) = self.selected_row() {
+            if let Some(r) = self.selected_row(cx) {
                 col = col.child(self.render_selected_row_detail(&r, cx));
             }
             let panel = self.render_domain_panel(sess, cx);
@@ -260,7 +255,7 @@ impl WorkWorkbenchView {
                 col.child(panel).child(empty).into_any_element()
             };
         }
-        let list = self.render_virtualized_list(rows, false, 0.0, cx);
+        let list = self.render_virtualized_list(rows, false, 0.0, rem_scale, cx);
         let detail = v_flex()
             .id("work-detail-column")
             .flex_1()
@@ -291,7 +286,7 @@ impl WorkWorkbenchView {
         cx: &App,
     ) -> Stateful<Div> {
         let is_dark = cx.theme().is_dark();
-        let is_live = self.is_work_tab_live_running(spec.id, sess);
+        let is_live = self.is_work_tab_live_running(spec.id, sess, cx);
         let title_row = match spec.id {
             WorkTabId::Darkbloom => h_flex()
                 .min_w_0()
@@ -357,7 +352,7 @@ impl WorkWorkbenchView {
         let tabs = WORK_TAB_SPECS.iter().enumerate().map(|(ix, spec)| {
             let tab = spec.id;
             let selected = self.active_tab == tab;
-            let is_live = self.is_work_tab_live_running(tab, sess);
+            let is_live = self.is_work_tab_live_running(tab, sess, cx);
             let b = Button::new(format!("work-ctab-{ix}"))
                 .xsmall()
                 .accessibility_label(work_tab_ax_label(spec.label, is_live))
@@ -406,9 +401,9 @@ impl WorkWorkbenchView {
                 .iter()
                 .filter(|s| s.category == cat)
                 .map(|spec| {
-                    let (tab, p) = (spec.id, self.pending_reconcile_count(spec.id));
+                    let (tab, p) = (spec.id, self.pending_reconcile_count(spec.id, cx));
                     let selected = self.active_tab == tab;
-                    let is_live = self.is_work_tab_live_running(tab, sess);
+                    let is_live = self.is_work_tab_live_running(tab, sess, cx);
                     let id = format!("work-tab-{}", spec.slug);
                     let ax_lbl = work_tab_ax_label(spec.label, is_live);
                     let cb = cx.listener(move |this, _, w, cx| this.select_tab(tab, w, cx));
@@ -542,7 +537,7 @@ impl WorkWorkbenchView {
                     }
                     ReadinessActionKind::ReviewProposal => {
                         if this.proposal_drawer.is_none()
-                            && let Some(row) = this.selected_row()
+                            && let Some(row) = this.selected_row(cx)
                         {
                             this.open_proposal_for_row(&row, cx);
                         } else {
@@ -610,7 +605,7 @@ impl WorkWorkbenchView {
                     cx.listener(|t, _, _, cx| t.submit_taskmarket_search(cx)),
                 );
                 let tl = pick(self.taskmarket_via_tor, "Tor: On", "Tor: Direct");
-                let tb = choice_btn(
+                let tb = toggle_btn(
                     "tm-link-tor-toggle",
                     tl,
                     self.taskmarket_via_tor,
@@ -630,6 +625,7 @@ impl WorkWorkbenchView {
         rows: Vec<WorkItemRow>,
         compact: bool,
         fixed_h: f32,
+        rem_scale: f32,
         cx: &mut Cx,
     ) -> AnyElement {
         if rows.is_empty() {
@@ -656,7 +652,8 @@ impl WorkWorkbenchView {
                 .into_any_element();
         }
 
-        let sizes = Rc::new(vec![size(px(0.), px(88.)); rows.len()]);
+        let row_h = 88.0 * rem_scale;
+        let sizes = Rc::new(vec![size(px(0.), px(row_h)); rows.len()]);
         let rows_rc = Rc::new(rows);
         let sel_id = self.selected_item_id.clone();
         let (tcap, scap, icap) = pick(compact, (32, 38, 18), (72, 84, 32));

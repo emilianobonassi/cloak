@@ -317,9 +317,10 @@ impl WorkspaceWindow {
             selected_id,
             note_input,
         ) = {
+            let break_mode = self.break_ui_mode(cx);
             let ui = ui_ent.read(cx);
             (
-                inbox_items_for_mode(&ui.inbox_items, ui.break_ui_mode),
+                inbox_items_for_mode(&ui.inbox_items, break_mode),
                 ui.narrow_320_preview,
                 ui.inbox_refused_notice.clone(),
                 ui.inbox_corrupt_notice.clone(),
@@ -470,9 +471,10 @@ impl WorkspaceWindow {
         let ws = self.service.workspace_agent_snapshot();
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let (snaps, narrow_320, snaps_scroll) = {
+            let break_mode = self.break_ui_mode(cx);
             let ui = ui_ent.read(cx);
             (
-                snapshots_for_mode(&ui.snapshots, ui.break_ui_mode),
+                snapshots_for_mode(&ui.snapshots, break_mode),
                 ui.narrow_320_preview,
                 ui.snapshots_scroll.clone(),
             )
@@ -807,6 +809,7 @@ impl WorkspaceWindow {
             self.refresh_secrets_broker_snapshot_async(cx);
         }
         let (narrow_320, busy, broker_snap, pqc_running, pqc_scroll, pqc_report) = {
+            let break_mode = self.break_ui_mode(cx);
             let ui = ui_ent.read(cx);
             (
                 ui.narrow_320_preview,
@@ -814,7 +817,7 @@ impl WorkspaceWindow {
                 ui.secrets_broker_snapshot.clone(),
                 ui.pqc_audit_running,
                 ui.pqc_scroll.clone(),
-                pqc_report_for_mode(ui.pqc_audit_report.clone(), ui.break_ui_mode),
+                pqc_report_for_mode(ui.pqc_audit_report.clone(), break_mode),
             )
         };
         let running = broker_snap.as_ref().is_some_and(|s| s.is_running);
@@ -1093,9 +1096,10 @@ impl WorkspaceWindow {
         let pack_notice = RuntimePacksGlobal::notice(&self.window_id, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let (break_mode, narrow_320, pack_levels, packs_scroll, return_link) = {
+            let break_mode = self.break_ui_mode(cx);
             let u = ui_ent.read(cx);
             (
-                u.break_ui_mode,
+                break_mode,
                 u.narrow_320_preview,
                 u.offline_pack_levels.clone(),
                 u.packs_scroll.clone(),
@@ -1338,12 +1342,16 @@ impl WorkspaceWindow {
                     Ok(rep) => {
                         let summary = if !rep.unreadable_entries.is_empty() {
                             format!(
-                                "Preserved {} untouched; imported {} records ({} visible after relaunch); \
-                                 {} locked/unreadable entries need key recovery.",
+                                "Preserved {} untouched; imported {} ({} visible after relaunch); \
+                                 {} key recovery.",
                                 format_bytes(rep.bytes_preserved),
-                                rep.records_imported,
+                                human_plural(rep.records_imported, "record", "records"),
                                 rep.transcripts_visible_after_relaunch,
-                                rep.unreadable_entries.len()
+                                human_plural(
+                                    rep.unreadable_entries.len(),
+                                    "locked/unreadable entry needs",
+                                    "locked/unreadable entries need"
+                                )
                             )
                         } else if rep.bytes_preserved == 0
                             && rep.records_imported == 0
@@ -1352,11 +1360,15 @@ impl WorkspaceWindow {
                             "No legacy chat history found at the selected folder.".into()
                         } else {
                             format!(
-                                "Legacy chat import complete: {} preserved, {} records imported, \
-                                 {} transcripts verified visible after relaunch.",
+                                "Legacy chat import complete: {} preserved, {} imported, \
+                                 {} verified visible after relaunch.",
                                 format_bytes(rep.bytes_preserved),
-                                rep.records_imported,
-                                rep.transcripts_visible_after_relaunch
+                                human_plural(rep.records_imported, "record", "records"),
+                                human_plural(
+                                    rep.transcripts_visible_after_relaunch,
+                                    "transcript",
+                                    "transcripts"
+                                )
                             )
                         };
                         s.legacy_import_report = Some(rep);
@@ -1601,7 +1613,7 @@ impl WorkspaceWindow {
                 active_datasets.insert(id.as_str());
             }
         }
-        let (inst_m, inst_p, inbox_n, snap_n, pref_n, guide_n) = match ui.break_ui_mode {
+        let (inst_m, inst_p, inbox_n, snap_n, pref_n, guide_n) = match self.break_ui_mode(cx) {
             BreakUiMode::Empty => (0, 0, 0, 0, 0, 0),
             BreakUiMode::One => (1, 1, 1, 1, 1, 1),
             BreakUiMode::Huge => (42, 12, 1_284, 1_024, 1_024, 64),
@@ -2128,10 +2140,10 @@ fn render_legacy_import_report(rep: LegacyChatImportReport, cx: &App) -> Div {
                     "Chat Saving Pref",
                     saving_lbl.to_owned(),
                     format!(
-                        "{} drafts · {} attachments · {} links",
-                        rep.drafts_preserved,
-                        rep.attachments_preserved,
-                        rep.continued_links_preserved
+                        "{} · {} · {}",
+                        human_plural(rep.drafts_preserved, "draft", "drafts"),
+                        human_plural(rep.attachments_preserved, "attachment", "attachments"),
+                        human_plural(rep.continued_links_preserved, "link", "links")
                     ),
                 ),
             ],

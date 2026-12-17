@@ -4,7 +4,8 @@
 use super::pick;
 use super::schema::{
     ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS,
-    WorkTabId, arkhai_stage_label, is_arkhai_deal_in_flight, parse_canonical_arkhai_quote_line,
+    WorkTabId, arkhai_evidence_label, arkhai_stage_label, is_arkhai_deal_in_flight,
+    parse_canonical_arkhai_quote_line,
 };
 use super::state::{
     AntseedOfferSort, AntseedProjectNav, AntseedSubTab, ArkhaiDealStageParams, Cx,
@@ -23,15 +24,15 @@ use cloak_core::notebooks::{
     NotebookTemplateKind, PINNED_MARIMO_VERSION, PINNED_PYTHON_VERSION, notebook_template_catalog,
 };
 use cloak_core::pearl::{PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency};
-use cloak_core::poidh::evaluate_poidh_egress;
+use cloak_core::poidh::{PoidhPinningProvider, evaluate_poidh_egress};
 use cloak_core::science::{
     COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
 };
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_ui_kit::{
-    Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, choice_btn, choice_strip, col,
-    end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows,
-    notice_banner, quiet_value, row_sub, row_wrap, section_header, wrap_bar,
+    Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, choice_strip, col, end_truncate,
+    format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows, notice_banner,
+    quiet_value, row_sub, row_wrap, section_header, toggle_btn, wrap_bar,
 };
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -140,7 +141,7 @@ impl WorkWorkbenchView {
         cx: &mut Cx,
     ) -> AnyElement {
         let cb = cx.listener(move |this, _, _, cx| f(this, cx));
-        choice_btn(id, l, on, cb).into_any_element()
+        toggle_btn(id, l, on, cb).into_any_element()
     }
     fn p_row(
         &self,
@@ -246,7 +247,7 @@ impl WorkWorkbenchView {
         let caps = self.service.platform_capabilities();
         let pend: usize = WorkTabId::ALL
             .iter()
-            .map(|&t| self.pending_reconcile_count(t))
+            .map(|&t| self.pending_reconcile_count(t, cx))
             .sum();
         let mac_si = caps.os == "macos" && caps.arch == "aarch64";
         let shared = WORK_TAB_SPECS
@@ -546,7 +547,7 @@ impl WorkWorkbenchView {
         nav: &AntseedProjectNav,
         cx: &mut Cx,
     ) -> AnyElement {
-        let mkt = self.read_only_antseed_offers(s, nav);
+        let mkt = self.read_only_antseed_offers(s, nav, cx);
         let qt = nav.network_query.trim();
         let q = pick(qt.is_empty(), "(none)", qt);
         let fo = &[(false, "All offers"), (true, "Browse free offers")];
@@ -659,7 +660,7 @@ impl WorkWorkbenchView {
         );
         let pb = format!("{} {}", ro.plaintext_boundary, ro.verification_boundary);
         let ab = format!("{} {}", ro.app_attest_boundary, ro.credits_notice);
-        let np = format!("{} proposals", ro.proposals.len());
+        let np = human_plural(ro.proposals.len(), "proposal", "proposals");
         let rb = ("malibu-refresh-local", "Refresh Local", Btn::Ghost, false);
         let r0 = self.p_row(
             "Cloak Incognito Client Route (3-OS)",
@@ -694,7 +695,7 @@ impl WorkWorkbenchView {
     }
 
     fn render_taskmarket_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let (sel, online) = (self.selected_row(), self.is_network_allowed(s));
+        let (sel, online) = (self.selected_row(cx), self.is_network_allowed(s));
         let net_sum = TASKMARKET_NETWORKS
             .iter()
             .filter(|n| !n.is_testnet)
@@ -763,7 +764,7 @@ impl WorkWorkbenchView {
         }
         let d_dis = sel.as_ref().is_none_or(|r| r.flagged_untrusted);
         let d_cb = cx.listener(|t, _, w, cx| {
-            if let Some(r) = t.selected_row() {
+            if let Some(r) = t.selected_row(cx) {
                 t.launch_isolated_taskmarket_draft(&r, w, cx);
             }
         });
@@ -897,7 +898,14 @@ impl WorkWorkbenchView {
             .unwrap_or_else(|| "Zero-write check".into());
         let pin_s = ro.pinning.as_ref().map_or_else(
             || "No pinning configuration saved.".into(),
-            |x| format!("Provider: {:?} · configured: {}", x.provider, x.configured),
+            |x| {
+                let prov = match x.provider {
+                    Some(PoidhPinningProvider::PinataJwt) => "Pinata (JWT)",
+                    Some(PoidhPinningProvider::LocalKubo) => "Local Kubo",
+                    None => "None",
+                };
+                format!("Provider: {prov} · configured: {}", x.configured)
+            },
         );
         let s1_s = s1.reason.clone().unwrap_or_else(|| {
             "Routing strictly through Tor SOCKS5 (zero clearnet fallback).".into()
@@ -1078,8 +1086,10 @@ impl WorkWorkbenchView {
                 let n = human_plural(b.listings.len(), "listing", "listings");
                 let (di, sc) = (b.dropped_injection_count, b.scrubbed_secret_count);
                 format!(
-                    "{n} from {} (dropped {di} injection, scrubbed {sc} secrets).",
-                    b.registry_url
+                    "{n} from {} (dropped {}, scrubbed {}).",
+                    b.registry_url,
+                    human_plural(di, "injection", "injections"),
+                    human_plural(sc, "secret", "secrets"),
                 )
             }
         };
@@ -1179,8 +1189,8 @@ impl WorkWorkbenchView {
                 let n = human_plural(ex.rows.len(), "quote", "quotes");
                 let inj = pick(ex.injection_flagged, "Flagged", "Clean");
                 format!(
-                    "{n} extracted · {} secrets scrubbed · injection: {inj}",
-                    ex.scrubbed_count
+                    "{n} extracted · {} scrubbed · injection: {inj}",
+                    human_plural(ex.scrubbed_count, "secret", "secrets")
                 )
             },
         );
@@ -1262,9 +1272,9 @@ impl WorkWorkbenchView {
             };
             let t = format!("{} (chain {})", pin.name, pin.chain_id);
             let d = format!(
-                "{} · {:?}",
+                "{} · {}",
                 end_truncate(&pin.address, 44),
-                pin.evidence_state
+                arkhai_evidence_label(pin.evidence_state)
             );
             rows.push(kv_sub(t, d, b, cx));
         }
@@ -1503,9 +1513,9 @@ impl WorkWorkbenchView {
         s: &AppSession,
         cx: &mut Cx,
     ) -> AnyElement {
-        let tn = arkhai_mcp_tool_definitions().len();
+        let tn = human_plural(arkhai_mcp_tool_definitions().len(), "tool", "tools");
         let ts = format!(
-            "{tn} tools defined · Callable: {}",
+            "{tn} defined · Callable: {}",
             snap.action_graph.available_agent_tools.join(", ")
         );
         let pend = format!("{} pending", snap.pending_proposal_count);
@@ -1619,7 +1629,11 @@ impl WorkWorkbenchView {
             ro.openlabs_drafts_count,
             ro.cached_research_count,
         );
-        let ws_s = format!("{sci_s} · {lc} local labs, {dc} drafts, {cc} cached research.");
+        let ws_s = format!(
+            "{sci_s} · {}, {}, {cc} cached research.",
+            human_plural(lc, "local lab", "local labs"),
+            human_plural(dc, "draft", "drafts"),
+        );
         let hub = pick(ro.hub_config.configured, "Yes", "No (offline local-first)");
         let nb_s =
             format!("marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION}) · Hub: {hub}");
@@ -1641,8 +1655,10 @@ impl WorkWorkbenchView {
         if let Some(p) = &self.local.bio_preview {
             let ex = end_truncate(&p.source_excerpt, 72);
             let ps = format!(
-                "{} cells · {} bytes · {} · {ex}",
-                p.cell_count, p.byte_len, p.wasm_note
+                "{} · {} · {} · {ex}",
+                human_plural(p.cell_count, "cell", "cells"),
+                human_plural(p.byte_len, "byte", "bytes"),
+                p.wasm_note
             );
             let pt = format!("Template Preview (In-Memory) · {}", p.title);
             rows.push(kv_sub(
@@ -1803,7 +1819,10 @@ impl WorkWorkbenchView {
             (
                 "Displayed Receipts",
                 format!("{rcpts}"),
-                format!("{k_s} · {f_s} · {models} models"),
+                format!(
+                    "{k_s} · {f_s} · {}",
+                    human_plural(models, "model", "models")
+                ),
             ),
             ("Residency", prof.residency.label().into(), ep),
         ];

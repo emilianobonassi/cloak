@@ -1108,9 +1108,9 @@ impl WorkspaceWindow {
     pub(crate) fn render_local_library_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
+        let mode = self.break_ui_mode(cx);
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let (mode, narrow, scroll, renewal_note, filter_in) = (
-            ui.break_ui_mode,
+        let (narrow, scroll, renewal_note, filter_in) = (
             ui.narrow_320_preview,
             ui.rag_scroll.clone(),
             ui.rag_renewal_notice.clone(),
@@ -1398,12 +1398,9 @@ impl WorkspaceWindow {
         self.ensure_content_tools_observers(cx);
         let sess = self.session.read(cx).clone();
         let caps = self.service.platform_capabilities();
+        let mode = self.break_ui_mode(cx);
         let ui = local_ui_entity(&self.window_id, cx).read(cx);
-        let (mode, narrow, scroll) = (
-            ui.break_ui_mode,
-            ui.narrow_320_preview,
-            ui.media_scroll.clone(),
-        );
+        let (narrow, scroll) = (ui.narrow_320_preview, ui.media_scroll.clone());
         let grants = self.active_project_grants();
         if mode == BreakUiMode::Normal {
             self.sync_live_rag_state(&grants, None, sess.locked, sess.service_generation, cx);

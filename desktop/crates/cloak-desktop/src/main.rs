@@ -18,13 +18,16 @@ use cloak_desktop::window_frame::{
     MAIN_WINDOW_FRAME, attach_window_frame_persistence, default_window_bounds,
     load_clamped_window_bounds,
 };
-use cloak_desktop::workspace::teardown_native_tray;
+use cloak_desktop::workspace::{
+    has_live_workspace_window, set_closed_window_tray_handler, set_pending_tray_action,
+    sync_native_tray_after_lock, take_pending_tray_action, teardown_native_tray,
+};
 use cloak_desktop::{CloakSphere, WorkspaceWindow};
 use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, LifecycleEvent, SingleInstanceLock, current_process_rss_mib,
     sample_process_memory_mib,
 };
-use cloak_platform::{TrayAction, set_tray_action_observer};
+use cloak_platform::TrayAction;
 use cloak_ui_kit::CloakAssets;
 use gpui_kit::*;
 use serde::Serialize;
@@ -54,7 +57,6 @@ struct MainWindowRegistry {
     opening: bool,
     quitting: bool,
     pending_urls: Vec<String>,
-    pending_tray_action: Option<TrayAction>,
     _close_sub: Subscription,
 }
 
@@ -131,15 +133,12 @@ fn finish_open_main_window(
         let _ = cx.update_window(win_handle, |_, window, _| window.remove_window());
         return false;
     }
-    let (pending, pending_action) = cx
-        .update_global::<MainWindowRegistry, (Vec<String>, Option<TrayAction>)>(|g, _| {
-            g.opening = false;
-            g.active = Some((win_handle, view_entity.downgrade()));
-            (
-                std::mem::take(&mut g.pending_urls),
-                g.pending_tray_action.take(),
-            )
-        });
+    let pending = cx.update_global::<MainWindowRegistry, Vec<String>>(|g, _| {
+        g.opening = false;
+        g.active = Some((win_handle, view_entity.downgrade()));
+        std::mem::take(&mut g.pending_urls)
+    });
+    let pending_action = take_pending_tray_action(cx);
     let urls: Vec<String> = initial_url.into_iter().chain(pending).collect();
     if activate || !urls.is_empty() || pending_action.is_some() {
         let _ = cx.update_window(win_handle, |_, window, cx| {
@@ -177,9 +176,9 @@ fn spawn_reopened_main_window(cfg: MainWindowConfig, cx: &mut App) {
                     cx.update_global::<MainWindowRegistry, _>(|g, _| {
                         g.opening = false;
                         g.pending_urls.clear();
-                        g.pending_tray_action = None;
                     });
                 }
+                set_pending_tray_action(None, cx);
             });
         }
     })
@@ -229,28 +228,47 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
     if quitting {
         return;
     }
-    let has_live = active.is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok());
+    let has_live = active.is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok())
+        || has_live_workspace_window(cx);
     if has_live {
         return;
     }
     if action == TrayAction::LockNow {
-        cx.update_global::<MainWindowRegistry, _>(|g, _| {
-            g.pending_tray_action = None;
-        });
+        set_pending_tray_action(None, cx);
         cancel_active_update(None, cx);
-        cx.background_executor()
-            .spawn(async move {
-                let _ = service.handle_lifecycle_event(LifecycleEvent::SessionLock);
-            })
-            .detach();
+        cx.spawn(async move |cx| {
+            let state = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = service.handle_lifecycle_event(LifecycleEvent::SessionLock);
+                    let door = service.door_gateway_snapshot();
+                    let snap = service.snapshot().ok();
+                    (door, snap)
+                })
+                .await;
+            let (door, snap) = state;
+            let locked = snap.as_ref().is_none_or(|s| s.locked);
+            let offline = snap.as_ref().is_some_and(|s| s.offline_session_enforced);
+            let profile = snap.map_or(
+                cloak_core::security_profile::SecurityProfile::LocalOnly,
+                |s| s.security_profile,
+            );
+            cx.update(|cx| {
+                let quitting = cx
+                    .try_global::<MainWindowRegistry>()
+                    .is_none_or(|g| g.quitting);
+                if !quitting && !has_live_workspace_window(cx) {
+                    sync_native_tray_after_lock(&door, locked, offline, profile, cx);
+                }
+            });
+        })
+        .detach();
         return;
     }
     if !allow_reopen {
         return;
     }
-    cx.update_global::<MainWindowRegistry, _>(|g, _| {
-        g.pending_tray_action = Some(action);
-    });
+    set_pending_tray_action(Some(action), cx);
     reopen_main_window(cx);
 }
 
@@ -961,10 +979,10 @@ fn main() {
                 cx.update_global::<MainWindowRegistry, _>(|g, _| {
                     g.quitting = true;
                     g.pending_urls.clear();
-                    g.pending_tray_action = None;
                 });
             }
-            set_tray_action_observer(None);
+            set_pending_tray_action(None, cx);
+            set_closed_window_tray_handler(None, cx);
             cancel_active_update(None, cx);
             teardown_native_tray(cx);
             async {}
@@ -1006,17 +1024,10 @@ fn main() {
             opening: true,
             quitting: false,
             pending_urls: Vec::new(),
-            pending_tray_action: None,
             _close_sub: close_sub,
         });
 
-        let tray_reopen_rx = allow_reopen.then(|| {
-            let (tx, rx) = smol::channel::bounded::<TrayAction>(16);
-            set_tray_action_observer(Some(Arc::new(move |action| {
-                let _ = tx.try_send(action);
-            })));
-            rx
-        });
+        set_closed_window_tray_handler(Some(Arc::new(handle_tray_action_if_closed)), cx);
         let open_task = open_main_window(&win_cfg, Some((process_start, frame_slot)), cx);
 
         cx.spawn(async move |cx| {
@@ -1031,7 +1042,7 @@ fn main() {
                                 g.pending_urls.clear();
                             });
                         }
-                        set_tray_action_observer(None);
+                        set_closed_window_tray_handler(None, cx);
                         cx.quit();
                     });
                     return;
@@ -1041,7 +1052,7 @@ fn main() {
                 finish_open_main_window(win_handle, &view_entity, initial_url, false, cx)
             });
             if !installed {
-                set_tray_action_observer(None);
+                cx.update(|cx| set_closed_window_tray_handler(None, cx));
                 return;
             }
             cx.spawn(async move |cx| {
@@ -1050,16 +1061,6 @@ fn main() {
                 }
             })
             .detach();
-            if let Some(tray_rx) = tray_reopen_rx {
-                cx.spawn(async move |cx| {
-                    while let Ok(action) = tray_rx.recv().await {
-                        if action != TrayAction::Quit {
-                            cx.update(|cx| handle_tray_action_if_closed(action, cx));
-                        }
-                    }
-                })
-                .detach();
-            }
 
             if smoke_path.is_some() || bench_path.is_some() || activation_path.is_some() {
                 for _ in 0..80 {

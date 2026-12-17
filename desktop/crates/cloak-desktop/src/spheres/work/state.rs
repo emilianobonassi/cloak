@@ -72,7 +72,7 @@ use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::format_usd_micros as fmt_u_dev;
 #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
 use cloak_ui_kit::pipe_parse;
-use cloak_ui_kit::{BreakUiMode, end_truncate, format_usd_micros, human_plural};
+use cloak_ui_kit::{BreakUiMode, capped_input, end_truncate, format_usd_micros, human_plural};
 use gpui_kit::component::{
     VirtualListScrollHandle,
     input::{InputEvent, InputState},
@@ -498,7 +498,6 @@ pub struct WorkWorkbenchView {
     pub(crate) filter_query: String,
     pub(crate) submitted_query: String,
     pub(crate) active_facet: String,
-    pub(crate) break_ui_mode: BreakUiMode,
     pub(crate) rows_by_tab: BTreeMap<WorkTabId, Vec<WorkItemRow>>,
     pub(crate) tm: TaskmarketUiState,
     pub(crate) selected_item_id: Option<String>,
@@ -717,9 +716,11 @@ async fn execute_taskmarket_op(
                 )),
                 Ok(r) if expected_chain_id.is_some_and(|exp| r.chain_id != Some(exp)) => {
                     let exp = expected_chain_id.unwrap_or(0);
+                    let got = r
+                        .chain_id
+                        .map_or_else(|| "none".into(), |c| format!("chain {c}"));
                     TaskmarketFetchOutcome::err(format!(
-                        "Task network mismatch for {task_id}: expected chain {exp}, received {:?}.",
-                        r.chain_id
+                        "Task network mismatch for {task_id}: expected chain {exp}, received {got}.",
                     ))
                 }
                 Ok(r) => {
@@ -851,10 +852,18 @@ impl WorkWorkbenchView {
         cx: &mut Cx,
     ) -> Self {
         let init_sess = session.read(cx).clone();
+        let init_mode = cloak_ui_kit::break_ui_mode_for(&window_id, cx);
         let rows_by_tab = WorkTabId::ALL
             .iter()
-            .map(|&t| (t, build_work_rows(t, BreakUiMode::Normal)))
+            .map(|&t| (t, build_work_rows(t, init_mode)))
             .collect();
+        let mut visa_active_tempo_tasks = BTreeSet::new();
+        if matches!(
+            init_mode,
+            BreakUiMode::One | BreakUiMode::WorstCase | BreakUiMode::Huge
+        ) {
+            visa_active_tempo_tasks.insert("tm-tempo-4217-01".into());
+        }
         let ws_id = workspace.entity_id();
         let s1 = cx.observe(&session, |this, s, cx| {
             let snap = s.read(cx).clone();
@@ -906,12 +915,11 @@ impl WorkWorkbenchView {
             filter_query: String::new(),
             submitted_query: String::new(),
             active_facet: "All".into(),
-            break_ui_mode: BreakUiMode::Normal,
             rows_by_tab,
             tm: TaskmarketUiState::default(),
             selected_item_id: None,
             proposal_drawer: None,
-            visa_active_tempo_tasks: BTreeSet::new(),
+            visa_active_tempo_tasks,
             darkbloom: DarkbloomState::from_loaded_settings(settings, init_bench),
             live_dots: WorkLiveDots::default(),
             antseed_nav_by_project: BTreeMap::new(),
@@ -933,6 +941,9 @@ impl WorkWorkbenchView {
             mounted_window_id: None,
             _subscriptions: vec![s1, s2, s3, s4],
         };
+        if !init_sess.locked && init_mode != BreakUiMode::Normal {
+            view.local.bio_viewer.on_break_ui_change(init_mode);
+        }
         view.sync_deep_link(cx);
         view
     }
@@ -1009,7 +1020,7 @@ impl WorkWorkbenchView {
         match res {
             Ok((val, ok)) => {
                 assign(self, LiveLoadState::Loaded(val));
-                self.sync_tab_rows(tab);
+                self.sync_tab_rows(tab, cx);
                 self.succeed(ok, cx);
             }
             Err(r) => {
@@ -1116,7 +1127,11 @@ impl WorkWorkbenchView {
             .unwrap_or_else(|| fb.to_path_buf())
     }
 
-    pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {
+    pub(crate) fn break_ui_mode(&self, cx: &App) -> BreakUiMode {
+        cloak_ui_kit::break_ui_mode_for(&self.window_id, cx)
+    }
+
+    pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>, cx: &App) {
         let target = sub.map(WorkTabId::from_slug).unwrap_or(self.active_tab);
         let changed = self.active_tab != target;
         if changed && self.active_tab == WorkTabId::Taskmarket {
@@ -1138,7 +1153,7 @@ impl WorkWorkbenchView {
             self.active_facet = "All".into();
             let q = match target {
                 WorkTabId::Taskmarket => {
-                    if self.break_ui_mode == BreakUiMode::Normal {
+                    if self.break_ui_mode(cx) == BreakUiMode::Normal {
                         self.rows_by_tab
                             .insert(WorkTabId::Taskmarket, self.tm.live_rows.clone());
                     }
@@ -1169,7 +1184,7 @@ impl WorkWorkbenchView {
         else {
             return false;
         };
-        self.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref());
+        self.apply_sub_route(Some(sub.canonical_slug()), item_id.as_deref(), cx);
         self.maybe_auto_refresh_darkbloom_from_session(cx);
         let sess = self.session.read(cx).clone();
         self.refresh_live_daemon_dots(&sess, true, false, cx);
@@ -1190,7 +1205,7 @@ impl WorkWorkbenchView {
     pub(crate) fn ensure_mounted(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.search_input.is_none() {
             let ph = "Search tasks, IDs, or paste taskmarket.dev/tasks/<id>...";
-            let inp = cx.new(|cx| InputState::new(w, cx).placeholder(ph));
+            let inp = cx.new(|cx| capped_input(w, cx, ph, 512));
             let sub = cx.subscribe_in(&inp, w, |this, state, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Change => {
                     let val = state.read(cx).value().to_string();
@@ -1267,7 +1282,7 @@ impl WorkWorkbenchView {
         cx.notify();
     }
 
-    pub(crate) fn sync_session_posture(&mut self, s: &AppSession) -> bool {
+    pub(crate) fn sync_session_posture(&mut self, s: &AppSession, cx: &App) -> bool {
         let lp = self.last_posture;
         let down = s.offline_session_enforced
             || s.security_profile != SecurityProfile::PrivateCloud
@@ -1300,7 +1315,7 @@ impl WorkWorkbenchView {
                 }
                 self.live_dots.checked_at = None;
             }
-            self.sync_tab_rows(WorkTabId::Darkbloom);
+            self.sync_tab_rows(WorkTabId::Darkbloom, cx);
             if down {
                 self.arkhai.orderbook = LiveLoadState::NotLoaded;
                 clear_live_orderbook_cache();
@@ -1308,7 +1323,7 @@ impl WorkWorkbenchView {
                 self.arkhai.route = None;
                 self.local.poidh_feed = LiveLoadState::NotLoaded;
                 self.local.imd_live = LiveLoadState::NotLoaded;
-                self.sync_tab_rows(WorkTabId::Poidh);
+                self.sync_tab_rows(WorkTabId::Poidh, cx);
                 if s.locked {
                     self.proposal_drawer = None;
                     self.local.bio_preview = None;
@@ -1394,7 +1409,7 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn on_session_changed(&mut self, s: &AppSession, cx: &mut Cx) {
-        let changed = self.sync_session_posture(s);
+        let changed = self.sync_session_posture(s, cx);
         self.maybe_auto_refresh_darkbloom(s, cx);
         if changed {
             self.refresh_live_daemon_dots(s, false, false, cx);
@@ -1406,7 +1421,7 @@ impl WorkWorkbenchView {
         if self.active_tab == tab {
             return;
         }
-        self.apply_sub_route(Some(tab.slug()), None);
+        self.apply_sub_route(Some(tab.slug()), None, cx);
         if let Some(v) = self.pending_sync_search.take()
             && let Some(inp) = &self.search_input
         {
@@ -1418,19 +1433,16 @@ impl WorkWorkbenchView {
         cx.notify();
     }
 
-    pub(crate) fn set_break_ui_mode(&mut self, mode: BreakUiMode, cx: &mut Cx) {
-        if self.break_ui_mode == mode {
-            return;
-        }
+    pub(crate) fn on_break_ui_mode_changed(&mut self, mode: BreakUiMode, cx: &mut Cx) {
         self.invalidate_in_flight();
         self.darkbloom.clear_pending_confirmations();
+        super::yukon::on_yukon_break_ui_changed(&self.window_id, mode, cx);
         let locked = self.session.read(cx).locked;
         if locked {
             self.local.bio_viewer.on_lock();
         } else {
             self.local.bio_viewer.on_break_ui_change(mode);
         }
-        self.break_ui_mode = mode;
         if mode == BreakUiMode::Normal
             && let Some(dir) = self.data_dir()
         {
@@ -1469,9 +1481,9 @@ impl WorkWorkbenchView {
         self.succeed(m, cx);
     }
 
-    pub(crate) fn filtered_rows(&self) -> Vec<WorkItemRow> {
+    pub(crate) fn filtered_rows(&self, cx: &App) -> Vec<WorkItemRow> {
         let srv = self.active_tab == WorkTabId::Taskmarket
-            && self.break_ui_mode == BreakUiMode::Normal
+            && self.break_ui_mode(cx) == BreakUiMode::Normal
             && !self.submitted_query.is_empty()
             && self.filter_query.trim() == self.submitted_query.trim();
         let q = pick(srv, "", self.filter_query.as_str());
@@ -1489,7 +1501,7 @@ impl WorkWorkbenchView {
         self.rows_by_tab.get(&self.active_tab).map_or(0, Vec::len)
     }
 
-    pub(crate) fn selected_row(&self) -> Option<WorkItemRow> {
+    pub(crate) fn selected_row(&self, cx: &App) -> Option<WorkItemRow> {
         let id = self.selected_item_id.as_deref()?;
         let row = self
             .rows_by_tab
@@ -1508,7 +1520,8 @@ impl WorkWorkbenchView {
                     })
                     .flatten()
             })?;
-        let norm_tm = row.tab == WorkTabId::Taskmarket && self.break_ui_mode == BreakUiMode::Normal;
+        let norm_tm =
+            row.tab == WorkTabId::Taskmarket && self.break_ui_mode(cx) == BreakUiMode::Normal;
         Some(if norm_tm {
             self.cached_taskmarket_detail(&row).unwrap_or(row)
         } else {
@@ -1581,8 +1594,8 @@ impl WorkWorkbenchView {
         }
     }
 
-    pub(crate) fn sync_tab_rows(&mut self, tab: WorkTabId) {
-        if self.break_ui_mode == BreakUiMode::Normal {
+    pub(crate) fn sync_tab_rows(&mut self, tab: WorkTabId, cx: &App) {
+        if self.break_ui_mode(cx) == BreakUiMode::Normal {
             let rows = self.live_rows_for_tab(tab);
             self.rows_by_tab.insert(tab, rows);
         }
@@ -1646,8 +1659,8 @@ impl WorkWorkbenchView {
         )
     }
 
-    pub(crate) fn pending_reconcile_count(&self, tab: WorkTabId) -> usize {
-        if self.break_ui_mode == BreakUiMode::Normal && tab == WorkTabId::Arkhai {
+    pub(crate) fn pending_reconcile_count(&self, tab: WorkTabId, cx: &App) -> usize {
+        if self.break_ui_mode(cx) == BreakUiMode::Normal && tab == WorkTabId::Arkhai {
             return self.arkhai.snapshot.loaded().map_or(0, |s| {
                 s.action_graph.in_flight_tx_count
                     + s.reclaimable_deal_count
@@ -1659,7 +1672,7 @@ impl WorkWorkbenchView {
             .map_or(0, |rs| rs.iter().filter(|r| r.needs_reconcile).count())
     }
 
-    pub(crate) fn active_blockers(&self, s: &AppSession) -> Vec<ActionBlocker> {
+    pub(crate) fn active_blockers(&self, s: &AppSession, cx: &App) -> Vec<ActionBlocker> {
         evaluate_action_graph(ActionGraphInput {
             tab: self.active_tab,
             profile: s.security_profile,
@@ -1667,7 +1680,7 @@ impl WorkWorkbenchView {
             tor_available: s.tor_available,
             locked: s.locked,
             caps: self.service.platform_capabilities(),
-            pending_reconcile_count: self.pending_reconcile_count(self.active_tab),
+            pending_reconcile_count: self.pending_reconcile_count(self.active_tab, cx),
             has_tempo_collision: !self.visa_active_tempo_tasks.is_empty(),
             pearl_cap_reached: self.active_tab == WorkTabId::Pearl && self.is_pearl_cap_reached(),
             has_open_proposal: self.proposal_drawer.is_some(),
@@ -1757,7 +1770,7 @@ impl WorkWorkbenchView {
         self.run_taskmarket_fetch(TaskmarketFetchOp::HighlightedOnly, cx);
     }
 
-    pub(crate) fn cache_resolved_taskmarket_detail(&mut self, d: &WorkItemRow) {
+    pub(crate) fn cache_resolved_taskmarket_detail(&mut self, d: &WorkItemRow, cx: &App) {
         if d.tab != WorkTabId::Taskmarket || !d.has_full_taskmarket_detail() {
             return;
         }
@@ -1784,7 +1797,7 @@ impl WorkWorkbenchView {
                 *row = d.clone();
             }
         }
-        if self.break_ui_mode == BreakUiMode::Normal {
+        if self.break_ui_mode(cx) == BreakUiMode::Normal {
             self.rows_by_tab
                 .insert(WorkTabId::Taskmarket, self.tm.live_rows.clone());
         }
@@ -1820,7 +1833,7 @@ impl WorkWorkbenchView {
         w: &mut Window,
         cx: &mut Cx,
     ) {
-        if row.tab != WorkTabId::Taskmarket || self.break_ui_mode != BreakUiMode::Normal {
+        if row.tab != WorkTabId::Taskmarket || self.break_ui_mode(cx) != BreakUiMode::Normal {
             self.select_row_id(row.id.clone(), cx);
             if intent == TaskDetailIntent::IsolatedChat {
                 self.launch_isolated_taskmarket_draft_ready(&row, w, cx);
@@ -1829,7 +1842,7 @@ impl WorkWorkbenchView {
         }
         self.tm.pending_detail_retry = None;
         if let Some(res) = self.cached_taskmarket_detail(&row) {
-            self.cache_resolved_taskmarket_detail(&res);
+            self.cache_resolved_taskmarket_detail(&res, cx);
             self.selected_item_id = Some(res.id.clone());
             self.tm.last_selected_id = Some(res.id.clone());
             if intent == TaskDetailIntent::IsolatedChat {
@@ -1889,7 +1902,7 @@ impl WorkWorkbenchView {
         tok: AsyncToken,
         ce: u64,
         cg: u64,
-        on_td: impl FnOnce(&mut Self),
+        on_td: impl FnOnce(&mut Self, &App),
         cx: &mut Cx,
     ) -> bool {
         if self.fetch_token != tok || !self.is_visible {
@@ -1912,7 +1925,7 @@ impl WorkWorkbenchView {
             {
                 self.status_notice = None;
             }
-            on_td(self);
+            on_td(self, cx);
             cx.notify();
             return false;
         }
@@ -1961,7 +1974,7 @@ impl WorkWorkbenchView {
         T: Send + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
         Apply: FnOnce(&mut Self, T, &mut Cx) + 'static,
-        Teardown: FnOnce(&mut Self) + 'static,
+        Teardown: FnOnce(&mut Self, &App) + 'static,
     {
         let (token, ce, cg, rx) = self.spawn_cloud_raw(spec, work);
         cx.spawn(async move |weak, cx| {
@@ -2034,12 +2047,12 @@ impl WorkWorkbenchView {
             };
             let _ = cx.update_window(win_h, |_, w, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if !this.finish_if_live_private_cloud(token, ce, cg, |_| {}, cx) {
+                    if !this.finish_if_live_private_cloud(token, ce, cg, |_, _| {}, cx) {
                         return;
                     }
                     if let Some(d) = out.resolved_detail {
                         this.tm.pending_detail_retry = None;
-                        this.cache_resolved_taskmarket_detail(&d);
+                        this.cache_resolved_taskmarket_detail(&d, cx);
                         this.selected_item_id = Some(d.id.clone());
                         this.tm.last_selected_id = Some(d.id.clone());
                         if d.flagged_untrusted {
@@ -2103,21 +2116,21 @@ impl WorkWorkbenchView {
         self.spawn_private_cloud_fetch(
             spec,
             work,
-            |_| {},
-            move |this, out, _| {
+            |_, _| {},
+            move |this, out, cx| {
                 if is_all && (out.rows.is_some() || out.highlighted.is_some()) {
                     this.tm.resolved_details.clear();
                     this.tm.pending_detail_retry = None;
                 }
                 if let Some(rows) = out.rows {
                     this.tm.live_rows = rows;
-                    if this.break_ui_mode == BreakUiMode::Normal {
+                    if this.break_ui_mode(cx) == BreakUiMode::Normal {
                         this.rows_by_tab
                             .insert(WorkTabId::Taskmarket, this.tm.live_rows.clone());
                     }
                 }
                 if let Some(d) = out.resolved_detail {
-                    this.cache_resolved_taskmarket_detail(&d);
+                    this.cache_resolved_taskmarket_detail(&d, cx);
                     this.tm.pending_detail_retry = None;
                 }
                 if let Some(hl) = out.highlighted {
@@ -2144,8 +2157,9 @@ impl WorkWorkbenchView {
         allow_local_darkbloom: bool,
         cx: &mut Cx,
     ) {
-        if !self.is_visible || self.break_ui_mode != BreakUiMode::Normal || s.locked {
-            if self.break_ui_mode != BreakUiMode::Normal || s.locked {
+        let in_break = self.break_ui_mode(cx) != BreakUiMode::Normal;
+        if !self.is_visible || in_break || s.locked {
+            if in_break || s.locked {
                 self.live_dots.clear();
             } else {
                 self.live_dots.slot.cancel();
@@ -2237,7 +2251,7 @@ impl WorkWorkbenchView {
                     .snapshot()
                     .ok()
                     .is_some_and(|l| posture_eq(&l, cap));
-                if !this.is_visible || this.break_ui_mode != BreakUiMode::Normal || !live_ok {
+                if !this.is_visible || this.break_ui_mode(cx) != BreakUiMode::Normal || !live_ok {
                     return;
                 }
                 let Some((db, ant, mal)) = out else {
@@ -2262,8 +2276,13 @@ impl WorkWorkbenchView {
         self.live_dots.slot.task = Some(task);
     }
 
-    pub(crate) fn is_work_tab_live_running(&self, tab: WorkTabId, s: &AppSession) -> bool {
-        if self.break_ui_mode != BreakUiMode::Normal || s.locked {
+    pub(crate) fn is_work_tab_live_running(
+        &self,
+        tab: WorkTabId,
+        s: &AppSession,
+        cx: &App,
+    ) -> bool {
+        if self.break_ui_mode(cx) != BreakUiMode::Normal || s.locked {
             return false;
         }
         let caps = self.service.platform_capabilities();
@@ -2299,7 +2318,8 @@ impl WorkWorkbenchView {
         }
         let sess = self.session.read(cx).clone();
         self.refresh_live_daemon_dots(&sess, true, true, cx);
-        if self.active_tab == WorkTabId::Taskmarket && self.break_ui_mode == BreakUiMode::Normal {
+        if self.active_tab == WorkTabId::Taskmarket && self.break_ui_mode(cx) == BreakUiMode::Normal
+        {
             let op = TaskmarketFetchOp::RefreshAll {
                 query: self.submitted_query.clone(),
             };
@@ -2511,7 +2531,7 @@ impl WorkWorkbenchView {
                 cx,
             );
         }
-        let normal = self.break_ui_mode == BreakUiMode::Normal;
+        let normal = self.break_ui_mode(cx) == BreakUiMode::Normal;
         if normal && self.active_tab == WorkTabId::Darkbloom {
             let l = self.live_darkbloom_lease_state();
             return self.succeed(format!("Darkbloom: {} — {}", l.badge, l.detail), cx);
@@ -2569,7 +2589,7 @@ impl WorkWorkbenchView {
                 cx,
             );
         }
-        let p = self.pending_reconcile_count(self.active_tab);
+        let p = self.pending_reconcile_count(self.active_tab, cx);
         let msg = if p == 0 {
             format!(
                 "No pending operations awaiting reconciliation in {lbl} (service gen {}).",
@@ -2753,7 +2773,7 @@ impl WorkWorkbenchView {
         self.spawn_private_cloud_fetch(
             spec,
             work,
-            |t| t.arkhai.orderbook = LiveLoadState::NotLoaded,
+            |t, _| t.arkhai.orderbook = LiveLoadState::NotLoaded,
             |this, res, cx| match res {
                 Ok(b) => {
                     let n = human_plural(b.listings.len(), "listing", "listings");
@@ -3142,7 +3162,7 @@ impl WorkWorkbenchView {
         match ArkhaiJournal::open(&dir).and_then(|j| j.snapshot(pos, chrono::Utc::now())) {
             Ok(live) if live.action_graph.in_flight_tx_count > 0 => {
                 self.arkhai.snapshot = LiveLoadState::Loaded(live);
-                self.sync_tab_rows(WorkTabId::Arkhai);
+                self.sync_tab_rows(WorkTabId::Arkhai, cx);
                 return self.fail(blk, cx);
             }
             Err(e) => {
@@ -3604,9 +3624,9 @@ impl WorkWorkbenchView {
                 .await
                 .map_err(|e| e.to_string())
         };
-        let td = |t: &mut Self| {
+        let td = |t: &mut Self, cx: &App| {
             t.local.poidh_feed = LiveLoadState::NotLoaded;
-            t.sync_tab_rows(WorkTabId::Poidh);
+            t.sync_tab_rows(WorkTabId::Poidh, cx);
         };
         self.spawn_private_cloud_fetch(
             spec,
@@ -3616,7 +3636,7 @@ impl WorkWorkbenchView {
                 Ok(f) => {
                     let n = human_plural(f.items.len(), "v3 bounty", "v3 bounties");
                     this.local.poidh_feed = LiveLoadState::Loaded(f);
-                    this.sync_tab_rows(WorkTabId::Poidh);
+                    this.sync_tab_rows(WorkTabId::Poidh, cx);
                     this.succeed(format!("Loaded {n} from poidh.xyz."), cx);
                 }
                 Err(r) => {
@@ -3752,7 +3772,7 @@ impl WorkWorkbenchView {
         self.spawn_private_cloud_fetch(
             spec,
             work,
-            |t| t.local.imd_live = LiveLoadState::NotLoaded,
+            |t, _| t.local.imd_live = LiveLoadState::NotLoaded,
             |this, res, cx| match res {
                 Ok(rep) => {
                     let s = rep.summary.clone();
@@ -3949,10 +3969,12 @@ impl WorkWorkbenchView {
         &self,
         s: &AppSession,
         nav: &AntseedProjectNav,
+        cx: &App,
     ) -> AntseedMarketReadout {
-        let mut out = if self.break_ui_mode != BreakUiMode::Normal {
+        let mode = self.break_ui_mode(cx);
+        let mut out = if mode != BreakUiMode::Normal {
             AntseedMarketReadout {
-                offers: antseed_preview_offers(self.break_ui_mode),
+                offers: antseed_preview_offers(mode),
                 has_cache: true,
                 error: None,
             }

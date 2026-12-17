@@ -46,7 +46,7 @@ use cloak_ui_kit::{
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, h_flex,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -509,7 +509,10 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
                     Ok(bytes) if (200..300).contains(&code) => {
                         let count = count_models_in_json(&bytes);
                         let summary = match count {
-                            Some(n) => format!("Antseed loopback proxy reachable ({n} models)"),
+                            Some(n) => format!(
+                                "Antseed loopback proxy reachable ({})",
+                                cloak_ui_kit::human_plural(n, "model", "models")
+                            ),
                             None => "Antseed loopback proxy reachable (HTTP 200)".into(),
                         };
                         ProviderProbeOutcome {
@@ -579,8 +582,8 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
                             report: ProviderHealthReport {
                                 ok: true,
                                 summary: format!(
-                                    "Blackthorn local policy SHA-256 matched & bridge reachable \
-                                     ({count} models)"
+                                    "Blackthorn local policy SHA-256 matched & bridge reachable ({})",
+                                    cloak_ui_kit::human_plural(count, "model", "models")
                                 ),
                                 detail: Some(format!(
                                     "Loopback 127.0.0.1:{} · Pinned Rekor #{} \
@@ -1795,8 +1798,8 @@ impl WorkspaceWindow {
                 .await
                 .map(|status| {
                     format!(
-                        "Orbio connected ({} scopes granted).",
-                        status.granted_scopes.len()
+                        "Orbio connected ({} granted).",
+                        cloak_ui_kit::human_plural(status.granted_scopes.len(), "scope", "scopes")
                     )
                 })
                 .map_err(|e| redact_diagnostic_text(&e.to_string()));
@@ -2291,9 +2294,13 @@ impl WorkspaceWindow {
                             .cloned();
                         let inp = existing.unwrap_or_else(|| {
                             let created = cx.new(|cx| {
-                                InputState::new(window, cx)
-                                    .masked(true)
-                                    .placeholder(format!("Paste {route_id} API key…"))
+                                cloak_ui_kit::capped_input(
+                                    window,
+                                    cx,
+                                    format!("Paste {route_id} API key…"),
+                                    512,
+                                )
+                                .masked(true)
                             });
                             cx.default_global::<CloudSphereGlobal>()
                                 .entry_mut(&this.window_id)
@@ -2498,7 +2505,7 @@ impl WorkspaceWindow {
         scroll_pane(format!("provider-detail-{}", schema.key.id()))
             .gap_4()
             .child(section_sub(schema.display_name.clone(), header_sub, cx))
-            .when(ui.break_ui_mode == BreakUiMode::WorstCase, |el| {
+            .when(self.break_ui_mode(cx) == BreakUiMode::WorstCase, |el| {
                 let err_diag = "HTTP 503 upstream_zdr_pool_exhausted: organization/enterprise-eu-\
                     strict-zero-retention-confidential-inference-v4-llama-405b-fp8-\
                     instruct-20261216-canary returned no verified enclave host; \
@@ -3053,7 +3060,7 @@ impl WorkspaceWindow {
             .map(|d| d.base_url.clone())
             .unwrap_or_else(|| "https://cloud-api.near.ai/v1".into());
         let near_model = schema.models.first().map(|m| m.upstream_model_id.clone());
-        let traces = preview_near_traces(ui.break_ui_mode);
+        let traces = preview_near_traces(self.break_ui_mode(cx));
         let trace = traces
             .get(ui.near_selected_trace_idx)
             .or_else(|| traces.first());
@@ -3189,7 +3196,10 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let preview = !matches!(ui.break_ui_mode, BreakUiMode::Normal | BreakUiMode::Empty);
+        let preview = !matches!(
+            self.break_ui_mode(cx),
+            BreakUiMode::Normal | BreakUiMode::Empty
+        );
         let live_venice = ui.venice_live.as_ref().filter(|v| v.stamp == stamp);
         let live_rows: Vec<(String, String, String)> = if preview {
             vec![
@@ -3499,26 +3509,23 @@ impl WorkspaceWindow {
             h_flex()
                 .gap_1()
                 .flex_wrap()
-                .when(
-                    cfg!(any(debug_assertions, test, feature = "fixture-pilot")),
-                    |h| {
-                        h.child(act_btn(
-                            "pearl-record-sample-btn",
-                            "Record Test Turn ($0.125)",
-                            Btn::Ghost,
-                            cx.listener(|this, _, _, cx| {
-                                let (_, live) = this.live_cloud_ctx(cx);
-                                this.update_cloud_ui(cx, |st| {
-                                    st.record_pearl_test_turn(
-                                        125_000,
-                                        "meta-llama/Llama-3.3-70B-Instruct",
-                                        live,
-                                    );
-                                });
-                            }),
-                        ))
-                    },
-                )
+                .when(cloak_ui_kit::SHOW_BREAK_UI, |h| {
+                    h.child(act_btn(
+                        "pearl-record-sample-btn",
+                        "Record Test Turn ($0.125)",
+                        Btn::Ghost,
+                        cx.listener(|this, _, _, cx| {
+                            let (_, live) = this.live_cloud_ctx(cx);
+                            this.update_cloud_ui(cx, |st| {
+                                st.record_pearl_test_turn(
+                                    125_000,
+                                    "meta-llama/Llama-3.3-70B-Instruct",
+                                    live,
+                                );
+                            });
+                        }),
+                    ))
+                })
                 .child(btn(
                     "pearl-clear-receipts-btn",
                     "Clear History",
@@ -3639,8 +3646,12 @@ impl WorkspaceWindow {
                             };
                             let input = existing.unwrap_or_else(|| {
                                 let inp = cx.new(|cx| {
-                                    let mut s = InputState::new(window, cx)
-                                        .placeholder("https://pearl.corp.example/v1");
+                                    let mut s = cloak_ui_kit::capped_input(
+                                        window,
+                                        cx,
+                                        "https://pearl.corp.example/v1",
+                                        2_048,
+                                    );
                                     if !initial.is_empty() {
                                         s.set_value(initial, window, cx);
                                     }
@@ -3747,7 +3758,10 @@ impl WorkspaceWindow {
         stamp: CloudPostureStamp,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let preview = !matches!(ui.break_ui_mode, BreakUiMode::Normal | BreakUiMode::Empty);
+        let preview = !matches!(
+            self.break_ui_mode(cx),
+            BreakUiMode::Normal | BreakUiMode::Empty
+        );
         let pool_rows: Vec<(String, String)> = if preview {
             vec![
                 (

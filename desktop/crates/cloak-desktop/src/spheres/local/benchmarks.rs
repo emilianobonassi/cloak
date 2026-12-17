@@ -661,9 +661,9 @@ impl WorkspaceWindow {
         let door_port = self.host_readonly.read(cx).host.door_port;
         self.sync_benchmark_receipts_from_store(false, cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
+        let break_mode = self.break_ui_mode(cx);
         let ui = ui_ent.read(cx);
-        let (break_mode, narrow_320, suite, running, bench_scroll) = (
-            ui.break_ui_mode,
+        let (narrow_320, suite, running, bench_scroll) = (
             ui.narrow_320_preview,
             ui.bench_suite,
             ui.bench_running,

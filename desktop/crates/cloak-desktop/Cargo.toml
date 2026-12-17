@@ -10,7 +10,7 @@ description = "Cross-platform GPUI Kit 1.0 development desktop shell for Regents
 [features]
 default = []
 # Dev-only offline fixture pilot mode. Unreachable in production builds without this feature.
-fixture-pilot = ["cloak-desktop-service/fixture-pilot"]
+fixture-pilot = ["cloak-desktop-service/fixture-pilot", "cloak-ui-kit/fixture-pilot"]
 
 [dependencies]
 anyhow.workspace = true

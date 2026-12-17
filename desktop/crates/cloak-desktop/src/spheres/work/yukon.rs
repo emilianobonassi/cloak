@@ -34,9 +34,9 @@ use cloak_desktop_service::domains::yukon::{
 };
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_group, action_row,
-    adaptive_row, btn, card_box, choice_btn, choice_strip, col, empty_state_card, end_truncate,
-    format_bytes, human_plural, kv_sub, metrics_rows, notice_banner, pick, privacy_pill,
-    quiet_value, section_header, status_pill, wrap_bar,
+    adaptive_row, btn, capped_input, card_box, choice_btn, choice_strip, col, empty_state_card,
+    end_truncate, format_bytes, human_plural, kv_sub, metrics_rows, notice_banner, pick,
+    privacy_pill, quiet_value, section_header, status_pill, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -141,7 +141,6 @@ pub(crate) struct YukonPanelView {
     session: Entity<AppSession>,
     workspace: WeakEntity<WorkspaceWindow>,
     work_view: WeakEntity<WorkWorkbenchView>,
-    break_ui_mode: BreakUiMode,
     active_sub_tab: YukonSubTab,
     track_filter: YukonTrackFilter,
     selected_track_id: Option<Uuid>,
@@ -199,7 +198,6 @@ impl YukonPanelView {
         session: Entity<AppSession>,
         workspace: WeakEntity<WorkspaceWindow>,
         work_view: WeakEntity<WorkWorkbenchView>,
-        break_ui_mode: BreakUiMode,
         cx: &mut Context<Self>,
     ) -> Self {
         let snap = session.read(cx).clone();
@@ -241,7 +239,6 @@ impl YukonPanelView {
             session,
             workspace,
             work_view,
-            break_ui_mode,
             active_sub_tab: YukonSubTab::Challenges,
             track_filter: YukonTrackFilter::All,
             selected_track_id: default_track,
@@ -291,30 +288,34 @@ impl YukonPanelView {
         sphere_vis && tab_vis
     }
 
-    fn sync_break_ui_mode(&mut self, mode: BreakUiMode) {
-        if self.break_ui_mode != mode {
-            self.break_ui_mode = mode;
-            if mode != BreakUiMode::Normal {
-                self.cancel_active_fetch();
-            }
+    fn break_ui_mode(&self, cx: &App) -> BreakUiMode {
+        cloak_ui_kit::break_ui_mode_for(&self.window_id, cx)
+    }
+
+    fn on_break_ui_mode_changed(&mut self, mode: BreakUiMode, cx: &mut Context<Self>) {
+        if mode != BreakUiMode::Normal {
+            self.cancel_active_fetch();
         }
+        cx.notify();
     }
 
     fn ensure_mounted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let live_win_id = window.window_handle().window_id();
         if self.inputs.is_none() {
-            let mk = |ph: &'static str, init: &'static str, w: &mut Window, cx: &mut App| {
-                cx.new(|cx| {
-                    let mut st = InputState::new(w, cx).placeholder(ph);
-                    if !init.is_empty() {
-                        st.set_value(init.to_owned(), w, cx);
-                    }
-                    st
-                })
-            };
+            let mk =
+                |ph: &'static str, init: &'static str, max: usize, w: &mut Window, cx: &mut App| {
+                    cx.new(|cx| {
+                        let mut st = capped_input(w, cx, ph, max);
+                        if !init.is_empty() {
+                            st.set_value(init.to_owned(), w, cx);
+                        }
+                        st
+                    })
+                };
             let track_search = mk(
                 "Filter Yukon tracks by title, ID, or rule...",
                 "",
+                256,
                 window,
                 cx,
             );
@@ -326,44 +327,80 @@ impl YukonPanelView {
             self._subscriptions.push(search_sub);
             self.inputs = Some(YukonPanelInputs {
                 track_search,
-                checkout_dir: mk("Choose a local Yukon checkout directory…", "", window, cx),
+                checkout_dir: mk(
+                    "Choose a local Yukon checkout directory…",
+                    "",
+                    4_096,
+                    window,
+                    cx,
+                ),
                 editable_paths: mk(
                     "Optional comma-separated editablePaths (blank = labinius.fast pinned scope)",
                     "",
+                    2_048,
                     window,
                     cx,
                 ),
                 ledger_hypothesis: mk(
                     "Hypothesis (e.g. Unroll inner GF(2^128) loop with NEON pmull)",
                     "",
+                    1_024,
                     window,
                     cx,
                 ),
-                ledger_target: mk("Target file (e.g. solution-arm/src/lib.rs)", "", window, cx),
-                ledger_baseline: mk("Baseline ms (unverified local estimate)", "", window, cx),
+                ledger_target: mk(
+                    "Target file (e.g. solution-arm/src/lib.rs)",
+                    "",
+                    512,
+                    window,
+                    cx,
+                ),
+                ledger_baseline: mk(
+                    "Baseline ms (unverified local estimate)",
+                    "",
+                    64,
+                    window,
+                    cx,
+                ),
                 ledger_trials: mk(
                     "Optional comma-separated local trial ms (e.g. 1.91, 1.88, 1.85)",
                     "",
+                    512,
                     window,
                     cx,
                 ),
-                proposal_model: mk("Model attribution (e.g. claude-opus-4-6)", "", window, cx),
-                proposal_harness: mk("Harness attribution (e.g. cloak-agent-v1)", "", window, cx),
+                proposal_model: mk(
+                    "Model attribution (e.g. claude-opus-4-6)",
+                    "",
+                    128,
+                    window,
+                    cx,
+                ),
+                proposal_harness: mk(
+                    "Harness attribution (e.g. cloak-agent-v1)",
+                    "",
+                    128,
+                    window,
+                    cx,
+                ),
                 proposal_note: mk(
                     "Public submission note (scanned by Privacy Shield before staging)",
                     "",
+                    4_096,
                     window,
                     cx,
                 ),
                 trace_version: mk(
                     "Yukon CLI version (e.g. yukon 0.4.2)",
                     "yukon 0.4.2",
+                    128,
                     window,
                     cx,
                 ),
                 trace_json: mk(
                     "{\"traceCapture\": false, \"telemetry\": false}",
                     "{\"traceCapture\": false, \"telemetry\": false}",
+                    16_384,
                     window,
                     cx,
                 ),
@@ -693,8 +730,8 @@ impl YukonPanelView {
                     }
                     YukonReply::Guidance { content } => {
                         self.notice = Some(format!(
-                            "Verified pinned Yukon guidance ({} bytes, SHA-256 matched).",
-                            content.len()
+                            "Verified pinned Yukon guidance ({}, SHA-256 matched).",
+                            human_plural(content.len(), "byte", "bytes")
                         ));
                     }
                     YukonReply::Cancelled => {
@@ -724,8 +761,8 @@ impl YukonPanelView {
         cx.notify();
     }
 
-    fn effective_dataset(&self) -> YukonViewDataset {
-        if self.break_ui_mode == BreakUiMode::Normal {
+    fn effective_dataset(&self, mode: BreakUiMode) -> YukonViewDataset {
+        if mode == BreakUiMode::Normal {
             let tracks = self.cache.tracks.clone();
             let selected = self
                 .selected_track_id
@@ -744,7 +781,7 @@ impl YukonPanelView {
                 load_state: self.load_state.clone(),
             };
         }
-        if self.break_ui_mode == BreakUiMode::Empty {
+        if mode == BreakUiMode::Empty {
             return YukonViewDataset {
                 tracks: Vec::new(),
                 selected: None,
@@ -753,7 +790,7 @@ impl YukonPanelView {
                 load_state: YukonLoadState::Empty,
             };
         }
-        let preview_cache = build_break_ui_preview_cache(self.break_ui_mode);
+        let preview_cache = build_break_ui_preview_cache(mode);
         let tracks = preview_cache.tracks.clone();
         let selected = self
             .selected_track_id
@@ -1184,7 +1221,11 @@ impl YukonPanelView {
             Ok(op) => {
                 self.ops = self.service.yukon_list_ops(None).unwrap_or_default();
                 self.error = None;
-                self.notice = Some(format!("Reconciled {} -> {:?}.", op.op_id, op.phase));
+                self.notice = Some(format!(
+                    "Reconciled {} -> {}.",
+                    op.op_id,
+                    yukon_op_phase_label(op.phase)
+                ));
             }
             Err(err) => self.error = Some(err.message),
         }
@@ -1200,7 +1241,11 @@ impl YukonPanelView {
             Ok(op) => {
                 self.ops = self.service.yukon_list_ops(None).unwrap_or_default();
                 self.error = None;
-                self.notice = Some(format!("Resolved {} -> {:?}.", op.op_id, op.phase));
+                self.notice = Some(format!(
+                    "Resolved {} -> {}.",
+                    op.op_id,
+                    yukon_op_phase_label(op.phase)
+                ));
             }
             Err(err) => self.error = Some(err.message),
         }
@@ -1659,7 +1704,7 @@ impl YukonPanelView {
                     (
                         "Discovery State",
                         load_state.label().to_owned(),
-                        format!("{} tracks", tracks.len()),
+                        human_plural(tracks.len(), "track", "tracks"),
                     ),
                     ("Frontier", frontier_val, frontier_sub),
                     ("Pareto", pareto_val, pareto_sub),
@@ -1676,7 +1721,7 @@ impl YukonPanelView {
                         !online
                             || rate_limited
                             || self.busy_label.is_some()
-                            || self.break_ui_mode != BreakUiMode::Normal,
+                            || self.break_ui_mode(cx) != BreakUiMode::Normal,
                         cx.listener(|this, _, _, cx| {
                             this.start_fetch(
                                 YukonFetchKind::Catalog,
@@ -1693,7 +1738,7 @@ impl YukonPanelView {
                             !online
                                 || rate_limited
                                 || self.busy_label.is_some()
-                                || self.break_ui_mode != BreakUiMode::Normal,
+                                || self.break_ui_mode(cx) != BreakUiMode::Normal,
                             cx.listener(move |this, _, _, cx| {
                                 this.start_fetch(
                                     YukonFetchKind::History {
@@ -1930,7 +1975,7 @@ impl YukonPanelView {
                             .update(cx, |w, cx| w.is_any_break_ui_active(cx))
                             .unwrap_or(false);
                         let browse_disabled = self.session.read(cx).locked
-                            || self.break_ui_mode != BreakUiMode::Normal
+                            || self.break_ui_mode(cx) != BreakUiMode::Normal
                             || global_break;
                         h_flex()
                             .w_full()
@@ -1954,7 +1999,7 @@ impl YukonPanelView {
                                         .update(cx, |w, cx| w.is_any_break_ui_active(cx))
                                         .unwrap_or(false);
                                     if this.session.read(cx).locked
-                                        || this.break_ui_mode != BreakUiMode::Normal
+                                        || this.break_ui_mode(cx) != BreakUiMode::Normal
                                         || any_break
                                     {
                                         return;
@@ -1985,7 +2030,8 @@ impl YukonPanelView {
                                                         })
                                                         .unwrap_or(false);
                                                     !v.session.read(cx).locked
-                                                        && v.break_ui_mode == BreakUiMode::Normal
+                                                        && v.break_ui_mode(cx)
+                                                            == BreakUiMode::Normal
                                                         && !ws_break
                                                 })
                                                 .unwrap_or(false);
@@ -2238,9 +2284,9 @@ impl YukonPanelView {
                     .map(|n| end_truncate(n, 84))
                     .unwrap_or_else(|| "No note provided.".into()),
                 format!(
-                    "{} scrubbed · {} secrets",
+                    "{} scrubbed · {}",
                     pre.scrubbed_count,
-                    pre.findings.len()
+                    human_plural(pre.findings.len(), "secret", "secrets")
                 ),
                 cx,
             ));
@@ -2282,14 +2328,15 @@ impl YukonPanelView {
                         wrap_bar()
                             .justify_between()
                             .child(div().text_xs().font_semibold().child(format!(
-                                "{} · {:?} · {sha_short}…",
-                                op.track_title, op.phase
+                                "{} · {} · {sha_short}…",
+                                op.track_title,
+                                yukon_op_phase_label(op.phase)
                             )))
                             .child(quiet_value(
                                 format!(
-                                    "{} · {} files · {attr}",
+                                    "{} · {} · {attr}",
                                     format_bytes(op.total_bytes as u64),
-                                    op.files.len()
+                                    human_plural(op.files.len(), "file", "files")
                                 ),
                                 cx,
                             )),
@@ -2545,7 +2592,7 @@ impl Render for YukonPanelView {
         let sess = self.session.read(cx).clone();
         let _ = self.sync_session_posture(&sess);
         let compact = window.viewport_size().width < px(640.);
-        let ds = self.effective_dataset();
+        let ds = self.effective_dataset(self.break_ui_mode(cx));
         let weak = cx.weak_entity();
 
         let state_tone = match &ds.load_state {
@@ -2835,34 +2882,48 @@ fn downsample_frontier_points<'a>(
     keep.into_iter().map(|i| points[i]).collect()
 }
 
+const fn yukon_op_phase_label(phase: YukonOpPhase) -> &'static str {
+    match phase {
+        YukonOpPhase::Staged => "Staged",
+        YukonOpPhase::PendingOwnerApproval => "Pending owner approval",
+        YukonOpPhase::Approved => "Approved",
+        YukonOpPhase::Dispatched => "Dispatched",
+        YukonOpPhase::CheckingSubmission => "Checking submission",
+        YukonOpPhase::NeedsAttention => "Needs attention",
+        YukonOpPhase::Accepted => "Accepted",
+        YukonOpPhase::Rejected => "Rejected",
+        YukonOpPhase::Promoted => "Promoted",
+        YukonOpPhase::Cancelled => "Cancelled",
+        YukonOpPhase::Withdrawn => "Withdrawn",
+    }
+}
+
+pub(super) fn on_yukon_break_ui_changed(window_id: &str, mode: BreakUiMode, cx: &mut App) {
+    if !cx.has_global::<YukonUiGlobal>() {
+        return;
+    }
+    if let Some(existing) = cx.global::<YukonUiGlobal>().windows.get(window_id).cloned() {
+        existing.update(cx, |v, cx| v.on_break_ui_mode_changed(mode, cx));
+    }
+}
+
 fn yukon_panel_entity(
     window_id: &str,
     service: DesktopService,
     session: Entity<AppSession>,
     workspace: WeakEntity<WorkspaceWindow>,
     work_view: WeakEntity<WorkWorkbenchView>,
-    break_ui_mode: BreakUiMode,
     cx: &mut App,
 ) -> Entity<YukonPanelView> {
     if !cx.has_global::<YukonUiGlobal>() {
         cx.set_global(YukonUiGlobal::default());
     }
     if let Some(existing) = cx.global::<YukonUiGlobal>().windows.get(window_id).cloned() {
-        existing.update(cx, |v, _| v.sync_break_ui_mode(break_ui_mode));
         return existing;
     }
     let wid = window_id.to_owned();
-    let created = cx.new(|cx| {
-        YukonPanelView::new(
-            wid.clone(),
-            service,
-            session,
-            workspace,
-            work_view,
-            break_ui_mode,
-            cx,
-        )
-    });
+    let created =
+        cx.new(|cx| YukonPanelView::new(wid.clone(), service, session, workspace, work_view, cx));
     cx.global_mut::<YukonUiGlobal>()
         .windows
         .insert(wid, created.clone());
@@ -2877,7 +2938,6 @@ impl WorkWorkbenchView {
             self.session.clone(),
             self.workspace.clone(),
             cx.entity().downgrade(),
-            self.break_ui_mode,
             cx,
         )
     }

@@ -39,11 +39,10 @@ use cloak_platform::chrome::{
     WorkSubRoute,
 };
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, btn, choice_btn, end_truncate,
-    format_usd_micros, header_bar, human_plural, kv_sub, list_or_notice, maybe_group_rows,
-    middle_truncate, notice_banner, pick, quiet_value, row_divider, row_sub, row_wrap,
-    section_heading_xs, section_sub, settings_group, v_scroll, virtual_list_frame, vlist_row,
-    wrap_bar,
+    BreakUiMode, Btn, NoticeTone, act_btn, adaptive_row, btn, end_truncate, format_usd_micros,
+    header_bar, human_plural, kv_sub, list_or_notice, maybe_group_rows, middle_truncate,
+    notice_banner, pick, quiet_value, row_divider, row_sub, row_wrap, section_heading_xs,
+    section_sub, settings_group, toggle_btn, v_scroll, virtual_list_frame, vlist_row, wrap_bar,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -336,7 +335,7 @@ fn build_siwa_proposal_entry(
     let actions = prop
         .allowed_actions
         .iter()
-        .map(|a| format!("{a:?}"))
+        .map(|a| a.summary())
         .collect::<Vec<_>>()
         .join(", ");
     AgentHomeProposalEntry {
@@ -891,13 +890,14 @@ impl WorkspaceWindow {
         let apps_paused = sess.apps_paused;
         let pgen_now = self.presence_request_gen;
         let has_pending = self.pending_presence_task.is_some();
-        let (mode, busy) = {
+        let mode = self.break_ui_mode(cx);
+        let busy = {
             let st = cx
                 .default_global::<AppsSphereGlobal>()
                 .0
                 .entry_mut(&self.window_id);
             st.clear_stale_agent_home_presence(pgen_now, has_pending);
-            (st.break_ui_mode, st.agent_home_busy.is_some())
+            st.agent_home_busy.is_some()
         };
         if mode != BreakUiMode::Normal || busy {
             return;
@@ -1079,13 +1079,14 @@ impl WorkspaceWindow {
         let apps_paused = sess.apps_paused;
         let pgen_now = self.presence_request_gen;
         let has_pending = self.pending_presence_task.is_some();
+        let in_break = self.is_any_break_ui_active(cx);
         let (my_action_gen, my_ah_gen, ok) = {
             let st = cx
                 .default_global::<AppsSphereGlobal>()
                 .0
                 .entry_mut(&self.window_id);
             st.clear_stale_agent_home_presence(pgen_now, has_pending);
-            if st.break_ui_mode != BreakUiMode::Normal || st.agent_home_busy.is_some() {
+            if in_break || st.agent_home_busy.is_some() {
                 (0, 0, false)
             } else {
                 st.agent_home_busy = Some(busy_key);
@@ -1175,11 +1176,9 @@ impl WorkspaceWindow {
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let locked_now = this.session.read(cx).locked;
+                let in_break = this.is_any_break_ui_active(cx);
                 this.update_apps_ui(cx, |st| {
-                    if st.agent_home_inspect_gen != my_gen
-                        || locked_now
-                        || st.break_ui_mode != BreakUiMode::Normal
-                    {
+                    if st.agent_home_inspect_gen != my_gen || locked_now || in_break {
                         return;
                     }
                     match res {
@@ -1205,7 +1204,8 @@ impl WorkspaceWindow {
             compute_posture_hash(stamp.effective_profile, stamp.offline, sess.policy_epoch);
         let snap = &ui.agent_home;
 
-        let (all_proposals, packs, jobs, receipts) = match ui.break_ui_mode {
+        let break_mode = self.break_ui_mode(cx);
+        let (all_proposals, packs, jobs, receipts) = match break_mode {
             BreakUiMode::Normal => {
                 let mut seen = BTreeSet::new();
                 let mut props = Vec::new();
@@ -1267,7 +1267,7 @@ impl WorkspaceWindow {
         let locked = sess.locked;
         let can_mutate = !locked
             && !os_auth_in_progress
-            && ui.break_ui_mode == BreakUiMode::Normal
+            && break_mode == BreakUiMode::Normal
             && ui.agent_home_busy.is_none();
         let empty_title = if ui.selected_domain_filter.is_some() {
             "No proposals in this domain"
@@ -1353,13 +1353,13 @@ impl WorkspaceWindow {
                     }),
             )
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| snap.policy_epoch_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
             )
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| snap.siwa_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
@@ -1395,7 +1395,7 @@ impl WorkspaceWindow {
                     .children(ALL_MCP_DOMAINS.iter().map(|&(dom_id, dom_label)| {
                         let active = ui.selected_domain_filter.as_deref() == Some(dom_id);
                         let dom_owned = dom_id.to_owned();
-                        choice_btn(
+                        toggle_btn(
                             format!("dom-chip-{dom_id}"),
                             dom_label,
                             active,
@@ -1448,7 +1448,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| snap.packs_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
@@ -1464,48 +1464,46 @@ impl WorkspaceWindow {
                      into recovery states."
                         .into(),
                 ),
-                (ui.break_ui_mode == BreakUiMode::Normal && snap.abandoned_job_count > 0).then(
-                    || {
-                        let count = snap.abandoned_job_count;
-                        btn(
-                            "ah-reconcile-abandoned-btn",
-                            format!("Mark {count} Abandoned for Recovery"),
-                            Btn::Ghost,
-                            !can_mutate,
-                            cx.listener(|this, _, _, cx| {
-                                this.dispatch_simple_agent_home_op(
-                                    "reconcile".into(),
-                                    |data_dir, _, _| {
-                                        check_job_journal_safe(data_dir)?;
-                                        let mut j = JobJournal::open(data_dir)
-                                            .map_err(|e| e.to_string())?;
-                                        let moved = j
-                                            .reconcile_abandoned_jobs(
-                                                current_runtime_session_id(),
-                                                Utc::now(),
-                                            )
-                                            .map_err(|e| e.to_string())?;
-                                        Ok(format!(
-                                            "Marked {} abandoned job(s) as Reconciling.",
-                                            moved.len()
-                                        ))
-                                    },
-                                    cx,
-                                );
-                            }),
-                        )
-                        .into_any_element()
-                    },
-                ),
+                (break_mode == BreakUiMode::Normal && snap.abandoned_job_count > 0).then(|| {
+                    let count = snap.abandoned_job_count;
+                    btn(
+                        "ah-reconcile-abandoned-btn",
+                        format!("Mark {count} Abandoned for Recovery"),
+                        Btn::Ghost,
+                        !can_mutate,
+                        cx.listener(|this, _, _, cx| {
+                            this.dispatch_simple_agent_home_op(
+                                "reconcile".into(),
+                                |data_dir, _, _| {
+                                    check_job_journal_safe(data_dir)?;
+                                    let mut j =
+                                        JobJournal::open(data_dir).map_err(|e| e.to_string())?;
+                                    let moved = j
+                                        .reconcile_abandoned_jobs(
+                                            current_runtime_session_id(),
+                                            Utc::now(),
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                    Ok(format!(
+                                        "Marked {} abandoned job(s) as Reconciling.",
+                                        moved.len()
+                                    ))
+                                },
+                                cx,
+                            );
+                        }),
+                    )
+                    .into_any_element()
+                }),
                 cx,
             ))
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| snap.jobs_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),
             )
-            .child(self.render_job_journal_group(&jobs, can_mutate, ui.break_ui_mode, cx))
+            .child(self.render_job_journal_group(&jobs, can_mutate, break_mode, cx))
             .child(section_sub(
                 format!(
                     "Verified Execution Receipts ({})",
@@ -1515,7 +1513,7 @@ impl WorkspaceWindow {
                 cx,
             ))
             .when_some(
-                (ui.break_ui_mode == BreakUiMode::Normal)
+                (break_mode == BreakUiMode::Normal)
                     .then(|| snap.receipts_error.clone())
                     .flatten(),
                 |el, msg| el.child(notice_banner(NoticeTone::SecurityOrange, msg, None, cx)),

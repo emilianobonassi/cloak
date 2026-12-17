@@ -3,13 +3,13 @@
 //! OpenGradient, etc.), First-Turn Route Lock handoff banner, and Missing-Model inline guidance
 //! (`PRD §3.2, §4.1, §4.2, §7.3`).
 
-use super::state::ChatViewCtx;
+use super::state::{
+    ChatViewCtx, begin_chat_model_import, finish_chat_model_import, is_chat_model_importing,
+};
 use cloak_desktop_service::{
     ConversationThread, LocalPickerModel, domains::workspace_agent::catalog::ROUTE_CATALOG,
 };
-use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, end_truncate, format_bytes, format_usd_micros, notice_banner,
-};
+use cloak_ui_kit::{NoticeTone, end_truncate, format_bytes, format_usd_micros, notice_banner};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -443,7 +443,13 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
     let parent = view_ctx.parent;
     let rec = &ws.missing_model_guidance;
     let show_import = ui.read(cx).show_model_import;
-    let model_importing = ui.read(cx).model_importing;
+    let win_id = parent.read(cx).window_id.clone();
+    let model_importing = is_chat_model_importing(
+        &win_id,
+        view_ctx.sess.locked,
+        view_ctx.sess.service_generation,
+        cx,
+    );
     let import_inp = ui.read(cx).model_import_input.clone();
     let target_thread_id = ws
         .active_thread
@@ -588,12 +594,9 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
             let par_browse = parent.clone();
             let ui_browse = ui.clone();
             let inp_browse = import_inp.clone();
-            let pick_disabled = view_ctx.sess.locked
-                || ui.read(cx).break_ui_mode != BreakUiMode::Normal
-                || crate::workspace::WorkspaceWindow::is_settings_break_ui_active_readonly(
-                    &parent.read(cx).window_id,
-                    cx,
-                );
+            let pick_disabled = view_ctx.sess.locked || parent.read(cx).is_any_break_ui_active(cx);
+            let win_id_browse = win_id.clone();
+            let win_id_submit = win_id.clone();
             let import_disabled = pick_disabled || model_importing;
             el.child(
                 h_flex()
@@ -625,9 +628,15 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                 "Choose a local .gguf file or MLX folder"
                             })
                             .on_click(move |_, window, cx| {
+                                let sess = par_browse.read(cx).session.read(cx).clone();
                                 if pick_disabled
-                                    || ui_browse.read(cx).model_importing
-                                    || par_browse.read(cx).session.read(cx).locked
+                                    || sess.locked
+                                    || is_chat_model_importing(
+                                        &win_id_browse,
+                                        sess.locked,
+                                        sess.service_generation,
+                                        cx,
+                                    )
                                 {
                                     return;
                                 }
@@ -659,13 +668,6 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                 "Import offline"
                             })
                             .on_click(move |_, window, cx| {
-                                if pick_disabled
-                                    || ui_c.read(cx).model_importing
-                                    || ui_c.read(cx).break_ui_mode != BreakUiMode::Normal
-                                    || par.update(cx, |v, cx| v.is_any_break_ui_active(cx))
-                                {
-                                    return;
-                                }
                                 let session = par.read(cx).session.clone();
                                 let captured_svc_gen = {
                                     let s = session.read(cx);
@@ -674,33 +676,56 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                     }
                                     s.service_generation
                                 };
+                                if pick_disabled
+                                    || par.read(cx).is_any_break_ui_active(cx)
+                                    || is_chat_model_importing(
+                                        &win_id_submit,
+                                        false,
+                                        captured_svc_gen,
+                                        cx,
+                                    )
+                                {
+                                    return;
+                                }
+                                let Some(captured_gen) = begin_chat_model_import(
+                                    &win_id_submit,
+                                    captured_svc_gen,
+                                    window,
+                                    cx,
+                                ) else {
+                                    return;
+                                };
                                 let weak_par = par.downgrade();
                                 let weak_par_obs = weak_par.clone();
                                 let weak_ui = ui_c.downgrade();
                                 let weak_ui_obs = weak_ui.clone();
-                                let Some(captured_gen) = ui_c.update(cx, |u, cx| {
-                                    if u.model_importing {
-                                        return None;
-                                    }
-                                    u.model_import_gen = u.model_import_gen.saturating_add(1);
-                                    let next_import_gen = u.model_import_gen;
-                                    u.model_importing = true;
+                                let wid_obs = win_id_submit.clone();
+                                let wid_done = win_id_submit.clone();
+                                ui_c.update(cx, |u, cx| {
+                                    u.model_import_gen = captured_gen;
                                     u.model_import_session_sub =
                                         Some(cx.observe(&session, move |u, sess, cx| {
                                             let live = sess.read(cx);
                                             if (live.locked
                                                 || live.service_generation != captured_svc_gen)
-                                                && u.model_import_gen == next_import_gen
+                                                && u.model_import_gen == captured_gen
                                             {
-                                                let bumped = u.model_import_gen.saturating_add(1);
-                                                u.model_import_gen = bumped;
-                                                u.model_importing = false;
-                                                cx.notify();
+                                                // Reset to sentinel `0` (`begin_chat_model_import`
+                                                // only emits `>= 1`) so this deferred cleanup can
+                                                // never drop a newer import's session observer.
+                                                u.model_import_gen = 0;
+                                                let wid_c = wid_obs.clone();
                                                 let wu = weak_ui_obs.clone();
                                                 let wp = weak_par_obs.clone();
+                                                cx.notify();
                                                 cx.defer(move |cx| {
+                                                    finish_chat_model_import(
+                                                        &wid_c,
+                                                        captured_gen,
+                                                        cx,
+                                                    );
                                                     let _ = wu.update(cx, |u, _| {
-                                                        if u.model_import_gen == bumped {
+                                                        if u.model_import_gen == 0 {
                                                             u.model_import_session_sub = None;
                                                         }
                                                     });
@@ -709,10 +734,7 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                             }
                                         }));
                                     cx.notify();
-                                    Some(next_import_gen)
-                                }) else {
-                                    return;
-                                };
+                                });
                                 par.update(cx, |_, cx| cx.notify());
                                 let p = inp_c.read(cx).value().to_string();
                                 let p_bg = p.clone();
@@ -739,6 +761,7 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                         })
                                         .await;
                                     let _ = cx.update_window(win_handle, |_, window, cx| {
+                                        finish_chat_model_import(&wid_done, captured_gen, cx);
                                         let ui_valid = weak_par
                                             .read_with(cx, |v, cx| {
                                                 let s = v.session.read(cx);
@@ -752,7 +775,6 @@ pub(crate) fn render_missing_model_card(view_ctx: &ChatViewCtx<'_>, cx: &App) ->
                                                 if u.model_import_gen != captured_gen {
                                                     return false;
                                                 }
-                                                u.model_importing = false;
                                                 u.model_import_session_sub = None;
                                                 if session_valid {
                                                     if res.is_ok() {

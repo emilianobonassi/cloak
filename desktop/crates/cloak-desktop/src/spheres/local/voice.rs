@@ -144,21 +144,23 @@ fn ensure_voice_ui_mounted(
         return;
     }
 
-    let mk = |ph: &'static str, w: &mut Window, cx: &mut App| {
-        cx.new(|cx| InputState::new(w, cx).placeholder(ph))
+    let mk = |ph: &'static str, max_len: usize, w: &mut Window, cx: &mut App| {
+        cx.new(|cx| cloak_ui_kit::capped_input(w, cx, ph, max_len))
     };
-    let title_inp = mk("Note title (e.g. Weekly design sync)", window, cx);
+    let title_inp = mk("Note title (e.g. Weekly design sync)", 256, window, cx);
     let transcript_inp = mk(
         "Dictate on-device, import a local WAV, or enter transcript text to seal...",
+        32_768,
         window,
         cx,
     );
     let wav_inp = mk(
         "Choose a PCM .wav recording (RIFF/WAVE under 32 MB)…",
+        4_096,
         window,
         cx,
     );
-    let search_inp = mk("Filter encrypted voice notes...", window, cx);
+    let search_inp = mk("Filter encrypted voice notes...", 256, window, cx);
 
     let win_key = window_id.to_owned();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
@@ -432,13 +434,10 @@ impl WorkspaceWindow {
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
 
         let (break_mode, narrow_320, translate_pair) = {
+            let break_mode = self.break_ui_mode(cx);
             let local_ui = local_ui_entity(&self.window_id, cx);
             let u = local_ui.read(cx);
-            (
-                u.break_ui_mode,
-                u.narrow_320_preview,
-                u.voice_translate_pair,
-            )
+            (break_mode, u.narrow_320_preview, u.voice_translate_pair)
         };
 
         let voice_ui = voice_ui_entity(&self.window_id, cx);
@@ -1411,11 +1410,7 @@ impl WorkspaceWindow {
                             Btn::Ghost,
                             browse_disabled,
                             cx.listener(move |this, _, window, cx| {
-                                if this.session.read(cx).locked
-                                    || this.is_any_break_ui_active(cx)
-                                    || local_ui_entity(&this.window_id, cx).read(cx).break_ui_mode
-                                        != BreakUiMode::Normal
-                                {
+                                if this.session.read(cx).locked || this.is_any_break_ui_active(cx) {
                                     return;
                                 }
                                 let inp_c = wav_inp_browse.clone();
@@ -1437,10 +1432,6 @@ impl WorkspaceWindow {
                                             .update(cx, |w, cx| {
                                                 !w.session.read(cx).locked
                                                     && !w.is_any_break_ui_active(cx)
-                                                    && local_ui_entity(&w.window_id, cx)
-                                                        .read(cx)
-                                                        .break_ui_mode
-                                                        == BreakUiMode::Normal
                                             })
                                             .unwrap_or(false);
                                         if allowed {
