@@ -52,6 +52,18 @@ struct PopOutEntry {
     _close_sub: Subscription,
 }
 
+impl PopOutEntry {
+    fn target(&self) -> (AnyWindowHandle, WeakEntity<PopOutChatWindow>) {
+        (self.handle, self.view.clone())
+    }
+
+    fn save_frame(&self) {
+        if let (Some(dir), Some(frame)) = (&self.frame_data_dir, &self.last_frame) {
+            save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
+        }
+    }
+}
+
 struct PopOutLaunchSpec {
     service: DesktopService,
     thread_id: String,
@@ -76,6 +88,10 @@ struct PopOutChatGlobal {
 impl Global for PopOutChatGlobal {}
 
 impl PopOutChatGlobal {
+    fn entry<'a>(thread_id: &str, cx: &'a App) -> Option<&'a PopOutEntry> {
+        cx.try_global::<Self>()?.entries.get(thread_id)
+    }
+
     fn ensure(cx: &mut App) {
         if !cx.has_global::<Self>() {
             cx.set_global(Self::default());
@@ -117,6 +133,29 @@ fn ensure_main_window_for_dock(service: &DesktopService, tid: &str, cx: &mut App
     false
 }
 
+fn notify_parent_deferred(parent: WeakEntity<WorkspaceWindow>, cx: &mut App) {
+    cx.defer(move |cx| {
+        if parent.update(cx, |_, cx| cx.notify()).is_err()
+            && let Some(live) = crate::workspace::any_workspace_entity(cx)
+        {
+            live.update(cx, |_, cx| cx.notify());
+        }
+    });
+}
+
+fn restore_thread(
+    ws: &mut WorkspaceWindow,
+    tid: &str,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceWindow>,
+) {
+    if ws.service.workspace_agent_snapshot().active_thread_id != tid {
+        ws.saved_work.update(cx, |e, cx| e.sync(window, cx));
+        let _ = ws.service.workspace_select_thread(tid);
+        ws.bind_chat_thread(tid, window, cx);
+    }
+}
+
 /// Returns `true` when `closed_id` is a pop-out chat window closing because it is docking back
 /// into the main window (so non-macOS `on_window_closed` does not quit before reopening Chat).
 pub fn has_pending_dock_for_window(closed_id: WindowId, cx: &App) -> bool {
@@ -151,12 +190,7 @@ fn focus_thread_in_main_deferred(
                     return;
                 }
                 main_win.activate_window();
-                let prev_active = ws.service.workspace_agent_snapshot().active_thread_id;
-                if prev_active != tid {
-                    ws.saved_work.update(cx, |e, cx| e.sync(main_win, cx));
-                    let _ = ws.service.workspace_select_thread(&tid);
-                    ws.bind_chat_thread(&tid, main_win, cx);
-                }
+                restore_thread(ws, &tid, main_win, cx);
                 ws.dismiss_command_wheel(main_win, cx);
                 ws.dismiss_quick_bar(main_win, cx);
                 ws.select_sphere(CloakSphere::Chat, main_win, cx);
@@ -168,8 +202,7 @@ fn focus_thread_in_main_deferred(
 
 /// Returns `true` when `thread_id` currently owns a live pop-out chat window.
 pub(crate) fn is_thread_popped_out(thread_id: &str, cx: &App) -> bool {
-    cx.try_global::<PopOutChatGlobal>()
-        .is_some_and(|g| g.entries.contains_key(thread_id))
+    PopOutChatGlobal::entry(thread_id, cx).is_some()
 }
 
 /// Returns `true` when a live pop-out chat window (matching `thread_id`, if provided) is active.
@@ -210,20 +243,15 @@ pub(super) fn take_returned_scroll(thread_id: &str, cx: &mut App) -> Option<Tran
 /// If any live pop-out chat window currently has OS window focus, docks THAT pop-out cleanly back
 /// into the main window and returns `true` (used by native global hotkey dispatch for `pop_out_chat`).
 pub(crate) fn dock_focused_popout_if_active(cx: &mut App) -> bool {
-    if !cx.has_global::<PopOutChatGlobal>() {
+    let Some(global) = cx.try_global::<PopOutChatGlobal>() else {
         return false;
-    }
-    let candidates: Vec<(AnyWindowHandle, WeakEntity<PopOutChatWindow>)> = cx
-        .global::<PopOutChatGlobal>()
-        .entries
-        .values()
-        .map(|e| (e.handle, e.view.clone()))
-        .collect();
-    for (handle, view) in candidates {
-        let docked = cx
-            .update_window(handle, |_, win, cx| {
-                if win.is_window_active() {
-                    view.update(cx, |v, cx| {
+    };
+    let candidates: Vec<_> = global.entries.values().map(PopOutEntry::target).collect();
+    candidates.into_iter().any(|(handle, view)| {
+        cx.update_window(handle, |_, win, cx| {
+            win.is_window_active()
+                && view
+                    .update(cx, |v, cx| {
                         if !v.service.snapshot().is_ok_and(|s| !s.locked) {
                             return false;
                         }
@@ -231,16 +259,9 @@ pub(crate) fn dock_focused_popout_if_active(cx: &mut App) -> bool {
                         true
                     })
                     .unwrap_or(false)
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if docked {
-            return true;
-        }
-    }
-    false
+        })
+        .unwrap_or(false)
+    })
 }
 
 /// Closes any pop-out window bound to `thread_id` (e.g. immediately when a thread is deleted).
@@ -255,9 +276,7 @@ pub(crate) fn close_popout_for_thread(thread_id: &str, cx: &mut App) {
         g.entries.remove(thread_id)
     });
     if let Some(entry) = removed {
-        if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &entry.last_frame) {
-            save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
-        }
+        entry.save_frame();
         let handle = entry.handle;
         let parent = entry.parent_window;
         cx.defer(move |cx| {
@@ -325,10 +344,7 @@ pub fn close_all_popouts_for_lock(cx: &mut App) {
     if !cx.has_global::<PopOutChatGlobal>() {
         return;
     }
-    let (to_close, to_hide): (
-        Vec<PopOutEntry>,
-        Vec<(AnyWindowHandle, WeakEntity<PopOutChatWindow>)>,
-    ) = cx.update_global::<PopOutChatGlobal, _>(|g, cx| {
+    let (to_close, to_hide) = cx.update_global::<PopOutChatGlobal, _>(|g, cx| {
         g.lock_generation = g.lock_generation.saturating_add(1);
         g.opening_threads.clear();
         g.main_scroll_tops.clear();
@@ -342,7 +358,7 @@ pub fn close_all_popouts_for_lock(cx: &mut App) {
                 .upgrade()
                 .is_some_and(|v| v.read(cx).editor.read(cx).has_local_work(cx));
             if keep {
-                hide.push((entry.handle, entry.view.clone()));
+                hide.push(entry.target());
                 g.entries.insert(tid, entry);
             } else {
                 close.push(entry);
@@ -374,9 +390,7 @@ pub fn close_all_popouts_for_lock(cx: &mut App) {
             });
         }
         for entry in to_close {
-            if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &entry.last_frame) {
-                save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
-            }
+            entry.save_frame();
             let _ = entry.view.update(cx, |v, _| v.closed_cleanly = true);
             let _ = cx.update_window(entry.handle, |_, window, _| {
                 window.remove_window();
@@ -396,27 +410,26 @@ pub(crate) fn execute_popout_command(
     if workspace.session.read(cx).locked {
         return false;
     }
-    let ws_snap = workspace.service.workspace_agent_snapshot();
-    let target_cmd = match cmd {
+    let (thread_id, dock) = match cmd {
+        PopOutCommand::Dock(tid) => (tid, true),
+        PopOutCommand::PopOutOrFocus(tid) => (tid, false),
         PopOutCommand::ToggleActive => {
-            if ws_snap.active_thread_id.is_empty() {
+            let tid = workspace
+                .service
+                .workspace_agent_snapshot()
+                .active_thread_id;
+            if tid.is_empty() {
                 return false;
             }
-            if is_thread_popped_out(&ws_snap.active_thread_id, cx) {
-                PopOutCommand::Dock(ws_snap.active_thread_id)
-            } else {
-                PopOutCommand::PopOutOrFocus(ws_snap.active_thread_id)
-            }
+            let dock = is_thread_popped_out(&tid, cx);
+            (tid, dock)
         }
-        other => other,
     };
 
-    match target_cmd {
-        PopOutCommand::Dock(thread_id) => dock_thread_from_main(workspace, &thread_id, window, cx),
-        PopOutCommand::PopOutOrFocus(thread_id) => {
-            popout_or_focus_thread(workspace, &thread_id, window, cx)
-        }
-        PopOutCommand::ToggleActive => false,
+    if dock {
+        dock_thread_from_main(workspace, &thread_id, window, cx)
+    } else {
+        popout_or_focus_thread(workspace, &thread_id, window, cx)
     }
 }
 
@@ -426,25 +439,14 @@ fn dock_thread_from_main(
     main_window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> bool {
-    if !cx.has_global::<PopOutChatGlobal>() {
-        return false;
-    }
-    let target_opt = cx
-        .try_global::<PopOutChatGlobal>()
-        .and_then(|g| g.entries.get(thread_id).map(|e| (e.handle, e.view.clone())));
-    let Some((handle, view)) = target_opt else {
+    let Some(entry) = PopOutChatGlobal::entry(thread_id, cx) else {
         return false;
     };
+    let (handle, view) = entry.target();
     let can_close = cx
         .update_window(handle, |_, pop_win, cx| {
             let allow = view
-                .update(cx, |v, cx| {
-                    if !v.editor.update(cx, |e, cx| e.close_for_dock(pop_win, cx)) {
-                        return false;
-                    }
-                    v.finish_close(pop_win, cx);
-                    true
-                })
+                .update(cx, |v, cx| v.close_for_dock(pop_win, cx))
                 .unwrap_or(true);
             if allow {
                 pop_win.remove_window();
@@ -462,26 +464,22 @@ fn dock_thread_from_main(
         .global_mut::<PopOutChatGlobal>()
         .entries
         .remove(thread_id)
-        && let (Some(dir), Some(frame)) = (entry.frame_data_dir.as_ref(), entry.last_frame.as_ref())
     {
-        save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
+        entry.save_frame();
     }
-    let prev_active = workspace
-        .service
-        .workspace_agent_snapshot()
-        .active_thread_id;
-    let same_active = prev_active == thread_id;
-    if !same_active {
-        workspace
-            .saved_work
-            .update(cx, |e, cx| e.sync(main_window, cx));
-        let _ = workspace.service.workspace_select_thread(thread_id);
-        workspace.bind_chat_thread(thread_id, main_window, cx);
-    }
+    restore_thread(workspace, thread_id, main_window, cx);
     workspace.select_sphere(CloakSphere::Chat, main_window, cx);
     main_window.activate_window();
     cx.notify();
     true
+}
+
+fn initial_window_title(thread: Option<&ConversationThread>) -> String {
+    let title = thread
+        .map(|t| t.title.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Cloak Chat");
+    format!("Cloak · {}", end_truncate(title, 44))
 }
 
 fn popout_or_focus_thread(
@@ -490,34 +488,20 @@ fn popout_or_focus_thread(
     main_window: &mut Window,
     cx: &mut Context<WorkspaceWindow>,
 ) -> bool {
-    if thread_id.is_empty()
-        || workspace
-            .service
-            .workspace_thread_by_id(thread_id)
-            .is_none()
-    {
+    let service = &workspace.service;
+    if thread_id.is_empty() || service.workspace_thread_by_id(thread_id).is_none() {
         return false;
     }
     PopOutChatGlobal::ensure(cx);
-    if let Some(existing_handle) = cx
-        .global::<PopOutChatGlobal>()
-        .entries
-        .get(thread_id)
-        .map(|e| e.handle)
-    {
+    if let Some(handle) = PopOutChatGlobal::entry(thread_id, cx).map(|e| e.handle) {
         if cx
-            .update_window(existing_handle, |_, win, _| {
-                win.activate_window();
-            })
+            .update_window(handle, |_, win, _| win.activate_window())
             .is_ok()
         {
             return true;
         }
         cx.update_global::<PopOutChatGlobal, _>(|g, _| {
-            if g.entries
-                .get(thread_id)
-                .is_some_and(|e| e.handle == existing_handle)
-            {
+            if g.entries.get(thread_id).is_some_and(|e| e.handle == handle) {
                 g.entries.remove(thread_id);
             }
         });
@@ -543,41 +527,33 @@ fn popout_or_focus_thread(
 
     // Flush main Chat composer draft before detaching ONLY when Chat has been visited or the
     // composer holds non-empty text (never clobber a persisted/Work draft with pre-visit `""`).
-    let active_now = workspace
-        .service
-        .workspace_agent_snapshot()
-        .active_thread_id;
-    if active_now == thread_id {
+    if service.workspace_agent_snapshot().active_thread_id == thread_id {
         workspace
             .saved_work
             .update(cx, |e, cx| e.sync(main_window, cx));
     }
 
-    let thread_title = workspace
-        .service
-        .workspace_thread_by_id(thread_id)
-        .map(|t| t.title.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "Cloak Chat".into());
-
-    let interactive = !cfg!(test) && !workspace.service.is_fixture_mode();
-    let frame_data_dir = interactive.then(|| workspace.service.data_dir());
+    let title = initial_window_title(service.workspace_thread_by_id(thread_id).as_deref());
+    let interactive = !cfg!(test) && !service.is_fixture_mode();
+    let frame_data_dir = interactive.then(|| service.data_dir());
     let (display_id, window_bounds) = frame_data_dir
         .as_deref()
         .map(|dir| load_clamped_window_bounds(dir, POPOUT_WINDOW_FRAME, cx))
         .unwrap_or_else(|| default_window_bounds(POPOUT_WINDOW_FRAME, cx));
 
-    let svc = workspace.service.clone();
+    let svc = service.clone();
     let tid = thread_id.to_owned();
-    let parent_win_id = workspace.window_id.clone();
     let parent_entity = cx.weak_entity();
     let parent_handle = main_window.window_handle();
-
-    let tid_for_view = tid.clone();
-    let parent_for_view = parent_entity.clone();
-    let parent_win_id_view = parent_win_id.clone();
-    let svc_for_view = svc.clone();
-    let frame_dir_for_view = frame_data_dir.clone();
+    let spec = PopOutLaunchSpec {
+        service: svc.clone(),
+        thread_id: tid.clone(),
+        parent_window_id: workspace.window_id.clone(),
+        parent_entity: parent_entity.clone(),
+        parent_handle,
+        initial_scroll,
+        frame_data_dir: frame_data_dir.clone(),
+    };
 
     let open_task = gpui_kit::open_window(
         WindowOptions {
@@ -585,50 +561,33 @@ fn popout_or_focus_thread(
             window_bounds: Some(window_bounds),
             window_min_size: Some(POPOUT_WINDOW_FRAME.min_size()),
             titlebar: Some(TitlebarOptions {
-                title: Some(format!("Cloak · {}", end_truncate(&thread_title, 44)).into()),
+                title: Some(title.into()),
                 appears_transparent: cfg!(target_os = "macos"),
                 ..Default::default()
             }),
             ..Default::default()
         },
         cx,
-        move |window, cx| {
-            cx.new(|cx| {
-                PopOutChatWindow::new(
-                    PopOutLaunchSpec {
-                        service: svc_for_view,
-                        thread_id: tid_for_view,
-                        parent_window_id: parent_win_id_view,
-                        parent_entity: parent_for_view,
-                        parent_handle,
-                        initial_scroll,
-                        frame_data_dir: frame_dir_for_view,
-                    },
-                    window,
-                    cx,
-                )
-            })
-        },
+        move |window, cx| cx.new(|cx| PopOutChatWindow::new(spec, window, cx)),
     );
 
     cx.spawn(async move |_weak, cx| {
         let opened = open_task.await;
         cx.update(|cx| {
             PopOutChatGlobal::ensure(cx);
-            let (stale_gen, quitting_now, seq_matches) =
-                cx.update_global::<PopOutChatGlobal, _>(|g, _| {
-                    let matches = g.opening_threads.get(&tid).copied() == Some(open_seq);
-                    if matches {
-                        g.opening_threads.remove(&tid);
-                    }
-                    (g.lock_generation != lock_gen, g.quitting, matches)
-                });
+            let current = cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                if g.opening_threads.get(&tid) != Some(&open_seq) {
+                    return false;
+                }
+                g.opening_threads.remove(&tid);
+                g.lock_generation == lock_gen && !g.quitting
+            });
             let still_exists = svc.workspace_thread_by_id(&tid).is_some();
             let locked_now = svc.snapshot().map_or(true, |s| s.locked);
             let Ok((win_handle, view_entity)) = opened else {
                 return;
             };
-            if stale_gen || quitting_now || !seq_matches || !still_exists || locked_now {
+            if !current || !still_exists || locked_now {
                 let _ = cx.update_window(win_handle, |_, w, _| {
                     w.remove_window();
                 });
@@ -637,7 +596,7 @@ fn popout_or_focus_thread(
             if !cx.windows().contains(&win_handle) {
                 return;
             }
-            let Ok((initial_frame, already_closed)) = cx.update_window(win_handle, |_, w, cx| {
+            let Ok((initial_frame, false)) = cx.update_window(win_handle, |_, w, cx| {
                 (
                     PersistedWindowFrame::capture_windowed(w, cx),
                     view_entity.read(cx).closed_cleanly,
@@ -645,58 +604,37 @@ fn popout_or_focus_thread(
             }) else {
                 return;
             };
-            if already_closed {
-                return;
-            }
             let live_win_id = win_handle.window_id();
             let tid_close = tid.clone();
-            let svc_close = svc.clone();
-            let parent_close = parent_entity.clone();
             let close_sub = cx.on_window_closed(move |cx, closed_id| {
-                if closed_id == live_win_id && cx.has_global::<PopOutChatGlobal>() {
-                    let (removed, quitting) = cx.update_global::<PopOutChatGlobal, _>(|g, _| {
-                        let matches = g
-                            .entries
-                            .get(&tid_close)
-                            .is_some_and(|e| e.window_id == closed_id);
-                        let entry = if matches {
-                            g.entries.remove(&tid_close)
-                        } else {
-                            None
-                        };
-                        (entry, g.quitting)
-                    });
-                    if let Some(entry) = removed {
-                        if let (Some(dir), Some(frame)) = (&entry.frame_data_dir, &entry.last_frame)
-                        {
-                            save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
-                        }
-                        if entry.pending_dock && !quitting {
-                            if !ensure_main_window_for_dock(&svc_close, &tid_close, cx) {
-                                focus_thread_in_main_deferred(
-                                    svc_close.clone(),
-                                    entry.parent_handle,
-                                    entry.parent_window,
-                                    tid_close.clone(),
-                                    cx,
-                                );
-                            }
-                        } else {
-                            let par = parent_close.clone();
-                            cx.defer(move |cx| {
-                                if par.update(cx, |_, cx| cx.notify()).is_err()
-                                    && let Some(live) = crate::workspace::any_workspace_entity(cx)
-                                {
-                                    live.update(cx, |_, cx| cx.notify());
-                                }
-                            });
-                        }
+                if closed_id != live_win_id || !cx.has_global::<PopOutChatGlobal>() {
+                    return;
+                }
+                let removed = cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                    if g.entries.get(&tid_close)?.window_id != closed_id {
+                        return None;
                     }
+                    Some((g.entries.remove(&tid_close)?, g.quitting))
+                });
+                let Some((entry, quitting)) = removed else {
+                    return;
+                };
+                entry.save_frame();
+                if !entry.pending_dock || quitting {
+                    notify_parent_deferred(entry.parent_window, cx);
+                } else if !ensure_main_window_for_dock(&svc, &tid_close, cx) {
+                    focus_thread_in_main_deferred(
+                        svc.clone(),
+                        entry.parent_handle,
+                        entry.parent_window,
+                        tid_close.clone(),
+                        cx,
+                    );
                 }
             });
             cx.update_global::<PopOutChatGlobal, _>(|g, _| {
                 g.entries.insert(
-                    tid.clone(),
+                    tid,
                     PopOutEntry {
                         handle: win_handle,
                         window_id: live_win_id,
@@ -750,12 +688,7 @@ impl PopOutChatWindow {
             frame_data_dir,
         } = spec;
         let initial_thread = service.workspace_thread_by_id(&thread_id);
-        let initial_title = initial_thread
-            .as_deref()
-            .map(|t| t.title.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Cloak Chat");
-        let last_title = format!("Cloak · {}", end_truncate(initial_title, 44));
+        let last_title = initial_window_title(initial_thread.as_deref());
 
         let focus_handle = cx.focus_handle();
         let input = SavedWork::composer(window, cx);
@@ -785,18 +718,7 @@ impl PopOutChatWindow {
             }
         });
 
-        let bounds_sub = cx.observe_window_bounds(window, |this, window, cx| {
-            if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
-                && cx.has_global::<PopOutChatGlobal>()
-            {
-                let tid = this.thread_id.clone();
-                cx.update_global::<PopOutChatGlobal, _>(|g, _| {
-                    if let Some(e) = g.entries.get_mut(&tid) {
-                        e.last_frame = Some(frame);
-                    }
-                });
-            }
-        });
+        let bounds_sub = cx.observe_window_bounds(window, Self::remember_frame);
 
         let weak_should_close = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -807,12 +729,7 @@ impl PopOutChatWindow {
                     {
                         return false;
                     }
-                    set_pending_dock(&this.thread_id, false, cx);
-                    let allow = this.editor.update(cx, |e, cx| e.close(window, cx));
-                    if allow {
-                        this.flush_before_os_close(window, cx);
-                    }
-                    allow
+                    this.request_close(window, cx)
                 })
                 .unwrap_or(true)
         });
@@ -908,28 +825,36 @@ impl PopOutChatWindow {
             return;
         }
         self.finish_close(window, cx);
-        let par = self.parent_entity.clone();
-        cx.defer(move |cx| {
-            if par.update(cx, |_, cx| cx.notify()).is_err()
-                && let Some(live) = crate::workspace::any_workspace_entity(cx)
-            {
-                live.update(cx, |_, cx| cx.notify());
-            }
-        });
+        notify_parent_deferred(self.parent_entity.clone(), cx);
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        set_pending_dock(&self.thread_id, false, cx);
+        if !self.editor.update(cx, |e, cx| e.close(window, cx)) {
+            return false;
+        }
+        self.flush_before_os_close(window, cx);
+        true
+    }
+
+    fn close_for_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.editor.update(cx, |e, cx| e.close_for_dock(window, cx)) {
+            return false;
+        }
+        self.finish_close(window, cx);
+        true
     }
 
     fn cancel_pending_review(&mut self, cx: &mut Context<Self>) {
-        match self
-            .service
-            .workspace_cancel_pending_thread_review(&self.thread_id)
-        {
-            Ok(_) => {
-                self.status_notice = Some("Request cancelled — nothing was sent.".into());
-            }
-            Err(err) => {
-                self.status_notice = Some(err);
-            }
-        }
+        self.status_notice = Some(
+            match self
+                .service
+                .workspace_cancel_pending_thread_review(&self.thread_id)
+            {
+                Ok(_) => "Request cancelled — nothing was sent.".into(),
+                Err(err) => err,
+            },
+        );
         cx.notify();
     }
 
@@ -937,19 +862,32 @@ impl PopOutChatWindow {
         if self.closed_cleanly || !self.service.snapshot().is_ok_and(|s| !s.locked) {
             return;
         }
-        if !self.editor.update(cx, |e, cx| e.close_for_dock(window, cx)) {
+        if !self.close_for_dock(window, cx) {
             return;
         }
-        self.finish_close(window, cx);
-        let tid = self.thread_id.clone();
-        let parent_entity = self.parent_entity.clone();
-        let parent_handle = self.parent_handle;
-        let svc = self.service.clone();
-        let reopened = ensure_main_window_for_dock(&svc, &tid, cx);
+        // Reopen before removing the last window so Windows and Linux stay running.
+        let reopened = ensure_main_window_for_dock(&self.service, &self.thread_id, cx);
         window.remove_window();
-
         if !reopened {
-            focus_thread_in_main_deferred(svc, parent_handle, parent_entity, tid, cx);
+            focus_thread_in_main_deferred(
+                self.service.clone(),
+                self.parent_handle,
+                self.parent_entity.clone(),
+                self.thread_id.clone(),
+                cx,
+            );
+        }
+    }
+
+    fn remember_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
+            && cx.has_global::<PopOutChatGlobal>()
+        {
+            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
+                if let Some(e) = g.entries.get_mut(&self.thread_id) {
+                    e.last_frame = Some(frame);
+                }
+            });
         }
     }
 
@@ -971,19 +909,68 @@ impl Focusable for PopOutChatWindow {
     }
 }
 
+fn message_card(msg: &WorkspaceMessage, cx: &App) -> AnyElement {
+    let mid = msg.id;
+    let is_user = msg.role == "user";
+    let (sender, background, suffix) = if is_user {
+        ("You", cx.theme().secondary, "")
+    } else {
+        (
+            "Cloak",
+            cx.theme().background,
+            super::completion_status_suffix(msg.completion_status),
+        )
+    };
+    let heading = format!(
+        "{sender} · {} · {}{suffix}",
+        msg.mode.label(),
+        msg.created_at
+    );
+    v_flex()
+        .id(format!("popout-msg-{mid}"))
+        .w_full()
+        .min_w_0()
+        .p_2p5()
+        .gap_1()
+        .rounded(px(10.))
+        .bg(background)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(cx.theme().muted_foreground)
+                .child(heading),
+        )
+        .child(super::render_message_text(
+            "popout",
+            mid,
+            is_user,
+            SharedString::from(&msg.content),
+            cx,
+        ))
+        .when(!msg.citations.is_empty(), |card| {
+            let citations = msg.citations.iter().map(|citation| {
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(middle_truncate(citation, 34))
+            });
+            card.child(h_flex().w_full().gap_1().flex_wrap().children(citations))
+        })
+        .into_any_element()
+}
+
 impl Render for PopOutChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(frame) = PersistedWindowFrame::capture_windowed(window, cx)
-            && cx.has_global::<PopOutChatGlobal>()
-        {
-            let tid = self.thread_id.clone();
-            cx.update_global::<PopOutChatGlobal, _>(|g, _| {
-                if let Some(e) = g.entries.get_mut(&tid) {
-                    e.last_frame = Some(frame);
-                }
-            });
-        }
-
+        self.remember_frame(window, cx);
         if !self.service.snapshot().is_ok_and(|s| !s.locked) {
             set_pending_dock(&self.thread_id, false, cx);
             if self.editor.read(cx).has_local_work(cx) {
@@ -1042,25 +1029,60 @@ impl Render for PopOutChatWindow {
             AgentRunState::Stopping => Some("Stopping cleanly...".into()),
             _ => None,
         };
-        let awaiting_approval_reason = match &thread.run_state {
-            AgentRunState::AwaitingApproval { reason } => Some(reason.clone()),
-            _ => None,
-        };
         let pending_review_detail = if let Some(preview) = &thread.cloud_inspector {
             Some(format!(
                 "Folder disclosure required before sending excerpts to {} ({}). Nothing has been sent yet.",
                 preview.provider_name, preview.destination_host
             ))
-        } else if let Some(reason) = awaiting_approval_reason {
+        } else if let AgentRunState::AwaitingApproval { reason } = &thread.run_state {
             Some(format!("{reason} Nothing has been sent yet."))
         } else {
             thread.pending_mode_upgrade_prompt.clone()
         };
-        let needs_review = match &thread.run_state {
-            AgentRunState::NeedsReview { reason } => Some(reason.clone()),
+        let dock_button = |id: &'static str| {
+            Button::new(id)
+                .xsmall()
+                .on_click(cx.listener(|this, _, window, cx| this.dock_self(window, cx)))
+        };
+        let return_button = |id| dock_button(id).label("Return to Chat");
+        let review_bar = |id: &'static str, title: &'static str, detail: SharedString| {
+            let banner = notice_banner(NoticeTone::SecurityOrange, title, Some(detail), cx);
+            h_flex()
+                .id(id)
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .pt_2()
+                .gap_2()
+                .items_center()
+                .flex_wrap()
+                .child(div().flex_1().min_w_0().child(banner))
+        };
+        let review = match &thread.run_state {
+            AgentRunState::NeedsReview { reason } => Some(
+                review_bar(
+                    "popout-chat-needs-review-bar",
+                    "Chat Notice",
+                    reason.clone().into(),
+                )
+                .child(return_button("popout-chat-needs-review-return-btn").ghost()),
+            ),
+            AgentRunState::ReviewReady => Some(
+                review_bar(
+                    "popout-chat-review-ready-bar",
+                    "Return to Chat to review staged edits",
+                    "Proposed file changes have not been written to disk yet.".into(),
+                )
+                .child(return_button("popout-chat-review-ready-return-btn").primary()),
+            ),
             _ => None,
         };
-        let review_ready = matches!(thread.run_state, AgentRunState::ReviewReady);
+        let notice = |tone, title: &'static str, message: String| {
+            div()
+                .px_3()
+                .pt_2()
+                .child(notice_banner(tone, title, Some(message.into()), cx))
+        };
 
         v_flex()
             .id("popout-chat-window-root")
@@ -1069,9 +1091,7 @@ impl Render for PopOutChatWindow {
                 |root| root.pt(px(32.)),
             )
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
-                set_pending_dock(&this.thread_id, false, cx);
-                if this.editor.update(cx, |e, cx| e.close(window, cx)) {
-                    this.flush_before_os_close(window, cx);
+                if this.request_close(window, cx) {
                     window.remove_window();
                 }
             }))
@@ -1129,145 +1149,61 @@ impl Render for PopOutChatWindow {
                             .items_center()
                             .flex_wrap()
                             .child({
-                                let mut b = Button::new("popout-chat-save-toggle")
+                                let save = Button::new("popout-chat-save-toggle")
                                     .xsmall()
                                     .disabled(paranoid_now)
                                     .label(if saved_now { "Saved" } else { "Unsaved (RAM)" })
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        let tid = this.thread_id.clone();
                                         this.editor.update(cx, |e, cx| {
-                                            e.set_saved(&tid, !saved_now, window, cx);
+                                            e.set_saved(&this.thread_id, !saved_now, window, cx);
                                         });
                                         cx.notify();
                                     }));
-                                b = if saved_now { b.primary() } else { b.ghost() };
-                                b
+                                if saved_now {
+                                    save.primary()
+                                } else {
+                                    save.ghost()
+                                }
                             })
                             .child(
-                                Button::new("popout-chat-dock-btn")
-                                    .xsmall()
+                                dock_button("popout-chat-dock-btn")
                                     .ghost()
                                     .label(format!("Return ({dock_hotkey})"))
-                                    .tooltip("Return this conversation to the main window")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.dock_self(window, cx);
-                                    })),
+                                    .tooltip("Return this conversation to the main window"),
                             ),
                     ),
             )
             .when_some(thread.persistence_error.clone(), |el, err| {
-                el.child(div().px_3().pt_2().child(notice_banner(
+                el.child(notice(
                     NoticeTone::ErrorRed,
                     "Encrypted chat history error",
-                    Some(err.into()),
-                    cx,
-                )))
+                    err,
+                ))
             })
             .when_some(pending_review_detail, |el, detail| {
+                let actions = h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(return_button("popout-chat-review-return-btn").primary())
+                    .child(
+                        Button::new("popout-chat-review-cancel-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_pending_review(cx))),
+                    );
                 el.child(
-                    h_flex()
-                        .id("popout-chat-pending-review-bar")
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .pt_2()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(div().flex_1().min_w_0().child(notice_banner(
-                            NoticeTone::SecurityOrange,
-                            "Return to Chat to review this request",
-                            Some(detail.into()),
-                            cx,
-                        )))
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    Button::new("popout-chat-review-return-btn")
-                                        .xsmall()
-                                        .primary()
-                                        .label("Return to Chat")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.dock_self(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("popout-chat-review-cancel-btn")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_pending_review(cx);
-                                        })),
-                                ),
-                        ),
+                    review_bar(
+                        "popout-chat-pending-review-bar",
+                        "Return to Chat to review this request",
+                        detail.into(),
+                    )
+                    .child(actions),
                 )
             })
-            .when_some(needs_review, |el, msg| {
-                el.child(
-                    h_flex()
-                        .id("popout-chat-needs-review-bar")
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .pt_2()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(div().flex_1().min_w_0().child(notice_banner(
-                            NoticeTone::SecurityOrange,
-                            "Chat Notice",
-                            Some(msg.into()),
-                            cx,
-                        )))
-                        .child(
-                            Button::new("popout-chat-needs-review-return-btn")
-                                .xsmall()
-                                .ghost()
-                                .label("Return to Chat")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dock_self(window, cx);
-                                })),
-                        ),
-                )
-            })
-            .when(review_ready, |el| {
-                el.child(
-                    h_flex()
-                        .id("popout-chat-review-ready-bar")
-                        .w_full()
-                        .min_w_0()
-                        .px_3()
-                        .pt_2()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(div().flex_1().min_w_0().child(notice_banner(
-                            NoticeTone::SecurityOrange,
-                            "Return to Chat to review staged edits",
-                            Some("Proposed file changes have not been written to disk yet.".into()),
-                            cx,
-                        )))
-                        .child(
-                            Button::new("popout-chat-review-ready-return-btn")
-                                .xsmall()
-                                .primary()
-                                .label("Return to Chat")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dock_self(window, cx);
-                                })),
-                        ),
-                )
-            })
+            .children(review)
             .when_some(self.status_notice.clone(), |el, msg| {
-                el.child(div().px_3().pt_2().child(notice_banner(
-                    NoticeTone::SecurityOrange,
-                    "Chat Notice",
-                    Some(msg.into()),
-                    cx,
-                )))
+                el.child(notice(NoticeTone::SecurityOrange, "Chat Notice", msg))
             })
             .when_some(activity_text, |el, activity| {
                 el.child(
@@ -1322,69 +1258,7 @@ impl Render for PopOutChatWindow {
                                         let Some(msg) = messages.get(index) else {
                                             return div().into_any_element();
                                         };
-                                        let is_user = msg.role == "user";
-                                        let mid = msg.id;
-                                        v_flex()
-                                            .id(format!("popout-msg-{mid}"))
-                                            .w_full()
-                                            .min_w_0()
-                                            .p_2p5()
-                                            .gap_1()
-                                            .rounded(px(10.))
-                                            .bg(if is_user {
-                                                cx.theme().secondary
-                                            } else {
-                                                cx.theme().background
-                                            })
-                                            .border_1()
-                                            .border_color(cx.theme().border)
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(format!(
-                                                        "{} · {} · {}{}",
-                                                        if is_user { "You" } else { "Cloak" },
-                                                        msg.mode.label(),
-                                                        msg.created_at,
-                                                        if is_user {
-                                                            ""
-                                                        } else {
-                                                            super::completion_status_suffix(
-                                                                msg.completion_status,
-                                                            )
-                                                        }
-                                                    )),
-                                            )
-                                            .child(super::render_message_text(
-                                                "popout",
-                                                mid,
-                                                is_user,
-                                                SharedString::from(&msg.content),
-                                                cx,
-                                            ))
-                                            .when(!msg.citations.is_empty(), |card| {
-                                                card.child(
-                                                    h_flex().w_full().gap_1().flex_wrap().children(
-                                                        msg.citations.iter().map(|c| {
-                                                            div()
-                                                                .px_1p5()
-                                                                .py_0p5()
-                                                                .rounded_sm()
-                                                                .bg(cx.theme().secondary)
-                                                                .border_1()
-                                                                .border_color(cx.theme().border)
-                                                                .text_xs()
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
-                                                                )
-                                                                .child(middle_truncate(c, 34))
-                                                        }),
-                                                    ),
-                                                )
-                                            })
-                                            .into_any_element()
+                                        message_card(msg, cx)
                                     },
                                 )
                                 .flex_1()

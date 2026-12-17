@@ -27,9 +27,7 @@ use std::time::{Duration, Instant};
 /// synthetic rows that do not have pinned SHA-256 file manifests in `cloak-core`.
 pub(crate) fn resolve_downloadable_model_spec(model_id: &str) -> Option<CatalogModelSpec> {
     let spec = find_curated_model(model_id, None).ok()?;
-    if !is_safe_model_id(&spec.id) || spec.files.is_empty() {
-        return None;
-    }
+    validate_manifest(&spec).ok()?;
     Some(spec)
 }
 
@@ -41,15 +39,12 @@ pub(crate) fn scan_local_models_dir_readonly(
     if !models_dir.is_dir() {
         return BTreeMap::new();
     }
-    let mut out = BTreeMap::new();
-    if let Ok(statuses) = scan_installed_models(models_dir, None) {
-        for status in statuses {
-            if status.installed || status.has_partials || status.installed_bytes > 0 {
-                out.insert(status.spec.id.clone(), status);
-            }
-        }
-    }
-    out
+    scan_installed_models(models_dir, None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.installed || s.has_partials || s.installed_bytes > 0)
+        .map(|s| (s.spec.id.clone(), s))
+        .collect()
 }
 
 /// Deletes an installed curated model from `models_dir` while preserving any shared
@@ -143,28 +138,26 @@ fn classify_download_outcome(
     res: Result<VerifiedInstallReceipt, ModelError>,
     status: InstalledModelStatus,
 ) -> ModelDownloadOutcome {
-    match res {
-        Ok(receipt) => ModelDownloadOutcome::Completed { receipt, status },
-        Err(ModelError::Cancelled) => ModelDownloadOutcome::Cancelled { status },
-        Err(err) => {
-            let kind = match &err {
-                ModelError::Download { .. } => ModelDownloadFailureKind::Download,
-                ModelError::ChecksumMismatch { .. } => ModelDownloadFailureKind::ChecksumMismatch,
-                ModelError::ModifiedModel(_) => ModelDownloadFailureKind::ModifiedModel,
-                ModelError::ProfileBlocked(_) => ModelDownloadFailureKind::ProfileBlocked,
-                ModelError::Manifest(_) => ModelDownloadFailureKind::Manifest,
-                ModelError::NotFound(_) => ModelDownloadFailureKind::NotFound,
-                ModelError::UnsafePath(_) => ModelDownloadFailureKind::UnsafePath,
-                ModelError::Io(_) => ModelDownloadFailureKind::Io,
-                ModelError::Cancelled => unreachable!(),
-            };
-            ModelDownloadOutcome::Failed {
-                kind,
-                message: err.to_string(),
-                detail: format!("{err:?}"),
-                status,
-            }
-        }
+    let err = match res {
+        Ok(receipt) => return ModelDownloadOutcome::Completed { receipt, status },
+        Err(err) => err,
+    };
+    let kind = match &err {
+        ModelError::Cancelled => return ModelDownloadOutcome::Cancelled { status },
+        ModelError::Download { .. } => ModelDownloadFailureKind::Download,
+        ModelError::ChecksumMismatch { .. } => ModelDownloadFailureKind::ChecksumMismatch,
+        ModelError::ModifiedModel(_) => ModelDownloadFailureKind::ModifiedModel,
+        ModelError::ProfileBlocked(_) => ModelDownloadFailureKind::ProfileBlocked,
+        ModelError::Manifest(_) => ModelDownloadFailureKind::Manifest,
+        ModelError::NotFound(_) => ModelDownloadFailureKind::NotFound,
+        ModelError::UnsafePath(_) => ModelDownloadFailureKind::UnsafePath,
+        ModelError::Io(_) => ModelDownloadFailureKind::Io,
+    };
+    ModelDownloadOutcome::Failed {
+        kind,
+        message: err.to_string(),
+        detail: format!("{err:?}"),
+        status,
     }
 }
 
@@ -197,12 +190,9 @@ impl ActiveDownloadView {
 
     pub fn progress_percent(&self) -> Option<u64> {
         let prog = self.last_progress.as_ref()?;
-        let total = prog.overall_total_bytes.max(prog.overall_bytes_downloaded);
-        if total == 0 {
-            return Some(0);
-        }
-        let pct = ((prog.overall_bytes_downloaded as u128) * 100) / (total as u128);
-        Some(pct.min(100) as u64)
+        let downloaded = prog.overall_bytes_downloaded;
+        let total = prog.overall_total_bytes.max(downloaded).max(1);
+        Some((u128::from(downloaded) * 100 / u128::from(total)) as u64)
     }
 }
 
@@ -255,8 +245,7 @@ impl ActiveModelDownload {
     /// Immediately cancels and aborts the Tokio task (used for policy downgrade, window close,
     /// replacement, or a connect-phase timeout during cancellation).
     pub fn cancel_and_abort(&mut self) {
-        self.cancelling = true;
-        self.cancel.store(true, Ordering::SeqCst);
+        self.request_cancel();
         if let Some(abort_fn) = self.abort.take() {
             abort_fn();
         }
@@ -284,17 +273,20 @@ pub(crate) fn validate_model_download_request(
         "Model download",
     )
     .map_err(ModelDownloadStartError::PolicyBlocked)?;
+    validate_manifest(&req.spec)
+}
 
-    if !is_safe_model_id(&req.spec.id) {
-        return Err(ModelDownloadStartError::InvalidManifest(format!(
-            "Refused unsafe model identifier '{}'.",
-            req.spec.id
+fn validate_manifest(spec: &CatalogModelSpec) -> Result<(), ModelDownloadStartError> {
+    use ModelDownloadStartError::InvalidManifest;
+    let id = &spec.id;
+    if !is_safe_model_id(id) {
+        return Err(InvalidManifest(format!(
+            "Refused unsafe model identifier '{id}'."
         )));
     }
-    if req.spec.files.is_empty() {
-        return Err(ModelDownloadStartError::InvalidManifest(format!(
-            "Model '{}' has no pinned SHA-256 files in manifest.",
-            req.spec.id
+    if spec.files.is_empty() {
+        return Err(InvalidManifest(format!(
+            "Model '{id}' has no pinned SHA-256 files in manifest."
         )));
     }
     Ok(())
@@ -324,28 +316,21 @@ pub(crate) fn spawn_model_download(
     let (tx, rx) = smol::channel::bounded::<ModelDownloadEvent>(64);
 
     let cancel_for_task = Arc::clone(&cancel);
-    let progress_tx = tx.clone();
-    let spec_for_task = req.spec.clone();
-    let models_dir_for_task = req.models_dir.clone();
-    let base_url = req.base_url;
-    let reuse_roots = req.reuse_roots;
-    let parallel_threshold = req.parallel_threshold;
-
+    let spec = req.spec.clone();
+    let models_dir = req.models_dir.clone();
     let join_handle = bridge.spawn(async move {
-        let mut last_emit = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        let mut last_file_idx: Option<usize> = None;
+        let mut last_emit = Instant::now();
+        let mut last_file_idx = None;
 
         let res = download_files_verified_with_cancel(
-            &models_dir_for_task,
-            &spec_for_task.id,
-            &spec_for_task.files,
-            &base_url,
-            &reuse_roots,
-            parallel_threshold,
+            &models_dir,
+            &spec.id,
+            &spec.files,
+            &req.base_url,
+            &req.reuse_roots,
+            req.parallel_threshold,
             Some(cancel_for_task),
-            move |prog| {
+            |prog| {
                 let is_boundary = prog.reused
                     || prog.file_bytes_downloaded == 0
                     || prog.file_bytes_downloaded >= prog.file_total_bytes
@@ -354,14 +339,13 @@ pub(crate) fn spawn_model_download(
                 if is_boundary || last_emit.elapsed() >= Duration::from_millis(80) {
                     last_emit = Instant::now();
                     last_file_idx = Some(prog.file_index);
-                    let _ = progress_tx.try_send(ModelDownloadEvent::Progress(prog));
+                    let _ = tx.try_send(ModelDownloadEvent::Progress(prog));
                 }
             },
         )
         .await;
 
-        let disk_status = inspect_model_on_disk(&models_dir_for_task, spec_for_task);
-        let outcome = classify_download_outcome(res, disk_status);
+        let outcome = classify_download_outcome(res, inspect_model_on_disk(&models_dir, spec));
         let _ = tx
             .send(ModelDownloadEvent::Finished(Box::new(outcome)))
             .await;
