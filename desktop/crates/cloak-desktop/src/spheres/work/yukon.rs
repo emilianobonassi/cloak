@@ -806,14 +806,14 @@ impl YukonPanelView {
                 self.error = None;
                 self.notice = Some(if findings == 0 {
                     format!(
-                        "O_NOFOLLOW checkout inspection clean: {} inspected, 0 secrets found.",
+                        "Checked {}. No secrets found.",
                         human_plural(count, "file", "files")
                     )
                 } else {
                     format!(
-                        "O_NOFOLLOW inspection flagged {} potential secret(s) across {}. Remove before staging.",
-                        findings,
-                        human_plural(count, "file", "files")
+                        "Checked {}. Remove {} before staging.",
+                        human_plural(count, "file", "files"),
+                        human_plural(findings, "possible secret", "possible secrets")
                     )
                 });
             }
@@ -1833,7 +1833,7 @@ impl YukonPanelView {
                 v_flex()
                     .p_3()
                     .gap_2()
-                    .child(quiet_value("Checkout root directory (O_NOFOLLOW enforced; symlinks, .env, .git refused)", cx))
+                    .child(quiet_value("Checkout folder", cx))
                     .child({
                         let browse_disabled = self.browse_guard(cx).is_none();
                         h_flex()
@@ -1862,7 +1862,7 @@ impl YukonPanelView {
                             .children(scope_choices)
                             .child(act_btn(
                                 "yukon-inspect-checkout-btn",
-                                "Inspect Checkout (O_NOFOLLOW)",
+                                "Inspect Checkout",
                                 Btn::Primary,
                                 cx.listener(|this, _, _, cx| this.run_checkout_inspection(cx)),
                             ))
@@ -1912,9 +1912,9 @@ impl YukonPanelView {
         }
         body = body.child(action_group(
             "yukon-checkout-inspector",
-            "O_NOFOLLOW Local Checkout Inspector & Candidate Freeze",
+            "Local Checkout Inspector & Candidate Freeze",
             Some(
-                "Reads regular files only; refuses symlinks, hardlinks, .env, and .git metadata."
+                "Only regular files are allowed. Cloak rejects symbolic links, hard links, .env files, and .git metadata."
                     .into(),
             ),
             inspect_rows,

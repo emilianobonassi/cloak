@@ -1746,6 +1746,7 @@ mod macos_native_shell {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
         static NSApp: *mut c_void;
+        static NSDeviceRGBColorSpace: *const c_void;
     }
 
     #[link(name = "objc", kind = "dylib")]
@@ -1790,6 +1791,93 @@ mod macos_native_shell {
 
     unsafe fn msg_void_bool(obj: *mut c_void, s: *mut c_void, flag: bool) {
         unsafe { msg_void_i8(obj, s, i8::from(flag)) }
+    }
+
+    unsafe fn regents_crown_image(image_class: *mut c_void, running: bool) -> *mut c_void {
+        #[repr(C)]
+        struct NSSize(f64, f64);
+        #[cfg(target_arch = "aarch64")]
+        type ObjcBool = bool;
+        #[cfg(not(target_arch = "aarch64"))]
+        type ObjcBool = i8;
+        type InitBitmap = unsafe extern "C" fn(
+            object: *mut c_void,
+            selector: *mut c_void,
+            planes: *mut *mut u8,
+            width: isize,
+            height: isize,
+            bits_per_sample: isize,
+            samples_per_pixel: isize,
+            has_alpha: ObjcBool,
+            is_planar: ObjcBool,
+            color_space: *const c_void,
+            bytes_per_row: isize,
+            bits_per_pixel: isize,
+        ) -> *mut c_void;
+        objc_method!(fn bitmap_initializer(method: *mut c_void) -> Option<InitBitmap>);
+        objc_method!(fn set_size(size: NSSize));
+
+        // AppKit owns the interleaved RGBA buffer when the planes argument is nil.
+        let rep = unsafe {
+            let class = objc_getClass(c"NSBitmapImageRep".as_ptr());
+            let selector = sel(
+                c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:\
+                  hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+            );
+            let Some(init) =
+                bitmap_initializer(class, sel(c"instanceMethodForSelector:"), selector)
+            else {
+                return ptr::null_mut();
+            };
+            let alloc = msg_ptr(class, sel(c"alloc"));
+            if alloc.is_null() {
+                return ptr::null_mut();
+            }
+            let rep = init(
+                alloc,
+                selector,
+                ptr::null_mut(),
+                36,
+                36,
+                8,
+                4,
+                ObjcBool::from(true),
+                ObjcBool::from(false),
+                NSDeviceRGBColorSpace,
+                36 * 4,
+                32,
+            );
+            msg_ptr(rep, sel(c"autorelease"))
+        };
+        let data = unsafe { msg_ptr(rep, sel(c"bitmapData")) };
+        if data.is_null() {
+            return ptr::null_mut();
+        }
+
+        // cloak-ui-kit CROWN_13_BLOCKS, top down. Center 6 px squares with 1 px gaps.
+        let mut pixels = [[[0u8; 4]; 36]; 36];
+        let ink = [0, 0, 0, if running { 255 } else { 192 }];
+        let rows: [&[usize]; 3] = [&[0, 2, 4], &[0, 1, 2, 3, 4], &[0, 1, 2, 3, 4]];
+        for (row, columns) in rows.into_iter().enumerate() {
+            let y = 8 + row * 7;
+            for &col in columns {
+                let x = 1 + col * 7;
+                for line in &mut pixels[y..y + 6] {
+                    line[x..x + 6].fill(ink);
+                }
+            }
+        }
+        // The image retains the representation, and the status button retains the image.
+        unsafe {
+            data.cast::<[[[u8; 4]; 36]; 36]>().write(pixels);
+            let image = alloc_init(image_class);
+            if !image.is_null() {
+                set_size(rep, sel(c"setSize:"), NSSize(18.0, 18.0));
+                set_size(image, sel(c"setSize:"), NSSize(18.0, 18.0));
+                msg_void_ptr(image, sel(c"addRepresentation:"), rep);
+            }
+            msg_ptr(image, sel(c"autorelease"))
+        }
     }
 
     fn is_main_thread() -> bool {
@@ -1940,25 +2028,31 @@ mod macos_native_shell {
             if button.is_null() {
                 return;
             }
-            let sym_name = if state.locked {
-                "lock.shield"
-            } else if state.door_running {
-                "crown.fill"
-            } else {
-                "crown"
-            };
             let img_cls = unsafe { objc_getClass(c"NSImage".as_ptr()) };
             let img = if !img_cls.is_null()
-                && let (Some(sym), Some(desc)) = (CfStr::new(sym_name), CfStr::new("Cloak"))
+                && let Some(desc) = CfStr::new("Cloak")
             {
-                let raw = unsafe {
-                    msg_ptr_2(
-                        img_cls,
-                        sel(c"imageWithSystemSymbolName:accessibilityDescription:"),
-                        sym.as_ptr(),
-                        desc.as_ptr(),
-                    )
+                let mut raw = if state.locked {
+                    ptr::null_mut()
+                } else {
+                    unsafe { regents_crown_image(img_cls, state.door_running) }
                 };
+                if !raw.is_null() {
+                    unsafe {
+                        msg_void_ptr(raw, sel(c"setAccessibilityDescription:"), desc.as_ptr())
+                    };
+                } else if let Some(sym) =
+                    CfStr::new(if state.locked { "lock.shield" } else { "crown" })
+                {
+                    raw = unsafe {
+                        msg_ptr_2(
+                            img_cls,
+                            sel(c"imageWithSystemSymbolName:accessibilityDescription:"),
+                            sym.as_ptr(),
+                            desc.as_ptr(),
+                        )
+                    };
+                }
                 if !raw.is_null() {
                     unsafe { msg_void_bool(raw, sel(c"setTemplate:"), true) };
                 }

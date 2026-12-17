@@ -1266,8 +1266,7 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn render_local_archive_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let prefs = self.prefs.read(cx).doc.clone();
-        let ws = self.service.workspace_agent_snapshot();
+        let read_only = self.session.read(cx).locked || self.is_any_break_ui_active(cx);
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
         let import_running = ui.legacy_import_running;
@@ -1279,14 +1278,10 @@ impl WorkspaceWindow {
 
         local_page_shell("local-archive-page")
             .child(page_header(
-                "Backup, Restore & Legacy Chat Continuity",
+                "Backup, Restore & Chat Import",
+                Some("Back up files from approved folders or import chats from Cloak 0.11.5.".into()),
                 Some(
-                    "Encrypted .cloaklibrary v2 archives plus lossless read-only 0.11.5 chat \
-                     history continuity across macOS, Windows, and Linux."
-                        .into(),
-                ),
-                Some(
-                    local_boundary_pill("sh.regents.cloak.library/2", PrivacyBadgeTone::LocalOnly, cx)
+                    local_boundary_pill(".cloaklibrary v1", PrivacyBadgeTone::LocalOnly, cx)
                         .into_any_element(),
                 ),
                 cx,
@@ -1339,7 +1334,7 @@ impl WorkspaceWindow {
                             "legacy-chat-import-run-btn",
                             pick(import_running, "Importing…", "Import Legacy Chats"),
                             Btn::Primary,
-                            import_running || self.session.read(cx).locked || self.is_any_break_ui_active(cx),
+                            import_running || read_only,
                         ),
                         cx.listener(move |this, _, _, cx| {
                             let path_val = path_for_btn
@@ -1362,31 +1357,21 @@ impl WorkspaceWindow {
             })
             .child(action_group(
                 "archive-v2-group",
-                "Portable Encrypted Archive v2 (.cloaklibrary)",
-                Some(
-                    "AES-256-GCM + PBKDF2-HMAC-SHA256 archive wire-compatible across macOS, Windows, and Linux."
-                        .into(),
-                ),
+                "Encrypted Folder Archives",
+                Some("Each .cloaklibrary v1 archive contains only the indexed files from one approved folder.".into()),
                 [
                     action_row(
-                        "Export Encrypted Intelligence Archive v2",
-                        format!(
-                            "Coming soon — not yet wired. Will include approved Library files, {}, \
-                             {}, {}, Recipes, and optional Private Inbox.",
-                            human_plural(prefs.items.len(), "AI Profile item", "AI Profile items"),
-                            human_plural(prefs.guides.len(), "guide", "guides"),
-                            human_plural(ws.grants.len(), "project grant", "project grants"),
-                        ),
-                        ("archive-v2-export", "Coming soon", Btn::Primary, true),
-                        cx.listener(|_, _, _, _| {}),
+                        "Export a Folder",
+                        "Set a passphrase and keep it for when you restore the files.",
+                        ("archive-v2-export", "Export in Files & Search", Btn::Primary, read_only),
+                        cx.listener(|this, _, _, cx| this.navigate_local_page(LocalPage::Library, cx)),
                         cx,
                     ),
                     action_row(
-                        "Restore from .cloaklibrary v1 / v2",
-                        "Coming soon — not yet wired. Will verify AAD authenticity and preview \
-                         path conflicts before touching any existing local files.",
-                        ("archive-v2-restore", "Coming soon", Btn::Ghost, true),
-                        cx.listener(|_, _, _, _| {}),
+                        "Restore a Folder",
+                        "Enter the archive passphrase and choose where to create the new folder.",
+                        ("archive-v2-restore", "Restore in Files & Search", Btn::Ghost, read_only),
+                        cx.listener(|this, _, _, cx| this.navigate_local_page(LocalPage::Library, cx)),
                         cx,
                     ),
                 ],
