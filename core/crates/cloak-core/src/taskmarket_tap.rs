@@ -680,11 +680,12 @@ impl TaskmarketController {
         let rec = self.current_tap_record()?;
         let key_id = rec
             .key_id
+            .clone()
             .filter(|s| rec.verified && !s.trim().is_empty())?;
         let pkcs8_der = B64_STD.decode(rec.pkcs8_der_b64.as_bytes()).ok()?;
         Some(TapSigningMaterial {
             key_id,
-            signature_agent: rec.signature_agent,
+            signature_agent: rec.signature_agent.clone(),
             pkcs8_der: Zeroizing::new(pkcs8_der),
         })
     }
