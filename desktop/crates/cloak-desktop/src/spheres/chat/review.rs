@@ -17,8 +17,8 @@ use cloak_desktop_service::{
     StagedFileEdit, StagedFileStatus, StagedPatch, is_check_report_stale,
 };
 use cloak_ui_kit::{
-    NoticeTone, banner, card_box, col, human_plural, middle_truncate, pick, section_heading_sm,
-    section_heading_xs, wrap_bar,
+    NoticeTone, banner, card_box, col, human_plural, middle_truncate, pick, row_wrap,
+    section_heading_sm, section_heading_xs, wrap_bar,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -131,10 +131,11 @@ pub(crate) fn render_review_card(
     );
     let file_rows = patch.edits.iter().enumerate().map(|(index, edit)| {
         let open = before_after_path == Some(edit.rel_path.as_str());
-        render_staged_file_row(index, edit, open, view_ctx, cx)
+        col()
+            .gap_1()
+            .child(render_staged_file_row(index, edit, open, view_ctx, cx))
+            .when(open, |row| row.child(render_before_after_panel(edit, cx)))
     });
-    let selected_before_after =
-        before_after_path.and_then(|path| patch.edits.iter().find(|edit| edit.rel_path == path));
     let sources_text = if patch.citations.is_empty() {
         "Sources: Granted project files".to_owned()
     } else {
@@ -150,8 +151,6 @@ pub(crate) fn render_review_card(
     };
     let exact_label = pick(show_exact, "Hide exact changes", "Show exact changes");
     card_box("chat-review-card", cx)
-        .max_h(px(380.))
-        .overflow_hidden()
         .child(
             wrap_bar()
                 .items_start()
@@ -159,6 +158,7 @@ pub(crate) fn render_review_card(
                 .child(
                     v_flex()
                         .flex_1()
+                        .flex_basis(px(220.))
                         .min_w_0()
                         .gap_0p5()
                         .child(section_heading_sm(patch.headline.clone()))
@@ -173,19 +173,10 @@ pub(crate) fn render_review_card(
                     },
                 )),
         )
-        .child(
-            col()
-                .id("chat-review-card-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(status)
-                .child(col().gap_1().children(file_rows))
-                .when_some(selected_before_after, |el, edit| {
-                    el.child(render_before_after_panel(edit, cx))
-                })
-                .when(show_exact, |el| el.child(render_exact_diff_panel(ui, cx))),
-        )
+        .child(status)
+        .when(show_exact, |el| el.child(render_exact_diff_panel(ui, cx)))
+        // Share the outer scroll so a wheel event never advances two lists at once.
+        .child(col().gap_1().children(file_rows))
         .child(render_guest_check_section(
             thread, patch, grant, view_ctx, cx,
         ))
@@ -225,6 +216,7 @@ fn render_staged_file_row(
         .child(
             h_flex()
                 .flex_1()
+                .flex_basis(px(220.))
                 .min_w_0()
                 .gap_2()
                 .items_center()
@@ -320,10 +312,8 @@ fn render_exact_diff_panel(ui: &Entity<ChatUiState>, cx: &App) -> Stateful<Div> 
                 .justify_between()
                 .gap_2()
                 .flex_wrap()
-                .child(section_heading_xs(
-                    "Exact host-generated diff (gpui-component Diff)",
-                ))
-                .child(h_flex().gap_1().children(mode_btns).child(wrap)),
+                .child(section_heading_xs("Exact changes"))
+                .child(row_wrap().gap_1().children(mode_btns).child(wrap)),
         )
         .child(
             div()
@@ -582,15 +572,11 @@ fn render_guest_check_section(
                             }
                         });
                     });
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .items_center()
+                wrap_bar()
                     .child(setup)
-                    .child(muted_xs(
-                        "Pending review stays preserved; reading, review, apply, and undo remain available.",
-                        cx,
-                    ))
+                    .child(
+                        muted_xs("Your changes are still available for review.", cx).max_w_full(),
+                    )
                     .into_any_element()
             } else {
                 let msg = unavailable_host_footer_note(host_os, apple_silicon_host);
@@ -652,7 +638,8 @@ fn render_before_after_panel(edit: &StagedFileEdit, cx: &App) -> Stateful<Div> {
     let pane = |id: &'static str, label: &str, text: &str| {
         v_flex()
             .flex_1()
-            .min_w(px(220.))
+            .flex_basis(px(220.))
+            .min_w_0()
             .p_2()
             .gap_1()
             .rounded_sm()
@@ -664,6 +651,7 @@ fn render_before_after_panel(edit: &StagedFileEdit, cx: &App) -> Stateful<Div> {
     };
     wrap_bar()
         .id("chat-before-after-panel")
+        .items_start()
         .child(pane("chat-ba-before", "Before", &edit.original_text))
         .child(pane("chat-ba-after", "After", &edit.proposed_text))
 }
