@@ -8,6 +8,7 @@ mod schema;
 mod tabs_primary;
 mod tabs_system;
 mod theme;
+mod verification;
 
 #[cfg(target_os = "macos")]
 pub(crate) use self::schema::AppIconVisibility;
@@ -437,34 +438,6 @@ impl WorkspaceWindow {
                     cx,
                 ))
             })
-            .when_some(save_error, |el, err| {
-                el.child(self.dismissible_banner(
-                    ("settings-save-error", "settings-save-error-dismiss"),
-                    (NoticeTone::ErrorRed, "Settings Not Saved", err),
-                    |this, cx| this.update_settings_ui(cx, |s| s.d.save_error = None),
-                    cx,
-                ))
-            })
-            .when_some(status_banner, |el, msg| {
-                el.child(self.dismissible_banner(
-                    ("settings-status-banner", "settings-status-dismiss"),
-                    (NoticeTone::InfoBlue, "Settings Notice", msg),
-                    |this, cx| this.update_settings_ui(cx, |s| s.d.status_banner = None),
-                    cx,
-                ))
-            })
-            .when_some(pending_ext, |el, ext| {
-                el.child(self.render_external_browser_confirm_card(
-                    ExternalConfirmOrigin::Settings,
-                    narrow,
-                    &sess,
-                    &ext,
-                    |this, msg, cx| {
-                        this.update_settings_ui(cx, |s| s.d.status_banner = msg);
-                    },
-                    cx,
-                ))
-            })
             .child(detail_body);
 
         let detached = !matches!(self.settings_presentation, Presentation::Inline);
@@ -539,6 +512,55 @@ impl WorkspaceWindow {
             .min_h_0()
             .when(!narrow, |col| col.h_full())
             .child(toolbar)
+            .when(
+                pending_ext.is_some() || save_error.is_some() || status_banner.is_some(),
+                |col| {
+                    col.child(
+                        v_flex()
+                            .id("settings-notices")
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .max_h(window.viewport_size().height * 0.38)
+                            .overflow_y_scroll()
+                            .gap_2()
+                            .px(px(if narrow { 12. } else { 20. }))
+                            .py(px(10.))
+                            .when_some(pending_ext, |el, ext| {
+                                el.child(self.render_external_browser_confirm_card(
+                                    ExternalConfirmOrigin::Settings,
+                                    narrow,
+                                    &sess,
+                                    &ext,
+                                    |this, msg, cx| {
+                                        this.update_settings_ui(cx, |s| s.d.status_banner = msg);
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .when_some(save_error, |el, err| {
+                                el.child(self.dismissible_banner(
+                                    ("settings-save-error", "settings-save-error-dismiss"),
+                                    (NoticeTone::ErrorRed, "Settings Not Saved", err),
+                                    |this, cx| {
+                                        this.update_settings_ui(cx, |s| s.d.save_error = None)
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .when_some(status_banner, |el, msg| {
+                                el.child(self.dismissible_banner(
+                                    ("settings-status-banner", "settings-status-dismiss"),
+                                    (NoticeTone::InfoBlue, "Settings Notice", msg),
+                                    |this, cx| {
+                                        this.update_settings_ui(cx, |s| s.d.status_banner = None)
+                                    },
+                                    cx,
+                                ))
+                            }),
+                    )
+                },
+            )
             .child(
                 v_flex()
                     .id((
@@ -1168,6 +1190,33 @@ impl WorkspaceWindow {
             )
             .into_any_element(),
         ]
+    }
+
+    fn settings_link(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        url: &'static str,
+        style: BtnStyle,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        self.action_btn(
+            id,
+            label,
+            style,
+            self.is_any_break_ui_active(cx),
+            move |this, w, cx| {
+                let offline = this.session.read(cx).offline_session_enforced;
+                let _ = this.open_shared_external_browser_confirm(
+                    ExternalConfirmOrigin::Settings,
+                    url,
+                    offline,
+                    w,
+                    cx,
+                );
+            },
+            cx,
+        )
     }
 
     pub(super) fn action_btn(

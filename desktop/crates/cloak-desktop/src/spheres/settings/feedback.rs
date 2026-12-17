@@ -1,8 +1,5 @@
 //! Local drafts stay in the Settings window. Only explicit actions can copy or export a report.
-use super::{
-    BtnStyle, ExternalConfirmOrigin, SettingsGlobal, group_rows, settings_pane,
-    tabs_primary::settings_section,
-};
+use super::{BtnStyle, SettingsGlobal, group_rows, settings_pane, tabs_primary::settings_section};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::{diagnostics::redact_diagnostic_text, scrub_engine::ScrubEngine};
 use cloak_ui_kit::{BreakUiMode, LucideIcon, format_bytes, lucide_icon};
@@ -177,29 +174,6 @@ impl WorkspaceWindow {
                     cx.write_to_clipboard(ClipboardItem::new_string(text.into()))
                 })
         };
-        let link = |id: &'static str,
-                    label: &'static str,
-                    url: &'static str,
-                    style,
-                    cx: &mut Context<Self>| {
-            self.action_btn(
-                id,
-                label,
-                style,
-                preview,
-                move |this, w, cx| {
-                    let offline = this.session.read(cx).offline_session_enforced;
-                    let _ = this.open_shared_external_browser_confirm(
-                        ExternalConfirmOrigin::Settings,
-                        url,
-                        offline,
-                        w,
-                        cx,
-                    );
-                },
-                cx,
-            )
-        };
         let agent = format!(
             "Help me prepare feedback on Cloak {version} for {BOARD}. Ask what I was doing, what happened and what I expected. Leave out keys, passwords, wallet addresses and chat text. Show me the draft before posting."
         );
@@ -222,7 +196,7 @@ impl WorkspaceWindow {
                 },
                 cx,
             ))
-            .child(link(
+            .child(self.settings_link(
                 "fb-link-patchbay",
                 "Open Patchbay…",
                 BOARD,
@@ -254,8 +228,8 @@ impl WorkspaceWindow {
             .child(settings_section("settings-group-feedback-links","Contact",None,[
                 action_row(narrow,"Post on regents.sh/patchbay board","regents.sh/patchbay/cloak",board,cx),
                 action_row(narrow,"Email",EMAIL,email,cx),
-                action_row(narrow,"X","x.com/regents_sh",link("fb-link-x","Open…","https://x.com/regents_sh",BtnStyle::Default,cx),cx),
-                action_row(narrow,"GitHub","github.com/regents-ai/cloak",link("fb-link-github","Open…","https://github.com/regents-ai/cloak",BtnStyle::Default,cx),cx),
+                action_row(narrow,"X","x.com/regents_sh",self.settings_link("fb-link-x","Open…","https://x.com/regents_sh",BtnStyle::Default,cx),cx),
+                action_row(narrow,"GitHub","github.com/regents-ai/cloak",self.settings_link("fb-link-github","Open…","https://github.com/regents-ai/cloak",BtnStyle::Default,cx),cx),
             ],cx))
             .child(div().px(px(10.)).text_size(px(11.)).line_height(px(14.)).text_color(cx.theme().muted_foreground)
                 .child("Patchbay, X and GitHub are public. Leave out keys, recovery phrases, wallet addresses and chats."))

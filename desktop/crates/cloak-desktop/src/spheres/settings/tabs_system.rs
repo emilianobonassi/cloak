@@ -1,8 +1,8 @@
 //! System Settings tabs (7–10): Status & Proofs, Advanced, Developer, Feedback.
 
 use super::schema::{
-    Fingerprint, RuntimePackGroup, SettingsGlobal, SettingsInputField, SettingsTab,
-    effective_formal_spec_rows, profile_wire_str, receipt_schema_version_label,
+    RuntimePackGroup, SettingsGlobal, SettingsInputField, SettingsTab, effective_formal_spec_rows,
+    profile_wire_str, receipt_schema_version_label,
 };
 use super::tabs_primary::{door_gateway_short_status, settings_section};
 use super::{
@@ -135,7 +135,7 @@ const fn map_pack_group(group: RuntimePackGroup) -> SharedPackGroup {
     }
 }
 
-fn label_row(title: &'static str, trailing: impl IntoElement) -> AnyElement {
+pub(super) fn label_row(title: &'static str, trailing: impl IntoElement) -> AnyElement {
     h_flex()
         .w_full()
         .min_w_0()
@@ -497,7 +497,6 @@ impl WorkspaceWindow {
         let bundle = st.d.verified_bundle.clone();
         let show_proofs = st.d.show_proofs;
         let technical = st.d.show_technical;
-        let fingerprint = st.d.fingerprint.clone();
         let door = self.service.door_gateway_snapshot();
         let port = door.bound_port.unwrap_or(door.configured_port);
         let door_label = door_gateway_short_status(&door);
@@ -541,8 +540,8 @@ impl WorkspaceWindow {
 
         let mut bundle_rows = vec![row(
             narrow,
-            "Export & Verify Canonical Receipt Bundle",
-            "Builds a redacted observation bundle and checks its canonical SHA-256 digest.",
+            "Verify a sample receipt bundle",
+            "Uses a local example to check the receipt format and digest. No chat or provider activity is included.",
             self.action_btn(
                 "settings-verify-trust-bundle",
                 "Build & Verify Bundle",
@@ -550,7 +549,10 @@ impl WorkspaceWindow {
                 false,
                 |this, _, cx| {
                     let prof = this.session.read(cx).security_profile;
-                    this.update_settings_ui(cx, |s| s.generate_and_verify_trust_bundle(prof));
+                    let release = crate::updater::current_bundle_identity(cx).display_version();
+                    this.update_settings_ui(cx, |s| {
+                        s.generate_and_verify_trust_bundle(prof, release)
+                    });
                 },
                 cx,
             ),
@@ -680,58 +682,7 @@ impl WorkspaceWindow {
             ],
             cx,
         );
-        // Hash once on first visit, off the UI thread. Reopening the pane uses the
-        // same executable and can reuse the result for this session.
-        if matches!(fingerprint, Fingerprint::Idle) {
-            SettingsGlobal::mutate_ui(&self.window_id, &db_path, cx, |ui| {
-                ui.d.fingerprint = Fingerprint::Calculating
-            });
-            cx.spawn(async move |owner, cx| {
-                let fingerprint = cx
-                    .background_executor()
-                    .spawn(async move {
-                        std::env::current_exe()
-                            .and_then(|path| cloak_core::trust_bundle::sha256_file_hex(&path))
-                            .map(Fingerprint::Ready)
-                            .unwrap_or(Fingerprint::Unavailable)
-                    })
-                    .await;
-                let _ = owner.update(cx, |ws, cx| {
-                    ws.update_settings_ui(cx, |s| s.d.fingerprint = fingerprint)
-                });
-            })
-            .detach();
-        }
-        let value = match fingerprint {
-            Fingerprint::Idle | Fingerprint::Calculating => {
-                quiet_value("Calculating…", cx).into_any_element()
-            }
-            Fingerprint::Unavailable => quiet_value("Unavailable", cx).into_any_element(),
-            Fingerprint::Ready(hash) => h_flex()
-                .gap_1()
-                .items_center()
-                .min_w_0()
-                .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.))
-                        .child(middle_truncate(&hash, if narrow { 12 } else { 36 })),
-                )
-                .child(
-                    Button::new("settings-fingerprint")
-                        .ghost()
-                        .xsmall()
-                        .disabled(break_mode != BreakUiMode::Normal)
-                        .accessibility_label("Copy fingerprint")
-                        .tooltip(format!("Copy fingerprint · {hash}"))
-                        .child(lucide_icon(LucideIcon::Copy, 13.))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(hash.clone()))
-                        }),
-                )
-                .into_any_element(),
-        };
-        let verify_rows = [label_row("Fingerprint", value)];
+        let verify_rows = self.verification_rows(narrow, cx);
         settings_pane("settings-pane-status-proofs")
             .when(!door.rewrite.model_installed, |el| {
                 el.children(self.status_model(cx))
@@ -758,7 +709,7 @@ impl WorkspaceWindow {
                 "settings-group-encryption",
                 "Encryption",
                 None,
-                [label_row("NEAR", quiet_value("No session evidence", cx))],
+                [label_row("NEAR", quiet_value("None yet", cx))],
                 cx,
             ))
             .child(self.action_btn(

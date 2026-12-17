@@ -366,7 +366,7 @@ pub const SETTINGS_SEARCH_INDEX: &[SearchHit] = &[
         "Trust & Proofs Bundle & Formal Catalog",
         "Verify canonical SHA-256 receipt bundles and inspect formal verification specs",
         SettingsTab::StatusAndProofs,
-        "proof trust receipt tla z3 lean formal status",
+        "proof trust receipt tla z3 lean formal status fingerprint apple signature release key compare terminal commands",
     ),
     (
         "search.port",
@@ -858,15 +858,6 @@ pub struct VerifiedBundleSummary {
     pub pretty_preview: String,
 }
 
-#[derive(Clone, Default)]
-pub(super) enum Fingerprint {
-    #[default]
-    Idle,
-    Calculating,
-    Ready(String),
-    Unavailable,
-}
-
 /// Defaultable transient per-window state (no duplicated persisted preferences).
 #[derive(Default)]
 pub struct SettingsTransient {
@@ -885,7 +876,8 @@ pub struct SettingsTransient {
     pub restore_confirm_open: bool,
     pub show_proofs: bool,
     pub show_technical: bool,
-    pub(super) fingerprint: Fingerprint,
+    pub(super) verification: super::verification::Verification,
+    pub(super) show_commands: bool,
     #[cfg(target_os = "macos")]
     pub(super) login_item: cloak_platform::macos::LoginItem,
     pub pack_notice: Option<String>,
@@ -1215,7 +1207,7 @@ impl SettingsUiState {
         }
     }
 
-    pub fn generate_and_verify_trust_bundle(&mut self, profile: SecurityProfile) {
+    pub fn generate_and_verify_trust_bundle(&mut self, profile: SecurityProfile, release: String) {
         let now = chrono::Utc::now();
         let entry = ReceiptEntry {
             degraded_notice: None,
@@ -1226,7 +1218,7 @@ impl SettingsUiState {
             outgoing_text_sha256: "0".repeat(64),
             phala: None,
             prior_turn_count: 0,
-            provider_evidence_note: Some("Local-only verification snapshot".into()),
+            provider_evidence_note: Some("Sample entry for local receipt verification".into()),
             provider_name: "Local".into(),
             receipt_id: ReceiptId::new(Uuid::new_v4()),
             replaced_kinds: Vec::new(),
@@ -1244,7 +1236,7 @@ impl SettingsUiState {
             apple_team_id: None,
             binary_sha256: None,
             pq_key_fingerprint: None,
-            release: "gpui-1.0.0".into(),
+            release,
             security_profile: profile_wire_str(profile).into(),
         };
         if let Ok(bundle) = ReceiptBundle::build(vec![entry], build, None, now)
@@ -2034,6 +2026,12 @@ impl SettingsGlobal {
             ui.inputs = None;
             ui.input_subs.clear();
             ui.d.recording_shortcut_id = None;
+            if matches!(
+                ui.d.pending_external_browser,
+                Some((ExternalConfirmOrigin::Settings, _))
+            ) {
+                ui.d.pending_external_browser = None;
+            }
         }
     }
 
