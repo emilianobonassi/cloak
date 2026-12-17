@@ -91,7 +91,10 @@ struct SettingsView: View {
             func matches(provider tab: CloudProviderTab, selected: Set<CloudPrivacyTag>) -> Bool { selected.isEmpty || modes(for: tab).contains { $0.runnable && selected.isSubset(of: $0.enforcedSet) } }
             func displayMode(for tab: CloudProviderTab, selected: Set<CloudPrivacyTag>) -> Mode? {
                 let r = modes(for: tab).filter(\.runnable)
-                return (!selected.isEmpty ? r.first(where: { selected.isSubset(of: $0.enforcedSet) }) : nil) ?? r.first
+                let picked = !selected.isEmpty
+                    ? r.first(where: { selected.isSubset(of: $0.enforcedSet) })
+                    : nil
+                return picked ?? r.first ?? modes(for: tab).first
             }
         }
         @MainActor private static var cachedContext: Context?

@@ -319,7 +319,7 @@ struct WalletsPane: View {
         case .openRouter: settings.openrouterRequireZDR ? "ZDR pinned · API key" : "Multi-host router · API key"
         case .engy: settings.engyRequireZDR ? "Certified ZDR · API key" : "Worker pool · API key"
         case .deepInfra: "Direct OpenAI-compatible host"; case .akashMl: "Direct AkashML host · API key"; case .malibu: "Apple Silicon pool · 1M free tokens/day"
-        case .pearl: "Prepaid USD · Dynamic /models · Global/EU"
+        case .pearl: "Run open-weight inference via Pearl’s API (Global/EU)."
         case .blackthorn: "GPU-only CC + 3-party MPC · No CPU TEE"
         case .gray: "Intel TDX gateway · gCREDIT on MegaETH"
         }
@@ -403,14 +403,13 @@ private struct CloudProviderGalleryCard: View {
     let activeFilter: Set<SettingsView.CloudPrivacyTag>; let previewHovered: Bool
     let isPinned: Bool; let onTogglePin: () -> Void
     let onConfigure: () -> Void; let onOpenWebsite: () -> Void
-    @State private var isHovered = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion; @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let active = previewHovered || isHovered, tags = displayMode?.enforcedTags ?? [.standard]
+        let tags = displayMode?.enforcedTags ?? [.standard]
         let railText = showModeLabel && displayMode != nil ? "Via \(displayMode!.label)" : rail
-        let utilityReserve: CGFloat = provider.websiteURL != nil ? 54 : 28
-        ZStack(alignment: .bottomTrailing) {
+        SphereGalleryCard(title: provider.title, pinned: isPinned, onTogglePin: onTogglePin,
+                          controlsAlignment: .bottomTrailing, previewHovered: previewHovered) { active, controlsWidth in
             Button(action: onConfigure) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 6) {
@@ -428,7 +427,9 @@ private struct CloudProviderGalleryCard: View {
                         HStack(spacing: 4) {
                             Text(verbatim: provider.title).font(.callout.weight(.semibold)).foregroundStyle(.primary).lineLimit(1).truncationMode(.tail)
                             Spacer(minLength: 2)
-                            Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor).opacity(active ? 0.9 : 0)
+                            Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
+                                .font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor)
+                                .opacity(active ? 1 : 0).allowsHitTesting(active)
                         }
                         Text(verbatim: railText).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.tail).fixedSize(horizontal: false, vertical: true).frame(minHeight: 30, alignment: .topLeading).help(railText)
                     }
@@ -440,7 +441,7 @@ private struct CloudProviderGalleryCard: View {
                             CalmStatusLabel(statusPill.0, statusPill.1).fixedSize(horizontal: true, vertical: false)
                         }
                         Spacer(minLength: 4)
-                        Color.clear.frame(width: utilityReserve, height: 22)
+                        Color.clear.frame(width: controlsWidth, height: 22)
                     }
                 }
                 .padding(12).frame(maxWidth: .infinity, minHeight: 146, alignment: .topLeading)
@@ -449,23 +450,14 @@ private struct CloudProviderGalleryCard: View {
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .textSelection(.disabled)
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("Configure \(provider.title)")
             .accessibilityIdentifier("cloak.cloud.configure.\(provider.rawValue)")
-
-            HStack(spacing: 5) {
-                PinToggleButton(pinned: isPinned, title: provider.title, action: onTogglePin)
-                if provider.websiteURL != nil {
-                    Button(action: onOpenWebsite) {
-                        Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold)).foregroundStyle(active ? Color.primary : Color.secondary)
-                            .frame(width: 22, height: 22).background(Color.primary.opacity(active ? 0.11 : 0.055), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }.buttonStyle(.plain).tip("Open \(provider.websiteURL?.host() ?? provider.title) in default browser…").accessibilityLabel("Open \(provider.title) website").accessibilityIdentifier("cloak.cloud.openSite.\(provider.rawValue)")
-                }
+        } website: {
+            if let url = provider.websiteURL {
+                ExternalLinkIconButton(title: provider.title, url: url, action: onOpenWebsite)
+                    .accessibilityIdentifier("cloak.cloud.openSite.\(provider.rawValue)")
             }
-            .padding(.trailing, 12).padding(.bottom, 12)
         }
-        .onHover { isHovered = $0 }.onDisappear { isHovered = false }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
     }
 }
 

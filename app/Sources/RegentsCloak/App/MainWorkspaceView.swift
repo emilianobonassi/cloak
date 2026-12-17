@@ -86,7 +86,7 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         switch self {
         case .overview: "Browse earning runtimes, agent bounties, bio research, and decentralized inference markets."
         case .darkbloom: "Serve idle Apple Silicon compute privately and earn rewards."
-        case .antseed: "Peer-to-peer Colony inference marketplace for buying and selling compute."
+        case .antseed: "Serve local inference with Antseed Colony or route requests to peers."
         case .malibu: "Host Apple Silicon MLX inference on Malibu and monitor live pool capacity."
         case .gray:
             "Supply HTTPS Direct API (Standard v2.9) or BYOC inference on Gray and earn gCREDIT on MegaETH."
@@ -97,15 +97,15 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: "Rent dedicated GPUs with Touch ID Alkahest escrow, hardware checks, and agent tools."
         case .bio: "Bio Protocol research, Molecule Labs data rooms, and local BioEmu2-MLX on Apple Silicon."
         case .yukon: "Browse public benchmarks, inspect local labinius checkouts, and compare scalar leaderboards."
-        case .pearl: "Prepaid USD inference workspace with Global/EU residency, JSON Schema builder, and Touch ID tool approvals."
+        case .pearl: "Run inference on Pearl’s curated open-weight models with local spend caps and approvals."
         }
     }
     var websiteURL: URL? {
         switch self {
         case .overview: nil
         case .imd: URL(string: "https://explorer.imd.fun")
-        case .darkbloom: URL(string: "https://darkbloom.ai")
-        case .antseed: URL(string: "https://antseed.ai")
+        case .darkbloom: URL(string: "https://darkbloom.dev")
+        case .antseed: URL(string: "https://antseed.com")
         case .malibu: URL(string: "https://malibu.tech/host")
         case .gray: URL(string: "https://gray.ai/docs/api-provider-guide")
         case .taskmarket: URL(string: "https://daydreams.systems")
@@ -133,6 +133,8 @@ enum LocalWorkTab: String, CaseIterable, Identifiable {
         case .arkhai: 5
         case .visa: 5
         case .yukon: 6
+        case .darkbloom: 6
+        case .antseed: 4
         case .malibu: 4
         case .gray: 4
         default: 0

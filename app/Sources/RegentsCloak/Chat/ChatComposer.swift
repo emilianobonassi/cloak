@@ -305,6 +305,7 @@ struct Compose: View {
                     Button("Funds…") { chat.showingWallet = true }.controlSize(.small)
                 }
             }
+            .padding(.trailing, 38)
         }
     }
 

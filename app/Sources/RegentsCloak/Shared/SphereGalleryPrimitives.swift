@@ -45,6 +45,78 @@ struct SphereGallerySearchBar: View {
     }
 }
 
+struct SphereGalleryCard<Content: View, Website: View>: View {
+    let title: String
+    let pinned: Bool
+    let onTogglePin: () -> Void
+    var cornerRadius: CGFloat = 12
+    var controlsAlignment: Alignment = .topTrailing
+    var previewHovered = false
+    @ViewBuilder let content: (_ active: Bool, _ controlsWidth: CGFloat) -> Content
+    @ViewBuilder let website: () -> Website
+    @ScaledMetric(relativeTo: .caption2) private var side: CGFloat = 22
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @FocusState private var isFocused: Bool
+
+    @ViewBuilder private var actions: some View {
+        PinToggleButton(pinned: pinned, title: title, action: onTogglePin)
+        website()
+    }
+
+    var body: some View {
+        let active = isHovered || previewHovered || isFocused
+        content(active, side * 2 + 5)
+            .buttonStyle(.plain)
+            .accessibilityActions { if !active { actions } }
+            .overlay(alignment: controlsAlignment) {
+                HStack(spacing: 5) { actions }
+                    .fixedSize().padding(12)
+                    .opacity(active ? 1 : 0).allowsHitTesting(active)
+            }
+            .overlay { if pinned { PinnedCornerNotch(cornerRadius: cornerRadius) } }
+            .focused($isFocused)
+            .onHover { isHovered = $0 }
+            .onDisappear { isHovered = false }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
+    }
+}
+
+private struct PinnedCornerNotch: View {
+    let cornerRadius: CGFloat
+
+    var body: some View {
+        Path { $0.addLines([.zero, CGPoint(x: 11, y: 0), CGPoint(x: 11, y: 11)]) }
+            .fill(Color.accentColor).frame(width: 11, height: 11)
+            .flipsForRightToLeftLayoutDirection(true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
+struct ExternalLinkIconButton: View {
+    let title: String
+    let url: URL
+    let action: () -> Void
+    @ScaledMetric(relativeTo: .caption2) private var side: CGFloat = 22
+    @State private var hovered = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        Button(action: action) {
+            Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true)
+                .font(.caption2.weight(.semibold)).foregroundStyle(hovered ? Color.primary : Color.secondary)
+                .frame(width: side, height: side)
+                .background(Color.primary.opacity(hovered ? 0.11 : 0.055), in: shape)
+                .contentShape(shape)
+        }
+        .buttonStyle(.plain).onHover { hovered = $0 }.onDisappear { hovered = false }
+        .tip("Open \(url.host() ?? url.absoluteString) in default browser…")
+        .accessibilityLabel("Open \(title) website")
+    }
+}
+
 struct PinToggleButton: View {
     let pinned: Bool
     let title: String
@@ -52,15 +124,14 @@ struct PinToggleButton: View {
     @ScaledMetric(relativeTo: .caption2) private var side: CGFloat = 22
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         Button(action: action) {
             Image(systemName: pinned ? "pin.fill" : "pin")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(pinned ? Color.accentColor : Color.secondary)
                 .frame(width: side, height: side)
-                .background(
-                    (pinned ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.055)),
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                )
+                .background(pinned ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.055), in: shape)
+                .contentShape(shape)
         }
         .buttonStyle(.plain)
         .help(pinned ? "Unpin \(title)" : "Pin \(title) to sidebar")

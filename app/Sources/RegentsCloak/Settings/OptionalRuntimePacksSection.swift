@@ -173,7 +173,14 @@ struct OptionalRuntimePacksSection: View {
             let sizeText = CloakByteFormat.string(totalBytes)
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Label("\(overview.readyToUpdatePacks.count) optional \(overview.readyToUpdatePacks.count == 1 ? "pack has an update" : "packs have updates")", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                    let readyN = overview.readyToUpdatePacks.count
+                    let torN = overview.torOptInStalePacks.count
+                    let torNote = torN > 0 ? " (+ \(torN) over Tor)" : ""
+                    let packWord = readyN == 1 ? "pack has an update" : "packs have updates"
+                    Label(
+                        "\(readyN) optional \(packWord)\(torNote)",
+                        systemImage: "arrow.triangle.2.circlepath.circle.fill"
+                    )
                         .font(.callout.weight(.semibold)).foregroundStyle(.orange)
                     Text("Update to match this build’s verified SHA-256 pins, or remove packs you don’t use.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

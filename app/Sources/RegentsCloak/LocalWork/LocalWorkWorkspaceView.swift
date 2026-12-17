@@ -118,7 +118,8 @@ struct LocalWorkWorkspaceView: View {
                         selection: $selection.localWorkTab,
                         darkbloomRunning: darkbloomRunning,
                         antseedRunning: antseedRunning,
-                        malibuRunning: malibuRunning
+                        malibuRunning: malibuRunning,
+                        onOpenFirstPending: { openFirstPendingProposal(for: $0) }
                     )
                     .frame(width: min(sidebarWidth, 280))
                     .background(.bar)
@@ -393,6 +394,22 @@ struct LocalWorkWorkspaceView: View {
 
     private var chatAvailable: Bool { AppDelegate.current?.conversations.isOpen == true }
 
+    private func openFirstPendingProposal(for tab: LocalWorkTab) {
+        let store = UnifiedAgentProposalsStore.shared
+        if let domainID = tab.proposalDomainID,
+           let first = store.snapshot.items.first(where: { $0.domainId == domainID }) {
+            selection.selectedAgentHomeProposalID = first.targetId ?? first.id
+            store.openProposal(
+                first,
+                selection: selection,
+                settings: settings,
+                localSelection: AppDelegate.current?.localWorkspaceSelection
+            )
+            return
+        }
+        selection.localWorkTab = tab
+    }
+
     private func openDraft(_ text: String, from label: String, tab: LocalWorkTab? = nil, onFailure: (() -> Void)? = nil) {
         AppDelegate.current?.openLocalChatWithDraft(text, onFailure: onFailure)
         selection.returnLink = .init(sphere: .localWork, localWorkTabRaw: (tab ?? selection.localWorkTab).rawValue, label: label)
@@ -405,6 +422,7 @@ private struct LocalWorkSidebar: View {
     let darkbloomRunning: Bool
     let antseedRunning: Bool
     let malibuRunning: Bool
+    let onOpenFirstPending: (LocalWorkTab) -> Void
     @State private var showAllApps = true
     @State private var proposals = UnifiedAgentProposalsStore.shared
     @ScaledMetric(relativeTo: .callout) private var iconWidth: CGFloat = 16
@@ -423,19 +441,17 @@ private struct LocalWorkSidebar: View {
     }
 
     var body: some View {
-        let highlighted = LocalWorkTab.integrations.filter {
-            settings.isSphereAppPinned($0.pinKey) || isLive($0) || pendingCount($0) > 0
-        }
+        let pinned = LocalWorkTab.integrations.filter { settings.isSphereAppPinned($0.pinKey) }
         ScrollView {
             VStack(alignment: .leading, spacing: 3) {
                 sidebarButton(.overview, isLive: false, pending: 0)
-                if !highlighted.isEmpty {
-                    Text("Pinned & Active")
+                if !pinned.isEmpty {
+                    Text("Pinned")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                         .padding(.leading, 10)
                         .padding(.top, 10)
-                    ForEach(highlighted) { tab in
+                    ForEach(pinned) { tab in
                         sidebarButton(tab, isLive: isLive(tab), pending: pendingCount(tab), pinnedSection: true)
                     }
                 }
@@ -471,42 +487,52 @@ private struct LocalWorkSidebar: View {
         let (symbol, axID) = tab.button
         let resolvedAxID = pinnedSection ? "cloak.localWork.pinned.\(tab.id)" : axID
         let active = selection == tab
-        return Button { selection = tab } label: {
-            HStack(spacing: 8) {
-                if let asset = tab.logoAsset {
-                    BrandLogoView(asset: asset, size: 15).frame(width: iconWidth)
-                } else {
-                    Image(systemName: symbol).frame(width: iconWidth)
+        return HStack(spacing: 4) {
+            Button { selection = tab } label: {
+                HStack(spacing: 8) {
+                    if let asset = tab.logoAsset {
+                        BrandLogoView(asset: asset, size: 15).frame(width: iconWidth)
+                    } else {
+                        Image(systemName: symbol).frame(width: iconWidth)
+                    }
+                    Text(verbatim: tab.rawValue)
+                        .lineLimit(1)
+                        .help(tab.rawValue)
+                    Spacer(minLength: 4)
                 }
-                Text(verbatim: tab.rawValue)
-                    .lineLimit(1)
-                    .help(tab.rawValue)
-                Spacer(minLength: 4)
-                if pending > 0 {
-                    let pendingTip = TaskmarketHelpers.plural(pending, "pending proposal")
-                    Text(pending > 99 ? "99+" : "\(pending)")
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(.orange)
-                        .help(pendingTip)
-                        .accessibilityLabel(pendingTip)
-                } else if isLive {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
-                        .accessibilityLabel("Running")
-                }
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .font(.callout.weight(active ? .semibold : .regular))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .foregroundStyle(active ? Color.accentColor : .primary)
-            .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(resolvedAxID)
+            .accessibilityAddTraits(active ? .isSelected : [])
+            if pending > 0 {
+                let pendingTip = pending == 1
+                    ? "Open pending proposal"
+                    : "Open first of \(pending) pending proposals"
+                Button { onOpenFirstPending(tab) } label: {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 7, height: 7)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(pendingTip)
+                .accessibilityLabel(pendingTip)
+            } else if isLive {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 6, height: 6)
+                    .accessibilityLabel("Running")
+            }
         }
-        .buttonStyle(.tactile(cornerRadius: 7))
-        .accessibilityIdentifier(resolvedAxID)
-        .accessibilityAddTraits(active ? .isSelected : [])
+        .font(.callout.weight(active ? .semibold : .regular))
+        .padding(.leading, 10)
+        .padding(.trailing, 8)
+        .foregroundStyle(active ? Color.accentColor : .primary)
+        .background(active ? Color.accentColor.opacity(0.13) : .clear, in: RoundedRectangle(cornerRadius: 7))
     }
 }
 
@@ -682,11 +708,23 @@ private struct WorkIntegrationCard: View {
     let onTogglePin: () -> Void
     let onOpen: () -> Void
     let onExternalURL: (URL) -> Void
-    @State private var isHovered = false
     @ScaledMetric(relativeTo: .callout) private var iconBoxSize: CGFloat = 30
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        SphereGalleryCard(title: tab.rawValue, pinned: isPinned, onTogglePin: onTogglePin) { active, controlsWidth in
+            Button(action: onOpen) { label(active: active, controlsWidth: controlsWidth) }
+        } website: {
+            if let url = tab.websiteURL {
+                ExternalLinkIconButton(title: tab.rawValue, url: url) { onExternalURL(url) }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("cloak.localWork.card.\(tab.id)")
+    }
+
+    private func label(active: Bool, controlsWidth: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
                 Group {
                     if let asset = tab.logoAsset {
@@ -703,16 +741,7 @@ private struct WorkIntegrationCard: View {
                     Text(verbatim: tab.rawValue).font(.headline).lineLimit(1).help(tab.rawValue)
                     Text(verbatim: tab.category.rawValue).font(.caption2).foregroundStyle(.secondary).lineLimit(1).help(tab.category.rawValue)
                 }.frame(minWidth: 0, alignment: .leading)
-                Spacer(minLength: 4)
-                PinToggleButton(pinned: isPinned, title: tab.rawValue, action: onTogglePin)
-                if let url = tab.websiteURL {
-                    Button { onExternalURL(url) } label: {
-                        Image(systemName: "arrow.up.forward").font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(5)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Open \(url.host ?? url.absoluteString) in your default browser")
-                    .accessibilityLabel("Open \(tab.rawValue) website")
-                }
+                Spacer(minLength: controlsWidth)
             }
             Text(verbatim: tab.subtitle)
                 .font(.callout).foregroundStyle(.secondary).lineLimit(3)
@@ -734,23 +763,16 @@ private struct WorkIntegrationCard: View {
                     }
                 }
             } trailing: {
-                Button("Open", action: onOpen).buttonStyle(.cloakPush).controlSize(.small).fixedSize().opacity(isHovered ? 1 : 0.82)
+                Text("Open").font(.caption.weight(.medium)).fixedSize()
+                    .padding(.horizontal, 9).padding(.vertical, 3.5)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .opacity(active ? 1 : 0).allowsHitTesting(active)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.primary.opacity(isHovered ? 0.065 : 0.035))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(isHovered ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .onTapGesture(perform: onOpen)
-        .onHover { isHovered = $0 }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("cloak.localWork.card.\(tab.id)")
+        .background(Color.primary.opacity(active ? 0.065 : 0.035), in: shape)
+        .overlay(shape.strokeBorder(active ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08)))
+        .contentShape(shape)
     }
 }

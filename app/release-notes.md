@@ -1,5 +1,5 @@
-Cloak 0.11.6 for Mac
+Cloak 0.11.7 for Mac
 
-- 12 spotlights: Pearl 10x, Antseed 10x, NEAR, Venice, Surplus, Darkbloom, Taskmarket, Yukon, POIDH, Zcash, RAILGUN, Zama.
-- Adds Blackthorn, Gray.ai, Monerium, Gnosis VPN, SIWA MCP, Visa, plus Malibu, Arkhai, Bio, Aztec & Tacit 10x.
-- 165 MCP tools, 23 domains, 22 routes, 21 Lean 4 proofs, uncensored filter, feedback alerts & 14 CVE fixes.
+- Cleaner gallery cards: pin, link, and Open show on hover; pinned items show a blue top-right notch.
+- Sidebar shows Pinned items only; pending items show a blue dot that jumps to the first notification.
+- Updated Antseed Colony & Pearl inference copy, plus Chat, Cloud, Antseed icon, and update-banner fixes.

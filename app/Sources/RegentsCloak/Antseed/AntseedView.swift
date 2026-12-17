@@ -483,14 +483,20 @@ private struct AntseedHeader: View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 8, minSpacer: 8) {
-                    Label("Antseed", systemImage: "leaf.fill").font(.title2.weight(.semibold)).tint(.green)
+                    HStack(spacing: 8) {
+                        BrandLogoView(asset: .antseed, size: 22)
+                        Text("Antseed").font(.title2.weight(.semibold))
+                    }
                 } trailing: {
                     TMFlowLayout(spacing: 6) {
                         ExternalPillLink(title: "antseed.com", url: Antseed.site, tip: "Open antseed.com") { EmptyView() }
                         ExternalPillLink(title: "GitHub", url: Antseed.sourcePage, tip: "Open Antseed on GitHub") { EmptyView() }
                     }
                 }
-                Text("Share a model with a Colony pool or use the peer marketplace.").font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("Serve local inference with an Antseed Colony pool, or route across the peer marketplace.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }.padding(.vertical, 2)
         }
     }

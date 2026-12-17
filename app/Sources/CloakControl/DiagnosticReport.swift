@@ -39,6 +39,7 @@ public enum DiagnosticReport {
             let ext = url.pathExtension.lowercased()
             let lower = url.lastPathComponent.lowercased()
             guard (ext == "ips" || ext == "crash"),
+                  !(isProdApp && lower.hasPrefix("cloak-desktop")),
                   crashPrefixes.contains(where: { lower.hasPrefix($0) }),
                   let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
                   values.isRegularFile == true,

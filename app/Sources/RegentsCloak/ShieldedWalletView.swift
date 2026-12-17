@@ -452,10 +452,11 @@ private struct PrivateRailCatalogCard: View {
     let onTogglePin: () -> Void
     let onOpen: () -> Void
     let onExternalURL: (URL) -> Void
-    @State private var isHovered = false
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        SphereGalleryCard(title: item.rail.rawValue, pinned: isPinned, onTogglePin: onTogglePin,
+                          cornerRadius: 10) { active, controlsWidth in
             Button(action: onOpen) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .top, spacing: 10) {
@@ -471,7 +472,7 @@ private struct PrivateRailCatalogCard: View {
                                 flexible: true
                             )
                         }
-                        Spacer(minLength: 28)
+                        Spacer(minLength: controlsWidth)
                     }
                     Text(verbatim: item.subtitle)
                         .font(.caption)
@@ -480,60 +481,27 @@ private struct PrivateRailCatalogCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .help(item.subtitle)
                     Spacer(minLength: 0)
-                    HStack(spacing: 8) {
-                        HStack(spacing: 4) {
-                            Text("Open").font(.caption.weight(.semibold))
-                            Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 10).padding(.vertical, 4)
-                        .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        Spacer(minLength: 0)
-                        if item.websiteURL != nil { Color.clear.frame(width: 72, height: 22) }
+                    HStack(spacing: 4) {
+                        Text("Open").font(.caption.weight(.semibold))
+                        Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold))
                     }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                    .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .opacity(active ? 1 : 0).allowsHitTesting(active)
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, minHeight: 140, alignment: .topLeading)
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(isHovered ? Color.primary.opacity(0.06) : Color.primary.opacity(0.03))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(
-                            isHovered ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08),
-                            lineWidth: 1
-                        )
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10))
+                .background(Color.primary.opacity(active ? 0.06 : 0.03), in: shape)
+                .overlay(shape.strokeBorder(active ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.08)))
+                .contentShape(shape)
                 .textSelection(.disabled)
             }
-            .buttonStyle(.plain)
-            .overlay(alignment: .topTrailing) {
-                PinToggleButton(pinned: isPinned, title: item.rail.rawValue, action: onTogglePin)
-                    .padding(10)
-            }
-
+        } website: {
             if let url = item.websiteURL {
-                Button {
-                    onExternalURL(url)
-                } label: {
-                    HStack(spacing: 3) {
-                        Text("Website")
-                        Image(systemName: "arrow.up.right").flipsForRightToLeftLayoutDirection(true).font(.caption2.weight(.semibold))
-                    }
-                }
-                .buttonStyle(.cloakPush)
-                .controlSize(.small)
-                .fixedSize()
-                .padding(.trailing, 14)
-                .padding(.bottom, 14)
+                ExternalLinkIconButton(title: item.rail.rawValue, url: url) { onExternalURL(url) }
             }
         }
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .onDisappear { isHovered = false }
     }
 }
 enum ShieldedWalletTab: String, CaseIterable, Identifiable {

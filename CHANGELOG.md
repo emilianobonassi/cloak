@@ -4,6 +4,14 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+## v0.11.7 (macOS Stable + Beta Polish Release) — 2026-12-17
+
+Quick macOS polish release atop `0.11.6 (1634)` updating gallery cards, sidebar notifications, and integration copy before the GPUI rollout (Windows and Linux remain on `0.11.5` Beta prereleases).
+
+- **Sphere Gallery card redesign (Cloud, Work, Private & Regents):** Pin toggle, external link arrow (with a matching rounded-square button hitbox), and Open action now appear only on card hover (respecting Reduce Motion and preserving card-click navigation and external-URL confirmation). Pinned cards always display a blue accent notch in the upper-right corner.
+- **Work sidebar `Pinned` & notification dot:** Renamed `Pinned & Active` to `Pinned` (showing only explicitly pinned items). Integrations with pending proposals now show a blue notification dot; clicking jumps directly to the first pending notification/proposal for review.
+- **Antseed & Pearl copy and UI polish:** Updated Antseed copy to lead with serving inference with Antseed Colony (replacing the hero leaf glyph with the Antseed logo and aligning `antseed.com` / `darkbloom.dev` links), updated Pearl copy to lead with running open-weight inference, aligned Chat `ETH deposit` setup card width and footer clearance beside the feedback button, preserved `Anon Inference` privacy indicator dots when Tor is paused, noted Tor-protected updates in the runtime packs banner (`+ N over Tor`), and ignored `cloak-desktop` crash logs inside `sh.regents.cloak`.
+
 ## v0.11.6 (Stable + Beta · 3-OS Source Release) — 2026-12-17
 
 Synchronized Stable + Beta pre-GPUI code-freeze release (`origin/main` == `origin/beta`) bumping macOS, Windows, and Linux source manifests to `0.11.6` atop `0.11.5 (1517)` and integrating 19 verified feature and hardening lanes (`165` MCP tools across `23` domains, `22` route definitions = `1` local + `21` cloud across `20` provider groups, `50` Everystate TLA+ models / `233` configs, `6` OpenShell Z3 checks, and `21` Lean 4 `CloakPPv2` theorems). Published Windows and Linux installers remain on their live prerelease tags until `windows-0.11.6` / `linux-0.11.6` publish, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, Zama (Sepolia), and Zcash mainnet locks remain active pending independent security audit.

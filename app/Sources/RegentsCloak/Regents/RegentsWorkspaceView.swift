@@ -265,24 +265,36 @@ struct RegentsWorkspaceView: View {
                     let pinKey = "regents.\(entry.kind)"
                     let badge = (["siwa", "defend", "cloak"].contains(entry.kind) ? AppPostureSupport.localFirst : .privateCloudOnly)
                         .badge(for: settings.effectiveSecurityProfile, offline: settings.offlineSessionEnforced)
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .top, spacing: 10) {
-                            RegentsLogoBadge(color: entry.brandColor, size: 32)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(verbatim: entry.title).font(.callout.weight(.semibold)).lineLimit(1)
-                                Text(verbatim: entry.categoryLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                            }.frame(minWidth: 0, alignment: .leading)
-                            Spacer(minLength: 4)
-                            PinToggleButton(pinned: settings.isSphereAppPinned(pinKey), title: entry.title) { settings.toggleSphereAppPin(pinKey) }
+                    SphereGalleryCard(title: entry.title, pinned: settings.isSphereAppPinned(pinKey),
+                                      onTogglePin: { settings.toggleSphereAppPin(pinKey) }, cornerRadius: 11) { active, controlsWidth in
+                        Button { session.slug = entry.kind } label: {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(alignment: .top, spacing: 10) {
+                                    RegentsLogoBadge(color: entry.brandColor, size: 32)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(verbatim: entry.title).font(.callout.weight(.semibold)).lineLimit(1)
+                                        Text(verbatim: entry.categoryLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    }.frame(minWidth: 0, alignment: .leading)
+                                    Spacer(minLength: controlsWidth)
+                                }
+                                Text(verbatim: entry.detail).font(.caption).foregroundStyle(.secondary)
+                                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                                HStack(spacing: 6) {
+                                    if let badge { CalmStatusLabel(badge.title, badge.tone) }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
+                                        .font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                                        .opacity(active ? 1 : 0).allowsHitTesting(active)
+                                }
+                            }.padding(13).cloakSurfaceCard(cornerRadius: 11)
+                                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
                         }
-                        Text(verbatim: entry.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                        HStack(spacing: 6) {
-                            if let badge { CalmStatusLabel(badge.title, badge.tone) }
-                            Spacer(minLength: 4); Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                    } website: {
+                        if !entry.url.isEmpty, let url = URL(string: entry.url) {
+                            ExternalLinkIconButton(title: entry.title, url: url) { sheet = .browser(url) }.disabled(!online)
                         }
-                    }.padding(13).cloakSurfaceCard(cornerRadius: 11).contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                        .onTapGesture { session.slug = entry.kind }
+                    }
                 }
             }
         }

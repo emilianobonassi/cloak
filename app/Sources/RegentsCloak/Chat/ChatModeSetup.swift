@@ -131,7 +131,7 @@ struct ModeSetupCard: View {
     let requirement: ModeSetupRequirement; let openFunds, openNearSettings, openLocalModels: () -> Void
     var body: some View {
         Card {
-            Text(requirement.headline).font(.headline)
+            Text(requirement.headline).font(.headline).frame(maxWidth: .infinity, alignment: .leading)
             Text(requirement.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Button(requirement.buttonTitle) { requirement.open(funds: openFunds, nearSettings: openNearSettings, localModels: openLocalModels) }.buttonStyle(.cloakProminent)
         }

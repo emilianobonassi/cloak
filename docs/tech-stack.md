@@ -8,7 +8,7 @@
 
 **Mac 0.10.9 Beta (878).** Work adds public lookups and local review drafts. See [the integration guide](../INTEGRATIONS.md) for the data each provider receives. Beta and Stable use separate Sparkle feeds.
 
-> **Release scope:** Synchronized 3-OS `0.11.6` Stable + Beta line (superseding `0.11.5-1517`), `regents-ai/cloak`, MIT license.
+> **Release scope:** macOS `0.11.7` Stable + Beta polish release atop the `0.11.6` 3-OS line (superseding `0.11.6-1634`), `regents-ai/cloak`, MIT license.
 > **Last verified against source:** `2026-12-17`.
 > **Audit status:** Beta software. Cloak includes bounded formal checks (`formal/`: **50 Everystate TLA+ models / 233 configs** + **6 OpenShell Z3 SMT checks** + **21 Lean 4 `CloakPPv2` theorems**), `scripts/check_budgets.py` (reads live split `MAX_LEGACY_PROD_LOC` + `MAX_DESKTOP_PROD_LOC` ceilings directly from source; tests, `formal/`, `app/Sources/RegentsCloak/Dev/`, and Rust `#[cfg(test)]` uncapped), and `scripts/bench_memory.py --smoke` (`13/13 [OK]`), but its full implementation has not yet undergone an independent third-party security audit.
 
