@@ -1283,11 +1283,12 @@ impl WorkspaceWindow {
                 |t, cx| t.trigger_renewal_audit(cx),
                 cx,
             ))
-            .child(v_primary(
+            .child(v_btn(
                 "library-open-archive-btn",
-                "Export .cloaklibrary",
-                false,
-                |t, cx| t.navigate_local_page(LocalPage::Archive, cx),
+                "Export .cloaklibrary (soon)",
+                Btn::Ghost,
+                true,
+                |_, _| {},
                 cx,
             ))
             .into_any_element();
