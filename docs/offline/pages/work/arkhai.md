@@ -2,7 +2,7 @@
 
 Compare local Mac and external GPU quotes, scrub pasted quotes locally, stage two-step Touch ID Alkahest simulations, and verify delivered hardware truth.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
+> **Updated for Cloak 0.11.5 (Mac Stable & Beta · 0.11.5 Win/Linux Beta)**
 
 **Arkhai SCM** (**Work → Arkhai SCM**) helps you compare GPU rental quotes, check whether a job already fits on your own machine for `$0`, and verify delivered hardware specs—while coding agents prepare deal drafts under your two-step Touch ID approval.
 

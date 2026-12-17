@@ -2,7 +2,7 @@
 
 Verified zero-data-retention (:zdr) gateway paid in Base USDC via HTTP x402.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
+> **Updated for Cloak 0.11.5 (Mac Stable & Beta · 0.11.5 Win/Linux Beta)**
 
 **[Surplus](https://surplusintelligence.ai)** (`@AskSurplus`, `api.surplusintelligence.ai/v1`) routes inference dynamically across wholesale compute liquidity to optimize price-per-token—while offering a dedicated **Zero Data Retention (`:zdr` / `/zdr/v1/chat/completions`)** lane and **Base `USDC` HTTP `x402` (bounded Permit2 `upto`)** micro-payments alongside standard Surplus API keys.
 

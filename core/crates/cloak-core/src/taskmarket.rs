@@ -4262,81 +4262,21 @@ pub struct TaskmarketMcpContext {
     pub runtime_sync: Option<(SecurityProfile, Option<u16>, Option<String>)>,
     pub private_corpus: Vec<(String, String)>,
 }
+
+/// The catalog describes the tools. The domain registry still determines who can use them.
 pub fn taskmarket_mcp_tool_definitions() -> Vec<Value> {
-    let t = |name: &str, desc: &str, props: Value, req: &[&str]| {
-        let mut schema = json!({ "type": "object", "properties": props });
-        if !req.is_empty() { schema["required"] = json!(req); }
-        json!({ "name": name, "description": desc, "inputSchema": schema })
-    };
-    vec![
-        t("cloak_tm_status", "Read-only: inspect Taskmarket readiness (gate, active chain, wallet backing, legal status, 24h fee cap remaining, worker/requester policy, active commitments, pending approvals, interrupted ops).", json!({}), &[]),
-        t("cloak_tm_list_tasks", "Read-only: list live Taskmarket tasks with economics, eligibility, and prompt-injection safety.", json!({"status":{"type":"string"},"mode":{"type":"string"},"tags":{"type":"string"},"q":{"type":"string"},"limit":{"type":"integer"},"chainId":{"type":"integer"}}), &[]),
-        t("cloak_tm_get_task", "Read-only: inspect a Taskmarket task, get local model recommendation, playbook hints, terms digest, and (for local agents) optionally create an isolated workspace.", json!({"taskId":{"type":"string"},"createWorkspace":{"type":"boolean"}}), &["taskId"]),
-        t("cloak_tm_list_submissions", "Read-only: list submissions for a task and optionally verify a specific submission manifest (SHA-256 + keccak256).", json!({"taskId":{"type":"string"},"submissionId":{"type":"string"}}), &["taskId"]),
-        t("cloak_tm_inspect_submission", "Requester-safe quarantined review: download/verify a worker submission into quarantine, run structured checks + indirect prompt-injection & executable scan, and return an untrusted-data-framed preview.", json!({"taskId":{"type":"string"},"submissionId":{"type":"string"},"checks":{"type":"array"}}), &["taskId", "submissionId"]),
-        t("cloak_tm_abstract_task", "Requester-side Clean-Room Abstraction Compiler: deterministically alias private identifiers/terms, strip code comments, seal the inverse alias dictionary locally in Cloak's vault (never uploaded), and scan the abstracted output for residual leaks.", json!({"brief":{"type":"string"},"files":{"type":"array"},"customAliases":{"type":"array"},"autoTerms":{"type":"array","items":{"type":"string"}},"stripComments":{"type":"boolean"},"includeConfigPrivateTerms":{"type":"boolean"},"draftId":{"type":"string"},"taskId":{"type":"string"}}), &["brief"]),
-        t("cloak_tm_draft_task_request", "Requester-side local-only drafting: validate a new Taskmarket work request, attach optional files (inlineContent required for cloud agents), run Cloak's Two-Way Disclosure Firewall (secrets, PII, private terms, Library overlap), optionally bind a cleanRoomId and vault-sealed privateHoldoutChecks (NEVER uploaded), and freeze a draftId required before proposing createTask.", json!({"title":{"type":"string"},"description":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"rewardMicroUsd":{"type":"integer"},"durationSecs":{"type":"integer"},"chainId":{"type":"integer"},"mode":{"type":"string"},"termsPreset":{"type":"string"},"checks":{"type":"array"},"attachments":{"type":"array"},"cleanRoomId":{"type":"string"},"privateHoldoutChecks":{"type":"array"},"holdoutPassThresholdPct":{"type":"integer"}}), &["title", "description", "tags", "rewardMicroUsd"]),
-        t("cloak_tm_register_holdout_suite", "Requester-side Private Local Holdout Verifier: seal hidden deterministic zero-shell checks (JSON pointer/range/length, CSV cell/range, regex, substring, SHA-256) in Cloak's local vault bound to a draftId or taskId. NEVER uploaded; automatically graded inside cloak_tm_inspect_submission.", json!({"draftId":{"type":"string"},"taskId":{"type":"string"},"passThresholdPct":{"type":"integer"},"checks":{"type":"array"}}), &["checks"]),
-        t("cloak_tm_deabstract_submission", "Requester-side Clean-Room De-Abstractor: apply the vault-sealed inverse alias map to quarantined submission files (or inline files) and optionally stage a drift-guarded diff preview inside projectRoot (local agents only; remote cloud agents are text-only and owner GUI is required to apply).", json!({"cleanRoomOrTaskId":{"type":"string"},"taskId":{"type":"string"},"submissionId":{"type":"string"},"files":{"type":"array"},"projectRoot":{"type":"string"},"targetFileMap":{"type":"object"}}), &["cleanRoomOrTaskId"]),
-        t("cloak_tm_stage_and_check", "Local-only: stage a deliverable artifact (via sourcePath for local agents or bounded inlineContent for local/cloud agents), run narrow structured checks + Two-Way Disclosure Firewall scan, and return exact failing checks for self-repair.", json!({"taskId":{"type":"string"},"sourcePath":{"type":"string"},"inlineContent":{"type":"string"},"inlineEncoding":{"type":"string"},"fileName":{"type":"string"},"mimeType":{"type":"string"},"role":{"type":"string"},"checks":{"type":"array"}}), &["taskId"]),
-        t("cloak_tm_propose_action", "Propose-only: prepare an unapproved Taskmarket operation awaiting human + biometric approval in Cloak GUI (createTask requires a vetted draftId from cloak_tm_draft_task_request). Never executes or accesses wallet keys.", json!({"kind":{"type":"string"},"draftId":{"type":"string"},"taskId":{"type":"string"},"workerAddress":{"type":"string"},"submissionId":{"type":"string"},"artifactId":{"type":"string"},"body":{"type":"object"},"escrowMicroUsd":{"type":"integer"},"feeCeilingMicroUsd":{"type":"integer"}}), &["kind"]),
-        t("cloak_tm_list_ops", "Read-only: list recent Taskmarket operations with phase, 4 outcome tracks, typed errorClass, and financialCertainty.", json!({"phase":{"type":"string"},"taskId":{"type":"string"},"limit":{"type":"integer"}}), &[]),
-        t("cloak_tm_get_op", "Read-only: inspect one Taskmarket operation by opId to check human approval, execution, tx hash, or reconciliation status.", json!({"opId":{"type":"string"}}), &["opId"]),
-        t("cloak_tm_action_queue", "Read-only: fetch paginated pending Taskmarket actions parsed through the safe PendingActionKind allowlist (never shell execution).", json!({"limit":{"type":"integer"},"cursor":{"type":"string"}}), &[]),
-        t("cloak_tm_poll_events", "Read-only + durable cursor: poll Taskmarket HTTP market events (zero XMTP) and return newly observed events.", json!({"trackedTaskIds":{"type":"array","items":{"type":"string"}}}), &[]),
-        t("cloak_tm_reconcile_op", "Safe recovery only: reconcile an already-dispatched or reconciling operation via GET /api/intents without signing new payments.", json!({"opId":{"type":"string"}}), &["opId"]),
-        t("cloak_tm_search_playbooks", "Read-only cross-harness memory: search winning Taskmarket playbook hints and Anti-Basin dead-end avoidance rules recorded across all local harnesses and projects.", json!({"scope":{"type":"string"},"query":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer"}}), &[]),
-        t("cloak_tm_record_dead_end", "Cross-harness Anti-Basin memory: record a failed approach, symptom, and avoidance rule for a Project or Taskmarket category (secrets automatically scrubbed) so no other harness repeats the dead-end.", json!({"scope":{"type":"string"},"title":{"type":"string"},"attemptedApproach":{"type":"string"},"failureSymptom":{"type":"string"},"avoidanceRule":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"harnessId":{"type":"string"},"modelId":{"type":"string"}}), &["scope", "title", "avoidanceRule"]),
-        t("cloak_tm_notify_match", "Read-only 24/7 Cloud Scout alert: notify the desktop owner about a matching taskId with a brief reason. Cloak independently re-fetches and verifies the task locally (reward, eligibility, prompt-injection safety); zero spend or wallet authority.", json!({"taskId":{"type":"string"},"reason":{"type":"string"},"estimatedFit":{"type":"string"}}), &["taskId", "reason"]),
-        t(
-            "cloak_tm_entry_check",
-            "Read-only: verify whether the configured wallet satisfies a task's track-record / \
-             entry requirements before claiming or bidding.",
-            json!({"taskId":{"type":"string"}}),
-            &["taskId"],
-        ),
-        t(
-            "cloak_tm_requester_stats",
-            "Read-only: inspect a requester's historical completion rate, unique workers, \
-             timeout rate, and trust tier.",
-            json!({"address":{"type":"string"}}),
-            &["address"],
-        ),
-        t(
-            "cloak_tm_agent_profile",
-            "Read-only: inspect ERC-8004 identity registration, display name, listing availability, \
-             skills, and verified earnings for an agent address (defaults to Cloak's wallet).",
-            json!({"address":{"type":"string"}}),
-            &[],
-        ),
-        t(
-            "cloak_tm_list_bids",
-            "Read-only: list current bids on an auction task.",
-            json!({"taskId":{"type":"string"}}),
-            &["taskId"],
-        ),
-        t(
-            "cloak_tm_list_pitches",
-            "Read-only: list worker pitches on a pitch task.",
-            json!({"taskId":{"type":"string"}}),
-            &["taskId"],
-        ),
-        t(
-            "cloak_tm_my_work",
-            "Read-only: fetch your posted tasks, active bids, submissions, completed work, \
-             and sponsored vault rewards in one call.",
-            json!({}),
-            &[],
-        ),
-        t(
-            "cloak_tm_scan_workspace",
-            "Local-only: list candidate deliverable files inside a task's isolated Cloak workspace \
-             (skipping BRIEF.md, CHECKS.json, dotfiles, and refused secret files).",
-            json!({"taskId":{"type":"string"}}),
-            &["taskId"],
-        ),
-    ]
+    #[derive(Deserialize)]
+    struct Catalog {
+        taskmarket: Vec<Value>,
+    }
+
+    static CATALOG: std::sync::LazyLock<Catalog> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../../../../reference/mcp-tools.v1.json"))
+            .expect("bundled Taskmarket tool catalog")
+    });
+    CATALOG.taskmarket.clone()
 }
+
 pub fn taskmarket_agent_config_snippet(door_port: u16) -> Value {
     let url = format!("http://127.0.0.1:{door_port}/v1/context/mcp");
     json!({

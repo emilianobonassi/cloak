@@ -1,0 +1,582 @@
+{
+  "taskmarket": [
+    {
+      "name": "cloak_tm_status",
+      "description": "Read-only: inspect Taskmarket readiness (gate, active chain, wallet backing, legal status, 24h fee cap remaining, worker/requester policy, active commitments, pending approvals, interrupted ops).",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_list_tasks",
+      "description": "Read-only: list live Taskmarket tasks with economics, eligibility, and prompt-injection safety.",
+      "inputSchema": {
+        "properties": {
+          "chainId": {
+            "type": "integer"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "q": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_get_task",
+      "description": "Read-only: inspect a Taskmarket task, get local model recommendation, playbook hints, terms digest, and (for local agents) optionally create an isolated workspace.",
+      "inputSchema": {
+        "properties": {
+          "createWorkspace": {
+            "type": "boolean"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_list_submissions",
+      "description": "Read-only: list submissions for a task and optionally verify a specific submission manifest (SHA-256 + keccak256).",
+      "inputSchema": {
+        "properties": {
+          "submissionId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_inspect_submission",
+      "description": "Requester-safe quarantined review: download/verify a worker submission into quarantine, run structured checks + indirect prompt-injection & executable scan, and return an untrusted-data-framed preview.",
+      "inputSchema": {
+        "properties": {
+          "checks": {
+            "type": "array"
+          },
+          "submissionId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "submissionId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_abstract_task",
+      "description": "Requester-side Clean-Room Abstraction Compiler: deterministically alias private identifiers/terms, strip code comments, seal the inverse alias dictionary locally in Cloak's vault (never uploaded), and scan the abstracted output for residual leaks.",
+      "inputSchema": {
+        "properties": {
+          "autoTerms": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "brief": {
+            "type": "string"
+          },
+          "customAliases": {
+            "type": "array"
+          },
+          "draftId": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array"
+          },
+          "includeConfigPrivateTerms": {
+            "type": "boolean"
+          },
+          "stripComments": {
+            "type": "boolean"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "brief"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_draft_task_request",
+      "description": "Requester-side local-only drafting: validate a new Taskmarket work request, attach optional files (inlineContent required for cloud agents), run Cloak's Two-Way Disclosure Firewall (secrets, PII, private terms, Library overlap), optionally bind a cleanRoomId and vault-sealed privateHoldoutChecks (NEVER uploaded), and freeze a draftId required before proposing createTask.",
+      "inputSchema": {
+        "properties": {
+          "attachments": {
+            "type": "array"
+          },
+          "chainId": {
+            "type": "integer"
+          },
+          "checks": {
+            "type": "array"
+          },
+          "cleanRoomId": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "durationSecs": {
+            "type": "integer"
+          },
+          "holdoutPassThresholdPct": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "privateHoldoutChecks": {
+            "type": "array"
+          },
+          "rewardMicroUsd": {
+            "type": "integer"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "termsPreset": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "description",
+          "tags",
+          "rewardMicroUsd"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_register_holdout_suite",
+      "description": "Requester-side Private Local Holdout Verifier: seal hidden deterministic zero-shell checks (JSON pointer/range/length, CSV cell/range, regex, substring, SHA-256) in Cloak's local vault bound to a draftId or taskId. NEVER uploaded; automatically graded inside cloak_tm_inspect_submission.",
+      "inputSchema": {
+        "properties": {
+          "checks": {
+            "type": "array"
+          },
+          "draftId": {
+            "type": "string"
+          },
+          "passThresholdPct": {
+            "type": "integer"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "checks"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_deabstract_submission",
+      "description": "Requester-side Clean-Room De-Abstractor: apply the vault-sealed inverse alias map to quarantined submission files (or inline files) and optionally stage a drift-guarded diff preview inside projectRoot (local agents only; remote cloud agents are text-only and owner GUI is required to apply).",
+      "inputSchema": {
+        "properties": {
+          "cleanRoomOrTaskId": {
+            "type": "string"
+          },
+          "files": {
+            "type": "array"
+          },
+          "projectRoot": {
+            "type": "string"
+          },
+          "submissionId": {
+            "type": "string"
+          },
+          "targetFileMap": {
+            "type": "object"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cleanRoomOrTaskId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_stage_and_check",
+      "description": "Local-only: stage a deliverable artifact (via sourcePath for local agents or bounded inlineContent for local/cloud agents), run narrow structured checks + Two-Way Disclosure Firewall scan, and return exact failing checks for self-repair.",
+      "inputSchema": {
+        "properties": {
+          "checks": {
+            "type": "array"
+          },
+          "fileName": {
+            "type": "string"
+          },
+          "inlineContent": {
+            "type": "string"
+          },
+          "inlineEncoding": {
+            "type": "string"
+          },
+          "mimeType": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "sourcePath": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_propose_action",
+      "description": "Propose-only: prepare an unapproved Taskmarket operation awaiting human + biometric approval in Cloak GUI (createTask requires a vetted draftId from cloak_tm_draft_task_request). Never executes or accesses wallet keys.",
+      "inputSchema": {
+        "properties": {
+          "artifactId": {
+            "type": "string"
+          },
+          "body": {
+            "type": "object"
+          },
+          "draftId": {
+            "type": "string"
+          },
+          "escrowMicroUsd": {
+            "type": "integer"
+          },
+          "feeCeilingMicroUsd": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "submissionId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "workerAddress": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_list_ops",
+      "description": "Read-only: list recent Taskmarket operations with phase, 4 outcome tracks, typed errorClass, and financialCertainty.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_get_op",
+      "description": "Read-only: inspect one Taskmarket operation by opId to check human approval, execution, tx hash, or reconciliation status.",
+      "inputSchema": {
+        "properties": {
+          "opId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "opId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_action_queue",
+      "description": "Read-only: fetch paginated pending Taskmarket actions parsed through the safe PendingActionKind allowlist (never shell execution).",
+      "inputSchema": {
+        "properties": {
+          "cursor": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_poll_events",
+      "description": "Read-only + durable cursor: poll Taskmarket HTTP market events (zero XMTP) and return newly observed events.",
+      "inputSchema": {
+        "properties": {
+          "trackedTaskIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_reconcile_op",
+      "description": "Safe recovery only: reconcile an already-dispatched or reconciling operation via GET /api/intents without signing new payments.",
+      "inputSchema": {
+        "properties": {
+          "opId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "opId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_search_playbooks",
+      "description": "Read-only cross-harness memory: search winning Taskmarket playbook hints and Anti-Basin dead-end avoidance rules recorded across all local harnesses and projects.",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_record_dead_end",
+      "description": "Cross-harness Anti-Basin memory: record a failed approach, symptom, and avoidance rule for a Project or Taskmarket category (secrets automatically scrubbed) so no other harness repeats the dead-end.",
+      "inputSchema": {
+        "properties": {
+          "attemptedApproach": {
+            "type": "string"
+          },
+          "avoidanceRule": {
+            "type": "string"
+          },
+          "failureSymptom": {
+            "type": "string"
+          },
+          "harnessId": {
+            "type": "string"
+          },
+          "modelId": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope",
+          "title",
+          "avoidanceRule"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_notify_match",
+      "description": "Read-only 24/7 Cloud Scout alert: notify the desktop owner about a matching taskId with a brief reason. Cloak independently re-fetches and verifies the task locally (reward, eligibility, prompt-injection safety); zero spend or wallet authority.",
+      "inputSchema": {
+        "properties": {
+          "estimatedFit": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId",
+          "reason"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_entry_check",
+      "description": "Read-only: verify whether the configured wallet satisfies a task's track-record / entry requirements before claiming or bidding.",
+      "inputSchema": {
+        "properties": {
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_requester_stats",
+      "description": "Read-only: inspect a requester's historical completion rate, unique workers, timeout rate, and trust tier.",
+      "inputSchema": {
+        "properties": {
+          "address": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "address"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_agent_profile",
+      "description": "Read-only: inspect ERC-8004 identity registration, display name, listing availability, skills, and verified earnings for an agent address (defaults to Cloak's wallet).",
+      "inputSchema": {
+        "properties": {
+          "address": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_list_bids",
+      "description": "Read-only: list current bids on an auction task.",
+      "inputSchema": {
+        "properties": {
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_list_pitches",
+      "description": "Read-only: list worker pitches on a pitch task.",
+      "inputSchema": {
+        "properties": {
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_my_work",
+      "description": "Read-only: fetch your posted tasks, active bids, submissions, completed work, and sponsored vault rewards in one call.",
+      "inputSchema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloak_tm_scan_workspace",
+      "description": "Local-only: list candidate deliverable files inside a task's isolated Cloak workspace (skipping BRIEF.md, CHECKS.json, dotfiles, and refused secret files).",
+      "inputSchema": {
+        "properties": {
+          "taskId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "taskId"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

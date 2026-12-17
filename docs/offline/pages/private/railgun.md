@@ -2,7 +2,7 @@
 
 How RAILGUN 0zk addresses, UTXO shielded notes, Spending vs Viewing Keys, Private Proofs of Innocence, and Broadcasters work in Cloak.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
+> **Updated for Cloak 0.11.5 (Mac Stable & Beta · 0.11.5 Win/Linux Beta)**
 
 **[RAILGUN](https://docs.railgun.org)** is a smart-contract zero-knowledge privacy system on Ethereum and EVM chains that lets users hold and transact ERC-20 tokens inside private **`0zk` balances** without revealing sender addresses, recipients, token types, or amounts on public block explorers. Inside Cloak, RAILGUN sits beside Privacy Pools v2 inside the **Private** workspace—with honest clear labeling of what is active on Test Chain / Sepolia vs compile-locked on mainnet. *(Note: `ERC-5564` stealth address scanning and sweeping are not implemented yet—do not send funds to `st:` stealth addresses.)*
 

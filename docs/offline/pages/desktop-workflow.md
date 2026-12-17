@@ -1,57 +1,61 @@
-# Desktop Workspace, Project Agent & Offline Recovery Guide
+# Work with Cloak on this device
 
-This desktop supplement ships inside every Regents Cloak install so you can set up a project, review file changes, troubleshoot isolated Linux checks, manage saved chats, or turn off cloud routing completely offline.
+This page and [Import earlier chats](/docs/cloak/legacy) cover the desktop preview. The other articles describe Cloak 0.11.5. Some controls differ by build or platform. You can read the whole guide offline.
 
-## Turn off cloud and work strictly offline {#turn-off-cloud}
+## Turn off cloud {#turn-off-cloud}
 
-To keep every chat, project read, and tool call strictly on your computer:
+Open [Settings → General](cloak://settings/preferences) and choose **Local only**. Check the connection status before you start a chat. To pause online features for the current session, turn on **Offline Session** or **Strict offline**, depending on the build. Turning it off returns you to the previous connection setting.
 
-1. Open [Settings → General](cloak://settings/preferences) (`⌘,` on macOS, `Ctrl+,` on Windows and Linux).
-2. Set **Allowed connections** to **Local only**, or toggle **Offline Session** to pause all cloud routes and update checks immediately.
-3. Verify the top status bar displays **[L] On this device** or **[L] Strict Offline**.
+Open [Models](cloak://local/models) to see what is installed. If a model needs a download, you can still read saved conversations and review changes offline.
 
-In **Local only** or **Offline Session**, cloud providers, remote MCP sync, and automatic update checks are paused. Local models, your library, AI Profile, and this Cloak Guide continue working offline.
+## Ask or Agent {#ask-vs-agent}
 
-## First local project, Ask vs Agent & folder access {#ask-vs-agent}
+Use **Ask** to answer a question about a message or an attachment. Use **Agent** to work on a folder. Choose the project folder first. If you see **Try a sample**, you can practice with a separate example project.
 
-- **Ask** answers questions using your message, attachments, and already permitted sources. It cannot edit project files or run commands. If you ask for an edit, Cloak offers **Switch to Agent** with the exact proposed scope.
-- **Agent** works inside a single folder you pick via the native OS picker. Cloak displays the project name, where the model runs, and whether isolated checks are available before starting.
-- **Cloud disclosure:** A folder read grant never authorizes sending files to a cloud provider. Before any cloud request involving a folder, Cloak shows the provider, eligible files, and cost limit so you can inspect, exclude, or switch to a local thread.
+Check the folder name and the files in scope. Where file suggestions are available, type **@** and part of the name. Select a match or press Escape to keep typing. If you later remove access, old replies may still quote a file.
 
-## Where did my files go? Review, Apply & Undo {#where-did-my-files-go}
+Choosing a folder lets Cloak read eligible files locally. Before sending anything to a provider, check the destination and content in the review. Stay in local mode if you want the material to remain on this device.
 
-If you are wondering *"where did my files go?"* or *"my changes disappeared"*:
+## Keep a draft or a question {#saved-chats}
 
-1. **Before you click Apply changes:** Cloak never modifies your project files on disk during a run. Proposed edits stay in the review preview until you explicitly approve **Apply changes**.
-2. **If you clicked Discard or closed an unsaved session:** Your original files were intentionally left untouched. Nothing was written or deleted.
-3. **If another editor saved the file mid-review:** Cloak stops before writing, preserves your external edit, and offers **Review again** against the latest disk bytes.
-4. **Undo a saved change:** While the saved files still match what Cloak wrote, click **Undo** to review and apply the reverse patch.
-5. Open [Local → Memory & Projects](cloak://local/projects) to inspect active folder grants, project paths, and revocation controls.
+Open [Chat](cloak://chat) and check whether the conversation is saved or temporary. A draft stays in the message field. A waiting question has its own row. Review both before you send. If you see **Swap**, it exchanges the two texts and leaves the attachments in place.
 
-## Isolated Linux checks unavailable {#linux-checks-unavailable}
+When an answer ends early, read the last few lines before asking again. A partial answer can end in the middle of a sentence. If the app reports a save problem, keep the window open. Check free space and folder access, then retry. Confirm the save before quitting.
 
-Cloak runs project build and test commands inside an **execution-only networkless Linux guest** separate from the Sealed `zkAPI` guest. It never falls back to your host shell.
+To bring in conversations from another installation, see [Import earlier chats](/docs/cloak/legacy). For a portable copy, open [Backup & Restore](cloak://local/archive) and read the list of included items. Check for saved chats in that list before relying on a backup for your conversations.
 
-If Cloak reports **Linux checks unavailable**:
+## Find earlier messages {#find-earlier-messages}
 
-- **macOS (Apple Silicon):** Confirm macOS 26+ and install the signed **Execution-Only Linux Guest Pack** in [Local → Offline Packs](cloak://local/offline), or click **Rescan Disk** to detect already-placed files (runtime packs appear as **Installed (Unverified)**) and then click **Verify Disk** on the pack to check its SHA-256 checksums offline with zero network requests.
-- **Linux (`x86_64`/`aarch64`):** Uses the KVM (`/dev/kvm`) + pinned Firecracker backend, available once a matching-architecture pinned guest pack and staged Firecracker/check-service binaries are published and installed.
-- **Windows 11 (`x64`):** Uses the Hyper-V HCS backend (`computecore.dll` + `AF_HYPERV` `cloak-check-host.exe` helper, leaving WSL2 untouched), available once a matching-architecture pinned guest pack and helper binary are published and installed.
-- **Intel macOS / unsupported architectures:** Isolated Linux checks are not supported.
-- **Continue without checks:** Reading project files, reviewing exact diffs, and applying reviewed edits stay fully available on every OS even while isolated checks are unavailable.
+Use Find in a chat to search questions and replies. If your build offers **Conversation context**, open it to check which earlier messages the next reply can use. With **Pins only** and no pins, the next question starts without earlier replies. Changing this selection leaves the saved conversation in place.
 
-## Delete a conversation & saved history {#delete-a-conversation}
+If you see **Fork from here** on a completed reply, choose it to continue in a new chat. Check the new draft before you send. When you switch model or provider, check the conversation title too. Some builds open a separate draft for a new model.
 
-To delete a conversation:
+## Where did my files go? {#where-did-my-files-go}
 
-1. Open the conversation list in [Chat](cloak://chat), select the thread, and choose **Delete conversation**.
-2. Deleting a conversation immediately stops any active turn, invalidates pending approvals, removes saved messages, drafts, and derived search entries, and prevents late events from restoring it.
-3. Deleting a conversation does **not** undo file changes you already applied to a project folder, and cannot erase prompts previously sent to an external cloud provider.
-4. To avoid saving new threads to disk, turn off **Save chat history** in [Settings → General](cloak://settings/preferences).
+If you’re thinking “my changes disappeared”, start with the folder name. A sample project lives in its own folder. Return to the conversation where you reviewed the edits.
 
-## Onefold guides, revocation & offline pack transfer {#onefold-and-offline-packs}
+1. Compare the suggested text with the original. **Apply changes** writes the edits you accept. **Discard** drops the proposal.
+2. If another editor changed a file, read that version before trying again. Use **Undo** only after checking which files it will change.
+3. If saving stopped partway through, check each file before repeating anything. A file can already contain the change even when another file in the same proposal did not save.
 
-- Manage standing preferences and optional writing/coding guides in [Local → AI Profile](cloak://local/profile). Cloak imports selected Onefold folders read-only and never modifies external dotfiles unless you explicitly approve a share plan in [Connected Apps](cloak://apps).
-- Turning off or revoking preferences immediately cancels affected runs and invalidates stale patch approvals; changes apply to new conversations.
-- On an air-gapped machine, import local `.gguf` or MLX model weights offline in Chat or [Local → Models](cloak://local/local-models). For offline knowledge packs and optional runtime packs, copy the verified source files into Cloak's local `offline-data/` folder (knowledge datasets), `runtimes/guest/` folder (the **Execution-Only Linux Guest Pack**: `vmlinux` or manifest-pinned `Image` + `initrd.gz` on Linux `x86_64`; `Image` + `initrd.gz` on Apple Silicon macOS, Linux `aarch64`, and Windows `x64`), or `runtime-packs/` folder (directory runtime packs), then open [Local → Offline Packs](cloak://local/offline): click **Rescan Disk** to detect already-placed files (runtime packs appear as **Installed (Unverified)**), then click **Verify Disk** on the pack to check its SHA-256 checksums offline with zero network requests.
-- If startup fails or memory is tight, unload unused models in [Local → Models](cloak://local/local-models) and check [Settings → Status & Proofs](cloak://settings/status).
+## Linux checks unavailable {#linux-checks-unavailable}
+
+Some projects need an isolated Linux environment to run checks. You can still read files and review proposals. An unavailable check gives no result.
+
+Open [Offline Packs](cloak://local/offline) and look for the execution environment for this computer. If you copied a pack from another device, use **Rescan Disk** and **Verify Disk** where offered. Finding the files is only the first step.
+
+- On Apple silicon, use the matching Mac guest pack.
+- On Linux, check that the pack matches the processor and KVM is available.
+- On Windows, check the Hyper-V requirements and the guest pack for that build.
+
+## Delete a conversation {#delete-a-conversation}
+
+Open the conversation options and choose **Delete**. Check the title, draft and any waiting questions before confirming. If a file operation is unresolved, inspect those files first. Deleting chat history leaves project files, exported copies and anything a provider already received in place.
+
+To change whether new conversations are saved, open [General settings](cloak://settings/preferences). Changing the default leaves earlier saved conversations alone.
+
+## Onefold guides and offline packs {#onefold-and-offline-packs}
+
+Review preferences and guides in [AI Profile](cloak://local/profile) before enabling them. Turning off a guide changes what later messages can use. Earlier replies can still reflect that guide.
+
+For offline pack transfer, use [Offline Packs](cloak://local/offline) to check what is present on this device. For a local model, open [Models](cloak://local/models) and look for the import option for that file type.

@@ -2,7 +2,7 @@
 
 Tempo USDC.e HTTP 402 MPP payment channels with cooperative close, unilateral withdraw, and frontier Claude/open-weight models over Tor.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
+> **Updated for Cloak 0.11.5 (Mac Stable & Beta · 0.11.5 Win/Linux Beta)**
 
 **[Boundless](https://boundless.network)** (`api.boundless.computer/v1`) gives Cloak users access to frontier inference models—including **Anthropic Claude (`claude-sonnet`, `claude-opus`)** and top reasoning models—settled over **[Tempo](https://tempo.xyz)** `USDC.e` streaming payment channels using the open **HTTP 402 Machine Payments Protocol (`MPP`)**. No credit card, SaaS subscription, or persistent email login is required.
 

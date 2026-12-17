@@ -1307,15 +1307,28 @@ fn wp0c_tokio_smol_runtime_bridge_and_production_open_without_fixtures() {
 }
 
 #[test]
-fn offline_guide_52_pages_search_links_and_damaged_fallbacks() {
+fn offline_guide_manifest_pages_search_links_and_damaged_fallbacks() {
     use cloak_desktop_service::{GuideLinkTarget, OfflineGuideCatalog, RECOVERY_GUIDE_KEY};
     use std::collections::BTreeMap;
     use std::time::Instant;
 
+    let manifest_raw = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../docs/offline/manifest.json"),
+    )
+    .unwrap();
+    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    let expected_pages = manifest_json["pages"].as_array().unwrap().len();
+    assert_eq!(
+        manifest_json["pageCount"].as_u64(),
+        Some(expected_pages as u64)
+    );
+    assert!(expected_pages >= 53);
+
     let guide = OfflineGuideCatalog::bundled();
     assert!(!guide.degraded_manifest);
     assert!(!guide.degraded_index);
-    assert_eq!(guide.pages.len(), 52);
+    assert_eq!(guide.pages.len(), expected_pages);
     for page in &guide.pages {
         let md = guide
             .page_markdown(&page.key)
@@ -1379,11 +1392,6 @@ fn offline_guide_52_pages_search_links_and_damaged_fallbacks() {
             dummy_bodies.insert(p.key.clone(), md.to_owned());
         }
     }
-    let manifest_raw = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../docs/offline/manifest.json"),
-    )
-    .unwrap();
     let degraded_idx = OfflineGuideCatalog::from_json_and_pages(
         &manifest_raw,
         "{corrupt index json",
@@ -1391,7 +1399,7 @@ fn offline_guide_52_pages_search_links_and_damaged_fallbacks() {
     );
     assert!(!degraded_idx.degraded_manifest);
     assert!(degraded_idx.degraded_index);
-    assert_eq!(degraded_idx.pages.len(), 52);
+    assert_eq!(degraded_idx.pages.len(), expected_pages);
     assert!(!degraded_idx.search("Security").is_empty());
 
     // Damaged manifest falls back cleanly to compiled-in recovery guide!

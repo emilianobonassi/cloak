@@ -2,9 +2,9 @@
 
 Offline EVM wallet creation/import, device-only Keychain/DPAPI/oo7 custody, .cloakvault encrypted recovery, failure modes, and the 30-day zkAPI deposit limit.
 
-> **Updated for Cloak 0.11.4 (Mac Stable & Beta · 0.11.4 Win/Linux Beta)**
+> **Updated for Cloak 0.11.5 (Mac Stable & Beta · 0.11.5 Win/Linux Beta)**
 
-> **Unaudited software (`0.11.4`, tag `v0.11.4`):** Regents Cloak (`0.11.4`) has **not** completed an independent third-party security audit. Treat Cloak's built-in wallets as **small working balances only** (for example, `$5–$50`), not cold storage.
+> **Unaudited software (`0.11.5`, tag `v0.11.5`):** Regents Cloak (`0.11.5`) has **not** completed an independent third-party security audit. Treat Cloak's built-in wallets as **small working balances only** (for example, `$5–$50`), not cold storage.
 
 Regents Cloak creates **zero Regents wallet custody** and **zero iCloud or cloud keychain sync**. Every crypto payment and private-wallet rail generates its key material strictly inside your computer's native sealed hardware/OS store (**macOS Data Protection Keychain**, **Windows DPAPI**, or **Linux Freedesktop Secret Service** via `oo7`)—and Cloak `0.10.6` pairs offline EVM wallet creation/import, hardened `.cloakvault` & `.cloakzcash` encrypted backups, Tempo `T14` retired-root-key cleanup, and strictly isolated Zcash vaulting with macOS `LAContext` Touch ID signing (`OwnerAuth`), `memset_s` recovery zeroization, OS-keyring `SecretStore` keys, and a zero-Keychain-prompt 3-boundary **Wallet Backup Boundaries** card in **Settings → General**.
 
@@ -103,7 +103,7 @@ Start with `$5–$10` (`$5` unlocks up to Tier 25 Claude models on zkAPI; `$5` c
 
 **Written for agents:**
 
-- **Version & build refs:** `0.11.4`, tag `v0.11.4`, release docs `0.11.4`.
+- **Version & build refs:** `0.11.5`, tag `v0.11.5`, release docs `0.11.5`.
 - **Custody stores by OS:** macOS Data Protection Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `367G3Z7G3J.sh.regents.cloak`, no iCloud sync); Windows DPAPI; Linux Freedesktop Secret Service (`oo7`) + `systemd --user` expiry timer.
 - **File formats & invariants:** `.cloakvault` encrypted archive (`0o600`), `wallet.seal` non-destructive Taskmarket sealing, Tempo `T14` unused root key retirement, `ArcBridgeJournal` (`5042` Arc Mainnet), `allocated_unfunded` persistence (`EphemeralAllocationAndAck.tla`), isolated Zcash ZIP-32 / SQLCipher (`ZcashWalletLifecycle.tla`).
 - **Critical constraints:** Zero seed export for `pay/disk.img` (zkAPI must withdraw + transfer out); 30-day zkAPI expiry requires running/awake machine; RAILGUN uses `hardware_derived_software` USB custody (spending proofs generated locally, not on hardware screen); native Clear-Signing is `Live scan · preview revoke` on `0.11.0-1188` with zero `mkcert`/`/etc/hosts`/webview and USB HID framing verified on mock vectors only (not yet on real physical Ledger/Trezor hardware); CoW/Across swaps remain preview-only (`isMainnetPreviewOnly`); Zcash mainnet gated.

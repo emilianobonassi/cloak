@@ -1,8 +1,8 @@
 {
   "schema": "cloak.gpui.parity-matrix.v1",
   "seedCommit": "f09384b4ee8f6cd4627b2653c74b4bd30c4340aa",
-  "lastCollectedCommit": "3147dd7bafdb12b60e440c9a6b9000084341f2c3",
-  "totalOutcomes": 1128,
+  "lastCollectedCommit": "2c373ac91cb3ad118e533d48f9ccc5bac8ad7f9b",
+  "totalOutcomes": 1129,
   "outcomes": [
     {
       "id": "abi.cloak_ffi_handle_close",
@@ -907,6 +907,29 @@
       "source": "docs",
       "line": 209,
       "origin": "seed-0.11.4",
+      "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
+      "platforms": {
+        "macos": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "windows": {
+          "status": "unverified",
+          "evidence": null
+        },
+        "linux": {
+          "status": "unverified",
+          "evidence": null
+        }
+      },
+      "notes": []
+    },
+    {
+      "id": "docs.cloak/legacy",
+      "category": "docs",
+      "source": "docs",
+      "line": 1,
+      "origin": "live-2c373ac91",
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
