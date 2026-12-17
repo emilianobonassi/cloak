@@ -3355,25 +3355,27 @@ mod saved_chat_rev1_1_tests {
         let proj_dir = dir.path().join("reconcile_proj");
         fs::create_dir_all(&proj_dir).unwrap();
         fs::write(proj_dir.join("a.txt"), "before").unwrap();
-        let make_commit = |op: &str, tid: &str| ProjectCommit {
-            operation: op.into(),
-            thread_id: tid.into(),
-            patch_id: "p-1".into(),
-            project: ProjectRoot::open(proj_dir.clone()).expect("open root"),
-            changes: vec![FileChange {
-                path: "a.txt".into(),
-                destination: None,
-                before: Some(FileContent {
-                    text: "before".into(),
-                    mode: 0o644,
-                }),
-                after: Some(FileContent {
-                    text: "after".into(),
-                    mode: 0o644,
-                }),
-                selected: true,
-            }],
-            undo: false,
+        let make_commit = |op: &str, tid: &str| {
+            let root = ProjectRoot::open(proj_dir.clone()).expect("open root");
+            let before = root.read("a.txt").expect("read before");
+            let mode = before.as_ref().map_or(0o644, |f| f.mode);
+            ProjectCommit {
+                operation: op.into(),
+                thread_id: tid.into(),
+                patch_id: "p-1".into(),
+                project: root,
+                changes: vec![FileChange {
+                    path: "a.txt".into(),
+                    destination: None,
+                    before,
+                    after: Some(FileContent {
+                        text: "after".into(),
+                        mode,
+                    }),
+                    selected: true,
+                }],
+                undo: false,
+            }
         };
         let store = svc.lock_inner().workspace_agent.commit_intents.clone();
         store
