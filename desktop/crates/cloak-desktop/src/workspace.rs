@@ -1544,6 +1544,11 @@ impl WorkspaceWindow {
             ServiceEventKind::SaveAck { .. } => {
                 cx.notify();
             }
+            ServiceEventKind::AgentHomeUpdated { .. } => {
+                if !self.session.read(cx).locked && !self.is_any_break_ui_active(cx) {
+                    self.trigger_agent_home_refresh(cx);
+                }
+            }
             ServiceEventKind::ProgressCoalesced { .. } => {}
         }
     }

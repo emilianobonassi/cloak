@@ -1,5 +1,6 @@
 //! File-disjoint domain submodules for `DesktopService` (`WP-0C` / Wave 2 & Wave 3).
 
+pub mod agent_home;
 pub mod benchmarks;
 pub mod chat;
 pub mod door_gateway;

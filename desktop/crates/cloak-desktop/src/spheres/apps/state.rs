@@ -62,20 +62,7 @@ pub fn zeroize_string(s: &mut String) {
     std::hint::black_box(bytes.as_ptr());
 }
 
-/// Rejects symlinks on both `path` and the companion `.<file>.lock` file used by `with_file_lock`.
-pub fn reject_store_and_lock_symlink(path: &Path, label: &str) -> Result<(), String> {
-    storage::reject_symlink_path(path).map_err(|e| format!("Refused symlink {label}: {e}"))?;
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-        let lock_path = parent.join(format!(".{name}.lock"));
-        if fs::symlink_metadata(&lock_path)
-            .ok()
-            .is_some_and(|m| m.file_type().is_symlink())
-        {
-            return Err(format!("Refused symlink lockfile for {label}."));
-        }
-    }
-    Ok(())
-}
+pub use cloak_desktop_service::reject_store_and_lock_symlink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppsSubTab {

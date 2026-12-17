@@ -10,15 +10,14 @@ use super::break_ui::{
 use super::state::{
     AgentHomeDiskSnapshot, AgentHomeJobEntry, AgentHomeProposalEntry, AgentHomeReceiptRow,
     AppsPostureStamp, AppsSphereGlobal, AppsUiState, ProposalActionKind, StagedDraftPreviewUi,
-    format_relative_age, is_recoverable_handoff_job, proposal_status_label,
-    reject_store_and_lock_symlink, stamp_from_session, summarize_pack_scopes,
+    format_relative_age, is_recoverable_handoff_job, proposal_status_label, stamp_from_session,
+    summarize_pack_scopes,
 };
 use crate::workspace::WorkspaceWindow;
 use chrono::{DateTime, Utc};
 use cloak_core::agent_home::{
-    CapabilityScope, DurableJob, ExecutionReceiptRecord, JobJournal, JobState, PolicyDimensions,
-    PolicyEpochStore, PolicySnapshot, Principal, PrincipalKind, ProjectContextPack,
-    ProjectContextPackStore, Proposal, ProposalStatus, current_runtime_session_id,
+    CapabilityScope, DurableJob, ExecutionReceiptRecord, JobState, Proposal, ProposalStatus,
+    current_runtime_session_id,
 };
 use cloak_core::app_platform::{
     DEFAULT_JOURNAL_MAX_BYTES, PendingProposalItem, PendingProposalStatus,
@@ -27,13 +26,11 @@ use cloak_core::app_platform::{
 use cloak_core::approval_contract::{
     APPROVAL_BINDING_SCHEMA_VERSION, V3_REQUIRED_OPERATION_IDS, requires_approval_binding_v3,
 };
-use cloak_core::security_profile::{
-    ModelTransferSource, SecurityProfile, check_model_transfer_allowed,
-};
-use cloak_core::siwa_identity::{
-    SiwaEndpointConfig, SiwaGrantProposal, SiwaGrantProposalStatus, SiwaIdentityManager,
-};
+use cloak_core::siwa_identity::{SiwaGrantProposal, SiwaGrantProposalStatus};
 use cloak_core::storage;
+use cloak_desktop_service::{
+    AgentHomeOp, AgentHomePosture, PacksFileSnapshot, PolicyEpochFileView, VerifiedAgentHomeOp,
+};
 use cloak_platform::chrome::{
     CloakDestination, CloudSubRoute, LocalSubRoute, PrivateFundsSubRoute, RegentsSubRoute,
     WorkSubRoute,
@@ -56,106 +53,9 @@ use wallet_clear_sign_core::InboxProposalRef;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PacksFileSnapshot {
-    packs: Vec<ProjectContextPack>,
-    proposals: Vec<Proposal>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct SiwaStateSnapshot {
     #[serde(default)]
     grant_proposals: Vec<SiwaGrantProposal>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PolicyEpochFileView {
-    policy_epoch: u64,
-    last_posture_hash: String,
-    last_dimensions: Option<PolicyDimensions>,
-    #[serde(rename = "updatedAt")]
-    _updated_at: Option<DateTime<Utc>>,
-}
-
-fn check_packs_store_safe(data_dir: &Path) -> Result<(), String> {
-    let path = data_dir.join("agent-home").join("packs.json");
-    reject_store_and_lock_symlink(&path, "packs store")?;
-    let _ = read_bounded_json::<PacksFileSnapshot>(&path, DEFAULT_JOURNAL_MAX_BYTES)
-        .map_err(|e| format!("packs.json is unreadable or corrupt (left intact): {e}"))?;
-    Ok(())
-}
-
-fn check_job_journal_safe(data_dir: &Path) -> Result<(), String> {
-    let path = data_dir.join("jobs").join("journal.json");
-    reject_store_and_lock_symlink(&path, "job journal")?;
-    let _ = read_bounded_json::<Vec<DurableJob>>(&path, DEFAULT_JOURNAL_MAX_BYTES)
-        .map_err(|e| format!("jobs/journal.json is unreadable or corrupt (left intact): {e}"))?;
-    Ok(())
-}
-
-fn check_siwa_store_safe(data_dir: &Path) -> Result<(), String> {
-    let path = data_dir.join("siwa").join("state.json");
-    reject_store_and_lock_symlink(&path, "SIWA store")?;
-    storage::reject_symlink_path(&data_dir.join("siwa").join("audit.jsonl"))
-        .map_err(|e| format!("Refused symlink SIWA audit log: {e}"))?;
-    let _ = read_bounded_json::<serde_json::Value>(&path, DEFAULT_JOURNAL_MAX_BYTES)
-        .map_err(|e| format!("siwa/state.json is unreadable or corrupt (left intact): {e}"))?;
-    Ok(())
-}
-
-fn apply_posture_to_dimensions(
-    dims: &mut PolicyDimensions,
-    stamp: AppsPostureStamp,
-    apps_paused: bool,
-) {
-    dims.security_profile = stamp.effective_profile;
-    dims.offline_session_enforced = stamp.offline;
-    dims.apps_paused = apps_paused;
-    if stamp.offline || stamp.effective_profile == SecurityProfile::LocalOnly {
-        dims.cover_traffic_enabled = false;
-    }
-    dims.allow_https_provisioning = check_model_transfer_allowed(
-        stamp.effective_profile,
-        stamp.offline,
-        ModelTransferSource::HttpsProvisioning,
-        "policy",
-    )
-    .is_ok();
-    dims.allow_p2p_download = check_model_transfer_allowed(
-        stamp.effective_profile,
-        stamp.offline,
-        ModelTransferSource::P2pDownload,
-        "policy",
-    )
-    .is_ok();
-    dims.allow_p2p_seeding = check_model_transfer_allowed(
-        stamp.effective_profile,
-        stamp.offline,
-        ModelTransferSource::P2pSeeding,
-        "policy",
-    )
-    .is_ok();
-}
-
-#[derive(Debug, Clone)]
-enum VerifiedAgentHomeOp {
-    ApproveHandoff {
-        proposal_id: Uuid,
-        expected_proposal_hash: String,
-        expected_policy_epoch: u64,
-        title: String,
-    },
-    ApproveSiwaGrant {
-        proposal_id: Uuid,
-        expected_proposal_hash: String,
-        expected_policy_epoch: u64,
-        agent_name: String,
-    },
-    RecoverHandoff {
-        proposal_id: Uuid,
-        job_short: String,
-    },
 }
 
 fn cross_domain_destination(item: &PendingProposalItem) -> Option<CloakDestination> {
@@ -685,156 +585,18 @@ pub fn load_agent_home_disk_snapshot(
     }
 }
 
-fn resolve_live_policy_for_mutation(
-    data_dir: &Path,
-    stamp: AppsPostureStamp,
-    apps_paused: bool,
-    now: DateTime<Utc>,
-) -> Result<PolicySnapshot, String> {
-    let epoch_path = data_dir.join("agent-home").join("policy-epoch.json");
-    reject_store_and_lock_symlink(&epoch_path, "policy-epoch store")?;
-    let _ = read_bounded_json::<PolicyEpochFileView>(&epoch_path, DEFAULT_JOURNAL_MAX_BYTES)
-        .map_err(|e| format!("policy-epoch.json is unreadable or corrupt (left intact): {e}"))?;
-    let mut store = PolicyEpochStore::open(data_dir);
-    if let Some(existing) = store.current(now).map_err(|e| e.to_string())? {
-        if existing.verify_hash()
-            && existing.dimensions.security_profile == stamp.effective_profile
-            && existing.dimensions.offline_session_enforced == stamp.offline
-            && existing.dimensions.apps_paused == apps_paused
-        {
-            return Ok(existing);
-        }
-        let mut next = existing.dimensions;
-        apply_posture_to_dimensions(&mut next, stamp, apps_paused);
-        return store.observe(next, now).map_err(|e| e.to_string());
+fn posture_for_service(stamp: AppsPostureStamp, apps_paused: bool) -> AgentHomePosture {
+    AgentHomePosture {
+        policy_epoch: stamp.policy_epoch,
+        service_generation: stamp.service_generation,
+        effective_profile: stamp.effective_profile,
+        offline: stamp.offline,
+        apps_paused,
     }
-    let mut dims = PolicyDimensions::default();
-    apply_posture_to_dimensions(&mut dims, stamp, apps_paused);
-    store.observe(dims, now).map_err(|e| e.to_string())
-}
-
-fn owner_principal(principal_id: Uuid) -> Principal {
-    Principal {
-        principal_id,
-        kind: PrincipalKind::Owner,
-        label: "Owner".into(),
-        parent_principal_id: None,
-        harness_id: None,
-    }
-}
-
-fn execute_verified_op(
-    op: VerifiedAgentHomeOp,
-    data_dir: &Path,
-    stamp: AppsPostureStamp,
-    apps_paused: bool,
-    owner_id: Uuid,
-) -> (Result<String, String>, AgentHomeDiskSnapshot) {
-    let now = Utc::now();
-    let owner = owner_principal(owner_id);
-    let res = match op {
-        VerifiedAgentHomeOp::ApproveHandoff {
-            proposal_id,
-            expected_proposal_hash,
-            expected_policy_epoch,
-            ..
-        } => (|| -> Result<String, String> {
-            check_packs_store_safe(data_dir)?;
-            check_job_journal_safe(data_dir)?;
-            let live = resolve_live_policy_for_mutation(data_dir, stamp, apps_paused, now)?;
-            if expected_policy_epoch == 0 || live.policy_epoch != expected_policy_epoch {
-                return Err(format!(
-                    "Security posture changed before commit (expected Epoch #{expected_policy_epoch}, \
-                     live Epoch #{}). Re-stage and review again.",
-                    live.policy_epoch
-                ));
-            }
-            let mut store = ProjectContextPackStore::open(data_dir).map_err(|e| e.to_string())?;
-            let out = store
-                .approve_staged_handoff_proposal(
-                    proposal_id,
-                    &expected_proposal_hash,
-                    &owner,
-                    &live,
-                    now,
-                )
-                .map_err(|e| {
-                    if e.code() == "approval_binding_v3_required" {
-                        "This legacy draft lacks ApprovalBindingV3. Your draft is preserved — \
-                         click Re-rehearse (V3) under the current posture before approving."
-                            .into()
-                    } else {
-                        e.to_string()
-                    }
-                })?;
-            let short_rcpt: String = out
-                .receipt
-                .payload
-                .receipt_id
-                .to_string()
-                .chars()
-                .take(8)
-                .collect();
-            Ok(format!(
-                "Approved and saved handoff '{}' (receipt {short_rcpt} sealed).",
-                out.artifact.file_name
-            ))
-        })(),
-        VerifiedAgentHomeOp::ApproveSiwaGrant {
-            proposal_id,
-            expected_proposal_hash,
-            expected_policy_epoch,
-            agent_name,
-        } => (|| -> Result<String, String> {
-            check_siwa_store_safe(data_dir)?;
-            let live = resolve_live_policy_for_mutation(data_dir, stamp, apps_paused, now)?;
-            if expected_policy_epoch == 0 || live.policy_epoch != expected_policy_epoch {
-                return Err(format!(
-                    "SIWA grant requires matching live PolicyEpoch (expected #{expected_policy_epoch}, \
-                     live #{}). Re-propose it to review.",
-                    live.policy_epoch
-                ));
-            }
-            let mgr = SiwaIdentityManager::open(data_dir, SiwaEndpointConfig::default());
-            let (_, grant) = mgr
-                .approve_grant_proposal(proposal_id, &expected_proposal_hash, live.policy_epoch)
-                .map_err(|e| e.to_string())?;
-            let short_gid: String = grant.grant_id.to_string().chars().take(8).collect();
-            Ok(format!(
-                "Approved SIWA access grant {short_gid} for {agent_name}."
-            ))
-        })(),
-        VerifiedAgentHomeOp::RecoverHandoff { proposal_id, .. } => {
-            (|| -> Result<String, String> {
-                check_packs_store_safe(data_dir)?;
-                check_job_journal_safe(data_dir)?;
-                let live = resolve_live_policy_for_mutation(data_dir, stamp, apps_paused, now)?;
-                let mut store =
-                    ProjectContextPackStore::open(data_dir).map_err(|e| e.to_string())?;
-                let out = store
-                    .recover_handoff_commit_authorized(proposal_id, &owner, &live, now)
-                    .map_err(|e| e.to_string())?;
-                let short_rcpt: String = out
-                    .receipt
-                    .payload
-                    .receipt_id
-                    .to_string()
-                    .chars()
-                    .take(8)
-                    .collect();
-                Ok(format!(
-                    "Recovered handoff '{}' and verified Ed25519 receipt {short_rcpt}.",
-                    out.artifact.file_name
-                ))
-            })()
-        }
-    };
-    let snap = load_agent_home_disk_snapshot(data_dir, stamp, apps_paused);
-    (res, snap)
 }
 
 impl WorkspaceWindow {
-    pub(super) fn trigger_agent_home_refresh(&self, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_agent_home_refresh(&self, cx: &mut Context<Self>) {
         let sess = self.session.read(cx).clone();
         let stamp = stamp_from_session(&sess);
         let apps_paused = sess.apps_paused;
@@ -849,11 +611,15 @@ impl WorkspaceWindow {
         }) else {
             return;
         };
-        let data_dir = self.service.data_dir();
+        let service = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let snap = cx
                 .background_executor()
-                .spawn(async move { load_agent_home_disk_snapshot(&data_dir, stamp, apps_paused) })
+                .spawn(async move {
+                    service.with_agent_home_gate(|data_dir| {
+                        load_agent_home_disk_snapshot(data_dir, stamp, apps_paused)
+                    })
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 this.update_apps_ui(cx, |st| {
@@ -982,12 +748,12 @@ impl WorkspaceWindow {
                     });
                     return;
                 }
-                let owner_id = match auth_res {
+                let presence = match auth_res {
                     Ok(Ok(presence))
                         if presence.is_verified()
                             && presence.auth_generation() == live_stamp.service_generation =>
                     {
-                        presence.owner_principal_id()
+                        presence
                     }
                     Ok(Ok(presence)) => {
                         let reason = presence
@@ -1018,18 +784,24 @@ impl WorkspaceWindow {
                         return;
                     }
                 };
-                let data_dir = this.service.data_dir();
+                let service = this.service.clone();
                 let my_ah_gen = cx
                     .default_global::<AppsSphereGlobal>()
                     .0
                     .entry_mut(&this.window_id)
                     .next_agent_home_gen();
                 let paused_now = live_sess.apps_paused;
+                let expected = posture_for_service(live_stamp, paused_now);
                 cx.spawn(async move |weak2, cx| {
                     let (res, snap) = cx
                         .background_executor()
                         .spawn(async move {
-                            execute_verified_op(op, &data_dir, live_stamp, paused_now, owner_id)
+                            let res =
+                                service.execute_verified_agent_home_op(op, expected, &presence);
+                            let snap = service.with_agent_home_gate(|dir| {
+                                load_agent_home_disk_snapshot(dir, live_stamp, paused_now)
+                            });
+                            (res, snap)
                         })
                         .await;
                     let _ = weak2.update(cx, |this, cx| {
@@ -1061,10 +833,12 @@ impl WorkspaceWindow {
         }));
     }
 
-    fn dispatch_simple_agent_home_op<F>(&self, busy_key: String, work: F, cx: &mut Context<Self>)
-    where
-        F: FnOnce(&Path, AppsPostureStamp, bool) -> Result<String, String> + Send + 'static,
-    {
+    fn dispatch_simple_agent_home_op(
+        &self,
+        busy_key: String,
+        op: AgentHomeOp,
+        cx: &mut Context<Self>,
+    ) {
         let sess = self.session.read(cx).clone();
         if sess.locked || sess.os_auth_in_progress {
             self.update_apps_ui(cx, |st| {
@@ -1101,13 +875,15 @@ impl WorkspaceWindow {
             return;
         }
         cx.notify();
-        let data_dir = self.service.data_dir();
+        let service = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let (res, snap) = cx
                 .background_executor()
                 .spawn(async move {
-                    let res = work(&data_dir, stamp, apps_paused);
-                    let snap = load_agent_home_disk_snapshot(&data_dir, stamp, apps_paused);
+                    let res = service.execute_agent_home_op(op);
+                    let snap = service.with_agent_home_gate(|data_dir| {
+                        load_agent_home_disk_snapshot(data_dir, stamp, apps_paused)
+                    });
                     (res, snap)
                 })
                 .await;
@@ -1153,17 +929,12 @@ impl WorkspaceWindow {
         }) else {
             return;
         };
-        let data_dir = self.service.data_dir();
+        let service = self.service.clone();
         cx.spawn(async move |weak, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    check_packs_store_safe(&data_dir)?;
-                    let store =
-                        ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
-                    let prev = store
-                        .inspect_staged_handoff(proposal_id)
-                        .map_err(|e| e.to_string())?;
+                    let prev = service.inspect_staged_handoff_readonly(proposal_id)?;
                     Ok::<_, String>(StagedDraftPreviewUi {
                         title: prev.title,
                         proposer: prev.proposer.label,
@@ -1474,21 +1245,7 @@ impl WorkspaceWindow {
                         cx.listener(|this, _, _, cx| {
                             this.dispatch_simple_agent_home_op(
                                 "reconcile".into(),
-                                |data_dir, _, _| {
-                                    check_job_journal_safe(data_dir)?;
-                                    let mut j =
-                                        JobJournal::open(data_dir).map_err(|e| e.to_string())?;
-                                    let moved = j
-                                        .reconcile_abandoned_jobs(
-                                            current_runtime_session_id(),
-                                            Utc::now(),
-                                        )
-                                        .map_err(|e| e.to_string())?;
-                                    Ok(format!(
-                                        "Marked {} abandoned job(s) as Reconciling.",
-                                        moved.len()
-                                    ))
-                                },
+                                AgentHomeOp::ReconcileAbandonedJobs,
                                 cx,
                             );
                         }),
@@ -1569,15 +1326,7 @@ impl WorkspaceWindow {
                                 cx.listener(move |this, _, _, cx| {
                                     this.dispatch_simple_agent_home_op(
                                         format!("stop-{full_id}"),
-                                        move |data_dir, _, _| {
-                                            check_job_journal_safe(data_dir)?;
-                                            let mut journal = JobJournal::open(data_dir)
-                                                .map_err(|e| e.to_string())?;
-                                            journal
-                                                .confirm_stop(full_id, Utc::now())
-                                                .map_err(|e| e.to_string())?;
-                                            Ok("Confirmed job stopped.".into())
-                                        },
+                                        AgentHomeOp::ConfirmJobStop { job_id: full_id },
                                         cx,
                                     );
                                 }),
@@ -1591,15 +1340,7 @@ impl WorkspaceWindow {
                                 cx.listener(move |this, _, _, cx| {
                                     this.dispatch_simple_agent_home_op(
                                         format!("stop-{full_id}"),
-                                        move |data_dir, _, _| {
-                                            check_job_journal_safe(data_dir)?;
-                                            let mut journal = JobJournal::open(data_dir)
-                                                .map_err(|e| e.to_string())?;
-                                            journal
-                                                .request_stop(full_id, Utc::now())
-                                                .map_err(|e| e.to_string())?;
-                                            Ok("Requested stop for durable job.".into())
-                                        },
+                                        AgentHomeOp::RequestJobStop { job_id: full_id },
                                         cx,
                                     );
                                 }),
@@ -1759,27 +1500,7 @@ fn render_proposal_row(
                     cx.listener(move |this, _, _, cx| {
                         this.dispatch_simple_agent_home_op(
                             format!("upgrade-{proposal_id}"),
-                            move |data_dir, stamp, apps_paused| {
-                                check_packs_store_safe(data_dir)?;
-                                let now = Utc::now();
-                                let live = resolve_live_policy_for_mutation(
-                                    data_dir,
-                                    stamp,
-                                    apps_paused,
-                                    now,
-                                )?;
-                                let mut store = ProjectContextPackStore::open(data_dir)
-                                    .map_err(|e| e.to_string())?;
-                                let fresh = store
-                                    .upgrade_legacy_handoff_proposal(proposal_id, &live, now)
-                                    .map_err(|e| e.to_string())?;
-                                let fid: String =
-                                    fresh.proposal_id.to_string().chars().take(8).collect();
-                                Ok(format!(
-                                    "Re-rehearsed legacy draft with ApprovalBindingV3 (proposal \
-                                     {fid}). Review and approve it."
-                                ))
-                            },
+                            AgentHomeOp::UpgradeLegacyHandoff { proposal_id },
                             cx,
                         );
                     }),
@@ -1814,20 +1535,7 @@ fn render_proposal_row(
                     cx.listener(move |this, _, _, cx| {
                         this.dispatch_simple_agent_home_op(
                             format!("deny-{proposal_id}"),
-                            move |data_dir, _, _| {
-                                check_packs_store_safe(data_dir)?;
-                                let mut store = ProjectContextPackStore::open(data_dir)
-                                    .map_err(|e| e.to_string())?;
-                                let owner = owner_principal(Uuid::nil());
-                                store
-                                    .deny_proposal(
-                                        proposal_id,
-                                        &owner,
-                                        Some("Declined in Agent Home"),
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                Ok("Declined handoff proposal safely with zero effect.".into())
-                            },
+                            AgentHomeOp::DenyHandoff { proposal_id },
                             cx,
                         );
                     }),
@@ -1873,19 +1581,7 @@ fn render_proposal_row(
                     cx.listener(move |this, _, _, cx| {
                         this.dispatch_simple_agent_home_op(
                             format!("siwa-deny-{proposal_id}"),
-                            move |data_dir, _, _| {
-                                check_siwa_store_safe(data_dir)?;
-                                let mgr = SiwaIdentityManager::open(
-                                    data_dir,
-                                    SiwaEndpointConfig::default(),
-                                );
-                                mgr.deny_grant_proposal(
-                                    proposal_id,
-                                    Some("Declined in Agent Home".into()),
-                                )
-                                .map_err(|e| e.to_string())?;
-                                Ok("Declined SIWA grant proposal.".into())
-                            },
+                            AgentHomeOp::DenySiwaGrant { proposal_id },
                             cx,
                         );
                     }),

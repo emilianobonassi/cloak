@@ -365,6 +365,9 @@ pub enum ServiceEventKind {
     SaveAck {
         ack: ThreadSaveAck,
     },
+    AgentHomeUpdated {
+        announcement: String,
+    },
     SnapshotResync {
         snapshot: Box<ServiceSnapshot>,
     },

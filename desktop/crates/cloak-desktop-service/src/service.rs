@@ -74,6 +74,8 @@ pub struct DesktopService {
     pub(crate) inner: Arc<Mutex<ServiceInner>>,
     /// Serializes invalidation/teardown/disconnect against the Step 5 dispatch claim.
     pub(crate) dispatch_invalidation_gate: Arc<Mutex<()>>,
+    /// Serializes Agent Home & SIWA disk mutations across all open windows.
+    pub(crate) agent_home_gate: Arc<Mutex<()>>,
     runtime_bridge: RuntimeBridge,
     platform_caps: PlatformCapabilities,
     pub(crate) owner_presence_auth: Arc<dyn OwnerPresenceAuth>,
@@ -209,6 +211,7 @@ impl DesktopService {
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
             dispatch_invalidation_gate: Arc::new(Mutex::new(())),
+            agent_home_gate: Arc::new(Mutex::new(())),
             runtime_bridge,
             platform_caps: PlatformCapabilities::current(),
             owner_presence_auth: default_platform_owner_presence_auth(),
@@ -312,6 +315,7 @@ impl DesktopService {
         let svc = Self {
             inner: Arc::new(Mutex::new(inner)),
             dispatch_invalidation_gate: Arc::new(Mutex::new(())),
+            agent_home_gate: Arc::new(Mutex::new(())),
             runtime_bridge,
             platform_caps: PlatformCapabilities::current(),
             owner_presence_auth: default_platform_owner_presence_auth(),

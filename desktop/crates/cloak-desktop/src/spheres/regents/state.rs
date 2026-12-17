@@ -26,7 +26,7 @@ use cloak_core::regents_account::{
 };
 use cloak_core::regents_work::{self, AgentRequest};
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::siwa_identity::{SiwaAgentStatus, SiwaEndpointConfig, SiwaIdentityManager};
+use cloak_core::siwa_identity::SiwaAgentStatus;
 use cloak_core::storage::{SecretStore, read_bounded_regular_file_if_present, reject_symlink_path};
 use cloak_desktop_service::DesktopService;
 use cloak_ui_kit::{BreakUiMode, QrMatrix, capped_input, encode_qr, human_plural};
@@ -454,17 +454,10 @@ impl Drop for RegentsWorkbenchView {
     }
 }
 
-/// Strictly side-effect-free read of real local SIWA identities (empty on blank profile dir).
-fn load_readonly_siwa_agents_in(data_dir: &Path) -> Vec<SiwaAgentIdentity> {
-    let state_path = data_dir.join("siwa").join("state.json");
-    if !read_bounded_regular_file_if_present(&state_path, MAX_REGENTS_STATE_BYTES, "siwa-state")
-        .is_ok_and(|v| v.is_some())
-    {
-        return Vec::new();
-    }
-    SiwaIdentityManager::open(data_dir, SiwaEndpointConfig::default())
-        .list_identities()
-        .unwrap_or_default()
+fn map_siwa_records(
+    records: Vec<cloak_core::siwa_identity::SiwaAgentRecord>,
+) -> Vec<SiwaAgentIdentity> {
+    records
         .into_iter()
         .map(|rec| SiwaAgentIdentity {
             agent_id: rec.agent_id.to_string(),
@@ -482,8 +475,16 @@ fn load_readonly_siwa_agents_in(data_dir: &Path) -> Vec<SiwaAgentIdentity> {
         .collect()
 }
 
+/// Strictly side-effect-free read of real local SIWA identities (empty on blank profile dir).
+fn load_readonly_siwa_agents_in(data_dir: &Path) -> Vec<SiwaAgentIdentity> {
+    map_siwa_records(cloak_desktop_service::list_readonly_siwa_identities_in(
+        data_dir,
+        MAX_REGENTS_STATE_BYTES,
+    ))
+}
+
 fn load_readonly_siwa_agents(service: &DesktopService) -> Vec<SiwaAgentIdentity> {
-    load_readonly_siwa_agents_in(&service.data_dir())
+    map_siwa_records(service.list_readonly_siwa_identities(MAX_REGENTS_STATE_BYTES))
 }
 
 fn matches_filter_tokens(query: &str, title: &str, detail: &str, kind: &str) -> bool {

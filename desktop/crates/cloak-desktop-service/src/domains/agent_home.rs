@@ -1,0 +1,685 @@
+//! Shared service-owned Agent Home durable mutations, presence/posture revalidation,
+//! symlink-checked read-only SIWA/handoff inspection, and cross-window serialization.
+//!
+//! Moving these operations out of `cloak-desktop` guarantees that two open windows
+//! cannot race on `policy-epoch.json`, `packs.json`, `jobs/journal.json`, or
+//! `siwa/state.json`, that closing the initiating window never cancels a durable write,
+//! that `PresenceEvidence` nonces are verified and consumed once inside the service,
+//! and that sibling windows receive `ServiceEventKind::AgentHomeUpdated` on commit.
+
+use chrono::{DateTime, Utc};
+use cloak_core::agent_home::{
+    DurableJob, JobJournal, PolicyDimensions, PolicyEpochStore, PolicySnapshot, Principal,
+    PrincipalKind, ProjectContextPack, ProjectContextPackStore, Proposal, StagedHandoffPreview,
+    current_runtime_session_id,
+};
+use cloak_core::app_platform::{DEFAULT_JOURNAL_MAX_BYTES, read_bounded_json};
+use cloak_core::security_profile::{
+    ModelTransferSource, SecurityProfile, check_model_transfer_allowed,
+};
+use cloak_core::siwa_identity::{SiwaAgentRecord, SiwaEndpointConfig, SiwaIdentityManager};
+use cloak_core::storage;
+use serde::Deserialize;
+use std::fs;
+use std::path::Path;
+use uuid::Uuid;
+
+use crate::domains::types::{PresenceEvidence, ServiceEvent, ServiceEventKind};
+use crate::service::{DesktopService, broadcast_event, wire_to_profile};
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PacksFileSnapshot {
+    pub packs: Vec<ProjectContextPack>,
+    pub proposals: Vec<Proposal>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyEpochFileView {
+    pub policy_epoch: u64,
+    pub last_posture_hash: String,
+    pub last_dimensions: Option<PolicyDimensions>,
+    #[serde(rename = "updatedAt")]
+    pub _updated_at: Option<DateTime<Utc>>,
+}
+
+/// Expected session/posture snapshot captured when a verified Agent Home action was approved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentHomePosture {
+    pub policy_epoch: u64,
+    pub service_generation: u64,
+    pub effective_profile: SecurityProfile,
+    pub offline: bool,
+    pub apps_paused: bool,
+}
+
+/// High-impact Agent Home mutations requiring fresh, verified OS owner presence.
+#[derive(Debug, Clone)]
+pub enum VerifiedAgentHomeOp {
+    ApproveHandoff {
+        proposal_id: Uuid,
+        expected_proposal_hash: String,
+        expected_policy_epoch: u64,
+        title: String,
+    },
+    ApproveSiwaGrant {
+        proposal_id: Uuid,
+        expected_proposal_hash: String,
+        expected_policy_epoch: u64,
+        agent_name: String,
+    },
+    RecoverHandoff {
+        proposal_id: Uuid,
+        job_short: String,
+    },
+}
+
+/// Non-approval Agent Home mutations serialized by `DesktopService` while unlocked.
+#[derive(Debug, Clone)]
+pub enum AgentHomeOp {
+    ReconcileAbandonedJobs,
+    RequestJobStop { job_id: Uuid },
+    ConfirmJobStop { job_id: Uuid },
+    UpgradeLegacyHandoff { proposal_id: Uuid },
+    DenyHandoff { proposal_id: Uuid },
+    DenySiwaGrant { proposal_id: Uuid },
+}
+
+/// Rejects symlinks on both `path` and the companion `.<file>.lock` file used by `with_file_lock`.
+pub fn reject_store_and_lock_symlink(path: &Path, label: &str) -> Result<(), String> {
+    storage::reject_symlink_path(path).map_err(|e| format!("Refused symlink {label}: {e}"))?;
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        let lock_path = parent.join(format!(".{name}.lock"));
+        if fs::symlink_metadata(&lock_path)
+            .ok()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!("Refused symlink lockfile for {label}."));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly side-effect-free read of local SIWA identities (empty when `siwa/state.json` is absent).
+pub fn list_readonly_siwa_identities_in(data_dir: &Path, max_bytes: u64) -> Vec<SiwaAgentRecord> {
+    let state_path = data_dir.join("siwa").join("state.json");
+    if !storage::read_bounded_regular_file_if_present(&state_path, max_bytes, "siwa-state")
+        .is_ok_and(|v| v.is_some())
+    {
+        return Vec::new();
+    }
+    SiwaIdentityManager::open(data_dir, SiwaEndpointConfig::default())
+        .list_identities()
+        .unwrap_or_default()
+}
+
+fn check_packs_store_safe(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("agent-home").join("packs.json");
+    reject_store_and_lock_symlink(&path, "packs store")?;
+    let _ = read_bounded_json::<PacksFileSnapshot>(&path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map_err(|e| format!("packs.json is unreadable or corrupt (left intact): {e}"))?;
+    Ok(())
+}
+
+fn check_job_journal_safe(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("jobs").join("journal.json");
+    reject_store_and_lock_symlink(&path, "job journal")?;
+    let _ = read_bounded_json::<Vec<DurableJob>>(&path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map_err(|e| format!("jobs/journal.json is unreadable or corrupt (left intact): {e}"))?;
+    Ok(())
+}
+
+fn check_siwa_store_safe(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("siwa").join("state.json");
+    reject_store_and_lock_symlink(&path, "SIWA store")?;
+    storage::reject_symlink_path(&data_dir.join("siwa").join("audit.jsonl"))
+        .map_err(|e| format!("Refused symlink SIWA audit log: {e}"))?;
+    let _ = read_bounded_json::<serde_json::Value>(&path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map_err(|e| format!("siwa/state.json is unreadable or corrupt (left intact): {e}"))?;
+    Ok(())
+}
+
+fn apply_posture_to_dimensions(
+    dims: &mut PolicyDimensions,
+    effective_profile: SecurityProfile,
+    offline: bool,
+    apps_paused: bool,
+) {
+    dims.security_profile = effective_profile;
+    dims.offline_session_enforced = offline;
+    dims.apps_paused = apps_paused;
+    if offline || effective_profile == SecurityProfile::LocalOnly {
+        dims.cover_traffic_enabled = false;
+    }
+    dims.allow_https_provisioning = check_model_transfer_allowed(
+        effective_profile,
+        offline,
+        ModelTransferSource::HttpsProvisioning,
+        "policy",
+    )
+    .is_ok();
+    dims.allow_p2p_download = check_model_transfer_allowed(
+        effective_profile,
+        offline,
+        ModelTransferSource::P2pDownload,
+        "policy",
+    )
+    .is_ok();
+    dims.allow_p2p_seeding = check_model_transfer_allowed(
+        effective_profile,
+        offline,
+        ModelTransferSource::P2pSeeding,
+        "policy",
+    )
+    .is_ok();
+}
+
+fn resolve_live_policy_for_mutation(
+    data_dir: &Path,
+    effective_profile: SecurityProfile,
+    offline: bool,
+    apps_paused: bool,
+    now: DateTime<Utc>,
+) -> Result<PolicySnapshot, String> {
+    let epoch_path = data_dir.join("agent-home").join("policy-epoch.json");
+    reject_store_and_lock_symlink(&epoch_path, "policy-epoch store")?;
+    let _ = read_bounded_json::<PolicyEpochFileView>(&epoch_path, DEFAULT_JOURNAL_MAX_BYTES)
+        .map_err(|e| format!("policy-epoch.json is unreadable or corrupt (left intact): {e}"))?;
+    let mut store = PolicyEpochStore::open(data_dir);
+    if let Some(existing) = store.current(now).map_err(|e| e.to_string())? {
+        if existing.verify_hash()
+            && existing.dimensions.security_profile == effective_profile
+            && existing.dimensions.offline_session_enforced == offline
+            && existing.dimensions.apps_paused == apps_paused
+        {
+            return Ok(existing);
+        }
+        let mut next = existing.dimensions;
+        apply_posture_to_dimensions(&mut next, effective_profile, offline, apps_paused);
+        return store.observe(next, now).map_err(|e| e.to_string());
+    }
+    let mut dims = PolicyDimensions::default();
+    apply_posture_to_dimensions(&mut dims, effective_profile, offline, apps_paused);
+    store.observe(dims, now).map_err(|e| e.to_string())
+}
+
+fn owner_principal(principal_id: Uuid) -> Principal {
+    Principal {
+        principal_id,
+        kind: PrincipalKind::Owner,
+        label: "Owner".into(),
+        parent_principal_id: None,
+        harness_id: None,
+    }
+}
+
+fn live_posture_from_meta(meta: &crate::ledger::ServiceMeta) -> AgentHomePosture {
+    let offline = meta.offline_session_enforced;
+    let effective_profile = if offline {
+        SecurityProfile::LocalOnly
+    } else {
+        wire_to_profile(&meta.security_profile)
+    };
+    AgentHomePosture {
+        policy_epoch: meta.policy_epoch,
+        service_generation: meta.service_generation,
+        effective_profile,
+        offline,
+        apps_paused: meta.apps_paused,
+    }
+}
+
+impl DesktopService {
+    /// Runs `f` while holding the shared Agent Home serialization gate so concurrent readers
+    /// never observe half-applied multi-file mutations. Never hold this across OS prompts.
+    pub fn with_agent_home_gate<T>(&self, f: impl FnOnce(&Path) -> T) -> T {
+        let _gate = self.agent_home_gate.lock().expect("agent_home_gate");
+        let dir = self.data_dir();
+        f(&dir)
+    }
+
+    /// Reads local SIWA identities strictly read-only while serialized against Agent Home writes.
+    pub fn list_readonly_siwa_identities(&self, max_bytes: u64) -> Vec<SiwaAgentRecord> {
+        self.with_agent_home_gate(|dir| list_readonly_siwa_identities_in(dir, max_bytes))
+    }
+
+    /// Inspects a staged handoff draft strictly read-only under the Agent Home serialization gate.
+    pub fn inspect_staged_handoff_readonly(
+        &self,
+        proposal_id: Uuid,
+    ) -> Result<StagedHandoffPreview, String> {
+        self.with_agent_home_gate(|data_dir| {
+            check_packs_store_safe(data_dir)?;
+            let store = ProjectContextPackStore::open(data_dir).map_err(|e| e.to_string())?;
+            store
+                .inspect_staged_handoff(proposal_id)
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn emit_agent_home_updated(&self, announcement: String) {
+        let mut g = self.inner.lock().expect("service lock");
+        let seq = g.ledger.last_audit_seq().unwrap_or(0);
+        let sgen = g.meta.service_generation;
+        broadcast_event(
+            &mut g,
+            ServiceEvent {
+                seq,
+                service_generation: sgen,
+                kind: ServiceEventKind::AgentHomeUpdated { announcement },
+            },
+        );
+    }
+
+    /// Executes a presence-verified Agent Home mutation, re-checking lock state, posture, and
+    /// consuming the one-time `PresenceEvidence` nonce inside the service before touching disk.
+    pub fn execute_verified_agent_home_op(
+        &self,
+        op: VerifiedAgentHomeOp,
+        expected: AgentHomePosture,
+        presence: &PresenceEvidence,
+    ) -> Result<String, String> {
+        let _gate = self.agent_home_gate.lock().expect("agent_home_gate");
+        let (data_dir, live, owner_id) = {
+            let mut g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return Err("Cloak is locked; action was not executed.".into());
+            }
+            if g.os_auth_in_progress {
+                return Err("Owner authentication is already in progress.".into());
+            }
+            let live = live_posture_from_meta(&g.meta);
+            if live != expected {
+                return Err("Session or security posture changed before commit; \
+                            action was not executed."
+                    .into());
+            }
+            let ok = presence.is_authorized_for(
+                self.owner_principal_id,
+                &self.device_id,
+                g.meta.service_generation,
+                g.presence_lock_epoch,
+                g.fixture_mode,
+            ) && (presence.simulated || g.pending_presence_nonces.remove(&presence.nonce));
+            if !ok {
+                let _ = g.ledger.record_audit(
+                    "agent_home",
+                    0,
+                    "agent_home_presence_denied",
+                    "Rejected Agent Home action with stale, replayed, or unverified presence.",
+                );
+                return Err(presence
+                    .reason()
+                    .unwrap_or("Fresh OS owner presence is required.")
+                    .to_owned());
+            }
+            let dir = g
+                .db_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
+            (dir, live, presence.owner_principal_id())
+        };
+
+        let now = Utc::now();
+        let owner = owner_principal(owner_id);
+        let msg = match op {
+            VerifiedAgentHomeOp::ApproveHandoff {
+                proposal_id,
+                expected_proposal_hash,
+                expected_policy_epoch,
+                ..
+            } => {
+                check_packs_store_safe(&data_dir)?;
+                check_job_journal_safe(&data_dir)?;
+                let snap = resolve_live_policy_for_mutation(
+                    &data_dir,
+                    live.effective_profile,
+                    live.offline,
+                    live.apps_paused,
+                    now,
+                )?;
+                if expected_policy_epoch == 0 || snap.policy_epoch != expected_policy_epoch {
+                    return Err(format!(
+                        "Security posture changed before commit (expected Epoch \
+                         #{expected_policy_epoch}, live Epoch #{}). Re-stage and review again.",
+                        snap.policy_epoch
+                    ));
+                }
+                let mut store =
+                    ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
+                let out = store
+                    .approve_staged_handoff_proposal(
+                        proposal_id,
+                        &expected_proposal_hash,
+                        &owner,
+                        &snap,
+                        now,
+                    )
+                    .map_err(|e| {
+                        if e.code() == "approval_binding_v3_required" {
+                            "This legacy draft lacks ApprovalBindingV3. Your draft is preserved — \
+                             click Re-rehearse (V3) under the current posture before approving."
+                                .into()
+                        } else {
+                            e.to_string()
+                        }
+                    })?;
+                let short_rcpt: String = out
+                    .receipt
+                    .payload
+                    .receipt_id
+                    .to_string()
+                    .chars()
+                    .take(8)
+                    .collect();
+                format!(
+                    "Approved and saved handoff '{}' (receipt {short_rcpt} sealed).",
+                    out.artifact.file_name
+                )
+            }
+            VerifiedAgentHomeOp::ApproveSiwaGrant {
+                proposal_id,
+                expected_proposal_hash,
+                expected_policy_epoch,
+                agent_name,
+            } => {
+                check_siwa_store_safe(&data_dir)?;
+                let snap = resolve_live_policy_for_mutation(
+                    &data_dir,
+                    live.effective_profile,
+                    live.offline,
+                    live.apps_paused,
+                    now,
+                )?;
+                if expected_policy_epoch == 0 || snap.policy_epoch != expected_policy_epoch {
+                    return Err(format!(
+                        "SIWA grant requires matching live PolicyEpoch (expected \
+                         #{expected_policy_epoch}, live #{}). Re-propose it to review.",
+                        snap.policy_epoch
+                    ));
+                }
+                let mgr = SiwaIdentityManager::open(&data_dir, SiwaEndpointConfig::default());
+                let (_, grant) = mgr
+                    .approve_grant_proposal(proposal_id, &expected_proposal_hash, snap.policy_epoch)
+                    .map_err(|e| e.to_string())?;
+                let short_gid: String = grant.grant_id.to_string().chars().take(8).collect();
+                format!("Approved SIWA access grant {short_gid} for {agent_name}.")
+            }
+            VerifiedAgentHomeOp::RecoverHandoff { proposal_id, .. } => {
+                check_packs_store_safe(&data_dir)?;
+                check_job_journal_safe(&data_dir)?;
+                let snap = resolve_live_policy_for_mutation(
+                    &data_dir,
+                    live.effective_profile,
+                    live.offline,
+                    live.apps_paused,
+                    now,
+                )?;
+                let mut store =
+                    ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
+                let out = store
+                    .recover_handoff_commit_authorized(proposal_id, &owner, &snap, now)
+                    .map_err(|e| e.to_string())?;
+                let short_rcpt: String = out
+                    .receipt
+                    .payload
+                    .receipt_id
+                    .to_string()
+                    .chars()
+                    .take(8)
+                    .collect();
+                format!(
+                    "Recovered handoff '{}' and verified Ed25519 receipt {short_rcpt}.",
+                    out.artifact.file_name
+                )
+            }
+        };
+        self.emit_agent_home_updated(msg.clone());
+        Ok(msg)
+    }
+
+    /// Executes a non-approval Agent Home mutation serialized under `agent_home_gate`.
+    pub fn execute_agent_home_op(&self, op: AgentHomeOp) -> Result<String, String> {
+        let _gate = self.agent_home_gate.lock().expect("agent_home_gate");
+        let (data_dir, live) = {
+            let g = self.inner.lock().expect("service lock");
+            if g.meta.locked {
+                return Err("Unlock Cloak before modifying Agent Home items.".into());
+            }
+            if g.os_auth_in_progress {
+                return Err("Owner authentication is already in progress.".into());
+            }
+            let dir = g
+                .db_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| g.workspace_agent.workspace_root.clone());
+            (dir, live_posture_from_meta(&g.meta))
+        };
+        let now = Utc::now();
+        let msg = match op {
+            AgentHomeOp::ReconcileAbandonedJobs => {
+                check_job_journal_safe(&data_dir)?;
+                let mut journal = JobJournal::open(&data_dir).map_err(|e| e.to_string())?;
+                let moved = journal
+                    .reconcile_abandoned_jobs(current_runtime_session_id(), now)
+                    .map_err(|e| e.to_string())?;
+                format!("Marked {} abandoned job(s) as Reconciling.", moved.len())
+            }
+            AgentHomeOp::RequestJobStop { job_id } => {
+                check_job_journal_safe(&data_dir)?;
+                let mut journal = JobJournal::open(&data_dir).map_err(|e| e.to_string())?;
+                journal
+                    .request_stop(job_id, now)
+                    .map_err(|e| e.to_string())?;
+                "Requested stop for durable job.".into()
+            }
+            AgentHomeOp::ConfirmJobStop { job_id } => {
+                check_job_journal_safe(&data_dir)?;
+                let mut journal = JobJournal::open(&data_dir).map_err(|e| e.to_string())?;
+                journal
+                    .confirm_stop(job_id, now)
+                    .map_err(|e| e.to_string())?;
+                "Confirmed job stopped.".into()
+            }
+            AgentHomeOp::UpgradeLegacyHandoff { proposal_id } => {
+                check_packs_store_safe(&data_dir)?;
+                let snap = resolve_live_policy_for_mutation(
+                    &data_dir,
+                    live.effective_profile,
+                    live.offline,
+                    live.apps_paused,
+                    now,
+                )?;
+                let mut store =
+                    ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
+                let fresh = store
+                    .upgrade_legacy_handoff_proposal(proposal_id, &snap, now)
+                    .map_err(|e| e.to_string())?;
+                let fid: String = fresh.proposal_id.to_string().chars().take(8).collect();
+                format!(
+                    "Re-rehearsed legacy draft with ApprovalBindingV3 (proposal {fid}). \
+                     Review and approve it."
+                )
+            }
+            AgentHomeOp::DenyHandoff { proposal_id } => {
+                check_packs_store_safe(&data_dir)?;
+                let mut store =
+                    ProjectContextPackStore::open(&data_dir).map_err(|e| e.to_string())?;
+                let owner = owner_principal(self.owner_principal_id);
+                store
+                    .deny_proposal(proposal_id, &owner, Some("Declined in Agent Home"))
+                    .map_err(|e| e.to_string())?;
+                "Declined handoff proposal safely with zero effect.".into()
+            }
+            AgentHomeOp::DenySiwaGrant { proposal_id } => {
+                check_siwa_store_safe(&data_dir)?;
+                let mgr = SiwaIdentityManager::open(&data_dir, SiwaEndpointConfig::default());
+                mgr.deny_grant_proposal(proposal_id, Some("Declined in Agent Home".into()))
+                    .map_err(|e| e.to_string())?;
+                "Declined SIWA grant proposal.".into()
+            }
+        };
+        self.emit_agent_home_updated(msg.clone());
+        Ok(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domains::types::{DrainOutcome, LifecycleEvent};
+
+    fn current_posture(svc: &DesktopService) -> AgentHomePosture {
+        let s = svc.snapshot().expect("snapshot");
+        let effective_profile = if s.offline_session_enforced {
+            SecurityProfile::LocalOnly
+        } else {
+            s.security_profile
+        };
+        AgentHomePosture {
+            policy_epoch: s.policy_epoch,
+            service_generation: s.service_generation,
+            effective_profile,
+            offline: s.offline_session_enforced,
+            apps_paused: s.apps_paused,
+        }
+    }
+
+    #[test]
+    fn agent_home_rejects_locked_and_emits_event_on_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = DesktopService::open_production(dir.path(), None).expect("open");
+        let sub = svc.subscribe(16);
+
+        let ok = svc
+            .execute_agent_home_op(AgentHomeOp::ReconcileAbandonedJobs)
+            .expect("reconcile while unlocked");
+        assert!(ok.contains("0 abandoned"));
+        let events = match sub.lock().expect("sub").drain_events() {
+            DrainOutcome::Events(ev) => ev,
+            DrainOutcome::ResyncNeeded { .. } => panic!("unexpected resync"),
+        };
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e.kind, ServiceEventKind::AgentHomeUpdated { .. }))
+        );
+
+        svc.handle_lifecycle_event(LifecycleEvent::SessionLock)
+            .expect("lock");
+        let err = svc
+            .execute_agent_home_op(AgentHomeOp::ReconcileAbandonedJobs)
+            .expect_err("must reject while locked");
+        assert!(err.contains("Unlock"));
+        let err_v = svc
+            .execute_verified_agent_home_op(
+                VerifiedAgentHomeOp::ApproveSiwaGrant {
+                    proposal_id: Uuid::new_v4(),
+                    expected_proposal_hash: "sha256:00".into(),
+                    expected_policy_epoch: 1,
+                    agent_name: "Test".into(),
+                },
+                current_posture(&svc),
+                &PresenceEvidence::simulated_verified(0),
+            )
+            .expect_err("must reject verified op while locked");
+        assert!(err_v.contains("locked"));
+    }
+
+    #[test]
+    fn agent_home_verified_op_rejects_replayed_or_unregistered_presence_and_posture_drift() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = DesktopService::open_production(dir.path(), None).expect("open");
+        let mut posture = current_posture(&svc);
+
+        // Production service must reject simulated presence.
+        let op = VerifiedAgentHomeOp::ApproveSiwaGrant {
+            proposal_id: Uuid::new_v4(),
+            expected_proposal_hash: "sha256:00".into(),
+            expected_policy_epoch: 1,
+            agent_name: "Test".into(),
+        };
+        let err = svc
+            .execute_verified_agent_home_op(
+                op.clone(),
+                posture,
+                &PresenceEvidence::simulated_verified(posture.service_generation),
+            )
+            .expect_err("production must reject simulated presence");
+        assert!(err.to_ascii_lowercase().contains("presence"));
+
+        // Register a real single-use nonce and confirm it is rejected on stale posture, then
+        // consumed on the first authorized call so replay fails with presence error.
+        let nonce = "nonce-once-1".to_owned();
+        let lock_epoch = {
+            let mut g = svc.inner.lock().expect("lock");
+            g.pending_presence_nonces.insert(nonce.clone());
+            g.presence_lock_epoch
+        };
+        let ev = PresenceEvidence {
+            verified: true,
+            simulated: false,
+            owner_principal_id: svc.owner_principal_id,
+            device_id: svc.device_id.clone(),
+            auth_generation: posture.service_generation,
+            lock_epoch,
+            nonce,
+            reason: None,
+        };
+        posture.apps_paused = !posture.apps_paused;
+        let drift_err = svc
+            .execute_verified_agent_home_op(op.clone(), posture, &ev)
+            .expect_err("must reject posture drift");
+        assert!(drift_err.contains("posture changed"));
+
+        let live = current_posture(&svc);
+        // First attempt consumes nonce and reaches SIWA lookup (proposal missing).
+        let first_err = svc
+            .execute_verified_agent_home_op(op.clone(), live, &ev)
+            .expect_err("missing proposal");
+        assert!(!first_err.to_ascii_lowercase().contains("presence"));
+        // Replay with identical evidence must be blocked before touching SIWA.
+        let replay_err = svc
+            .execute_verified_agent_home_op(op, live, &ev)
+            .expect_err("replayed nonce must fail");
+        assert!(replay_err.to_ascii_lowercase().contains("presence"));
+    }
+
+    #[test]
+    fn agent_home_gate_serializes_concurrent_windows() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = DesktopService::open_production(dir.path(), None).expect("open");
+        let barrier = Arc::new(Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let s = svc.clone();
+            let b = Arc::clone(&barrier);
+            let cur = Arc::clone(&in_flight);
+            let peak = Arc::clone(&max_seen);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..25 {
+                    s.with_agent_home_gate(|_| {
+                        let now = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(now, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        cur.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join");
+        }
+        assert_eq!(max_seen.load(Ordering::SeqCst), 1);
+    }
+}
