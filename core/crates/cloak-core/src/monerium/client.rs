@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::monerium::policy::{
     MONERIUM_API_V2_ACCEPT, MONERIUM_MAX_RESPONSE_BYTES, evaluate_monerium_egress,
@@ -40,6 +40,7 @@ use crate::taskmarket_tempo::TorSocksResolver;
 
 pub const MONERIUM_LOOPBACK_CALLBACK_PORT: u16 = 47_814;
 pub const MONERIUM_LOOPBACK_REDIRECT_URI: &str = "http://127.0.0.1:47814/oauth/monerium/callback";
+pub const MONERIUM_CLOAK_REDIRECT_URI: &str = "cloak://oauth/monerium/callback";
 pub const MONERIUM_DEFAULT_CLIENT_ID: &str = "cloak-monerium-desktop";
 
 const SEALED_ENTROPY: &[u8] = b"sh.regents.cloak.monerium-oauth.v2";
@@ -53,9 +54,10 @@ fn shared_refresh_lock(session_path: &Path) -> Arc<Mutex<()>> {
     LOCKS.get_or_init(session_path, || Mutex::new(()))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct SealedMoneriumPending {
+    #[zeroize(skip)]
     environment: MoneriumEnvironment,
     client_id: String,
     state: String,
@@ -64,16 +66,18 @@ struct SealedMoneriumPending {
     expires_at_unix: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 struct SealedMoneriumSession {
     version: u32,
+    #[zeroize(skip)]
     environment: MoneriumEnvironment,
     client_id: String,
     access_token: String,
     refresh_token: Option<String>,
     expires_at_unix: i64,
     #[serde(default)]
+    #[zeroize(skip)]
     auth_context: Option<MoneriumAuthContext>,
 }
 
@@ -263,7 +267,7 @@ impl MoneriumClient {
                     environment: self.environment,
                     connected: !sess.access_token.trim().is_empty(),
                     has_pending_oauth: pending,
-                    client_id: sess.client_id,
+                    client_id: sess.client_id.clone(),
                     expires_at_unix: Some(sess.expires_at_unix),
                     user_id: ctx.map(|c| c.user_id.clone()),
                     email: ctx.map(|c| c.email.clone()).filter(|s| !s.is_empty()),
@@ -288,7 +292,9 @@ impl MoneriumClient {
     }
 
     /// Removes sealed OAuth session and pending PKCE state locally (works offline).
-    pub fn disconnect_local(&self) -> Result<(), MoneriumError> {
+    /// Acquires `refresh_lock` so disconnect cannot race an in-flight token refresh or sync.
+    pub async fn disconnect_local(&self) -> Result<(), MoneriumError> {
+        let _guard = self.refresh_lock.lock().await;
         remove_file_if_exists(&self.session_path())
             .map_err(|e| MoneriumError::StorageError(e.to_string()))?;
         remove_file_if_exists(&self.pending_path())
@@ -481,14 +487,17 @@ impl MoneriumClient {
         let sess = SealedMoneriumSession {
             version: 1,
             environment: self.environment,
-            client_id: pending.client_id,
+            client_id: pending.client_id.clone(),
             access_token: access_token.to_string(),
             refresh_token: token_resp.refresh_token,
             expires_at_unix: now.timestamp() + expires_in,
             auth_context,
         };
-        self.save_session(&sess)?;
-        let _ = remove_file_if_exists(&self.pending_path());
+        {
+            let _guard = self.refresh_lock.lock().await;
+            self.save_session(&sess)?;
+            let _ = remove_file_if_exists(&self.pending_path());
+        }
         Ok(self.session_status(now))
     }
 
@@ -504,7 +513,7 @@ impl MoneriumClient {
             ));
         };
         if sess.expires_at_unix > now.timestamp() + REFRESH_LEAD_SECS {
-            return Ok(Zeroizing::new(sess.access_token));
+            return Ok(Zeroizing::new(sess.access_token.clone()));
         }
         let Some(refresh_tok) = sess.refresh_token.clone().filter(|s| !s.trim().is_empty()) else {
             return Err(MoneriumError::OAuthError(
@@ -531,7 +540,7 @@ impl MoneriumClient {
         }
         sess.expires_at_unix = now.timestamp() + expires_in;
         self.save_session(&sess)?;
-        Ok(Zeroizing::new(sess.access_token))
+        Ok(Zeroizing::new(sess.access_token.clone()))
     }
 
     async fn fetch_auth_context_with_token(
@@ -705,13 +714,11 @@ impl MoneriumClient {
             .get("balances")
             .and_then(Value::as_array)
             .and_then(|arr| {
-                arr.iter()
-                    .find(|b| {
-                        b.get("currency")
-                            .and_then(Value::as_str)
-                            .is_some_and(|c| c.eq_ignore_ascii_case("eur"))
-                    })
-                    .or_else(|| arr.first())
+                arr.iter().find(|b| {
+                    b.get("currency")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.eq_ignore_ascii_case("eur"))
+                })
             })
             .and_then(|b| b.get("amount").and_then(Value::as_str))
             .unwrap_or("0.00");
@@ -781,11 +788,12 @@ impl MoneriumClient {
             .fetch_auth_context_with_token(&token, use_tor)
             .await
             .ok();
-        if let Some(ref ctx) = auth_context
-            && let Ok(Some(mut sess)) = self.load_session()
-        {
-            sess.auth_context = Some(ctx.clone());
-            let _ = self.save_session(&sess);
+        if let Some(ref ctx) = auth_context {
+            let _guard = self.refresh_lock.lock().await;
+            if let Ok(Some(mut sess)) = self.load_session() {
+                sess.auth_context = Some(ctx.clone());
+                let _ = self.save_session(&sess);
+            }
         }
         let ibans = self.fetch_ibans_with_token(&token, use_tor).await?;
         let orders = self.fetch_orders_with_token(&token, use_tor).await?;
@@ -935,70 +943,89 @@ impl MoneriumClient {
             })
     }
 
-    /// Waits for a single OAuth callback GET request on an already-bound loopback listener.
+    /// Waits for an OAuth callback GET request on an already-bound loopback listener,
+    /// ignoring stray browser probes (e.g. `/favicon.ico`) until the deadline expires.
     pub async fn await_loopback_callback(
         listener: TcpListener,
         timeout: Duration,
     ) -> Result<(String, String), MoneriumError> {
-        let (mut stream, _) = tokio::time::timeout(timeout, listener.accept())
-            .await
-            .map_err(|_| {
-                MoneriumError::OAuthError("timed out waiting for Monerium sign-in".into())
-            })?
-            .map_err(|e| MoneriumError::OAuthError(format!("callback accept failed: {e}")))?;
-
-        let mut buf = [0u8; 8_192];
-        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-            .await
-            .map_err(|_| MoneriumError::OAuthError("callback read timed out".into()))?
-            .map_err(|e| MoneriumError::OAuthError(format!("callback read failed: {e}")))?;
-        let req_text = String::from_utf8_lossy(&buf[..n]);
-        let first_line = req_text.lines().next().unwrap_or("");
-        let target = first_line.split_whitespace().nth(1).unwrap_or("");
-
-        let parsed = Url::parse(&format!("http://127.0.0.1{target}"))
-            .map_err(|_| MoneriumError::OAuthError("malformed OAuth callback request".into()))?;
-        if parsed.path() != LOOPBACK_CALLBACK_PATH {
-            let _ = write_callback_html(&mut stream, 404, "Unexpected callback path.").await;
-            return Err(MoneriumError::OAuthError(
-                "unexpected callback path on loopback listener".into(),
-            ));
-        }
-
-        let mut code = None;
-        let mut state = None;
-        let mut oauth_error = None;
-        for (k, v) in parsed.query_pairs() {
-            match k.as_ref() {
-                "code" => code = Some(v.into_owned()),
-                "state" => state = Some(v.into_owned()),
-                "error_description" | "error" => {
-                    if oauth_error.is_none() {
-                        oauth_error = Some(v.into_owned());
-                    }
-                }
-                _ => {}
+        let deadline = tokio::time::Instant::now() + timeout;
+        for _ in 0..16 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
+            let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
+                .await
+                .map_err(|_| {
+                    MoneriumError::OAuthError("timed out waiting for Monerium sign-in".into())
+                })?
+                .map_err(|e| MoneriumError::OAuthError(format!("callback accept failed: {e}")))?;
+
+            let mut buf = [0u8; 8_192];
+            let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await
+            else {
+                continue;
+            };
+            let req_text = String::from_utf8_lossy(&buf[..n]);
+            let first_line = req_text.lines().next().unwrap_or("");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            if method != "GET" || !target.starts_with('/') || target.starts_with("//") {
+                let _ =
+                    write_callback_html(&mut stream, 405, "Method or target not allowed.").await;
+                continue;
+            }
+            let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+                let _ = write_callback_html(&mut stream, 400, "Malformed request.").await;
+                continue;
+            };
+            if parsed.path() == "/favicon.ico" || parsed.path() != LOOPBACK_CALLBACK_PATH {
+                let _ = write_callback_html(&mut stream, 404, "Not found.").await;
+                continue;
+            }
+
+            let mut code = None;
+            let mut state = None;
+            let mut oauth_error = None;
+            for (k, v) in parsed.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error_description" | "error" => {
+                        if oauth_error.is_none() {
+                            oauth_error = Some(v.into_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(err) = oauth_error {
+                let _ =
+                    write_callback_html(&mut stream, 400, "Monerium sign-in was cancelled.").await;
+                return Err(MoneriumError::OAuthError(format!(
+                    "Monerium OAuth error: {err}"
+                )));
+            }
+            let (Some(code), Some(state)) = (code, state) else {
+                let _ = write_callback_html(&mut stream, 400, "Missing OAuth code or state.").await;
+                return Err(MoneriumError::OAuthError(
+                    "OAuth callback missing code or state".into(),
+                ));
+            };
+            let _ = write_callback_html(
+                &mut stream,
+                200,
+                "Monerium sign-in received. You can return to Regents Cloak.",
+            )
+            .await;
+            return Ok((code, state));
         }
-        if let Some(err) = oauth_error {
-            let _ = write_callback_html(&mut stream, 400, "Monerium sign-in was cancelled.").await;
-            return Err(MoneriumError::OAuthError(format!(
-                "Monerium OAuth error: {err}"
-            )));
-        }
-        let (Some(code), Some(state)) = (code, state) else {
-            let _ = write_callback_html(&mut stream, 400, "Missing OAuth code or state.").await;
-            return Err(MoneriumError::OAuthError(
-                "OAuth callback missing code or state".into(),
-            ));
-        };
-        let _ = write_callback_html(
-            &mut stream,
-            200,
-            "Monerium sign-in received. You can return to Regents Cloak.",
-        )
-        .await;
-        Ok((code, state))
+        Err(MoneriumError::OAuthError(
+            "timed out waiting for Monerium sign-in".into(),
+        ))
     }
 }
 
@@ -1070,14 +1097,20 @@ async fn read_checked_response(mut resp: reqwest::Response) -> Result<Vec<u8>, M
 }
 
 fn validate_redirect_uri(raw: &str) -> Result<(), MoneriumError> {
+    if raw != MONERIUM_LOOPBACK_REDIRECT_URI && raw != MONERIUM_CLOAK_REDIRECT_URI {
+        return Err(MoneriumError::InvalidInput(format!(
+            "OAuth redirect URI must be exactly '{MONERIUM_LOOPBACK_REDIRECT_URI}' or '{MONERIUM_CLOAK_REDIRECT_URI}'"
+        )));
+    }
     let url = Url::parse(raw)
         .map_err(|_| MoneriumError::InvalidInput("invalid OAuth redirect URI".into()))?;
-    let host = url.host_str().unwrap_or("");
-    let is_loopback = url.scheme() == "http" && host == "127.0.0.1";
-    let is_cloak_scheme = url.scheme() == "cloak";
-    if !is_loopback && !is_cloak_scheme {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return Err(MoneriumError::InvalidInput(
-            "OAuth redirect URI must use loopback http://127.0.0.1 or cloak:// scheme".into(),
+            "OAuth redirect URI must not include userinfo, query, or fragment".into(),
         ));
     }
     Ok(())
@@ -1526,8 +1559,19 @@ mod tests {
         assert_eq!(order.id, "ord-out-99");
         assert_eq!(order.kind, MoneriumOrderKind::Redeem);
 
-        client.disconnect_local().unwrap();
+        client.disconnect_local().await.unwrap();
         assert!(!client.session_status(now).connected);
+
+        // Redirect URI must strictly reject arbitrary ports, paths, userinfo, query, or cloak hosts.
+        assert!(validate_redirect_uri(MONERIUM_LOOPBACK_REDIRECT_URI).is_ok());
+        assert!(validate_redirect_uri(MONERIUM_CLOAK_REDIRECT_URI).is_ok());
+        assert!(validate_redirect_uri("http://127.0.0.1:8742/oauth/monerium/callback").is_err());
+        assert!(validate_redirect_uri("http://127.0.0.1:47814/other").is_err());
+        assert!(
+            validate_redirect_uri("http://127.0.0.1:47814/oauth/monerium/callback?x=1").is_err()
+        );
+        assert!(validate_redirect_uri("cloak://evil/callback").is_err());
+        assert!(validate_redirect_uri("https://evil.example/callback").is_err());
         server.abort();
     }
 }

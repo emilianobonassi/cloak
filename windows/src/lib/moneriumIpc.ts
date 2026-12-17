@@ -15,25 +15,32 @@ import type {
 } from "./monerium";
 
 export const moneriumIpc = {
-  status: (env: MoneriumEnvironment, productionOptedIn: boolean) =>
+  status: (env: MoneriumEnvironment, viaTor: boolean) =>
     cloakIpc.moneriumAction<MoneriumStatusDto>("status", {
       environment: env,
-      productionOptedIn,
+      viaTor,
     }),
+  unlockProduction: () =>
+    cloakIpc.moneriumAction<{ productionUnlocked: boolean; policyEpoch: number }>(
+      "unlock_production",
+      { environment: "production" },
+    ),
+  lockProduction: () =>
+    cloakIpc.moneriumAction<{ productionUnlocked: boolean }>("lock_production", {}),
   reconcileStartup: (env: MoneriumEnvironment) =>
     cloakIpc.moneriumAction<{ reconciledCount: number }>("reconcile_startup", {
       environment: env,
     }),
   startOAuth: (params: {
     environment: MoneriumEnvironment;
-    productionOptedIn: boolean;
+    viaTor?: boolean;
     clientId?: string;
     email?: string;
     skipKycSandbox?: boolean;
   }) => cloakIpc.moneriumAction<MoneriumOAuthStartDto>("start_oauth", params),
   completeOAuth: (params: {
     environment: MoneriumEnvironment;
-    productionOptedIn: boolean;
+    viaTor?: boolean;
     state: string;
     code: string;
   }) =>
@@ -50,7 +57,7 @@ export const moneriumIpc = {
     cloakIpc.moneriumAction<MoneriumSiweChallengeDto>("build_siwe_link", params),
   linkAddress: (params: {
     environment: MoneriumEnvironment;
-    productionOptedIn: boolean;
+    viaTor?: boolean;
     profileId: string;
     chain: MoneriumChain;
     address: string;
@@ -58,13 +65,13 @@ export const moneriumIpc = {
   }) => cloakIpc.moneriumAction<Record<string, unknown>>("link_address", params),
   provisionIban: (params: {
     environment: MoneriumEnvironment;
-    productionOptedIn: boolean;
+    viaTor?: boolean;
     chain: MoneriumChain;
     address: string;
   }) => cloakIpc.moneriumAction<Record<string, unknown>>("provision_iban", params),
   sync: (params: {
     environment: MoneriumEnvironment;
-    productionOptedIn: boolean;
+    viaTor?: boolean;
     fallbackAddress?: string;
   }) =>
     cloakIpc.moneriumAction<{
@@ -73,7 +80,7 @@ export const moneriumIpc = {
     }>("sync", params),
   prepareOrder: (params: {
     environment: MoneriumEnvironment;
-    productionOptedIn: boolean;
+    viaTor?: boolean;
     chain: MoneriumChain;
     accountKind: MoneriumAccountKind;
     sourceAddress: string;
@@ -86,7 +93,7 @@ export const moneriumIpc = {
     cloakIpc.moneriumAction<MoneriumPreparedOrderDto>("prepare_order", params),
   executeOrder: (params: {
     environment: MoneriumEnvironment;
-    productionOptedIn: boolean;
+    viaTor?: boolean;
     intentId: string;
     signature: string;
     riskAcknowledged: boolean;

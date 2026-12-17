@@ -167,6 +167,8 @@ struct ContextAPIPermissionsAndFMTests {
             "cloak_tacit_review", "cloak_tacit_registry", "cloak_starfish_verify_archive",
             "cloak_zama_status", "cloak_zama_list_activity",
             "cloak_zama_propose_payment", "cloak_zama_read_balance_status",
+            "cloak_monerium_status", "cloak_monerium_list_ibans",
+            "cloak_monerium_list_orders", "cloak_monerium_draft_sepa_order",
         ]
         #expect(toolNames == expectedTools)
         // Verify macOS Door exposes Taskmarket MCP tools under PermissionCenter enforcement!

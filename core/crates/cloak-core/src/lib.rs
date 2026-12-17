@@ -408,8 +408,8 @@ pub use models::{
 };
 pub use monerium::{
     BeginMoneriumExecutionInput, ClearSignPreviewInput, DEFAULT_PRODUCTION_DAILY_LIMIT_CENTS,
-    DEFAULT_SANDBOX_DAILY_LIMIT_CENTS, MONERIUM_API_V2_ACCEPT, MONERIUM_LOOPBACK_CALLBACK_PORT,
-    MONERIUM_LOOPBACK_REDIRECT_URI, MONERIUM_MCP_PROPOSE_TOOLS, MONERIUM_MCP_READ_TOOLS,
+    DEFAULT_SANDBOX_DAILY_LIMIT_CENTS, MONERIUM_API_V2_ACCEPT, MONERIUM_CLOAK_REDIRECT_URI,
+    MONERIUM_LOOPBACK_CALLBACK_PORT, MONERIUM_LOOPBACK_REDIRECT_URI, MONERIUM_MCP_PROPOSE_TOOLS, MONERIUM_MCP_READ_TOOLS,
     MONERIUM_OWNERSHIP_MESSAGE, MONERIUM_PRODUCTION_API_BASE, MONERIUM_SANDBOX_API_BASE,
     MoneriumAccountKind, MoneriumAccountingLedger, MoneriumAuthContext, MoneriumBalance,
     MoneriumCallPosture, MoneriumChain, MoneriumClearSignField, MoneriumClearSignPreview,
@@ -424,7 +424,7 @@ pub use monerium::{
     build_place_order_message, clear_monerium_display_history, collect_monerium_pending_proposals,
     dismiss_monerium_draft, dispatch_monerium_mcp_tool, eip191_message_digest_hex,
     evaluate_monerium_egress, finalize_monerium_execution, format_eur_cents, format_iban_display,
-    load_monerium_accounting_read_only, load_monerium_journal_read_only,
+    is_ambiguous_http_status, load_monerium_accounting_read_only, load_monerium_journal_read_only,
     monerium_mcp_tool_definitions, parse_eur_to_cents, prepare_monerium_redeem_order,
     reconcile_monerium_interrupted_on_startup, record_monerium_sync_snapshot,
     update_monerium_daily_limit, validate_and_normalize_iban, validate_monerium_api_url,

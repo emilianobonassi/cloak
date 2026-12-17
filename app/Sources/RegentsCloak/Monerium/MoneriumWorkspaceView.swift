@@ -275,10 +275,23 @@ struct MoneriumWorkspaceView: View {
                 LabeledContent("KYC Profile State", value: profileState.capitalized)
             }
 
+            Toggle(
+                "Route Monerium over Tor",
+                isOn: Binding(
+                    get: { store.preferTor },
+                    set: { store.setPreferTor($0) }
+                )
+            )
             LabeledContent("Network Routing") {
-                Text(store.routingViaTor ? "Routed via Tor (socks5h)" : "Direct HTTPS (start Tor in Connections to hide IP)")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.trailing)
+                Text(
+                    store.preferTor
+                        ? (store.torAvailable
+                            ? "Routed via Tor (socks5h)"
+                            : "Tor required — paused until Tor is running")
+                        : "Direct HTTPS (pinned origin)"
+                )
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing)
             }
 
             HStack(spacing: 8) {
@@ -337,12 +350,12 @@ struct MoneriumWorkspaceView: View {
                         }
                         .frame(maxWidth: 160)
 
-                        Button("Provision IBAN") {
+                        Button("Provision IBAN (Touch ID)") {
                             let target = store.linkedAddressInput.isEmpty ? sourceAddressInput : store.linkedAddressInput
                             Task { await store.provisionIban(address: target) }
                         }
                         .controlSize(.small)
-                        .disabled(!store.isConnected || !store.liveAllowed || store.busy)
+                        .disabled(!store.isConnected || !store.liveAllowed || store.busy || store.signing)
                     }
                 }
             } else {

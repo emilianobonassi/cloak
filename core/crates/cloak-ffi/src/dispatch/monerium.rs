@@ -15,8 +15,8 @@ use cloak_core::monerium::{
     StartOAuthRequest, SubmitRedeemOrderRequest, begin_verified_monerium_execution,
     build_eip4361_siwe_message, clear_monerium_display_history, dismiss_monerium_draft,
     dispatch_monerium_mcp_tool, evaluate_monerium_egress, finalize_monerium_execution,
-    load_monerium_accounting_read_only, load_monerium_journal_read_only, parse_eur_to_cents,
-    prepare_monerium_redeem_order, reconcile_monerium_interrupted_on_startup,
+    is_ambiguous_http_status, load_monerium_accounting_read_only, load_monerium_journal_read_only,
+    parse_eur_to_cents, prepare_monerium_redeem_order, reconcile_monerium_interrupted_on_startup,
     record_monerium_sync_snapshot, update_monerium_daily_limit,
 };
 use cloak_core::security_profile::SecurityProfile;
@@ -101,11 +101,21 @@ fn parse_chain(raw: Option<&str>) -> Result<MoneriumChain, FfiError> {
         .map(|c| c.unwrap_or(MoneriumChain::Gnosis))
 }
 
-fn parse_account_kind(raw: Option<&str>) -> MoneriumAccountKind {
-    match raw.unwrap_or("selfCustodyEoa").trim() {
-        "safeV141" | "safe" => MoneriumAccountKind::SafeV141,
-        "privateFundsBridge" | "privateFunds" => MoneriumAccountKind::PrivateFundsBridge,
-        _ => MoneriumAccountKind::SelfCustodyEoa,
+fn parse_account_kind(raw: Option<&str>) -> Result<MoneriumAccountKind, FfiError> {
+    raw.map(MoneriumAccountKind::parse)
+        .transpose()
+        .map_err(map_err)
+        .map(|k| k.unwrap_or(MoneriumAccountKind::SelfCustodyEoa))
+}
+
+fn require_owner_verified(verified: bool, action: &str) -> Result<(), FfiError> {
+    if verified {
+        Ok(())
+    } else {
+        Err(FfiError::new(
+            "owner_auth_required",
+            format!("Owner biometric verification is required for {action}."),
+        ))
     }
 }
 
@@ -139,7 +149,7 @@ pub(crate) fn dispatch(
             );
             let client = make_client(&dir, env, tor_proxy);
             let session = client.session_status(now);
-            let journal = load_monerium_journal_read_only(&dir).map_err(map_err)?;
+            let journal = load_monerium_journal_read_only(&dir, env).map_err(map_err)?;
             let accounting = load_monerium_accounting_read_only(&dir).map_err(map_err)?;
             let daily_spend = accounting.summary_for(env, now);
             let chains: Vec<Value> = MoneriumChain::ALL
@@ -180,8 +190,12 @@ pub(crate) fn dispatch(
                 #[serde(default)] redirect_uri: Option<String>,
                 #[serde(default)] prefill_email: Option<String>,
                 #[serde(default = "default_true")] skip_kyc_sandbox: bool,
+                #[serde(default)] owner_verified: bool,
             );
             let (dir, env, posture, tor_proxy) = p.net.resolve(clamp_policy)?;
+            if env.is_production() {
+                require_owner_verified(p.owner_verified, "monerium.start_oauth (Production)")?;
+            }
             let client = make_client(&dir, env, tor_proxy);
             let started = client
                 .start_pkce_oauth(
@@ -215,7 +229,7 @@ pub(crate) fn dispatch(
             let p: MoneriumNetParams = crate::parse_params(params)?;
             let (dir, env, _, _) = p.resolve(clamp_policy)?;
             let client = make_client(&dir, env, None);
-            client.disconnect_local().map_err(map_err)?;
+            rt().block_on(client.disconnect_local()).map_err(map_err)?;
             val(client.session_status(now))
         }
         "monerium.build_siwe_link" => {
@@ -259,7 +273,9 @@ pub(crate) fn dispatch(
                 address: String,
                 #[serde(default)] chain: Option<String>,
                 signature: String,
+                #[serde(default)] owner_verified: bool,
             );
+            require_owner_verified(p.owner_verified, "monerium.link_address")?;
             let (dir, env, posture, tor_proxy) = p.net.resolve(clamp_policy)?;
             let chain = parse_chain(p.chain.as_deref())?;
             let client = make_client(&dir, env, tor_proxy);
@@ -281,7 +297,9 @@ pub(crate) fn dispatch(
                 #[serde(flatten)] net: MoneriumNetParams,
                 address: String,
                 #[serde(default)] chain: Option<String>,
+                #[serde(default)] owner_verified: bool,
             );
+            require_owner_verified(p.owner_verified, "monerium.provision_iban")?;
             let (dir, env, posture, tor_proxy) = p.net.resolve(clamp_policy)?;
             let chain = parse_chain(p.chain.as_deref())?;
             let client = make_client(&dir, env, tor_proxy);
@@ -328,7 +346,7 @@ pub(crate) fn dispatch(
                 &PrepareRedeemOrderInput {
                     env,
                     chain,
-                    account_kind: parse_account_kind(p.account_kind.as_deref()),
+                    account_kind: parse_account_kind(p.account_kind.as_deref())?,
                     source_address: &p.source_address,
                     recipient_name: &p.recipient_name,
                     recipient_iban: &p.recipient_iban,
@@ -359,6 +377,7 @@ pub(crate) fn dispatch(
             let locked = begin_verified_monerium_execution(
                 &dir,
                 &BeginMoneriumExecutionInput {
+                    env,
                     intent_id: &p.intent_id,
                     profile: posture.profile,
                     offline_enforced: posture.offline_enforced,
@@ -371,13 +390,19 @@ pub(crate) fn dispatch(
                 now,
             )
             .map_err(map_err)?;
+            if locked.environment != env {
+                return Err(FfiError::new(
+                    "environment_mismatch",
+                    "Requested environment does not match prepared intent environment.",
+                ));
+            }
             if !p.submit_remote {
                 return val(json!({
                     "intent": locked,
                     "submittedRemote": false,
                 }));
             }
-            let client = make_client(&dir, env, tor_proxy);
+            let client = make_client(&dir, locked.environment, tor_proxy);
             match rt().block_on(client.submit_redeem_order(
                 posture,
                 &SubmitRedeemOrderRequest {
@@ -395,6 +420,7 @@ pub(crate) fn dispatch(
                 Ok(order) => {
                     let done = finalize_monerium_execution(
                         &dir,
+                        locked.environment,
                         &locked.intent_id,
                         Some(&order),
                         None,
@@ -405,11 +431,12 @@ pub(crate) fn dispatch(
                     val(json!({ "intent": done, "order": order, "submittedRemote": true }))
                 }
                 Err(MoneriumError::ApiError { status, message })
-                    if (400..500).contains(&status) =>
+                    if (400..500).contains(&status) && !is_ambiguous_http_status(status) =>
                 {
                     let msg = format!("HTTP {status}: {message}");
                     let failed = finalize_monerium_execution(
                         &dir,
+                        locked.environment,
                         &locked.intent_id,
                         None,
                         None,
@@ -429,6 +456,7 @@ pub(crate) fn dispatch(
                     let msg = err.to_string();
                     let _ = finalize_monerium_execution(
                         &dir,
+                        locked.environment,
                         &locked.intent_id,
                         None,
                         Some(&msg),
@@ -443,15 +471,34 @@ pub(crate) fn dispatch(
             let p = ffi_params!(
                 params;
                 #[serde(default)] data_dir: Option<PathBuf>,
+                #[serde(default)] environment: Option<String>,
                 draft_id: String,
             );
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            val(dismiss_monerium_draft(&dir, &p.draft_id).map_err(map_err)?)
+            let env = p
+                .environment
+                .as_deref()
+                .map(MoneriumEnvironment::parse)
+                .transpose()
+                .map_err(map_err)?
+                .unwrap_or(MoneriumEnvironment::Sandbox);
+            val(dismiss_monerium_draft(&dir, env, &p.draft_id).map_err(map_err)?)
         }
         "monerium.clear_history" => {
-            let p = ffi_params!(default params; #[serde(default)] data_dir: Option<PathBuf>);
+            let p = ffi_params!(
+                default params;
+                #[serde(default)] data_dir: Option<PathBuf>,
+                #[serde(default)] environment: Option<String>,
+            );
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
-            val(clear_monerium_display_history(&dir).map_err(map_err)?)
+            let env = p
+                .environment
+                .as_deref()
+                .map(MoneriumEnvironment::parse)
+                .transpose()
+                .map_err(map_err)?
+                .unwrap_or(MoneriumEnvironment::Sandbox);
+            val(clear_monerium_display_history(&dir, env).map_err(map_err)?)
         }
         "monerium.update_daily_limit" => {
             let p = ffi_params!(
@@ -459,7 +506,9 @@ pub(crate) fn dispatch(
                 #[serde(default)] data_dir: Option<PathBuf>,
                 #[serde(default)] environment: Option<String>,
                 limit_eur: String,
+                #[serde(default)] owner_verified: bool,
             );
+            require_owner_verified(p.owner_verified, "monerium.update_daily_limit")?;
             let dir = p.data_dir.unwrap_or_else(default_data_dir);
             let env = p
                 .environment
@@ -585,5 +634,69 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mcp["capabilities"]["canSignOrExecute"], json!(false));
+
+        // Consequential FFI ops reject unverified owner calls & cross-env execution.
+        for (op, body) in [
+            (
+                "monerium.provision_iban",
+                json!({
+                    "dataDir": data_dir,
+                    "address": "0x59cFC408d310697f9D3598e1BE75B0157a072407"
+                }),
+            ),
+            (
+                "monerium.update_daily_limit",
+                json!({ "dataDir": data_dir, "environment": "production", "limitEur": "50000.00" }),
+            ),
+            (
+                "monerium.start_oauth",
+                json!({
+                    "dataDir": data_dir,
+                    "environment": "production",
+                    "securityProfile": "privateCloud",
+                    "productionOptedIn": true
+                }),
+            ),
+        ] {
+            let err = crate::dispatch::dispatch(op, body).unwrap_err();
+            assert_eq!(
+                err.code, "owner_auth_required",
+                "op {op} must require owner auth"
+            );
+        }
+        let intent_id = prepared["intent"]["intentId"].as_str().unwrap();
+        let cross_env = crate::dispatch::dispatch(
+            "monerium.execute_order",
+            json!({
+                "dataDir": data_dir,
+                "environment": "production",
+                "intentId": intent_id,
+                "signature": format!("0x{}", "ab".repeat(65)),
+                "securityProfile": "privateCloud",
+                "preferTor": false,
+                "productionOptedIn": true,
+                "riskAcknowledged": true,
+                "ownerVerified": true,
+                "submitRemote": false
+            }),
+        );
+        assert!(cross_env.is_err());
+
+        let bad_kind = crate::dispatch::dispatch(
+            "monerium.prepare_order",
+            json!({
+                "dataDir": data_dir,
+                "environment": "sandbox",
+                "chain": "base",
+                "accountKind": "unknown_kind",
+                "sourceAddress": "0x59cFC408d310697f9D3598e1BE75B0157a072407",
+                "recipientName": "Northwind GmbH",
+                "recipientIban": "DE89370400440532013000",
+                "amountEur": "10.00",
+                "approvingPrincipalId": Uuid::new_v4(),
+                "approvingDeviceId": "mac"
+            }),
+        );
+        assert!(bad_kind.is_err());
     }
 }

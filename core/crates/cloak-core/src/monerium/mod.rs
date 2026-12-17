@@ -13,9 +13,9 @@ pub mod policy;
 pub mod types;
 
 pub use client::{
-    MONERIUM_LOOPBACK_CALLBACK_PORT, MONERIUM_LOOPBACK_REDIRECT_URI, MoneriumCallPosture,
-    MoneriumClient, MoneriumOAuthStart, MoneriumSessionStatus, MoneriumSyncSnapshot,
-    StartOAuthRequest, SubmitRedeemOrderRequest,
+    MONERIUM_CLOAK_REDIRECT_URI, MONERIUM_LOOPBACK_CALLBACK_PORT, MONERIUM_LOOPBACK_REDIRECT_URI,
+    MoneriumCallPosture, MoneriumClient, MoneriumOAuthStart, MoneriumSessionStatus,
+    MoneriumSyncSnapshot, StartOAuthRequest, SubmitRedeemOrderRequest,
 };
 pub use journal::{
     BeginMoneriumExecutionInput, DEFAULT_PRODUCTION_DAILY_LIMIT_CENTS,
@@ -25,7 +25,7 @@ pub use journal::{
     MoneriumProposalStatus, PrepareRedeemOrderInput, begin_verified_monerium_execution,
     clear_monerium_display_history, collect_monerium_pending_proposals,
     default_monerium_accounting_path, default_monerium_journal_path, dismiss_monerium_draft,
-    finalize_monerium_execution, load_monerium_accounting_read_only,
+    finalize_monerium_execution, is_ambiguous_http_status, load_monerium_accounting_read_only,
     load_monerium_journal_read_only, prepare_monerium_redeem_order,
     reconcile_monerium_interrupted_on_startup, record_monerium_sync_snapshot,
     update_monerium_daily_limit,

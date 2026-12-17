@@ -138,4 +138,7 @@ test("MoneriumView honors Calm Editorial, native virtualization, isVisible, and 
   assert.match(src, /computeVirtualWindow/);
   assert.match(src, /OutsideLink/);
   assert.match(src, /IntegrationLogo\s+id="monerium"/);
+  assert.doesNotMatch(src, /setProductionOptedIn/, "Production opt-in must come from backend");
+  assert.match(src, /unlockProduction/);
+  assert.match(src, /lockProduction/);
 });

@@ -250,17 +250,28 @@ pub struct MoneriumPreparedOrder {
     pub daily_spend: MoneriumDailySpendSummary,
 }
 
-pub fn default_monerium_journal_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("monerium").join("journal.json")
+/// Returns true when an HTTP status from `POST /orders` is ambiguous and the intent MUST
+/// remain in `Reconciling` (never marked `Failed`) to prevent double-sending a SEPA wire.
+pub const fn is_ambiguous_http_status(status: u16) -> bool {
+    matches!(status, 408 | 409 | 425 | 429) || status >= 500
+}
+
+pub fn default_monerium_journal_path(data_dir: &Path, env: MoneriumEnvironment) -> PathBuf {
+    data_dir
+        .join("monerium")
+        .join(format!("journal-{}.json", env.as_str()))
 }
 
 pub fn default_monerium_accounting_path(data_dir: &Path) -> PathBuf {
     data_dir.join("monerium").join("accounting.json")
 }
 
-/// Strictly side-effect-free read of the Monerium journal (never creates files or mutates records).
-pub fn load_monerium_journal_read_only(data_dir: &Path) -> Result<MoneriumJournal, MoneriumError> {
-    OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir))
+/// Strictly side-effect-free read of the environment-scoped Monerium journal.
+pub fn load_monerium_journal_read_only(
+    data_dir: &Path,
+    env: MoneriumEnvironment,
+) -> Result<MoneriumJournal, MoneriumError> {
+    OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir, env))
         .load_read_only()
         .map_err(|e| MoneriumError::StorageError(e.to_string()))
 }
@@ -280,40 +291,52 @@ pub fn reconcile_monerium_interrupted_on_startup(
     data_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<usize, MoneriumError> {
-    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
-    let mut reconciled = 0usize;
     let now_str = now.to_rfc3339();
-    journal
-        .read_or_reconcile(|j| {
-            reconciled = 0;
-            let mut dirty = false;
-            for intent in &mut j.intents {
-                if intent.phase == MoneriumOrderPhase::Submitting {
-                    intent.phase = MoneriumOrderPhase::Reconciling;
-                    intent.error_message = Some(
-                        concat!(
-                            "Cloak closed while submitting this SEPA order. ",
-                            "Sync orders from Monerium before retrying so it cannot be sent twice."
-                        )
-                        .into(),
-                    );
-                    intent.updated_at = now_str.clone();
-                    reconciled += 1;
-                    dirty = true;
+    let mut total = 0usize;
+    for env in [
+        MoneriumEnvironment::Sandbox,
+        MoneriumEnvironment::Production,
+    ] {
+        let journal =
+            OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir, env));
+        let mut reconciled = 0usize;
+        journal
+            .read_or_reconcile(|j| {
+                reconciled = 0;
+                let mut dirty = false;
+                for intent in &mut j.intents {
+                    if intent.phase == MoneriumOrderPhase::Submitting {
+                        intent.phase = MoneriumOrderPhase::Reconciling;
+                        intent.error_message = Some(
+                            concat!(
+                                "Cloak closed while submitting this SEPA order. ",
+                                "Sync orders from Monerium before retrying so it cannot be sent twice."
+                            )
+                            .into(),
+                        );
+                        intent.updated_at = now_str.clone();
+                        reconciled += 1;
+                        dirty = true;
+                    }
                 }
-            }
-            dirty
-        })
-        .map_err(|e| MoneriumError::StorageError(e.to_string()))?;
-    Ok(reconciled)
+                dirty
+            })
+            .map_err(|e| MoneriumError::StorageError(e.to_string()))?;
+        total += reconciled;
+    }
+    Ok(total)
 }
 
-/// Persists field-scoped sync results (IBANs, balances, orders) without clobbering intents/drafts.
+/// Persists field-scoped sync results (IBANs, balances, orders) strictly within the snapshot's
+/// environment journal without clobbering intents, drafts, or the other environment.
 pub fn record_monerium_sync_snapshot(
     data_dir: &Path,
     snapshot: &MoneriumSyncSnapshot,
 ) -> Result<MoneriumJournal, MoneriumError> {
-    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
+    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(
+        data_dir,
+        snapshot.environment,
+    ));
     let (updated, _) = journal.mutate_typed(
         |j| {
             j.ibans = snapshot.ibans.clone();
@@ -321,9 +344,10 @@ pub fn record_monerium_sync_snapshot(
             j.orders = snapshot.orders.clone();
             j.orders.truncate(MONERIUM_MAX_ORDERS);
             j.last_synced_at = Some(snapshot.synced_at.clone());
-            // Reconcile any submitted/reconciling intent if matching order is now processed.
+            // Reconcile matching intent only when environment matches the synced snapshot.
             for intent in &mut j.intents {
-                if let Some(ref oid) = intent.monerium_order_id
+                if intent.environment == snapshot.environment
+                    && let Some(ref oid) = intent.monerium_order_id
                     && let Some(ord) = j.orders.iter().find(|o| &o.id == oid)
                 {
                     if ord.state == crate::monerium::types::MoneriumOrderState::Processed {
@@ -340,9 +364,13 @@ pub fn record_monerium_sync_snapshot(
     Ok(updated)
 }
 
-/// Clears only UI display order history; NEVER resets or mutates durable daily EUR accounting!
-pub fn clear_monerium_display_history(data_dir: &Path) -> Result<MoneriumJournal, MoneriumError> {
-    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
+/// Clears only UI display order history for `env`; NEVER resets durable daily EUR accounting!
+pub fn clear_monerium_display_history(
+    data_dir: &Path,
+    env: MoneriumEnvironment,
+) -> Result<MoneriumJournal, MoneriumError> {
+    let journal =
+        OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir, env));
     let (updated, _) = journal.mutate_typed(
         |j| {
             j.orders.clear();
@@ -390,7 +418,7 @@ pub fn update_monerium_daily_limit(
     Ok(updated.summary_for(env, now))
 }
 
-fn require_live_policy(
+pub(crate) fn require_live_policy(
     data_dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<PolicySnapshot, MoneriumError> {
@@ -439,6 +467,7 @@ pub struct PrepareRedeemOrderInput<'a> {
 /// Input for Phase 2 verified execution commit.
 #[derive(Debug, Clone)]
 pub struct BeginMoneriumExecutionInput<'a> {
+    pub env: MoneriumEnvironment,
     pub intent_id: &'a str,
     pub profile: SecurityProfile,
     pub offline_enforced: bool,
@@ -466,7 +495,29 @@ pub fn prepare_monerium_redeem_order(
     let source = validate_evm_address(req.source_address, "sourceAddress")?;
     let iban = validate_and_normalize_iban(req.recipient_iban)?;
 
-    let existing_journal = load_monerium_journal_read_only(data_dir)?;
+    let existing_journal = load_monerium_journal_read_only(data_dir, req.env)?;
+    if let Some(draft_id) = req.source_draft_id {
+        let Some(draft) = existing_journal
+            .drafts
+            .iter()
+            .find(|d| d.draft_id == draft_id)
+        else {
+            return Err(MoneriumError::InvalidInput(format!(
+                "unknown Monerium draft '{draft_id}' in {}",
+                req.env.display_name()
+            )));
+        };
+        if draft.status != MoneriumProposalStatus::PendingOwnerApproval
+            || draft.environment != req.env
+            || draft.chain != req.chain
+            || draft.amount_cents != req.amount_cents
+            || !draft.recipient_iban.eq_ignore_ascii_case(&iban)
+        {
+            return Err(MoneriumError::InvalidInput(
+                "order fields do not match a pending draft in this environment".into(),
+            ));
+        }
+    }
     let is_first_time = !existing_journal
         .known_ibans
         .iter()
@@ -541,11 +592,21 @@ pub fn prepare_monerium_redeem_order(
         updated_at: now_str,
     };
 
-    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
+    let journal =
+        OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir, req.env));
     journal.mutate_typed(
         |j| {
             j.intents.insert(0, intent.clone());
-            j.intents.truncate(MONERIUM_MAX_INTENTS);
+            // Always preserve active Submitting/Reconciling intents when bounding journal size.
+            let (active, mut rest): (Vec<_>, Vec<_>) = j.intents.drain(..).partition(|i| {
+                matches!(
+                    i.phase,
+                    MoneriumOrderPhase::Submitting | MoneriumOrderPhase::Reconciling
+                )
+            });
+            rest.truncate(MONERIUM_MAX_INTENTS.saturating_sub(active.len()));
+            j.intents.extend(active);
+            j.intents.extend(rest);
             Ok((true, ()))
         },
         |e| MoneriumError::StorageError(e.to_string()),
@@ -575,7 +636,8 @@ pub fn begin_verified_monerium_execution(
         });
     }
     let live_policy = require_live_policy(data_dir, now)?;
-    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
+    let journal =
+        OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir, req.env));
 
     let (_, locked_intent) = journal.mutate_typed(
         |j| {
@@ -585,6 +647,14 @@ pub fn begin_verified_monerium_execution(
                     req.intent_id
                 )));
             };
+            if intent.environment != req.env {
+                return Err(MoneriumError::InvalidInput(format!(
+                    "intent '{}' belongs to {}, not {}",
+                    intent.intent_id,
+                    intent.environment.display_name(),
+                    req.env.display_name()
+                )));
+            }
             if intent.phase.blocks_resubmit() {
                 return Err(MoneriumError::DuplicateOrder(format!(
                     "intent '{}' is already in phase '{}' and cannot be re-submitted",
@@ -714,13 +784,15 @@ fn reserve_daily_eur_budget(
 /// error — keeps daily reservation & blocks resend), or `Failed` (definite pre-settlement 4xx).
 pub fn finalize_monerium_execution(
     data_dir: &Path,
+    env: MoneriumEnvironment,
     intent_id: &str,
     submitted_order: Option<&MoneriumOrder>,
     ambiguous_network_error: Option<&str>,
     definite_rejection_error: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<MoneriumOrderIntent, MoneriumError> {
-    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
+    let journal =
+        OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir, env));
     let now_str = now.to_rfc3339();
     let (_, updated) = journal.mutate_typed(
         |j| {
@@ -775,9 +847,11 @@ pub fn finalize_monerium_execution(
 
 pub fn dismiss_monerium_draft(
     data_dir: &Path,
+    env: MoneriumEnvironment,
     draft_id: &str,
 ) -> Result<MoneriumOrderDraft, MoneriumError> {
-    let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
+    let journal =
+        OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir, env));
     let (_, updated) = journal.mutate_typed(
         |j| {
             let Some(draft) = j.drafts.iter_mut().find(|d| d.draft_id == draft_id) else {
@@ -801,56 +875,70 @@ pub fn collect_monerium_pending_proposals(
     live_policy_epoch: u64,
     now: DateTime<Utc>,
 ) -> Vec<PendingProposalItem> {
-    let Ok(journal) = load_monerium_journal_read_only(data_dir) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for draft in journal.drafts.into_iter().filter(|d| {
-        matches!(
-            d.status,
-            MoneriumProposalStatus::PendingOwnerApproval | MoneriumProposalStatus::Stale
-        )
-    }) {
-        let expired = DateTime::parse_from_rfc3339(&draft.expires_at)
-            .map(|dt| dt.with_timezone(&Utc) <= now)
-            .unwrap_or(true);
-        let drifted = live_policy_epoch > 0
-            && draft.policy_epoch > 0
-            && draft.policy_epoch != live_policy_epoch;
-        let stale_reason = if expired {
-            Some("Monerium SEPA draft expired — ask the agent to prepare a fresh draft.".into())
-        } else if private_cloud_blocked {
-            Some("Monerium requires Connections set to All modes with Offline Session off.".into())
-        } else if draft.status == MoneriumProposalStatus::Stale || drifted {
-            Some("Security posture changed after draft creation — review and re-prepare before signing.".into())
-        } else {
-            None
+    for env in [
+        MoneriumEnvironment::Sandbox,
+        MoneriumEnvironment::Production,
+    ] {
+        let Ok(journal) = load_monerium_journal_read_only(data_dir, env) else {
+            continue;
         };
-        let status = if stale_reason.is_some() {
-            PendingProposalStatus::Stale
-        } else {
-            PendingProposalStatus::Pending
-        };
-        out.push(PendingProposalItem {
-            id: draft.draft_id,
-            domain_id: "monerium".into(),
-            domain_title: "Monerium EURe / SEPA".into(),
-            sphere: "privateFunds".into(),
-            tab_id: "monerium".into(),
-            target_id: Some(draft.recipient_iban.clone()),
-            title: format!(
-                "SEPA wire {} to {} ({})",
-                draft.preview.amount_eur_formatted,
-                draft.recipient_name,
-                draft.environment.display_name()
-            ),
-            exact_effect: draft.preview.summary,
-            proposed_by: draft.proposed_by,
-            status,
-            created_at: draft.created_at,
-            cost_micro_usd: Some(draft.amount_cents.saturating_mul(10_000)),
-            stale_reason,
-        });
+        for draft in journal.drafts.into_iter().filter(|d| {
+            matches!(
+                d.status,
+                MoneriumProposalStatus::PendingOwnerApproval | MoneriumProposalStatus::Stale
+            )
+        }) {
+            let expired = DateTime::parse_from_rfc3339(&draft.expires_at)
+                .map(|dt| dt.with_timezone(&Utc) <= now)
+                .unwrap_or(true);
+            let drifted = live_policy_epoch > 0
+                && draft.policy_epoch > 0
+                && draft.policy_epoch != live_policy_epoch;
+            let stale_reason = if expired {
+                Some("Monerium SEPA draft expired — ask the agent to prepare a fresh draft.".into())
+            } else if private_cloud_blocked {
+                Some(
+                    "Monerium requires Connections set to All modes with Offline Session off."
+                        .into(),
+                )
+            } else if draft.status == MoneriumProposalStatus::Stale || drifted {
+                Some(
+                    concat!(
+                        "Security posture changed after draft creation — ",
+                        "review and re-prepare before signing."
+                    )
+                    .into(),
+                )
+            } else {
+                None
+            };
+            let status = if stale_reason.is_some() {
+                PendingProposalStatus::Stale
+            } else {
+                PendingProposalStatus::Pending
+            };
+            out.push(PendingProposalItem {
+                id: draft.draft_id,
+                domain_id: "monerium".into(),
+                domain_title: "Monerium EURe / SEPA".into(),
+                sphere: "privateFunds".into(),
+                tab_id: "monerium".into(),
+                target_id: Some(draft.recipient_iban.clone()),
+                title: format!(
+                    "SEPA wire {} to {} ({})",
+                    draft.preview.amount_eur_formatted,
+                    draft.recipient_name,
+                    draft.environment.display_name()
+                ),
+                exact_effect: draft.preview.summary,
+                proposed_by: draft.proposed_by,
+                status,
+                created_at: draft.created_at,
+                cost_micro_usd: Some(draft.amount_cents.saturating_mul(10_000)),
+                stale_reason,
+            });
+        }
     }
     out
 }
@@ -872,9 +960,10 @@ mod tests {
         let now = Utc::now();
 
         // Side-effect-free read on empty dir creates nothing.
-        let empty = load_monerium_journal_read_only(tmp.path()).unwrap();
+        let empty =
+            load_monerium_journal_read_only(tmp.path(), MoneriumEnvironment::Sandbox).unwrap();
         assert!(empty.intents.is_empty());
-        assert!(!default_monerium_journal_path(tmp.path()).exists());
+        assert!(!default_monerium_journal_path(tmp.path(), MoneriumEnvironment::Sandbox).exists());
         assert!(!default_monerium_accounting_path(tmp.path()).exists());
 
         seed_policy_epoch(tmp.path(), now);
@@ -900,6 +989,7 @@ mod tests {
         .unwrap();
 
         let base_exec = BeginMoneriumExecutionInput {
+            env: MoneriumEnvironment::Sandbox,
             intent_id: &prepared.intent.intent_id,
             profile: SecurityProfile::PrivateCloud,
             offline_enforced: false,
@@ -924,8 +1014,15 @@ mod tests {
         let dup = begin_verified_monerium_execution(tmp.path(), &base_exec, now);
         assert_eq!(dup.unwrap_err().code(), "duplicate_order_prevented");
 
+        // Cross-environment execution MUST fail (Sandbox intent rejected under Production).
+        let mut wrong_env = base_exec.clone();
+        wrong_env.env = MoneriumEnvironment::Production;
+        wrong_env.production_opted_in = true;
+        assert!(begin_verified_monerium_execution(tmp.path(), &wrong_env, now).is_err());
+
         // Simulate app crash & restart: read-only load does NOT mutate Submitting!
-        let before_recovery = load_monerium_journal_read_only(tmp.path()).unwrap();
+        let before_recovery =
+            load_monerium_journal_read_only(tmp.path(), MoneriumEnvironment::Sandbox).unwrap();
         assert_eq!(
             before_recovery.intents[0].phase,
             MoneriumOrderPhase::Submitting
@@ -934,7 +1031,8 @@ mod tests {
         // Explicit startup recovery transitions Submitting -> Reconciling, still blocking resend!
         let count = reconcile_monerium_interrupted_on_startup(tmp.path(), now).unwrap();
         assert_eq!(count, 1);
-        let after_recovery = load_monerium_journal_read_only(tmp.path()).unwrap();
+        let after_recovery =
+            load_monerium_journal_read_only(tmp.path(), MoneriumEnvironment::Sandbox).unwrap();
         assert_eq!(
             after_recovery.intents[0].phase,
             MoneriumOrderPhase::Reconciling
@@ -946,7 +1044,7 @@ mod tests {
         );
 
         // Clearing UI display history NEVER resets durable daily EUR accounting!
-        clear_monerium_display_history(tmp.path()).unwrap();
+        clear_monerium_display_history(tmp.path(), MoneriumEnvironment::Sandbox).unwrap();
         let accounting = load_monerium_accounting_read_only(tmp.path()).unwrap();
         let summary = accounting.summary_for(MoneriumEnvironment::Sandbox, now);
         assert_eq!(summary.used_cents, 25_000);
@@ -987,6 +1085,7 @@ mod tests {
         let err = begin_verified_monerium_execution(
             tmp.path(),
             &BeginMoneriumExecutionInput {
+                env: MoneriumEnvironment::Production,
                 intent_id: &prod_prep.intent.intent_id,
                 profile: SecurityProfile::PrivateCloud,
                 offline_enforced: false,
@@ -1012,6 +1111,7 @@ mod tests {
         let drift_err = begin_verified_monerium_execution(
             tmp.path(),
             &BeginMoneriumExecutionInput {
+                env: MoneriumEnvironment::Production,
                 intent_id: &prod_prep.intent.intent_id,
                 profile: SecurityProfile::PrivateCloud,
                 offline_enforced: false,
@@ -1026,5 +1126,179 @@ mod tests {
         .unwrap_err();
         assert_eq!(drift_err.code(), "approval_revalidation_failed");
         assert!(drift_err.to_string().contains("policy_epoch_drift"));
+    }
+
+    #[test]
+    fn journals_isolate_sandbox_from_production_and_preserve_active_intents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        seed_policy_epoch(tmp.path(), now);
+
+        let sb = prepare_monerium_redeem_order(
+            tmp.path(),
+            &PrepareRedeemOrderInput {
+                env: MoneriumEnvironment::Sandbox,
+                chain: MoneriumChain::Gnosis,
+                account_kind: MoneriumAccountKind::SelfCustodyEoa,
+                source_address: "0x59cFC408d310697f9D3598e1BE75B0157a072407",
+                recipient_name: "Sandbox Test",
+                recipient_iban: "DE89370400440532013000",
+                amount_cents: 1_000,
+                memo: None,
+                source_draft_id: None,
+                approving_principal_id: Uuid::new_v4(),
+                approving_device_id: "mac",
+                via_tor: true,
+                ttl_seconds: 300,
+            },
+            now,
+        )
+        .unwrap();
+        begin_verified_monerium_execution(
+            tmp.path(),
+            &BeginMoneriumExecutionInput {
+                env: MoneriumEnvironment::Sandbox,
+                intent_id: &sb.intent.intent_id,
+                profile: SecurityProfile::PrivateCloud,
+                offline_enforced: false,
+                prefer_tor: true,
+                tor_socks_proxy: Some("socks5h://127.0.0.1:9050"),
+                production_opted_in: false,
+                risk_acknowledged: true,
+                owner_verified: true,
+            },
+            now,
+        )
+        .unwrap();
+        let fake_order = MoneriumOrder {
+            id: "ord-sb-1".into(),
+            profile: "p".into(),
+            kind: crate::monerium::types::MoneriumOrderKind::Redeem,
+            state: crate::monerium::types::MoneriumOrderState::Placed,
+            amount: "10.00".into(),
+            currency: "eur".into(),
+            chain: "chiado".into(),
+            address: "0x59cFC408d310697f9D3598e1BE75B0157a072407".into(),
+            counterpart: None,
+            memo: None,
+            tx_hash: None,
+            placed_at: now.to_rfc3339(),
+            updated_at: now.to_rfc3339(),
+        };
+        finalize_monerium_execution(
+            tmp.path(),
+            MoneriumEnvironment::Sandbox,
+            &sb.intent.intent_id,
+            Some(&fake_order),
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+
+        // Production MUST still treat DE89370400440532013000 as a first-time IBAN!
+        let prod = prepare_monerium_redeem_order(
+            tmp.path(),
+            &PrepareRedeemOrderInput {
+                env: MoneriumEnvironment::Production,
+                chain: MoneriumChain::Gnosis,
+                account_kind: MoneriumAccountKind::SelfCustodyEoa,
+                source_address: "0x59cFC408d310697f9D3598e1BE75B0157a072407",
+                recipient_name: "Prod Test",
+                recipient_iban: "DE89370400440532013000",
+                amount_cents: 1_000,
+                memo: None,
+                source_draft_id: None,
+                approving_principal_id: Uuid::new_v4(),
+                approving_device_id: "mac",
+                via_tor: true,
+                ttl_seconds: 300,
+            },
+            now,
+        )
+        .unwrap();
+        assert!(
+            prod.intent
+                .preview
+                .risks
+                .iter()
+                .any(|r| r.code == "first_time_iban")
+        );
+
+        // Active Submitting intent must survive 205 subsequent prepared intents.
+        let active = prepare_monerium_redeem_order(
+            tmp.path(),
+            &PrepareRedeemOrderInput {
+                env: MoneriumEnvironment::Sandbox,
+                chain: MoneriumChain::Gnosis,
+                account_kind: MoneriumAccountKind::SelfCustodyEoa,
+                source_address: "0x59cFC408d310697f9D3598e1BE75B0157a072407",
+                recipient_name: "Active Wire",
+                recipient_iban: "DE89370400440532013000",
+                amount_cents: 500,
+                memo: None,
+                source_draft_id: None,
+                approving_principal_id: Uuid::new_v4(),
+                approving_device_id: "mac",
+                via_tor: true,
+                ttl_seconds: 300,
+            },
+            now,
+        )
+        .unwrap();
+        begin_verified_monerium_execution(
+            tmp.path(),
+            &BeginMoneriumExecutionInput {
+                env: MoneriumEnvironment::Sandbox,
+                intent_id: &active.intent.intent_id,
+                profile: SecurityProfile::PrivateCloud,
+                offline_enforced: false,
+                prefer_tor: true,
+                tor_socks_proxy: Some("socks5h://127.0.0.1:9050"),
+                production_opted_in: false,
+                risk_acknowledged: true,
+                owner_verified: true,
+            },
+            now,
+        )
+        .unwrap();
+        for _ in 0..205 {
+            let _ = prepare_monerium_redeem_order(
+                tmp.path(),
+                &PrepareRedeemOrderInput {
+                    env: MoneriumEnvironment::Sandbox,
+                    chain: MoneriumChain::Gnosis,
+                    account_kind: MoneriumAccountKind::SelfCustodyEoa,
+                    source_address: "0x59cFC408d310697f9D3598e1BE75B0157a072407",
+                    recipient_name: "Filler",
+                    recipient_iban: "DE89370400440532013000",
+                    amount_cents: 100,
+                    memo: None,
+                    source_draft_id: None,
+                    approving_principal_id: Uuid::new_v4(),
+                    approving_device_id: "mac",
+                    via_tor: true,
+                    ttl_seconds: 300,
+                },
+                now,
+            )
+            .unwrap();
+        }
+        let sb_journal =
+            load_monerium_journal_read_only(tmp.path(), MoneriumEnvironment::Sandbox).unwrap();
+        assert!(
+            sb_journal
+                .intents
+                .iter()
+                .any(|i| i.intent_id == active.intent.intent_id)
+        );
+
+        // Ambiguous HTTP 4xx/5xx classification.
+        for code in [408, 409, 425, 429, 500, 502, 503, 504] {
+            assert!(is_ambiguous_http_status(code), "expected {code} ambiguous");
+        }
+        for code in [400, 401, 403, 404, 422] {
+            assert!(!is_ambiguous_http_status(code), "expected {code} definite");
+        }
     }
 }

@@ -184,6 +184,17 @@ impl MoneriumAccountKind {
             Self::SafeV141 => "Safe v1.4.1 EIP-1271",
         }
     }
+
+    pub fn parse(raw: &str) -> Result<Self, MoneriumError> {
+        match raw.trim() {
+            "" | "selfCustodyEoa" | "eoa" => Ok(Self::SelfCustodyEoa),
+            "safeV141" | "safe" => Ok(Self::SafeV141),
+            "privateFundsBridge" | "privateFunds" => Ok(Self::PrivateFundsBridge),
+            other => Err(MoneriumError::InvalidInput(format!(
+                "unsupported accountKind '{other}'"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

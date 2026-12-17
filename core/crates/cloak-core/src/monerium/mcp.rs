@@ -14,7 +14,6 @@ use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::agent_home::PolicyEpochStore;
 use crate::app_platform::{
     DEFAULT_GUARD_MAX_BYTES, DomainMcpCallContext, OwnerOnlyJournal, guard_untrusted_text,
     mcp_tool_def,
@@ -23,7 +22,7 @@ use crate::monerium::client::MoneriumClient;
 use crate::monerium::journal::{
     MONERIUM_MAX_DRAFTS, MoneriumJournal, MoneriumOrderDraft, MoneriumProposalStatus,
     default_monerium_journal_path, load_monerium_accounting_read_only,
-    load_monerium_journal_read_only,
+    load_monerium_journal_read_only, require_live_policy,
 };
 use crate::monerium::policy::evaluate_monerium_egress;
 use crate::monerium::types::{
@@ -165,7 +164,7 @@ pub fn dispatch_monerium_mcp_tool(
         ctx.tor_socks_port
             .map(|p| format!("socks5h://127.0.0.1:{p}"))
     });
-    let prefer_tor = tor_proxy.is_some();
+    let prefer_tor = ctx.require_tor.unwrap_or(tor_proxy.is_some()) || tor_proxy.is_some();
     let now = Utc::now();
 
     match name {
@@ -188,7 +187,7 @@ pub fn dispatch_monerium_mcp_tool(
                 false,
                 false,
             );
-            let journal = load_monerium_journal_read_only(data_dir)
+            let journal = load_monerium_journal_read_only(data_dir, env)
                 .map_err(|e| (500, e.code(), e.to_string()))?;
             let accounting = load_monerium_accounting_read_only(data_dir)
                 .map_err(|e| (500, e.code(), e.to_string()))?;
@@ -235,7 +234,14 @@ pub fn dispatch_monerium_mcp_tool(
             }))
         }
         "cloak_monerium_list_ibans" => {
-            let journal = load_monerium_journal_read_only(data_dir)
+            let env = args
+                .get("environment")
+                .and_then(Value::as_str)
+                .map(MoneriumEnvironment::parse)
+                .transpose()
+                .map_err(|e| (400, e.code(), e.to_string()))?
+                .unwrap_or(MoneriumEnvironment::Sandbox);
+            let journal = load_monerium_journal_read_only(data_dir, env)
                 .map_err(|e| (500, e.code(), e.to_string()))?;
             let ibans: Vec<Value> = journal
                 .ibans
@@ -260,12 +266,19 @@ pub fn dispatch_monerium_mcp_tool(
             }))
         }
         "cloak_monerium_list_orders" => {
+            let env = args
+                .get("environment")
+                .and_then(Value::as_str)
+                .map(MoneriumEnvironment::parse)
+                .transpose()
+                .map_err(|e| (400, e.code(), e.to_string()))?
+                .unwrap_or(MoneriumEnvironment::Sandbox);
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(20)
                 .clamp(1, 50) as usize;
-            let journal = load_monerium_journal_read_only(data_dir)
+            let journal = load_monerium_journal_read_only(data_dir, env)
                 .map_err(|e| (500, e.code(), e.to_string()))?;
             let orders: Vec<_> = journal.orders.into_iter().take(limit).collect();
             let pending_drafts: Vec<_> = journal
@@ -295,16 +308,13 @@ pub fn dispatch_monerium_mcp_tool(
                 .transpose()
                 .map_err(|e| (400, e.code(), e.to_string()))?
                 .unwrap_or(MoneriumChain::Gnosis);
-            let account_kind = match args
+            let account_kind = args
                 .get("accountKind")
                 .and_then(Value::as_str)
-                .unwrap_or("selfCustodyEoa")
-                .trim()
-            {
-                "safeV141" | "safe" => MoneriumAccountKind::SafeV141,
-                "privateFundsBridge" | "privateFunds" => MoneriumAccountKind::PrivateFundsBridge,
-                _ => MoneriumAccountKind::SelfCustodyEoa,
-            };
+                .map(MoneriumAccountKind::parse)
+                .transpose()
+                .map_err(|e| (400, e.code(), e.to_string()))?
+                .unwrap_or(MoneriumAccountKind::SelfCustodyEoa);
             let source_raw = args
                 .get("sourceAddress")
                 .and_then(Value::as_str)
@@ -366,7 +376,7 @@ pub fn dispatch_monerium_mcp_tool(
                 ));
             }
 
-            let existing = load_monerium_journal_read_only(data_dir)
+            let existing = load_monerium_journal_read_only(data_dir, env)
                 .map_err(|e| (500, e.code(), e.to_string()))?;
             let is_first_time = !existing
                 .known_ibans
@@ -387,12 +397,9 @@ pub fn dispatch_monerium_mcp_tool(
             })
             .map_err(|e| (400, e.code(), e.to_string()))?;
 
-            let policy_epoch = PolicyEpochStore::open(data_dir)
-                .current(now)
-                .ok()
-                .flatten()
-                .map(|s| s.policy_epoch)
-                .unwrap_or(1);
+            let policy_epoch = require_live_policy(data_dir, now)
+                .map_err(|e| (503, e.code(), e.to_string()))?
+                .policy_epoch;
             let caller = ctx.caller_label.as_deref().unwrap_or("Connected Agent");
             let draft = MoneriumOrderDraft {
                 draft_id: Uuid::new_v4().to_string(),
@@ -413,8 +420,9 @@ pub fn dispatch_monerium_mcp_tool(
                 expires_at: (now + Duration::seconds(ttl_seconds)).to_rfc3339(),
             };
 
-            let journal =
-                OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(data_dir));
+            let journal = OwnerOnlyJournal::<MoneriumJournal>::new(default_monerium_journal_path(
+                data_dir, env,
+            ));
             let saved = journal
                 .mutate(|j| {
                     j.drafts.insert(0, draft.clone());
@@ -497,6 +505,43 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(leak_err.1, "disclosure_guard_blocked");
+
+        // Unknown accountKind must be rejected with 400 (never silently defaulted).
+        let bad_kind = dispatch_monerium_mcp_tool(
+            tmp.path(),
+            "cloak_monerium_draft_sepa_order",
+            &json!({
+                "accountKind": "custodial_hack",
+                "sourceAddress": "0x59cFC408d310697f9D3598e1BE75B0157a072407",
+                "recipientName": "Northwind GmbH",
+                "recipientIban": "DE89370400440532013000",
+                "amountEur": "10.00"
+            }),
+            &local_ctx(),
+        )
+        .unwrap_err();
+        assert_eq!(bad_kind.0, 400);
+
+        // Uninitialized PolicyEpochStore must reject with 503, never fabricate epoch 1.
+        let uninit_err = dispatch_monerium_mcp_tool(
+            tmp.path(),
+            "cloak_monerium_draft_sepa_order",
+            &json!({
+                "chain": "base",
+                "sourceAddress": "0x59cFC408d310697f9D3598e1BE75B0157a072407",
+                "recipientName": "Northwind GmbH",
+                "recipientIban": "DE89370400440532013000",
+                "amountEur": "120.50"
+            }),
+            &local_ctx(),
+        )
+        .unwrap_err();
+        assert_eq!(uninit_err.0, 503);
+        assert_eq!(uninit_err.1, "approval_revalidation_failed");
+
+        crate::agent_home::PolicyEpochStore::open(tmp.path())
+            .observe(crate::agent_home::PolicyDimensions::default(), Utc::now())
+            .unwrap();
 
         // Clean draft persists in pendingOwnerApproval and NEVER signs/submits!
         let drafted = dispatch_monerium_mcp_tool(

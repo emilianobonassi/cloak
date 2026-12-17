@@ -158,9 +158,10 @@ export function MoneriumView({
   const reconciledRef = useRef(false);
 
   const [env, setEnv] = useState<MoneriumEnvironment>("sandbox");
-  const [productionOptedIn, setProductionOptedIn] = useState(false);
+  const [preferTor, setPreferTor] = useState(true);
   const [tab, setTab] = useState<MoneriumTab>("overview");
   const [status, setStatus] = useState<MoneriumStatusDto | null>(null);
+  const productionOptedIn = Boolean(env === "production" && status?.productionUnlocked);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -217,10 +218,10 @@ export function MoneriumView({
   }, []);
 
   const loadStatus = useCallback(
-    async (targetEnv: MoneriumEnvironment, prodOpt: boolean) => {
+    async (targetEnv: MoneriumEnvironment, useTor: boolean) => {
       const token = guardRef.current.bumpRevision();
       try {
-        const next = await moneriumIpc.status(targetEnv, prodOpt);
+        const next = await moneriumIpc.status(targetEnv, useTor);
         if (!mountedRef.current || !guardRef.current.isExact(token)) return;
         setStatus(next);
         setError(null);
@@ -257,26 +258,27 @@ export function MoneriumView({
         }
       }
       if (mountedRef.current && guardRef.current.isSameGeneration(token)) {
-        await loadStatus(env, productionOptedIn);
+        await loadStatus(env, preferTor);
       }
     };
     void run();
-  }, [isVisible, env, productionOptedIn, loadStatus]);
+  }, [isVisible, env, preferTor, loadStatus]);
 
   // Poll status softly only while visible and awaiting loopback OAuth completion
   useEffect(() => {
     if (!isVisible || !status?.session.hasPendingOauth) return;
     const id = window.setInterval(() => {
-      void loadStatus(env, productionOptedIn);
+      void loadStatus(env, preferTor);
     }, 3000);
     return () => window.clearInterval(id);
-  }, [isVisible, status?.session.hasPendingOauth, env, productionOptedIn, loadStatus]);
+  }, [isVisible, status?.session.hasPendingOauth, env, preferTor, loadStatus]);
 
   const handleSwitchEnvironment = (nextEnv: MoneriumEnvironment) => {
     guardRef.current.bumpGeneration();
     setEnv(nextEnv);
+    setStatus(null);
     if (nextEnv === "sandbox") {
-      setProductionOptedIn(false);
+      void moneriumIpc.lockProduction().catch(() => {});
     }
     setPrepared(null);
     setOauthStarted(null);
@@ -295,7 +297,7 @@ export function MoneriumView({
     try {
       await fn();
       if (!mountedRef.current || !guardRef.current.isSameGeneration(token)) return;
-      await loadStatus(env, productionOptedIn);
+      await loadStatus(env, preferTor);
       onAnnounce(label);
     } catch (err) {
       if (!mountedRef.current || !guardRef.current.isSameGeneration(token)) return;
@@ -309,7 +311,7 @@ export function MoneriumView({
     void runAction("Monerium OAuth browser flow started", async () => {
       const started = await moneriumIpc.startOAuth({
         environment: env,
-        productionOptedIn,
+        viaTor: preferTor,
         clientId: oauthClientId.trim() || undefined,
         email: oauthEmail.trim() || undefined,
         skipKycSandbox: env === "sandbox" ? oauthSkipKyc : false,
@@ -323,7 +325,7 @@ export function MoneriumView({
     void runAction("Monerium OAuth session linked", async () => {
       await moneriumIpc.completeOAuth({
         environment: env,
-        productionOptedIn,
+        viaTor: preferTor,
         state: oauthStarted.state,
         code: oauthManualCode.trim(),
       });
@@ -344,7 +346,7 @@ export function MoneriumView({
     void runAction("Monerium IBAN and EURe balances synced", async () => {
       await moneriumIpc.sync({
         environment: env,
-        productionOptedIn,
+        viaTor: preferTor,
         fallbackAddress: sourceAddress.trim() || undefined,
       });
       setNotice("Synced Monerium IBANs, EURe balances, and SEPA orders.");
@@ -366,7 +368,7 @@ export function MoneriumView({
     void runAction("Linked wallet address to Monerium", async () => {
       await moneriumIpc.linkAddress({
         environment: env,
-        productionOptedIn,
+        viaTor: preferTor,
         profileId,
         chain: siweChain,
         address: siweAddress.trim(),
@@ -389,7 +391,7 @@ export function MoneriumView({
     void runAction("Requested dedicated SEPA IBAN", async () => {
       await moneriumIpc.provisionIban({
         environment: env,
-        productionOptedIn,
+        viaTor: preferTor,
         chain: sendChain,
         address: targetAddr,
       });
@@ -436,7 +438,7 @@ export function MoneriumView({
     void runAction("Prepared ERC-7730 clear-sign preview", async () => {
       const next = await moneriumIpc.prepareOrder({
         environment: env,
-        productionOptedIn,
+        viaTor: preferTor,
         chain: sendChain,
         accountKind,
         sourceAddress: sourceAddress.trim(),
@@ -468,7 +470,7 @@ export function MoneriumView({
     void runAction("SEPA wire authorized and submitted", async () => {
       await moneriumIpc.executeOrder({
         environment: prepared.intent.environment,
-        productionOptedIn,
+        viaTor: preferTor,
         intentId: prepared.intent.intentId,
         signature: reviewSig.trim(),
         riskAcknowledged: reviewRiskAck,
@@ -576,7 +578,7 @@ export function MoneriumView({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void loadStatus(env, productionOptedIn)}
+              onClick={() => void loadStatus(env, preferTor)}
               className="cloak-btn-secondary inline-flex items-center gap-1.5"
             >
               {busy ? (
@@ -602,6 +604,14 @@ export function MoneriumView({
             onChange={setTab}
             options={TAB_OPTIONS}
           />
+          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[12px] text-sec">
+            <input
+              type="checkbox"
+              checked={preferTor}
+              onChange={(e) => setPreferTor(e.target.checked)}
+            />
+            <span>Route via Tor</span>
+          </label>
         </div>
 
         {env === "production" && (
@@ -609,14 +619,35 @@ export function MoneriumView({
             tone="warn"
             title="Production Mainnet (Live EUR)"
             actions={
-              <label className="inline-flex cursor-pointer items-center gap-2 text-[12px] font-medium">
-                <input
-                  type="checkbox"
-                  checked={productionOptedIn}
-                  onChange={(e) => setProductionOptedIn(e.target.checked)}
-                />
-                <span>Unlock live EUR writes</span>
-              </label>
+              productionOptedIn ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() =>
+                    void runAction("Locked Monerium Production", async () => {
+                      await moneriumIpc.lockProduction();
+                      setNotice("Production live EUR writes locked.");
+                    })
+                  }
+                  className="cloak-btn-secondary"
+                >
+                  Lock Production
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={busy || !(status?.egress.allowed ?? true)}
+                  onClick={() =>
+                    void runAction("Unlocked Monerium Production", async () => {
+                      await moneriumIpc.unlockProduction();
+                      setNotice("Production unlocked for the current policy epoch.");
+                    })
+                  }
+                  className="cloak-btn-primary"
+                >
+                  Unlock with {authLabel}
+                </button>
+              )
             }
           >
             <p className="text-sec">

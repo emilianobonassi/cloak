@@ -223,6 +223,7 @@ export interface MoneriumStatusDto {
   journal: MoneriumJournalDto;
   dailySpend: MoneriumDailySpendSummaryDto;
   supportedChains: MoneriumChainInfoDto[];
+  productionUnlocked: boolean;
   ownerAuthMode: string;
   ownerAuthLabel: string;
   lastOauthError?: string | null;

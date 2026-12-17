@@ -31,6 +31,7 @@ final class MoneriumStore {
     }
 
     private(set) var environment: MoneriumEnvironment = .sandbox
+    private(set) var preferTor = true
     private(set) var selectedChain: MoneriumChain = .gnosis
     private(set) var selectedAccountKind: MoneriumAccountKind = .selfCustodyEoa
     private(set) var productionOptedIn = false
@@ -47,7 +48,6 @@ final class MoneriumStore {
     var lastAttentionNotice: String?
 
     @ObservationIgnored private let ownerPrincipalID = UUID()
-    @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var startupReconciled = false
     @ObservationIgnored private lazy var idleMonitor = PrivateWalletIdleSleepMonitor { [weak self] _ in
@@ -66,14 +66,22 @@ final class MoneriumStore {
         return nil
     }
 
-    var routingViaTor: Bool { liveTorSocketPath != nil }
+    var torAvailable: Bool { liveTorSocketPath != nil }
+    var routingViaTor: Bool { preferTor && torAvailable }
+
+    func setPreferTor(_ enabled: Bool) {
+        guard preferTor != enabled else { return }
+        preferTor = enabled
+        lastError = nil
+        Task { await refreshStatus() }
+    }
 
     var transportDecision: MoneriumTransportDecision {
         MoneriumPolicyEvaluator.decide(
             profile: securityProfile,
             offlineSessionEnforced: offlineSessionEnforced,
-            preferTor: routingViaTor,
-            torAvailable: routingViaTor,
+            preferTor: preferTor,
+            torAvailable: torAvailable,
             environment: environment,
             productionOptedIn: productionOptedIn,
             isConsequentialWrite: false
@@ -107,18 +115,20 @@ final class MoneriumStore {
 
     func selectEnvironment(_ next: MoneriumEnvironment) {
         guard next != environment else { return }
-        activeTask?.cancel()
-        activeTask = nil
         _ = sessionToken.bumpGeneration()
         environment = next
         if next == .sandbox {
             productionOptedIn = false
         }
+        status = nil
         pendingOAuth = nil
         pendingSiwe = nil
         pendingReview = nil
         lastError = nil
         lastAttentionNotice = nil
+        if isVisible {
+            startVisibilityPolling()
+        }
         Task { await refreshStatus() }
     }
 
@@ -144,14 +154,14 @@ final class MoneriumStore {
 
     /// Unconditional teardown on `Local only`, `Offline Session`, idle sleep, or quit.
     func forceTeardown(reason: String? = nil) {
-        activeTask?.cancel()
-        activeTask = nil
         pollTask?.cancel()
         pollTask = nil
         _ = sessionToken.bumpGeneration()
         busy = false
         signing = false
         productionOptedIn = false
+        status = nil
+        linkedAddressInput = ""
         pendingOAuth = nil
         pendingSiwe = nil
         pendingReview = nil
@@ -185,6 +195,7 @@ final class MoneriumStore {
     }
 
     private func reconcileStartupIfNeededAndRefresh() async {
+        let captured = sessionToken.bumpRevision()
         if !startupReconciled {
             startupReconciled = true
             struct RecP: Encodable, Sendable { let dataDir: String }
@@ -192,11 +203,12 @@ final class MoneriumStore {
             if let res: RecR = try? await CloakFFI.invokeDetached(
                 "monerium.reconcile_startup",
                 params: RecP(dataDir: Launch.layout.support.path)
-            ), res.reconciledCount > 0 {
+            ), res.reconciledCount > 0, sessionToken.matchesGeneration(captured) {
                 lastAttentionNotice = "Recovered \(res.reconciledCount) in-flight SEPA order(s) "
                     + "into reconciliation so nothing can be sent twice."
             }
         }
+        guard sessionToken.matchesGeneration(captured) else { return }
         await refreshStatus()
     }
 
@@ -216,7 +228,7 @@ final class MoneriumStore {
             environment: environment.rawValue,
             securityProfile: securityProfile.rawValue,
             offlineSessionEnforced: offlineSessionEnforced,
-            preferTor: routingViaTor,
+            preferTor: preferTor,
             torSocksProxy: liveTorSocketPath,
             productionOptedIn: productionOptedIn
         )
@@ -268,6 +280,7 @@ final class MoneriumStore {
         struct StartP: Encodable, Sendable {
             let dataDir, environment, securityProfile: String
             let offlineSessionEnforced, preferTor, productionOptedIn, skipKycSandbox: Bool
+            let ownerVerified: Bool
             let torSocksProxy, clientId, prefillEmail: String?
         }
         let captured = sessionToken.bumpRevision()
@@ -277,6 +290,13 @@ final class MoneriumStore {
             if sessionToken.matchesGeneration(captured) { busy = false }
         }
         do {
+            if environment.isProduction {
+                try await OwnerAuth.authenticateForSigning(
+                    reason: "connect Monerium Production (live EUR mainnet)",
+                    bypassGrace: true
+                )
+                guard sessionToken.matches(captured) else { return nil }
+            }
             let net = currentNetParams()
             let started: MoneriumOAuthStartDTO = try await CloakFFI.invokeDetached(
                 "monerium.start_oauth",
@@ -288,6 +308,7 @@ final class MoneriumStore {
                     preferTor: net.preferTor,
                     productionOptedIn: net.productionOptedIn,
                     skipKycSandbox: environment == .sandbox,
+                    ownerVerified: environment.isProduction,
                     torSocksProxy: net.torSocksProxy,
                     clientId: clientId?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
                     prefillEmail: email?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -396,7 +417,7 @@ final class MoneriumStore {
     func submitAddressLink(profileId: String, address: String, signature: String) async {
         struct LinkP: Encodable, Sendable {
             let dataDir, environment, securityProfile, profileId, address, chain, signature: String
-            let offlineSessionEnforced, preferTor, productionOptedIn: Bool
+            let offlineSessionEnforced, preferTor, productionOptedIn, ownerVerified: Bool
             let torSocksProxy: String?
         }
         let captured = sessionToken.bumpRevision()
@@ -407,7 +428,7 @@ final class MoneriumStore {
         }
         do {
             try await OwnerAuth.authenticateForSigning(
-                reason: "link wallet \(address.prefix(10))… to Monerium IBAN",
+                reason: "link wallet \(address.prefix(10))… to Monerium \(environment.displayName)",
                 bypassGrace: true
             )
             guard sessionToken.matches(captured) else { return }
@@ -426,6 +447,7 @@ final class MoneriumStore {
                     offlineSessionEnforced: net.offlineSessionEnforced,
                     preferTor: net.preferTor,
                     productionOptedIn: net.productionOptedIn,
+                    ownerVerified: true,
                     torSocksProxy: net.torSocksProxy
                 )
             )
@@ -442,16 +464,20 @@ final class MoneriumStore {
     func provisionIban(address: String) async {
         struct ProvP: Encodable, Sendable {
             let dataDir, environment, securityProfile, address, chain: String
-            let offlineSessionEnforced, preferTor, productionOptedIn: Bool
+            let offlineSessionEnforced, preferTor, productionOptedIn, ownerVerified: Bool
             let torSocksProxy: String?
         }
         let captured = sessionToken.bumpRevision()
         lastError = nil
-        busy = true
+        signing = true
         defer {
-            if sessionToken.matchesGeneration(captured) { busy = false }
+            if sessionToken.matchesGeneration(captured) { signing = false }
         }
         do {
+            let reason = "provision Monerium \(environment.displayName) IBAN on "
+                + "\(selectedChain.displayName) for \(address.prefix(10))…"
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+            guard sessionToken.matches(captured) else { return }
             let net = currentNetParams()
             struct AckR: Decodable, Sendable {}
             let _: AckR = try await CloakFFI.invokeDetached(
@@ -465,6 +491,7 @@ final class MoneriumStore {
                     offlineSessionEnforced: net.offlineSessionEnforced,
                     preferTor: net.preferTor,
                     productionOptedIn: net.productionOptedIn,
+                    ownerVerified: true,
                     torSocksProxy: net.torSocksProxy
                 )
             )
@@ -593,10 +620,10 @@ final class MoneriumStore {
         }
         do {
             idleMonitor.touchActivity()
-            try await OwnerAuth.authenticateForSigning(
-                reason: "approve Monerium SEPA transfer \(review.intent.preview.amountEurFormatted)",
-                bypassGrace: true
-            )
+            let prompt = "approve Monerium \(environment.displayName) SEPA transfer "
+                + "\(review.intent.preview.amountEurFormatted) to "
+                + "\(review.intent.preview.recipientIbanDisplay)"
+            try await OwnerAuth.authenticateForSigning(reason: prompt, bypassGrace: true)
             guard sessionToken.matches(captured) else { return }
             let net = currentNetParams()
             let effProdOptIn = productionOptedIn || productionConfirmed
@@ -630,12 +657,16 @@ final class MoneriumStore {
     }
 
     func dismissDraft(_ draftID: String) async {
-        struct DismissP: Encodable, Sendable { let dataDir, draftId: String }
+        struct DismissP: Encodable, Sendable { let dataDir, environment, draftId: String }
         let captured = sessionToken.bumpRevision()
         do {
             let _: MoneriumOrderDraftDTO = try await CloakFFI.invokeDetached(
                 "monerium.dismiss_draft",
-                params: DismissP(dataDir: Launch.layout.support.path, draftId: draftID)
+                params: DismissP(
+                    dataDir: Launch.layout.support.path,
+                    environment: environment.rawValue,
+                    draftId: draftID
+                )
             )
             guard sessionToken.matches(captured) else { return }
             await refreshStatus()
@@ -646,12 +677,15 @@ final class MoneriumStore {
     }
 
     func clearDisplayHistory() async {
-        struct ClearP: Encodable, Sendable { let dataDir: String }
+        struct ClearP: Encodable, Sendable { let dataDir, environment: String }
         let captured = sessionToken.bumpRevision()
         do {
             let _: MoneriumJournalDTO = try await CloakFFI.invokeDetached(
                 "monerium.clear_history",
-                params: ClearP(dataDir: Launch.layout.support.path)
+                params: ClearP(
+                    dataDir: Launch.layout.support.path,
+                    environment: environment.rawValue
+                )
             )
             guard sessionToken.matches(captured) else { return }
             lastAttentionNotice = "Cleared displayed order list. Durable daily EUR limits remain intact."
