@@ -3402,6 +3402,22 @@ mod saved_chat_rev1_1_tests {
         let rem_b = svc.chat_get_thread(&tid_b).unwrap().unresolved_op_ids;
         assert_eq!(rem_a, vec!["op-a2".to_owned()]);
         assert_eq!(rem_b, vec!["op-b1".to_owned()]);
+        // A stale/no-match scoped call must NOT reset `review_state` (Astra seq 19).
+        {
+            let mut g = svc.lock_inner();
+            g.workspace_agent
+                .thread_mut_by_id(&tid_a)
+                .unwrap()
+                .review_state =
+                Some(crate::domains::workspace_agent::project_commit::ReviewState::Saved);
+        }
+        let _ = svc
+            .workspace_reconcile_uncertain_review_for_thread(&tid_a, &["op-stale".into()])
+            .unwrap();
+        assert_eq!(
+            svc.workspace_thread_by_id(&tid_a).unwrap().review_state,
+            Some(crate::domains::workspace_agent::project_commit::ReviewState::Saved)
+        );
         assert!(
             svc.workspace_reconcile_uncertain_review_for_thread("missing-tid", &[])
                 .is_err()

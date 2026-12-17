@@ -6275,7 +6275,7 @@ impl DesktopService {
         target_id: &str,
         reviewed_filter: Option<&BTreeSet<String>>,
     ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let (has_patch, intent_store, tracked_ops) = {
+        let (has_patch, intent_store, tracked_ops, captured_thread_gen, captured_review_state) = {
             let g = self.lock_inner();
             let Some(thread) = g.workspace_agent.thread_by_id(target_id) else {
                 return Err(ServiceError::NotFound(target_id.to_owned()));
@@ -6293,6 +6293,8 @@ impl DesktopService {
                 has_patch,
                 g.workspace_agent.commit_intents.clone(),
                 tracked_ops,
+                thread.thread_generation,
+                thread.review_state.clone(),
             )
         };
         if has_patch && reviewed_filter.is_none() {
@@ -6315,15 +6317,13 @@ impl DesktopService {
                 (thread_intents, Vec::new())
             };
         let mut still_uncertain_rows = Vec::new();
-        let mut resolved_ops = Vec::new();
-        let mut clean_summaries = Vec::new();
-        for intent in &matching {
+        let mut resolved_intents: Vec<(ProjectCommit, String)> = Vec::new();
+        for intent in matching.iter().cloned() {
             match intent.inspect_live_outcome() {
                 Ok(ReviewState::Uncertain(mut rows)) => {
                     still_uncertain_rows.append(&mut rows);
                 }
                 Ok(clean) => {
-                    resolved_ops.push(intent.operation.clone());
                     let desc = match (intent.undo, clean) {
                         (false, ReviewState::Saved) | (true, ReviewState::Undone) => {
                             "files match target state"
@@ -6333,7 +6333,8 @@ impl DesktopService {
                         }
                         _ => "verified clean",
                     };
-                    clean_summaries.push(format!("{} ({desc})", intent.operation));
+                    let summary = format!("{} ({desc})", intent.operation);
+                    resolved_intents.push((intent, summary));
                 }
                 Err(_) => {
                     if let ReviewState::Uncertain(mut rows) = intent.reconcile_interrupted() {
@@ -6347,54 +6348,103 @@ impl DesktopService {
                 still_uncertain_rows.append(&mut rows);
             }
         }
-        for op in &resolved_ops {
-            let _ = intent_store.clear_intent(op);
+        let mut cleared_ops = Vec::new();
+        let mut clean_summaries = Vec::new();
+        let mut clear_errors = Vec::new();
+        for (intent, summary) in resolved_intents {
+            match intent_store.clear_intent(&intent.operation) {
+                Ok(()) => {
+                    cleared_ops.push(intent.operation);
+                    clean_summaries.push(summary);
+                }
+                Err(err) => {
+                    clear_errors.push(format!("{}: {err}", intent.operation));
+                    if let ReviewState::Uncertain(mut rows) = intent.reconcile_interrupted() {
+                        still_uncertain_rows.append(&mut rows);
+                    }
+                }
+            }
         }
+        let live_remaining_ops: Vec<String> = match intent_store.list_unresolved_intents() {
+            Ok(all) => all
+                .into_iter()
+                .filter(|c| c.thread_id == target_id || tracked_ops.contains(&c.operation))
+                .map(|c| c.operation)
+                .collect(),
+            Err(err) => {
+                clear_errors.push(format!("re-list unresolved intents: {err}"));
+                vec!["unverified".into()]
+            }
+        };
 
         let mut g = self.lock_inner();
         if let Some(ops) = g.workspace_agent.reconciled_intent_ops.get_mut(target_id) {
-            ops.retain(|op| !resolved_ops.contains(op));
+            ops.retain(|op| !cleared_ops.contains(op));
             if ops.is_empty() {
                 g.workspace_agent.reconciled_intent_ops.remove(target_id);
             }
         }
-        if let Some(t) = g.workspace_agent.thread_mut_by_id(target_id) {
-            if !still_uncertain_rows.is_empty() {
-                let next_state = ReviewState::Uncertain(still_uncertain_rows);
-                if let Some(summary) = next_state.uncertain_summary() {
-                    t.run_state = AgentRunState::NeedsReview {
-                        reason: format!(
-                            "Disk still has unresolved files after re-check:\n{summary}"
-                        ),
-                    };
-                }
-                t.review_state = Some(next_state);
-                t.log_event(
-                    "commit-recovery",
-                    "Re-checked disk read-only: unresolved file differences remain.",
-                );
-            } else if unreviewed.is_empty() {
-                t.review_state = None;
-                if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
-                    t.run_state = if clean_summaries.is_empty() {
-                        AgentRunState::Ready
-                    } else {
-                        AgentRunState::Verified {
-                            summary: format!(
-                                "Disk re-check clean: {}.",
-                                clean_summaries.join(", ")
+        let allow_state_update = reviewed_filter.is_none() || !matching.is_empty();
+        if let Some(t) = g.workspace_agent.thread_mut_by_id(target_id)
+            && t.thread_generation == captured_thread_gen
+        {
+            if allow_state_update && t.review_state == captured_review_state {
+                if !still_uncertain_rows.is_empty() {
+                    let next_state = ReviewState::Uncertain(still_uncertain_rows);
+                    if let Some(summary) = next_state.uncertain_summary() {
+                        t.run_state = AgentRunState::NeedsReview {
+                            reason: format!(
+                                "Disk still has unresolved files after re-check:\n{summary}"
                             ),
-                        }
-                    };
+                        };
+                    }
+                    t.review_state = Some(next_state);
+                    t.log_event(
+                        "commit-recovery",
+                        "Re-checked disk read-only: unresolved file differences remain.",
+                    );
+                } else if unreviewed.is_empty()
+                    && clear_errors.is_empty()
+                    && live_remaining_ops.is_empty()
+                {
+                    t.review_state = None;
+                    if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
+                        t.run_state = if clean_summaries.is_empty() {
+                            AgentRunState::Ready
+                        } else {
+                            AgentRunState::Verified {
+                                summary: format!(
+                                    "Disk re-check clean: {}.",
+                                    clean_summaries.join(", ")
+                                ),
+                            }
+                        };
+                    }
+                    t.log_event(
+                        "commit-recovery",
+                        "Re-checked disk read-only and cleared verified commit recovery intents.",
+                    );
                 }
+                t.updated_at = short_now();
+            }
+            if !clear_errors.is_empty() {
                 t.log_event(
                     "commit-recovery",
-                    "Re-checked disk read-only and cleared verified commit recovery intents.",
+                    format!(
+                        "Could not clear verified recovery intent(s): {}",
+                        clear_errors.join("; ")
+                    ),
                 );
             }
-            t.updated_at = short_now();
         }
-        Ok(finish_ws_update(&mut g, Some(target_id.to_owned())))
+        let snap = finish_ws_update(&mut g, Some(target_id.to_owned()));
+        if !clear_errors.is_empty() {
+            return Err(ServiceError::Runtime(format!(
+                "Could not clear verified recovery intent(s): {}",
+                clear_errors.join("; ")
+            )));
+        }
+        Ok(snap)
     }
 
     /// Explicitly acknowledges and dismisses an uncertain commit banner after manual disk review.
