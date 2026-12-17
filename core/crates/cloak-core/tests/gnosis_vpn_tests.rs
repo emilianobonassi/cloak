@@ -582,10 +582,12 @@ fn approval_binding_v3_and_posture_teardown_and_funding_work_end_to_end() {
     assert_eq!(ok.revision, snap.revision + 1);
 
     // Advance PolicyEpochStore (simulating posture change) -> old binding rejected with drift!
-    let mut next_dims = PolicyDimensions::default();
-    next_dims.security_profile = SecurityProfile::PrivateCloud;
-    next_dims.offline_session_enforced = false;
-    next_dims.tor_running = true;
+    let next_dims = PolicyDimensions {
+        security_profile: SecurityProfile::PrivateCloud,
+        offline_session_enforced: false,
+        tor_running: true,
+        ..Default::default()
+    };
     PolicyEpochStore::open(data.path())
         .observe(next_dims, now + Duration::seconds(1))
         .unwrap();
