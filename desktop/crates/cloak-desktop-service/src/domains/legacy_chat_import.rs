@@ -366,31 +366,31 @@ impl DesktopService {
         let (workspace_root, mut report) = {
             let mut g = self.inner.lock().expect("service lock");
             let ws_root = g.workspace_agent.workspace_root.clone();
-            let snapshots = batch.snapshots.clone();
+            let snapshot_ids: Vec<String> = batch.snapshots.iter().map(|s| s.id.clone()).collect();
             let (report, inserted_ids, _applied_saving) =
                 commit_batch_to_gate_store(batch, &mut g.workspace_agent.gate_store)?;
 
+            let mut existing_thread_ids: BTreeSet<String> = g
+                .workspace_agent
+                .threads
+                .iter()
+                .map(|t| t.id.clone())
+                .collect();
             let mut max_msg_id = g.workspace_agent.next_msg_id;
             let mut added_any_live = false;
-            for snap in snapshots {
-                if !inserted_ids.contains(&snap.id) {
-                    continue;
-                }
-                if g.workspace_agent.deleted_thread_ids.contains(&snap.id)
-                    || g.workspace_agent.threads.iter().any(|t| t.id == snap.id)
+            for sid in snapshot_ids {
+                if !inserted_ids.contains(&sid)
+                    || g.workspace_agent.deleted_thread_ids.contains(&sid)
+                    || !existing_thread_ids.insert(sid.clone())
                 {
                     continue;
                 }
-                let Some(thread) = g
-                    .workspace_agent
-                    .gate_store
-                    .loaded_sessions()
-                    .into_iter()
-                    .find(|(sid, _, _, _)| *sid == snap.id)
-                    .and_then(|(sid, seq, epoch, recs)| {
+                let Some(thread) = g.workspace_agent.gate_store.loaded_session(&sid).and_then(
+                    |(sid, seq, epoch, recs)| {
                         reconstruct_thread_from_records(sid, seq, epoch, recs)
-                    })
-                else {
+                    },
+                ) else {
+                    existing_thread_ids.remove(&sid);
                     continue;
                 };
                 for m in thread.messages.iter() {
@@ -532,11 +532,7 @@ fn verify_relaunch_visibility(workspace_root: &Path, expected_thread_ids: &[Stri
 }
 
 fn verify_session_reconstructable(store: &HostGateStore, session_id: &str) -> bool {
-    let Some((_, last_seq, epoch, records)) = store
-        .loaded_sessions()
-        .into_iter()
-        .find(|(sid, _, _, _)| *sid == session_id)
-    else {
+    let Some((_, last_seq, epoch, records)) = store.loaded_session(session_id) else {
         return false;
     };
     if records.is_empty() {

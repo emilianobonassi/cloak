@@ -33,7 +33,7 @@ use cloak_desktop_service::domains::workspace_agent::project_commit::{
 };
 use cloak_desktop_service::{
     AgentRunState, ChatMode, ConversationThread, DesktopService, ProjectGrant, StagedPatch,
-    TurnSubmissionOutcome, WorkspaceMessage,
+    TurnSubmissionOutcome, WorkspaceMessage, is_check_report_stale,
 };
 use cloak_platform::chrome::{CloakDestination, CloudSubRoute, LocalSubRoute, RegentsSubRoute};
 use cloak_ui_kit::{
@@ -1562,7 +1562,7 @@ fn render_center_column(
                     if let Some(t) = thread {
                         area.child(render_review_card(t, patch, grant, view_ctx, cx))
                             .child(render_guest_check_comparison_card(
-                                t, patch, find_input, service, parent, cx,
+                                t, patch, grant, find_input, service, parent, cx,
                             ))
                     } else {
                         area
@@ -2737,6 +2737,7 @@ fn render_uncertain_recovery_banner(
 fn render_guest_check_comparison_card(
     thread: &ConversationThread,
     patch: &StagedPatch,
+    grant: Option<&ProjectGrant>,
     find_input: &Entity<InputState>,
     service: &DesktopService,
     parent: &Entity<WorkspaceWindow>,
@@ -2951,12 +2952,22 @@ fn render_guest_check_comparison_card(
                     },
                 )
                 .when_some(thread.check_report.as_ref(), |body, report| {
-                    body.child(render_guest_check_report_excerpts(report, cx))
+                    let stale = is_check_report_stale(thread, patch, grant, report);
+                    body.child(render_guest_check_report_excerpts(report, stale, cx))
                 }),
         )
 }
 
-fn render_guest_check_report_excerpts(report: &CheckReport, cx: &App) -> Stateful<Div> {
+fn render_guest_check_report_excerpts(
+    report: &CheckReport,
+    stale: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let heading = if stale {
+        format!("Previous · {}", report.label())
+    } else {
+        report.label()
+    };
     v_flex()
         .id("chat-guest-check-report-box")
         .w_full()
@@ -2967,7 +2978,18 @@ fn render_guest_check_report_excerpts(report: &CheckReport, cx: &App) -> Statefu
                 NoticeTone::SecurityOrange,
                 "Project files changed after this check snapshot was prepared",
                 Some(
-                    "Disk files drifted while the isolated check ran. Click Review again before applying."
+                    "Disk files drifted after this snapshot was prepared. Click Review again before applying."
+                        .into(),
+                ),
+                cx,
+            ))
+        })
+        .when(stale && !report.sources_changed, |el| {
+            el.child(notice_banner(
+                NoticeTone::SecurityOrange,
+                "Previous check · Selection, files or access changed",
+                Some(
+                    "Kept for reference only. Run checks again to evaluate the current selection and folder access."
                         .into(),
                 ),
                 cx,
@@ -2977,8 +2999,12 @@ fn render_guest_check_report_excerpts(report: &CheckReport, cx: &App) -> Statefu
             div()
                 .text_xs()
                 .font_semibold()
-                .text_color(cx.theme().foreground)
-                .child(report.label()),
+                .text_color(if stale {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                })
+                .child(heading),
         )
         .child(
             h_flex()
@@ -3120,5 +3146,22 @@ fn render_guest_check_report_excerpts(report: &CheckReport, cx: &App) -> Statefu
                                 )),
                         ),
                 }),
+        )
+        .child(
+            div()
+                .id("chat-guest-check-binding-meta")
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(format!(
+                    "Review binding {} · {}",
+                    middle_truncate(&report.binding, 16),
+                    human_plural(
+                        report.fingerprints.len(),
+                        "SHA-256 file fingerprint",
+                        "SHA-256 file fingerprints",
+                    ),
+                )),
         )
 }

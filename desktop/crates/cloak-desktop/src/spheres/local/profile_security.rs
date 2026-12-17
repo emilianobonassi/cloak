@@ -1457,7 +1457,8 @@ impl WorkspaceWindow {
                     action_row(
                         "Import Legacy Encrypted Chat History",
                         "Preserves message order, timestamps, roles, continued_from links, \
-                         attachments, unsaved drafts, and chat_saving preference.",
+                         attachments, and unsaved drafts. Records the legacy saving flag \
+                         separately without changing your active new-chat setting.",
                         (
                             "legacy-chat-import-run-btn",
                             pick(import_running, "Importing…", "Import Legacy Chats"),
@@ -1480,7 +1481,8 @@ impl WorkspaceWindow {
                 el.child(banner(NoticeTone::ErrorRed, "Legacy Import Error", err, cx))
             })
             .when_some(import_report, |el, rep| {
-                el.child(render_legacy_import_report(rep, cx))
+                let active_save = self.service.workspace_agent_snapshot().save_history_enabled;
+                el.child(render_legacy_import_report(rep, active_save, cx))
             })
             .child(action_group(
                 "archive-v2-group",
@@ -2093,7 +2095,11 @@ fn render_offline_pack_group(
         }))
 }
 
-fn render_legacy_import_report(rep: LegacyChatImportReport, cx: &App) -> Div {
+fn render_legacy_import_report(
+    rep: LegacyChatImportReport,
+    active_save_history: bool,
+    cx: &App,
+) -> Div {
     let is_truly_empty = rep.bytes_preserved == 0
         && rep.records_imported == 0
         && rep.transcripts_visible_after_relaunch == 0
@@ -2111,10 +2117,11 @@ fn render_legacy_import_report(rep: LegacyChatImportReport, cx: &App) -> Div {
         ));
     }
     let saving_lbl = match rep.chat_saving_preference {
-        Some(true) => "On (preserved)",
-        Some(false) => "Off (preserved)",
+        Some(true) => "On (legacy metadata)",
+        Some(false) => "Off (legacy metadata)",
         None => "Not specified",
     };
+    let active_save_lbl = pick(active_save_history, "On", "Off");
     col()
         .child(metrics_rows(
             [
@@ -2137,10 +2144,10 @@ fn render_legacy_import_report(rep: LegacyChatImportReport, cx: &App) -> Div {
                     "Verified on GateStore reload".to_owned(),
                 ),
                 (
-                    "Chat Saving Pref",
+                    "Imported Saving Pref",
                     saving_lbl.to_owned(),
                     format!(
-                        "{} · {} · {}",
+                        "Active new-chat setting: {active_save_lbl} (unchanged) · {} · {} · {}",
                         human_plural(rep.drafts_preserved, "draft", "drafts"),
                         human_plural(rep.attachments_preserved, "attachment", "attachments"),
                         human_plural(rep.continued_links_preserved, "link", "links")

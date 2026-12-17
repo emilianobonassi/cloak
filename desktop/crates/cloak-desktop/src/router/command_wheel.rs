@@ -866,8 +866,9 @@ impl WorkspaceWindow {
         Some(new_id)
     }
 
-    pub(crate) fn exec_new_local_chat(
+    pub(crate) fn start_new_local_chat(
         &mut self,
+        title: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -876,7 +877,7 @@ impl WorkspaceWindow {
         let (_, owner_id, live_draft) = self.save_active_chat_draft(window, cx);
         let next = self
             .service
-            .workspace_new_thread(ChatMode::Ask, Some("Local Chat".into()));
+            .workspace_new_thread(ChatMode::Ask, title.map(str::to_owned));
         self.finalize_external_chat_thread_switch(owner_id, live_draft, window, cx);
         self.navigate_destination(
             CloakDestination::Chat {
@@ -885,6 +886,14 @@ impl WorkspaceWindow {
             window,
             cx,
         )
+    }
+
+    pub(crate) fn exec_new_local_chat(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.start_new_local_chat(Some("Local Chat"), window, cx)
     }
 
     pub(crate) fn exec_new_cloud_chat(

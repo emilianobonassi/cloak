@@ -14,7 +14,7 @@ use cloak_desktop_service::domains::workspace_agent::execution_guest::{
 };
 use cloak_desktop_service::{
     AgentRunState, ConversationThread, DesktopService, GuestCheckState, ProjectGrant,
-    StagedFileEdit, StagedFileStatus, StagedPatch,
+    StagedFileEdit, StagedFileStatus, StagedPatch, is_check_report_stale,
 };
 use cloak_ui_kit::{NoticeTone, human_plural, middle_truncate, notice_banner};
 use gpui_kit::base::StyledExt as _;
@@ -270,7 +270,9 @@ pub(crate) fn render_review_card(
                     ))
                 }),
         )
-        .child(render_guest_check_section(patch, service, parent, cx))
+        .child(render_guest_check_section(
+            thread, patch, grant, service, parent, cx,
+        ))
         .child(render_review_action_bar(
             view_ctx,
             (
@@ -543,12 +545,28 @@ fn render_review_action_bar(
 }
 
 fn render_guest_check_section(
+    thread: &ConversationThread,
     patch: &StagedPatch,
+    grant: Option<&ProjectGrant>,
     service: &DesktopService,
     parent: &Entity<WorkspaceWindow>,
     cx: &App,
 ) -> Stateful<Div> {
+    let report_stale = thread
+        .check_report
+        .as_ref()
+        .is_some_and(|r| is_check_report_stale(thread, patch, grant, r))
+        || grant.is_none_or(|g| g.revoked || g.generation != patch.grant_generation)
+        || patch.edits.iter().any(|e| {
+            matches!(
+                e.status,
+                StagedFileStatus::ConflictStale | StagedFileStatus::Reverted
+            )
+        });
     let tone = match &patch.guest_check {
+        GuestCheckState::Passed { .. } | GuestCheckState::Failed { .. } if report_stale => {
+            NoticeTone::SecurityOrange
+        }
         GuestCheckState::Passed { .. } => NoticeTone::LiveGreen,
         GuestCheckState::Failed { .. } => NoticeTone::ErrorRed,
         GuestCheckState::AwaitingApproval { .. }
@@ -629,10 +647,40 @@ fn render_guest_check_section(
             command,
             summary,
             stdout,
+        } if report_stale => (
+            "Previous check · Selection, files or access changed".into(),
+            format!(
+                "Prior pass (`{command}`, candidate {}) no longer matches the current selection, \
+                 disk files, or folder access. Run checks again before relying on it.\n\
+                 {summary} · Output: {stdout}",
+                middle_truncate(candidate_digest, 16)
+            ),
+            None,
+        ),
+        GuestCheckState::Passed {
+            candidate_digest,
+            command,
+            summary,
+            stdout,
         } => (
             format!("Isolated Linux check passed · `{command}`"),
             format!(
                 "{summary}\nCandidate: {} · Output: {stdout}",
+                middle_truncate(candidate_digest, 16)
+            ),
+            None,
+        ),
+        GuestCheckState::Failed {
+            candidate_digest,
+            command,
+            exit_code,
+            stdout,
+        } if report_stale => (
+            "Previous check · Selection, files or access changed".into(),
+            format!(
+                "Prior failure (exit {exit_code}, `{command}`, candidate {}) no longer matches \
+                 the current selection, disk files, or folder access. Run checks again.\n\
+                 Output: {stdout}",
                 middle_truncate(candidate_digest, 16)
             ),
             None,
@@ -656,9 +704,10 @@ fn render_guest_check_section(
             None,
         ),
         GuestCheckState::Stale { prior_digest } => (
-            "Previous check is stale (selection changed)".into(),
+            "Previous check · Selection, files or access changed".into(),
             format!(
-                "Prior digest {} no longer matches the selected patch. Run checks again if needed.",
+                "Prior digest {} no longer matches the current selection, disk files, or folder access. \
+                 Run checks again if needed.",
                 middle_truncate(prior_digest, 16)
             ),
             None,

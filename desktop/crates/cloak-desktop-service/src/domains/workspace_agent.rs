@@ -297,19 +297,24 @@ pub struct StagedPatch {
 }
 
 impl StagedPatch {
+    pub(crate) fn invalidate_guest_check(&mut self, prior_digest: String) {
+        if matches!(
+            self.guest_check,
+            GuestCheckState::Passed { .. }
+                | GuestCheckState::Failed { .. }
+                | GuestCheckState::AwaitingApproval { .. }
+                | GuestCheckState::Running { .. }
+        ) {
+            self.guest_check = GuestCheckState::Stale { prior_digest };
+        }
+    }
+
     pub fn recompute_digest(&mut self) {
         let prev = self.candidate_digest.clone();
         self.candidate_digest = compute_candidate_digest(&self.edits);
         if prev != self.candidate_digest {
             self.approval_binding = None;
-            if matches!(
-                self.guest_check,
-                GuestCheckState::Passed { .. }
-                    | GuestCheckState::Failed { .. }
-                    | GuestCheckState::AwaitingApproval { .. }
-            ) {
-                self.guest_check = GuestCheckState::Stale { prior_digest: prev };
-            }
+            self.invalidate_guest_check(prev);
         }
     }
 
@@ -2137,10 +2142,65 @@ pub(crate) fn compute_candidate_digest(edits: &[StagedFileEdit]) -> String {
     for edit in sorted {
         h.update(edit.rel_path.as_bytes());
         h.update(b"\0");
+        h.update(edit.base_sha256.as_bytes());
+        h.update(b"\0");
         h.update(edit.proposed_sha256.as_bytes());
         h.update(b"\n");
     }
     hex::encode(h.finalize())
+}
+
+/// Canonical SHA-256 binding tying a check report to the exact staged patch
+/// (selected original + proposed file digests) and live folder grant identity, generation, and scope.
+pub fn compute_check_binding(patch: &StagedPatch, grant: Option<&ProjectGrant>) -> String {
+    let mut h = Sha256::new();
+    h.update(b"cloak-check-binding-v1\0");
+    h.update(patch.patch_id.as_bytes());
+    h.update(b"\0");
+    h.update(patch.candidate_digest.as_bytes());
+    h.update(b"\0");
+    h.update(patch.grant_id.as_bytes());
+    h.update(b"\0");
+    h.update(patch.grant_generation.to_le_bytes());
+    if let Some(gr) = grant {
+        h.update(b"\x01");
+        h.update(gr.dir_identity.as_bytes());
+        h.update(b"\0");
+        h.update(gr.generation.to_le_bytes());
+        let mut excluded: Vec<&str> = gr.excluded_patterns.iter().map(String::as_str).collect();
+        excluded.sort_unstable();
+        for pat in excluded {
+            h.update(b"\0");
+            h.update(pat.as_bytes());
+        }
+    } else {
+        h.update(b"\x00");
+    }
+    hex::encode(h.finalize())
+}
+
+/// Returns `true` when `report` no longer matches the current selection, disk files, review state,
+/// or folder grant access, so outdated check results never display as current.
+pub fn is_check_report_stale(
+    thread: &ConversationThread,
+    patch: &StagedPatch,
+    grant: Option<&ProjectGrant>,
+    report: &CheckReport,
+) -> bool {
+    let has_drift = patch.edits.iter().any(|e| {
+        matches!(
+            e.status,
+            StagedFileStatus::ConflictStale | StagedFileStatus::Reverted
+        )
+    });
+    report.sources_changed
+        || has_drift
+        || grant.is_none_or(|g| g.revoked || g.generation != patch.grant_generation)
+        || !matches!(
+            thread.review_state,
+            None | Some(ReviewState::Proposed) | Some(ReviewState::Saved)
+        )
+        || compute_check_binding(patch, grant) != report.binding
 }
 
 fn is_supported_attachment(filename: &str) -> (bool, Option<String>) {
@@ -2605,7 +2665,7 @@ fn reject_turn_locked(
 
 struct ActivePatchPending {
     patch_id: String,
-    candidate_digest: String,
+    check_binding: String,
     grant: ProjectGrant,
     pending: Vec<StagedFileEdit>,
 }
@@ -2635,7 +2695,7 @@ fn extract_active_patch_pending(
                 .collect();
             (!require_agent_mode || !pending.is_empty()).then(|| ActivePatchPending {
                 patch_id: p.patch_id.clone(),
-                candidate_digest: p.candidate_digest.clone(),
+                check_binding: compute_check_binding(p, Some(&grant)),
                 grant,
                 pending,
             })
@@ -5027,9 +5087,11 @@ impl DesktopService {
             .thread_by_id(&active_id)
             .and_then(|t| t.staged_patch.as_ref())
             .and_then(|p| g.workspace_agent.grants.get(&p.grant_id).cloned());
+        let mut digest_changed = false;
         if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id)
             && let Some(patch) = t.staged_patch.as_mut()
         {
+            let prev_digest = patch.candidate_digest.clone();
             let had_valid_binding = patch
                 .approval_binding
                 .as_ref()
@@ -5040,8 +5102,8 @@ impl DesktopService {
                 }
             }
             patch.recompute_digest();
+            digest_changed = patch.candidate_digest != prev_digest;
             t.check_plan_preview = None;
-            t.check_report = None;
             if had_valid_binding
                 && let (Some(grant), Some(ps)) = (grant_opt.as_ref(), policy_snap.as_ref())
                 && !grant.revoked
@@ -5050,6 +5112,10 @@ impl DesktopService {
                 patch.approval_binding =
                     Some(apply_approval_binding(grant, &patch.candidate_digest, ps));
             }
+        }
+        if digest_changed {
+            g.workspace_agent
+                .cancel_guest_check_for_thread(&active_id, "selection_changed");
         }
         g.workspace_agent.snapshot(policy_epoch)
     }
@@ -5093,7 +5159,7 @@ impl DesktopService {
         let preview_summary = patch_info.as_ref().and_then(|info| {
             build_check_plan_off_lock(
                 &info.grant,
-                &info.candidate_digest,
+                &info.check_binding,
                 &info.pending,
                 recipe,
                 term,
@@ -5161,7 +5227,7 @@ impl DesktopService {
 
         let Some(ActivePatchPending {
             patch_id,
-            candidate_digest,
+            check_binding,
             grant,
             pending,
         }) = req_info
@@ -5171,7 +5237,7 @@ impl DesktopService {
         let files_copied: Vec<String> = pending.iter().map(|e| e.rel_path.clone()).collect();
         let plan_res = build_check_plan_off_lock(
             &grant,
-            &candidate_digest,
+            &check_binding,
             &pending,
             recipe,
             term,
@@ -5229,6 +5295,7 @@ impl DesktopService {
             patch_id: String,
             session_id: String,
             candidate_digest: String,
+            check_binding: String,
             command: String,
             run_gen: u64,
             grant_id: String,
@@ -5244,6 +5311,7 @@ impl DesktopService {
             approved_cmd,
             approved_digest,
             current_digest,
+            check_binding,
             patch_id,
             run_gen,
             recipe,
@@ -5284,6 +5352,7 @@ impl DesktopService {
                                 command.clone(),
                                 candidate_digest.clone(),
                                 patch.candidate_digest.clone(),
+                                compute_check_binding(patch, Some(&grant)),
                                 patch.patch_id.clone(),
                                 t.active_run_generation,
                                 t.check_recipe,
@@ -5318,7 +5387,7 @@ impl DesktopService {
         let guest_probe = GuestRuntimeProbe::probe(&data_dir);
         let plan_res = build_check_plan_off_lock(
             &grant,
-            &current_digest,
+            &check_binding,
             &pending_edits,
             recipe,
             &search_term,
@@ -5332,12 +5401,19 @@ impl DesktopService {
                 .workspace_agent
                 .grants
                 .get(&grant.id)
-                .is_some_and(|gr| !gr.revoked && gr.generation == grant.generation)
-                && g.workspace_agent.thread_by_id(&active_id).is_some_and(|t| {
-                    t.active_run_generation == run_gen
-                        && t.staged_patch.as_ref().is_some_and(|p| {
-                            p.patch_id == patch_id && p.candidate_digest == current_digest
-                        })
+                .filter(|gr| !gr.revoked && gr.generation == grant.generation)
+                .is_some_and(|gr| {
+                    g.workspace_agent.thread_by_id(&active_id).is_some_and(|t| {
+                        t.active_run_generation == run_gen
+                            && t.check_recipe == recipe
+                            && t.check_search_term == search_term
+                            && t.check_compare_original == compare_original
+                            && t.staged_patch.as_ref().is_some_and(|p| {
+                                p.patch_id == patch_id
+                                    && p.candidate_digest == current_digest
+                                    && compute_check_binding(p, Some(gr)) == check_binding
+                            })
+                    })
                 });
             if !live_ok {
                 return g.workspace_agent.snapshot(policy_epoch);
@@ -5401,6 +5477,7 @@ impl DesktopService {
                                     patch_id,
                                     session_id: session_id.clone(),
                                     candidate_digest: current_digest,
+                                    check_binding,
                                     command: approved_cmd,
                                     run_gen,
                                     grant_id: grant.id.clone(),
@@ -5505,10 +5582,9 @@ impl DesktopService {
                     .backend()
                     .host_os
                     .to_owned();
-                let grant_ok = g
-                    .workspace_agent
-                    .grants
-                    .get(&run.grant_id)
+                let live_grant = g.workspace_agent.grants.get(&run.grant_id).cloned();
+                let grant_ok = live_grant
+                    .as_ref()
                     .is_some_and(|gr| !gr.revoked && gr.generation == run.grant_gen);
                 let fenced = !run.cancel_flag.load(Ordering::Relaxed)
                     && !g.workspace_agent.gate_store.is_tombstoned(&run.thread_id)
@@ -5519,10 +5595,23 @@ impl DesktopService {
                     && let Some(patch) = t.staged_patch.as_mut()
                     && patch.patch_id == run.patch_id
                 {
-                    if patch.candidate_digest != run.candidate_digest {
+                    let binding_matches = patch.candidate_digest == run.candidate_digest
+                        && compute_check_binding(patch, live_grant.as_ref()) == run.check_binding;
+                    if !binding_matches {
+                        if matches!(
+                            &patch.guest_check,
+                            GuestCheckState::Running { candidate_digest, .. }
+                                if *candidate_digest == run.candidate_digest
+                        ) {
+                            patch.guest_check = GuestCheckState::Stale {
+                                prior_digest: run.candidate_digest,
+                            };
+                        }
+                    } else if report.sources_changed {
                         patch.guest_check = GuestCheckState::Stale {
                             prior_digest: run.candidate_digest,
                         };
+                        t.check_report = Some(report);
                     } else {
                         patch.guest_check = match &report.outcome {
                             CheckOutcome::Complete(receipt) if receipt.passed() => {
@@ -5548,7 +5637,9 @@ impl DesktopService {
                         };
                         t.check_report = Some(report);
                     }
-                    t.run_state = AgentRunState::ReviewReady;
+                    if matches!(t.run_state, AgentRunState::Running { .. }) {
+                        t.run_state = AgentRunState::ReviewReady;
+                    }
                     t.updated_at = short_now();
                 }
                 broadcast_workspace_update(&mut g, Some(run.thread_id));
@@ -5799,6 +5890,8 @@ impl DesktopService {
                         && patch.patch_id == patch_id
                     {
                         patch.approval_binding = None;
+                        let prior = patch.candidate_digest.clone();
+                        patch.invalidate_guest_check(prior);
                         for edit in &mut patch.edits {
                             if edit.status == StagedFileStatus::Pending
                                 && reason.contains(&edit.rel_path)
@@ -5806,6 +5899,9 @@ impl DesktopService {
                                 edit.status = StagedFileStatus::ConflictStale;
                             }
                         }
+                    }
+                    if let Some(rep) = t.check_report.as_mut() {
+                        rep.sources_changed = true;
                     }
                     t.review_state = Some(ReviewState::Conflict(reason.clone()));
                     t.mark_needs_review(reason, Some("conflict"));
@@ -5822,6 +5918,8 @@ impl DesktopService {
                         && patch.patch_id == patch_id
                     {
                         patch.approval_binding = None;
+                        let prior = patch.candidate_digest.clone();
+                        patch.invalidate_guest_check(prior);
                         for st in &statuses {
                             if st.state == FileDiskState::NeedsReview {
                                 for edit in &mut patch.edits {
@@ -5863,11 +5961,20 @@ impl DesktopService {
                         .as_ref()
                         .is_some_and(|p| !p.undo_records.is_empty());
                     if let Some(patch) = t.staged_patch.as_mut() {
+                        if !stale_files.is_empty() {
+                            let prior = patch.candidate_digest.clone();
+                            patch.invalidate_guest_check(prior);
+                        }
                         for edit in &mut patch.edits {
                             if stale_files.contains(&edit.rel_path) {
                                 edit.status = StagedFileStatus::ConflictStale;
                             }
                         }
+                    }
+                    if !stale_files.is_empty()
+                        && let Some(rep) = t.check_report.as_mut()
+                    {
+                        rep.sources_changed = true;
                     }
                     let tail = if prior_undo {
                         "No additional files were saved (earlier saved files still have Undo)."
@@ -5960,6 +6067,8 @@ impl DesktopService {
                         }
                         patch.undo_records.clear();
                         patch.applied_operation_id = None;
+                        let prior = patch.candidate_digest.clone();
+                        patch.invalidate_guest_check(prior);
                     }
                     t.review_state = Some(ReviewState::Undone);
                     t.run_state = AgentRunState::Verified {
@@ -6225,6 +6334,18 @@ impl DesktopService {
                 format!("{current}\n<!-- Edited externally at {} -->\n", short_now()),
             )
             .map_err(|e| ServiceError::Runtime(e.to_string()))?;
+            let mut g = self.lock_inner();
+            let active_id = g.workspace_agent.active_thread_id.clone();
+            if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+                if let Some(patch) = t.staged_patch.as_mut() {
+                    let prior = patch.candidate_digest.clone();
+                    patch.invalidate_guest_check(prior);
+                }
+                if let Some(rep) = t.check_report.as_mut() {
+                    rep.sources_changed = true;
+                }
+            }
+            return Ok(finish_ws_update(&mut g, Some(active_id)));
         }
         Ok(self.workspace_agent_snapshot())
     }

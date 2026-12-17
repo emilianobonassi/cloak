@@ -34,7 +34,8 @@ pub use domains::workspace_agent::{
     AgentRunState, AppliedUndoRecord, ChatMode, ConversationThread, GuestCheckState, ProjectGrant,
     RouteLock, StagedFileEdit, StagedFileStatus, StagedPatch, ThreadSidebarSummary,
     ToolChronologyItem, TurnPreferenceAudit, TurnReceipt, TurnSubmissionOutcome, UsageKind,
-    WorkspaceAgentSnapshot, WorkspaceMessage, build_unified_diff, validate_scoped_rel_path,
+    WorkspaceAgentSnapshot, WorkspaceMessage, build_unified_diff, compute_check_binding,
+    is_check_report_stale, validate_scoped_rel_path,
 };
 #[cfg(any(test, feature = "fixture-pilot"))]
 pub use fake_worker::{FakeCustodyWorker, WorkerDispatchBehavior, WorkerPrepBehavior};

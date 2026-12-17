@@ -361,6 +361,16 @@ impl HostGateStore {
             .collect()
     }
 
+    pub fn loaded_session(&self, session_id: &str) -> Option<(&str, u64, u64, &[GateRecordEntry])> {
+        let (id, b) = self.sessions.get_key_value(session_id)?;
+        (b.retention == GateSessionRetention::SavedEncrypted).then_some((
+            id.as_str(),
+            b.last_seq,
+            b.epoch,
+            b.records.as_slice(),
+        ))
+    }
+
     pub fn load_errors(&self) -> &[String] {
         &self.load_errors
     }

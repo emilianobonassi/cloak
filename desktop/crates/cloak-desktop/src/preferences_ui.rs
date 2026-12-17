@@ -242,9 +242,13 @@ impl WorkspaceWindow {
     }
 
     fn run_juniper_check_inner(&mut self, cx: &mut Context<Self>) -> bool {
+        let active_tid = self.service.workspace_agent_snapshot().active_thread_id;
         match self.service.run_juniper_pottery_check(None) {
             Ok(run) => {
-                self.update_prefs(cx, |p| p.last_juniper_run = Some(run));
+                self.update_prefs(cx, |p| {
+                    p.last_juniper_run = Some(run);
+                    p.juniper_run_thread_id = (!active_tid.is_empty()).then_some(active_tid);
+                });
                 self.refresh_preferences_store(cx);
                 true
             }
@@ -1267,7 +1271,14 @@ impl WorkspaceWindow {
                 store.doc.active_agent_guide_id.clone(),
             ))
             .ok();
-        let prefs_changed = store.last_juniper_run.as_ref().is_some_and(|run| {
+        let active_tid = self.service.workspace_agent_snapshot().active_thread_id;
+        let active_juniper_run = store.last_juniper_run.clone().filter(|_| {
+            store
+                .juniper_run_thread_id
+                .as_deref()
+                .is_none_or(|tid| tid == active_tid)
+        });
+        let prefs_changed = active_juniper_run.as_ref().is_some_and(|run| {
             !run.revoked
                 && provenance
                     .as_ref()
@@ -1328,8 +1339,7 @@ impl WorkspaceWindow {
                     )),
             )
             .when(store.show_preferences_used_details, |el| {
-                let active_entries = store
-                    .last_juniper_run
+                let active_entries = active_juniper_run
                     .as_ref()
                     .map(|r| r.preferences_used.selected_items.clone())
                     .or_else(|| store.agent_preview.as_ref().map(|p| p.eligible.clone()))
@@ -1413,8 +1423,20 @@ impl WorkspaceWindow {
                             "chat-prefs-use-updated-new-chat",
                             "Use updated preferences in a new chat",
                             Btn::Primary,
-                            cx.listener(|this, _, _, cx| {
-                                if this.run_juniper_check_inner(cx) {
+                            cx.listener(|this, _, window, cx| {
+                                let prev_tid =
+                                    this.service.workspace_agent_snapshot().active_thread_id;
+                                if !prev_tid.is_empty() {
+                                    this.update_prefs(cx, |p| {
+                                        if p.last_juniper_run.is_some()
+                                            && p.juniper_run_thread_id.is_none()
+                                        {
+                                            p.juniper_run_thread_id = Some(prev_tid);
+                                        }
+                                    });
+                                }
+                                if this.start_new_local_chat(None, window, cx) {
+                                    this.refresh_preferences_store(cx);
                                     this.set_pref_notice(
                                         "Started a fresh conversation with updated preferences.",
                                         cx,
@@ -1424,7 +1446,7 @@ impl WorkspaceWindow {
                         )),
                 )
             })
-            .when_some(store.last_juniper_run.clone(), |el, run| {
+            .when_some(active_juniper_run, |el, run| {
                 el.child(
                     muted_card_box("juniper-run-card", cx)
                         .p_2()
@@ -1462,6 +1484,9 @@ impl WorkspaceWindow {
                             ),
                         )),
                 )
+            })
+            .when_some(store.status_notice.clone(), |el, msg| {
+                el.child(quiet_value(msg, cx).id("chat-prefs-status-notice"))
             })
     }
 
