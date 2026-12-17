@@ -76,7 +76,7 @@ pub(crate) struct SavedWork {
     debounce: Option<Task<()>>,
     writing: Option<String>,
     closing: bool,
-    submit: Option<Submit>,
+    submits: BTreeMap<String, Submit>,
     message: Option<String>,
     editing: BTreeMap<String, QuestionEdit>,
     temporary_only: bool,
@@ -155,7 +155,7 @@ impl SavedWork {
                                 if locked && !editor.locked {
                                     editor.finish_composition(w, cx);
                                     editor.capture(w, cx);
-                                    editor.submit = None;
+                                    editor.submits.clear();
                                     editor.closing = false;
                                     editor.message = None;
                                     if cx.global::<Windows>().review == Some(editor.window) {
@@ -199,7 +199,7 @@ impl SavedWork {
                 debounce: None,
                 writing: None,
                 closing: false,
-                submit: None,
+                submits: BTreeMap::new(),
                 message: None,
                 editing: BTreeMap::new(),
                 temporary_only,
@@ -239,7 +239,6 @@ impl SavedWork {
                 },
             );
         }
-        self.submit = None;
         self.message = None;
         self.closing = false;
         self.thread_id = id.to_owned();
@@ -357,7 +356,7 @@ impl SavedWork {
         self.closing = false;
         self.displayed = text.clone();
         self.message = None;
-        self.submit = None;
+        self.submits.remove(&self.thread_id);
         let edit = self
             .edits
             .entry(self.thread_id.clone())
@@ -383,7 +382,9 @@ impl SavedWork {
             return;
         }
         let Some(edit) = self.edits.values().find(|e| !e.conflict).cloned() else {
-            self.dispatch(w, cx);
+            while let Some((_, submit)) = self.submits.pop_first() {
+                self.dispatch(submit, w, cx);
+            }
             if self.closing && self.close(w, cx) {
                 w.remove_window();
             }
@@ -444,30 +445,37 @@ impl SavedWork {
             self.compare(w, cx);
             return;
         }
-        self.submit = Some(Submit {
-            scope: v.scope.clone(),
-            text: self.displayed.to_string(),
-            queue: v.thread.run_state.is_active(),
-            rev: dirty.is_none().then_some(v.draft_rev),
-        });
+        self.submits.insert(
+            self.thread_id.clone(),
+            Submit {
+                scope: v.scope.clone(),
+                text: self.displayed.to_string(),
+                queue: v.thread.run_state.is_active(),
+                rev: dirty.is_none().then_some(v.draft_rev),
+            },
+        );
         self.write_next(w, cx);
     }
 
-    fn dispatch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(submit) = self.submit.take() else {
+    fn dispatch(&mut self, submit: Submit, w: &mut Window, cx: &mut Context<Self>) {
+        // A draft write can finish after this window has switched conversations.
+        let id = &submit.scope.thread_id;
+        let Some(v) = self.service.chat_get_thread(id) else {
             return;
         };
-        let Some(v) = &self.view else {
-            return;
-        };
-        let id = &self.thread_id;
+        let visible = self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.scope == submit.scope);
         if v.scope != submit.scope
             || self.edits.contains_key(id)
             || submit.rev.is_some_and(|rev| rev != v.draft_rev)
             || submit.text != v.draft
         {
-            self.message = Some("Draft changed. Review it before sending.".into());
-            cx.notify();
+            if visible {
+                self.message = Some("Draft changed. Review it before sending.".into());
+                cx.notify();
+            }
             return;
         }
         let outcome = if submit.queue {
@@ -488,7 +496,7 @@ impl SavedWork {
                 .chat_start_turn(id, v.draft_rev, &request, &submit.text)
                 .map(|_| ())
         };
-        self.message = match outcome {
+        let message = match outcome {
             Ok(()) => None,
             Err(StartTurnError::DraftConflict(_)) => {
                 self.edits.insert(
@@ -504,7 +512,10 @@ impl SavedWork {
             }
             Err(e) => Some(start_error(e)),
         };
-        self.refresh(w, cx);
+        if visible {
+            self.message = message;
+            self.refresh(w, cx);
+        }
     }
 
     fn stop(
@@ -1045,7 +1056,7 @@ impl Render for SavedWork {
                     .small()
                     .primary()
                     .label(if running { "Queue" } else { "Send" })
-                    .disabled(self.displayed.trim().is_empty() || self.submit.is_some())
+                    .disabled(self.displayed.trim().is_empty() || self.submits.contains_key(&tid))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         if !this.showing(&for_send) {
                             return;
@@ -1120,8 +1131,21 @@ impl SavedWork {
     pub(crate) fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
         self.closing = false;
         self.capture(w, cx);
-        if cx.global::<Windows>().quitting || cx.global::<Windows>().review.is_some() {
+        if cx.global::<Windows>().quitting {
             return false;
+        }
+        if let Some(handle) = cx.global::<Windows>().review {
+            let open = if handle == self.window {
+                w.has_active_dialog(cx)
+            } else {
+                handle
+                    .update(cx, |_, w, cx| w.has_active_dialog(cx))
+                    .unwrap_or(false)
+            };
+            if open {
+                return false;
+            }
+            cx.global_mut::<Windows>().review = None;
         }
         if !cfg!(target_os = "macos") && cx.windows().len() == 1 {
             request_quit(self.service.clone(), cx);
@@ -1526,7 +1550,7 @@ fn collect_editors(cx: &mut App) -> (bool, Unwritten) {
         let _ = handle.update(cx, |_, w, cx| {
             editor.update(cx, |e, cx| {
                 e.closing = false;
-                e.submit = None;
+                e.submits.clear();
                 if !e.locked {
                     e.sync(w, cx);
                 }
