@@ -31,8 +31,6 @@ struct GnosisVpnBaseParams {
     offline_session_enforced: bool,
     #[serde(default)]
     cloak_tor_running: bool,
-    #[serde(default)]
-    socket_path: Option<PathBuf>,
 }
 
 impl GnosisVpnBaseParams {
@@ -42,11 +40,7 @@ impl GnosisVpnBaseParams {
             self.offline_session_enforced,
         );
         let dir = resolve_dir(self.data_dir.clone());
-        let sock = self
-            .socket_path
-            .clone()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
+        let sock = PathBuf::from(DEFAULT_SOCKET_PATH);
         let posture = GnosisVpnPostureInput {
             profile,
             offline_session_enforced: offline,
@@ -56,18 +50,39 @@ impl GnosisVpnBaseParams {
     }
 }
 
+fn reject_socket_override(params: &Value) -> FfiResult<()> {
+    let Some(raw) = params.get("socketPath") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let Some(text) = raw.as_str() else {
+        return Err(FfiError::invalid(
+            "Custom Gnosis VPN socketPath overrides are not permitted.",
+        ));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_SOCKET_PATH {
+        return Ok(());
+    }
+    Err(FfiError::invalid(
+        "Custom Gnosis VPN socketPath overrides are not permitted.",
+    ))
+}
+
 fn map_err(err: GnosisVpnError) -> FfiError {
     FfiError::new(err.code(), err.to_string())
 }
 
 pub(super) fn dispatch(op: &str, params: Value) -> FfiResult {
     let now = Utc::now();
+    reject_socket_override(&params)?;
     match op {
         "gnosis_vpn.status" => {
             let base: GnosisVpnBaseParams = parse_params(params)?;
-            let (dir, posture, sock) = base.resolve();
-            let sock_ref = (!sock.as_os_str().is_empty()).then_some(sock.as_path());
-            let snap = inspect_gnosis_vpn_status(&dir, posture, sock_ref, now).map_err(map_err)?;
+            let (dir, posture, _) = base.resolve();
+            let snap = inspect_gnosis_vpn_status(&dir, posture, None, now).map_err(map_err)?;
             val(snap)
         }
         "gnosis_vpn.verify_binaries" => {
@@ -151,14 +166,10 @@ pub(super) fn dispatch(op: &str, params: Value) -> FfiResult {
             let p = ffi_params!(params;
                 #[serde(default)] data_dir: Option<PathBuf>,
                 #[serde(default)] reason: Option<String>,
-                #[serde(default)] socket_path: Option<PathBuf>,
             );
             let dir = resolve_dir(p.data_dir);
             let dirs = standard_install_dirs();
-            let sock = p
-                .socket_path
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
+            let sock = PathBuf::from(DEFAULT_SOCKET_PATH);
             let runner = VerifiedProcessCtlRunner;
             let reason = p.reason.as_deref().unwrap_or("security_posture_downgrade");
             let out = teardown_gnosis_vpn_for_posture_with_runner(

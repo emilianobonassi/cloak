@@ -78,12 +78,86 @@ final class GnosisVpnSession {
         pendingApproval = nil
     }
 
+    private var postureRequiresTeardown: Bool {
+        currentProfile != .privateCloud || currentOffline
+    }
+
+    private struct PolicyDriftError: LocalizedError {
+        let errorDescription: String?
+    }
+
+    private static func observeLivePolicy() async throws -> PolicySnapshot {
+        try await PersonalAgentHomeClient.observePolicy(
+            dataDir: Launch.layout.support.path,
+            dimensions: AgentHomeStore.liveDimensions(
+                settings: AppSettings.standard,
+                supervisor: Launch.supervisor
+            )
+        )
+    }
+
+    private static func verifyOwnerAndRecheckPolicy(
+        reason: String,
+        expectedEpoch: UInt64? = nil,
+        expectedPostureHash: String? = nil
+    ) async throws -> Bool {
+        let before = try await observeLivePolicy()
+        if let exp = expectedEpoch, before.policyEpoch != exp {
+            throw PolicyDriftError(
+                errorDescription: "Security posture changed after preparation. Review and confirm again."
+            )
+        }
+        if let hash = expectedPostureHash, before.postureHash != hash {
+            throw PolicyDriftError(
+                errorDescription: "Security posture hash drifted. Review and confirm again."
+            )
+        }
+        do {
+            try await OwnerAuth.authenticateForSigning(reason: reason, bypassGrace: true)
+        } catch OwnerAuth.Failure.cancelled {
+            return false
+        }
+        let after = try await observeLivePolicy()
+        if after.policyEpoch != before.policyEpoch || after.postureHash != before.postureHash {
+            throw PolicyDriftError(
+                errorDescription: "Security posture changed during authentication. Retry after reviewing."
+            )
+        }
+        return true
+    }
+
+    static func teardownDetachedIfNeeded(reason: PrivateFundsTeardownReason) {
+        let restricted = AppSettings.standard.effectiveSecurityProfile != .privateCloud
+            || AppSettings.standard.offlineSessionEnforced
+        guard reason.locksWalletsHard || restricted else { return }
+        let dir = Launch.layout.support.path
+        let journalPath = (dir as NSString).appendingPathComponent("gnosis-vpn-journal.json")
+        guard FileManager.default.fileExists(atPath: journalPath) else { return }
+        let lockReason = reason.lockMessage
+        Task {
+            do {
+                let outcome = try await GnosisVpnEngine.teardownForPosture(
+                    dataDir: dir,
+                    reason: lockReason
+                )
+                if outcome.disconnected, let session = ifInitialized {
+                    session.lastNotice = outcome.note
+                }
+            } catch {
+                if let session = ifInitialized {
+                    session.lastError = session.displayError(error)
+                }
+            }
+        }
+    }
+
     func deactivate(reason: PrivateFundsTeardownReason) {
         visible = false
         stopPolling()
         _ = guardState.invalidate()
         pendingApproval = nil
-        if reason.locksWalletsHard || currentProfile == .localOnly || currentOffline {
+        if reason.locksWalletsHard || postureRequiresTeardown {
+            snapshot = nil
             teardownTunnel(reason: reason.lockMessage)
         }
     }
@@ -91,7 +165,8 @@ final class GnosisVpnSession {
     func profileChanged(reason: PrivateFundsTeardownReason) {
         let token = guardState.invalidate()
         pendingApproval = nil
-        if reason.locksWalletsHard || currentProfile == .localOnly || currentOffline {
+        if reason.locksWalletsHard || postureRequiresTeardown {
+            snapshot = nil
             teardownTunnel(reason: reason.lockMessage)
         } else if visible {
             Task { await refreshStatus(expectedToken: token) }
@@ -132,6 +207,13 @@ final class GnosisVpnSession {
             }
         }
         do {
+            let reason = "Confirm it's you to pin the verified SHA-256 digest for Gnosis VPN (\(role))."
+            let authed = try await Self.verifyOwnerAndRecheckPolicy(reason: reason)
+            guard guardState.isCurrent(token) else { return }
+            guard authed else {
+                lastError = "Owner authentication was cancelled — binary was not pinned."
+                return
+            }
             let pinned = try await GnosisVpnEngine.pinBinary(
                 dataDir: dataDir,
                 role: role,
@@ -158,6 +240,13 @@ final class GnosisVpnSession {
             }
         }
         do {
+            let reason = "Confirm it's you to remove the SHA-256 pin for Gnosis VPN (\(role))."
+            let authed = try await Self.verifyOwnerAndRecheckPolicy(reason: reason)
+            guard guardState.isCurrent(token) else { return }
+            guard authed else {
+                lastError = "Owner authentication was cancelled — pin was not removed."
+                return
+            }
             _ = try await GnosisVpnEngine.unpinBinary(dataDir: dataDir, role: role)
             guard guardState.isCurrent(token) else { return }
             lastNotice = "Removed SHA-256 pin for \(role)."
@@ -183,6 +272,8 @@ final class GnosisVpnSession {
             }
         }
         do {
+            _ = try await Self.observeLivePolicy()
+            guard guardState.isCurrent(token) else { return }
             let review = try await GnosisVpnEngine.prepareApproval(
                 dataDir: dataDir,
                 profile: currentProfile,
@@ -219,11 +310,29 @@ final class GnosisVpnSession {
             }
         }
         do {
+            let authed = try await Self.verifyOwnerAndRecheckPolicy(
+                reason: pending.review.summary,
+                expectedEpoch: pending.review.binding.policyEpoch,
+                expectedPostureHash: pending.review.binding.postureHash
+            )
+            guard guardState.isCurrent(token) else { return }
+            guard authed else {
+                lastError = "Owner authentication was cancelled — Gnosis VPN action was not run."
+                return
+            }
+            let liveProfile = currentProfile
+            let liveOffline = currentOffline
+            let liveTor = cloakTorRunning
+            guard liveProfile == .privateCloud, !liveOffline else {
+                lastError = "Security posture no longer allows connecting Gnosis VPN."
+                pendingApproval = nil
+                return
+            }
             let outcome = try await GnosisVpnEngine.executeAction(
                 dataDir: dataDir,
-                profile: currentProfile,
-                offlineSessionEnforced: currentOffline,
-                cloakTorRunning: cloakTorRunning,
+                profile: liveProfile,
+                offlineSessionEnforced: liveOffline,
+                cloakTorRunning: liveTor,
                 action: pending.action,
                 destinationId: pending.destinationId,
                 keepAlive: pending.review.keepAlive,
@@ -303,12 +412,17 @@ final class GnosisVpnSession {
         let dir = dataDir
         let token = guardState.generation
         Task {
-            if let outcome = try? await GnosisVpnEngine.teardownForPosture(
-                dataDir: dir,
-                reason: reason
-            ) {
+            do {
+                let outcome = try await GnosisVpnEngine.teardownForPosture(
+                    dataDir: dir,
+                    reason: reason
+                )
                 if guardState.isCurrent(token), outcome.disconnected {
                     lastNotice = outcome.note
+                }
+            } catch {
+                if guardState.isCurrent(token) {
+                    lastError = displayError(error)
                 }
             }
             if visible, guardState.isCurrent(token) {

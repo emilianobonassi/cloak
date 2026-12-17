@@ -145,8 +145,13 @@ export function GnosisVpnView({
   useEffect(() => {
     const token = guardRef.current.invalidate();
     setPendingApproval(null);
-    if (offlineSessionEnforced || securityProfile === "localOnly") {
-      const reason = offlineSessionEnforced ? "offline_session_enforced" : "local_only_profile";
+    if (offlineSessionEnforced || securityProfile !== "privateCloud") {
+      const reason = offlineSessionEnforced
+        ? "offline_session_enforced"
+        : securityProfile === "localOnly"
+          ? "local_only_profile"
+          : "anon_only_profile";
+      setSnap(null);
       void gnosisVpnIpc
         .teardownForPosture(reason)
         .then((res) => {
@@ -158,7 +163,11 @@ export function GnosisVpnView({
             void refreshStatus(token);
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (guardRef.current.isCurrent(token)) {
+            setErrorMsg(errText(err));
+          }
+        });
     } else if (isVisible) {
       void refreshStatus(token);
     }
@@ -761,7 +770,12 @@ export function GnosisVpnView({
           {snap && (
             <div className="space-y-2">
               <p className="text-[12px] text-sec">{snap.verification.installGuide.summary}</p>
-              <div className="rounded-[10px] border border-hairline bg-[#0e1017] p-3 text-[11.5px] font-mono-cloak text-[#e6e9f2] space-y-2.5">
+              <div
+                className={[
+                  "rounded-[10px] border border-hairline bg-[#0e1017] p-3",
+                  "text-[11.5px] font-mono-cloak text-[#e6e9f2] space-y-2.5",
+                ].join(" ")}
+              >
                 {snap.verification.installGuide.steps.map((step) => (
                   <div key={step.label} className="space-y-1">
                     <div className="flex flex-wrap items-center justify-between gap-2">

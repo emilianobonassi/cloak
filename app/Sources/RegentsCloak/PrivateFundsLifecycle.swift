@@ -143,10 +143,18 @@ enum PrivateFundsLifecycle {
         coordinator.registerAdapter(.init(
             id: "gnosisVpn",
             deactivate: { reason in
-                GnosisVpnSession.ifInitialized?.deactivate(reason: reason)
+                if let session = GnosisVpnSession.ifInitialized {
+                    session.deactivate(reason: reason)
+                } else {
+                    GnosisVpnSession.teardownDetachedIfNeeded(reason: reason)
+                }
             },
             profileChanged: { reason in
-                GnosisVpnSession.ifInitialized?.profileChanged(reason: reason)
+                if let session = GnosisVpnSession.ifInitialized {
+                    session.profileChanged(reason: reason)
+                } else {
+                    GnosisVpnSession.teardownDetachedIfNeeded(reason: reason)
+                }
             },
             stopForQuit: {
                 GnosisVpnSession.ifInitialized?.stopForQuit()

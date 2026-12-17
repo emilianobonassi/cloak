@@ -1762,7 +1762,7 @@ async fn teardown_offline_or_local(
         c.force_local_only().await;
         return runtime.snapshot();
     }
-    gnosis_vpn::spawn_teardown_for_posture(runtime.data_dir.clone(), "offline_or_local");
+    gnosis_vpn::teardown_for_posture_async(runtime.data_dir.clone(), "offline_or_local").await;
     if cancel_imports {
         if let Some(i) = app.try_state::<websites::ActiveImport>() {
             i.cancel_all();
@@ -1841,6 +1841,9 @@ async fn set_security_profile(profile: SecurityProfile, app: AppHandle, runtime:
     if !updated.security_profile().allows_any_cloud() {
         return Ok(teardown_offline_or_local(&app, &runtime, false).await);
     }
+    if !updated.security_profile().allows_cloud_integrations() || updated.offline_session_enforced {
+        gnosis_vpn::teardown_for_posture_async(runtime.data_dir.clone(), "anon_or_offline").await;
+    }
     if updated.firewall_snapshot.token_tor != prev_tor { runtime.invalidate_sender_client().await; }
     stop_all_wallet_sessions(&app).await;
     Ok(emit_snapshot(&app, &runtime))
@@ -1858,6 +1861,12 @@ async fn apply_firewall_preset(preset: FirewallPreset, app: AppHandle, runtime: 
     }
     if profile_changed || tor_changed || matches!(preset, FirewallPreset::Strict | FirewallPreset::Paranoid) {
         teardown_if_cloud_restricted(&app, &runtime, &updated);
+        if !updated.effective_security_profile().allows_cloud_integrations()
+            || updated.offline_session_enforced
+        {
+            gnosis_vpn::teardown_for_posture_async(runtime.data_dir.clone(), "preset_restricted")
+                .await;
+        }
         stop_all_wallet_sessions(&app).await;
         runtime.trust_state.clear_checks();
     }
@@ -1976,6 +1985,11 @@ async fn update_settings(patch: contract::AppSettingsPatch, app: AppHandle, runt
                 runtime.stop_cloud_chat_turns(false);
                 shutdown_near_helper();
                 teardown_restricted_cloud_integrations(&app, &runtime);
+                gnosis_vpn::teardown_for_posture_async(
+                    runtime.data_dir.clone(),
+                    "offline_session_enforced",
+                )
+                .await;
                 runtime.invalidate_sender_client().await;
                 stop_all_wallet_sessions(&app).await;
             }

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::gnosis_vpn::verify::GNOSIS_VPN_CHAIN_ID;
+use crate::gnosis_vpn::verify::{GNOSIS_VPN_CHAIN_ID, validate_socket_path};
 
 pub const EX_USAGE: i32 = 64;
 pub const EX_UNAVAILABLE: i32 = 69;
@@ -46,6 +46,16 @@ pub trait GnosisVpnCtlRunner: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VerifiedProcessCtlRunner;
 
+fn read_capped_and_drain<R: Read>(mut reader: R) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = reader
+        .by_ref()
+        .take(MAX_CTL_OUTPUT_BYTES as u64)
+        .read_to_end(&mut buf);
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
+    buf
+}
+
 impl GnosisVpnCtlRunner for VerifiedProcessCtlRunner {
     fn run_ctl(
         &self,
@@ -58,6 +68,7 @@ impl GnosisVpnCtlRunner for VerifiedProcessCtlRunner {
         if let Some(sock) = socket_path
             && !sock.as_os_str().is_empty()
         {
+            validate_socket_path(sock)?;
             cmd.arg("--socket-path").arg(sock);
         }
         cmd.args(args);
@@ -82,6 +93,15 @@ impl GnosisVpnCtlRunner for VerifiedProcessCtlRunner {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start verified gnosis_vpn-ctl: {e}"))?;
+        let stdout_handle = child
+            .stdout
+            .take()
+            .map(|out| std::thread::spawn(move || read_capped_and_drain(out)));
+        let stderr_handle = child
+            .stderr
+            .take()
+            .map(|err| std::thread::spawn(move || read_capped_and_drain(err)));
+
         let deadline = Instant::now() + CTL_TIMEOUT;
         let status = loop {
             match child.try_wait() {
@@ -96,23 +116,18 @@ impl GnosisVpnCtlRunner for VerifiedProcessCtlRunner {
                 }
                 Err(e) => {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(format!("Failed waiting on gnosis_vpn-ctl: {e}"));
                 }
             }
         };
 
-        let mut stdout_buf = Vec::new();
-        if let Some(out) = child.stdout.take() {
-            let _ = out
-                .take(MAX_CTL_OUTPUT_BYTES as u64)
-                .read_to_end(&mut stdout_buf);
-        }
-        let mut stderr_buf = Vec::new();
-        if let Some(err) = child.stderr.take() {
-            let _ = err
-                .take(MAX_CTL_OUTPUT_BYTES as u64)
-                .read_to_end(&mut stderr_buf);
-        }
+        let stdout_buf = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_buf = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
 
         Ok(CtlExecOutput {
             exit_code: status.code().unwrap_or(EX_UNAVAILABLE),
@@ -327,6 +342,32 @@ impl Default for GnosisVpnDaemonSnapshot {
 }
 
 /// Formats an 18-decimal wei string into a clean human-readable amount without float precision loss.
+pub fn is_zero_balance(raw: &str) -> bool {
+    let token = raw.split_whitespace().next().unwrap_or("");
+    let num = token.strip_prefix('+').unwrap_or(token);
+    if num.is_empty() {
+        return true;
+    }
+    if let Ok(wei) = num.parse::<u128>() {
+        return wei == 0;
+    }
+    let mut saw_dot = false;
+    let mut saw_digit = false;
+    for b in num.bytes() {
+        if b == b'.' && !saw_dot {
+            saw_dot = true;
+        } else if b.is_ascii_digit() {
+            saw_digit = true;
+            if b != b'0' {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
 pub fn format_wei_18(raw: &str, symbol: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -721,12 +762,12 @@ pub fn parse_funding_from_status_and_balance(
                 if let Some(xdai) = rm.get("node_xdai").and_then(Value::as_str) {
                     funding.node_xdai_wei = Some(xdai.to_string());
                     funding.node_xdai_display = Some(format_wei_18(xdai, "xDai"));
-                    funding.needs_node_gas = xdai.trim() == "0";
+                    funding.needs_node_gas = is_zero_balance(xdai);
                 }
                 if let Some(hopr) = rm.get("node_wxhopr").and_then(Value::as_str) {
                     funding.safe_wxhopr_wei = Some(hopr.to_string());
                     funding.safe_wxhopr_display = Some(format_wei_18(hopr, "wxHOPR"));
-                    funding.needs_safe_funding = hopr.trim() == "0";
+                    funding.needs_safe_funding = is_zero_balance(hopr);
                 }
                 funding.summary = concat!(
                     "Gnosis VPN is preparing your Gnosis Chain Safe. ",
@@ -785,12 +826,12 @@ pub fn parse_funding_from_status_and_balance(
     if let Some(xdai) = bal.get("node").and_then(Value::as_str) {
         funding.node_xdai_wei = Some(xdai.to_string());
         funding.node_xdai_display = Some(format_wei_18(xdai, "xDai"));
-        funding.needs_node_gas = xdai.trim() == "0";
+        funding.needs_node_gas = is_zero_balance(xdai);
     }
     if let Some(safe) = bal.get("safe").and_then(Value::as_str) {
         funding.safe_wxhopr_wei = Some(safe.to_string());
         funding.safe_wxhopr_display = Some(format_wei_18(safe, "wxHOPR"));
-        funding.needs_safe_funding = safe.trim() == "0";
+        funding.needs_safe_funding = is_zero_balance(safe);
     }
     if let Some(pix) = bal.get("pix_pool").and_then(Value::as_str) {
         funding.pix_pool_wxhopr_display = Some(format_wei_18(pix, "wxHOPR"));
@@ -824,6 +865,15 @@ pub fn query_daemon_snapshot(
     runner: &dyn GnosisVpnCtlRunner,
     ctl_path: &Path,
     socket_path: Option<&Path>,
+) -> GnosisVpnDaemonSnapshot {
+    query_daemon_snapshot_with_options(runner, ctl_path, socket_path, true)
+}
+
+pub fn query_daemon_snapshot_with_options(
+    runner: &dyn GnosisVpnCtlRunner,
+    ctl_path: &Path,
+    socket_path: Option<&Path>,
+    include_balance: bool,
 ) -> GnosisVpnDaemonSnapshot {
     let mut snap = GnosisVpnDaemonSnapshot::default();
 
@@ -912,12 +962,16 @@ pub fn query_daemon_snapshot(
     snap.connection = parse_connection(status_data);
     snap.destinations = parse_destinations(status_data, snap.connection.destination_id.as_deref());
 
-    // 3. Best-effort `balance` read when worker is ready (read-only).
-    let balance_raw = runner
-        .run_ctl(ctl_path, socket_path, &["balance"])
-        .ok()
-        .filter(|o| o.exit_code == 0)
-        .map(|o| o.stdout);
+    // 3. Best-effort `balance` read when worker is ready and posture allows it (read-only).
+    let balance_raw = if include_balance {
+        runner
+            .run_ctl(ctl_path, socket_path, &["balance"])
+            .ok()
+            .filter(|o| o.exit_code == 0)
+            .map(|o| o.stdout)
+    } else {
+        None
+    };
     snap.funding = parse_funding_from_status_and_balance(Some(status_data), balance_raw.as_deref());
     snap
 }

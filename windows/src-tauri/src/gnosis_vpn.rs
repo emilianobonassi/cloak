@@ -4,19 +4,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
+use cloak_core::PolicySnapshot;
 use cloak_core::gnosis_vpn::{
-    DEFAULT_SOCKET_PATH, GnosisVpnActionRequest, GnosisVpnApprovalPrepareRequest,
-    GnosisVpnBinaryRole, GnosisVpnError, GnosisVpnPostureInput, GnosisVpnProposalStatus,
-    GnosisVpnRuntimeEnv, VerifiedProcessCtlRunner, current_platform_label,
+    DEFAULT_SOCKET_PATH, GnosisVpnActionKind, GnosisVpnActionRequest,
+    GnosisVpnApprovalPrepareRequest, GnosisVpnBinaryRole, GnosisVpnError, GnosisVpnPostureInput,
+    GnosisVpnProposalStatus, GnosisVpnRuntimeEnv, VerifiedProcessCtlRunner, current_platform_label,
     execute_gnosis_vpn_action_with_runner, inspect_binaries, inspect_gnosis_vpn_status,
     load_gnosis_vpn_journal_read_only, pin_verified_binary, prepare_gnosis_vpn_approval,
     standard_install_dirs, teardown_gnosis_vpn_for_posture_with_runner, unpin_binary,
     update_gnosis_vpn_proposal_status,
 };
 use serde_json::{Value, json};
-use tauri::State;
+use tauri::{AppHandle, State, WebviewWindow};
 
-use crate::{AppError, CloakRuntime, platform_io};
+use crate::{AppError, CloakRuntime, agent_home_policy, platform_io, session_log, taskmarket_auth};
 
 fn map_err(err: GnosisVpnError) -> AppError {
     match err.code() {
@@ -40,58 +41,161 @@ fn live_posture(rt: &CloakRuntime) -> GnosisVpnPostureInput {
     }
 }
 
-fn resolve_socket(params: &Value) -> PathBuf {
-    params
-        .get("socketPath")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH))
+fn reject_socket_override(params: &Value) -> Result<(), AppError> {
+    let Some(raw) = params.get("socketPath") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        return Ok(());
+    }
+    let Some(text) = raw.as_str() else {
+        return Err(AppError::InvalidInput(
+            "Custom Gnosis VPN socketPath overrides are not permitted.".into(),
+        ));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == DEFAULT_SOCKET_PATH {
+        return Ok(());
+    }
+    Err(AppError::InvalidInput(
+        "Custom Gnosis VPN socketPath overrides are not permitted.".into(),
+    ))
+}
+
+fn observe_policy(rt: &CloakRuntime) -> Result<PolicySnapshot, AppError> {
+    let cfg = rt.door_state.config();
+    let host_ctx = agent_home_policy::host_policy_context(rt, &cfg);
+    agent_home_policy::observe_live_policy(&rt.data_dir, &cfg, &host_ctx, Utc::now())
+        .map_err(|e| AppError::Runtime(format!("Policy snapshot unavailable: {e}")))
 }
 
 #[tauri::command]
 pub async fn gnosis_vpn_action(
     action: String,
     params: Option<Value>,
+    app: AppHandle,
+    window: WebviewWindow,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<Value, AppError> {
-    let rt = Arc::clone(&runtime);
     let p = params.unwrap_or_else(|| json!({}));
+    reject_socket_override(&p)?;
+
+    let mutating = matches!(
+        action.as_str(),
+        "pin_binary" | "unpin_binary" | "prepare_approval" | "execute_action" | "resolve_proposal"
+    );
+    if mutating && window.label() != "main" {
+        return Err(AppError::InvalidInput(
+            "Gnosis VPN changes are only permitted from the main Cloak window.".into(),
+        ));
+    }
+
+    match action.as_str() {
+        "pin_binary" | "unpin_binary" => {
+            let role_raw = p
+                .get("role")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AppError::InvalidInput("Missing binary role.".into()))?;
+            let role = GnosisVpnBinaryRole::parse(role_raw)
+                .ok_or_else(|| AppError::InvalidInput(format!("Unknown role: {role_raw}")))?;
+            let live_policy = observe_policy(&runtime)?;
+            let verb = if action == "pin_binary" {
+                "pin the verified SHA-256 digest for"
+            } else {
+                "remove the SHA-256 pin for"
+            };
+            let prompt = format!(
+                "Confirm it's you to {verb} {} (policy epoch {}).",
+                role.binary_name(),
+                live_policy.policy_epoch
+            );
+            taskmarket_auth::verify_owner_and_recheck_epoch(&runtime, &app, &prompt, &live_policy)
+                .await?;
+        }
+        "prepare_approval" => {
+            let _ = observe_policy(&runtime)?;
+        }
+        "execute_action" => {
+            let req: GnosisVpnActionRequest = serde_json::from_value(p.clone())
+                .map_err(|e| AppError::InvalidInput(format!("Invalid action params: {e}")))?;
+            if req.action.requires_approval_binding() {
+                let live_policy = observe_policy(&runtime)?;
+                let prompt = match req.action {
+                    GnosisVpnActionKind::StartWorker => format!(
+                        "Confirm it's you to start your Gnosis VPN HOPR worker (policy epoch {}).",
+                        live_policy.policy_epoch
+                    ),
+                    GnosisVpnActionKind::Connect => format!(
+                        "Confirm it's you to route this machine through Gnosis VPN exit '{}' (epoch {}).",
+                        req.destination_id.as_deref().unwrap_or("unknown").trim(),
+                        live_policy.policy_epoch
+                    ),
+                    _ => format!(
+                        "Confirm Gnosis VPN action {} (policy epoch {}).",
+                        req.action.op_id(),
+                        live_policy.policy_epoch
+                    ),
+                };
+                taskmarket_auth::verify_owner_and_recheck_epoch(
+                    &runtime,
+                    &app,
+                    &prompt,
+                    &live_policy,
+                )
+                .await?;
+            }
+        }
+        _ => {}
+    }
+
+    let rt = Arc::clone(&runtime);
     tokio::task::spawn_blocking(move || dispatch_blocking(&rt, &action, p))
         .await
         .map_err(|_| AppError::Runtime("Gnosis VPN request was interrupted.".into()))?
 }
 
-/// Best-effort asynchronous tunnel disconnect on `Local only` or `Offline Session` transitions,
-/// including when `GnosisVpnView` is unmounted. No-ops immediately when no binary is pinned.
-pub(crate) fn spawn_teardown_for_posture(data_dir: PathBuf, reason: &'static str) {
-    tokio::task::spawn_blocking(move || {
+/// Awaited tunnel disconnect & worker stop on `Local only`, `Anon only`, or `Offline Session`
+/// transitions, including when `GnosisVpnView` is unmounted. No-ops immediately when unpinned.
+pub(crate) async fn teardown_for_posture_async(data_dir: PathBuf, reason: &'static str) {
+    let res = tokio::task::spawn_blocking(move || {
         let dirs = standard_install_dirs();
         let sock = PathBuf::from(DEFAULT_SOCKET_PATH);
         let runner = VerifiedProcessCtlRunner;
-        let _ = teardown_gnosis_vpn_for_posture_with_runner(
+        teardown_gnosis_vpn_for_posture_with_runner(
             &data_dir,
             reason,
             &dirs,
             &sock,
             &runner,
             Utc::now(),
-        );
-    });
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(out)) if out.disconnected => session_log::note("gnosis_vpn", out.note),
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            session_log::note("gnosis_vpn", format!("teardown failed ({reason}): {err}"));
+        }
+        Err(err) => {
+            session_log::note(
+                "gnosis_vpn",
+                format!("teardown join error ({reason}): {err}"),
+            );
+        }
+    }
 }
 
 fn dispatch_blocking(rt: &CloakRuntime, action: &str, p: Value) -> Result<Value, AppError> {
     let now = Utc::now();
     let dir = rt.data_dir.clone();
     let posture = live_posture(rt);
-    let sock = resolve_socket(&p);
+    let sock = PathBuf::from(DEFAULT_SOCKET_PATH);
     let dirs = standard_install_dirs();
 
     match action {
         "status" => {
-            let sock_ref = (!sock.as_os_str().is_empty()).then_some(sock.as_path());
-            let snap = inspect_gnosis_vpn_status(&dir, posture, sock_ref, now).map_err(map_err)?;
+            let snap = inspect_gnosis_vpn_status(&dir, posture, None, now).map_err(map_err)?;
             platform_io::to_json_value(snap)
         }
         "verify_binaries" => {
@@ -208,7 +312,16 @@ mod tests {
         let bad_sha = map_err(GnosisVpnError::new("invalid_sha256", "bad"));
         assert!(matches!(bad_sha, AppError::InvalidInput(_)));
 
-        let sock = resolve_socket(&json!({ "socketPath": "/tmp/custom.sock" }));
-        assert_eq!(sock, PathBuf::from("/tmp/custom.sock"));
+        assert!(reject_socket_override(&json!({})).is_ok());
+        assert!(reject_socket_override(&json!({ "socketPath": null })).is_ok());
+        assert!(reject_socket_override(&json!({ "socketPath": DEFAULT_SOCKET_PATH })).is_ok());
+        assert!(matches!(
+            reject_socket_override(&json!({ "socketPath": "/tmp/custom.sock" })),
+            Err(AppError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            reject_socket_override(&json!({ "socketPath": "--help" })),
+            Err(AppError::InvalidInput(_))
+        ));
     }
 }

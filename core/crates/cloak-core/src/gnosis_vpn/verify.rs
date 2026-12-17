@@ -191,6 +191,66 @@ pub fn standard_install_dirs() -> Vec<PathBuf> {
     }
 }
 
+pub fn validate_pinned_binary_location(
+    role: GnosisVpnBinaryRole,
+    path: &Path,
+    allowed_dirs: &[PathBuf],
+) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err("Binary path must be absolute.".into());
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err("Binary path must not contain '.' or '..' segments.".into());
+    }
+    let expected_name = role.binary_name();
+    let actual_name = path.file_name().and_then(|n| n.to_str());
+    if actual_name != Some(expected_name) {
+        return Err(format!(
+            "Binary filename must exactly match '{expected_name}'."
+        ));
+    }
+    let Some(parent) = path.parent() else {
+        return Err("Binary path must have a parent directory.".into());
+    };
+    if !allowed_dirs.iter().any(|dir| dir.as_path() == parent) {
+        return Err(format!(
+            "{expected_name} must reside in an approved system install directory."
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_socket_path(path: &Path) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "Socket path must be valid UTF-8.".to_string())?;
+    if raw.is_empty() || raw.starts_with('-') || !path.is_absolute() {
+        return Err("Socket path must be an absolute path not starting with '-'.".into());
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("Socket path contains control characters.".into());
+    }
+    reject_symlink_path(path).map_err(|e| format!("Refusing symlinked socket path: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.file_type().is_socket() => {
+                return Err("Socket path exists but is not a Unix domain socket.".into());
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Could not inspect socket path: {e}")),
+        }
+    }
+    Ok(())
+}
+
 pub fn is_safe_binary_path(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("Binary path must be absolute.".into());
@@ -203,20 +263,33 @@ pub fn is_safe_binary_path(path: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
         let mode = meta.permissions().mode();
-        if mode & 0o002 != 0 {
-            return Err("Refusing world-writable binary (mode has o+w).".into());
+        if mode & 0o022 != 0 {
+            return Err("Refusing group- or world-writable binary.".into());
         }
         if mode & 0o111 == 0 {
             return Err("Binary does not have execute permission.".into());
         }
-        if let Some(parent) = path.parent()
-            && let Ok(pmeta) = std::fs::symlink_metadata(parent)
-            && (pmeta.permissions().mode() & 0o002 != 0)
-            && (pmeta.permissions().mode() & 0o1000 == 0)
-        {
-            return Err("Refusing binary inside a world-writable directory.".into());
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err("Binary must be owned by root or the current user.".into());
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| "Binary path must have a parent directory.".to_string())?;
+        let pmeta = std::fs::symlink_metadata(parent)
+            .map_err(|e| format!("Could not inspect parent directory metadata: {e}"))?;
+        if !pmeta.file_type().is_dir() {
+            return Err("Binary parent path is not a directory.".into());
+        }
+        if pmeta.permissions().mode() & 0o022 != 0 {
+            return Err("Refusing binary inside a group- or world-writable directory.".into());
+        }
+        if pmeta.uid() != 0 && pmeta.uid() != euid {
+            return Err(
+                "Binary parent directory must be owned by root or the current user.".into(),
+            );
         }
     }
     Ok(())
@@ -226,7 +299,7 @@ pub fn discover_binary_in_dirs(role: GnosisVpnBinaryRole, dirs: &[PathBuf]) -> O
     let name = role.binary_name();
     for dir in dirs {
         let candidate = dir.join(name);
-        if candidate.exists() {
+        if std::fs::symlink_metadata(&candidate).is_ok() {
             return Some(candidate);
         }
     }
@@ -238,12 +311,28 @@ pub fn inspect_single_binary(
     pinned: Option<&PinnedBinaryEntry>,
     search_dirs: &[PathBuf],
 ) -> GnosisVpnBinaryStatus {
-    let pinned_path = pinned.map(|p| PathBuf::from(&p.path));
-    let candidate = pinned_path
-        .as_ref()
-        .filter(|p| p.exists())
-        .cloned()
-        .or_else(|| discover_binary_in_dirs(role, search_dirs));
+    let candidate = if let Some(pin) = pinned {
+        let p = PathBuf::from(&pin.path);
+        if let Err(reason) = validate_pinned_binary_location(role, &p, search_dirs) {
+            return GnosisVpnBinaryStatus {
+                role,
+                binary_name: role.binary_name().into(),
+                privilege_summary: role.privilege_summary().into(),
+                state: BinaryPinState::UnsafePath,
+                resolved_path: Some(pin.path.clone()),
+                observed_sha256: None,
+                pinned_sha256: Some(pin.sha256.clone()),
+                detail: Some(reason),
+            };
+        }
+        if std::fs::symlink_metadata(&p).is_ok() {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        discover_binary_in_dirs(role, search_dirs)
+    };
 
     let Some(path) = candidate else {
         return GnosisVpnBinaryStatus {
@@ -356,7 +445,11 @@ pub fn build_install_guide(platform: &str) -> GnosisVpnInstallGuide {
                 GnosisVpnInstallStep {
                     label: "1. Download signed macOS package and checksum".into(),
                     command: format!(
-                        "curl -fsSLO https://github.com/gnosis/gnosis_vpn/releases/download/v{v}/gnosisvpn_{v}_arm64.pkg \\\n  && curl -fsSLO https://github.com/gnosis/gnosis_vpn/releases/download/v{v}/gnosisvpn_{v}_arm64.pkg.sha256",
+                        concat!(
+                            "BASE=https://github.com/gnosis/gnosis_vpn/releases/download/v{v}\n",
+                            "curl -fsSLO \"$BASE/gnosisvpn_{v}_arm64.pkg\" ",
+                            "&& curl -fsSLO \"$BASE/gnosisvpn_{v}_arm64.pkg.sha256\"",
+                        ),
                         v = GNOSIS_VPN_LATEST_VERSION
                     ),
                 },
@@ -389,8 +482,15 @@ pub fn build_install_guide(platform: &str) -> GnosisVpnInstallGuide {
             .into(),
             steps: vec![
                 GnosisVpnInstallStep {
-                    label: "1. Import Gnosis VPN release GPG key".into(),
-                    command: "curl -fsSLO https://raw.githubusercontent.com/gnosis/gnosis_vpn-client/main/gnosisvpn-public-key.asc && gpg --import gnosisvpn-public-key.asc".into(),
+                    label: "1. Verify fingerprint and import Gnosis VPN release GPG key".into(),
+                    command: concat!(
+                        "curl -fsSLO https://raw.githubusercontent.com/gnosis/gnosis_vpn-client/",
+                        "main/gnosisvpn-public-key.asc\n",
+                        "gpg --batch --show-keys --with-colons gnosisvpn-public-key.asc ",
+                        "| grep -q '^fpr:::::::::9A308031FD3BFE8EDBF5076D84F73FEA46D10972:$' ",
+                        "&& gpg --import gnosisvpn-public-key.asc",
+                    )
+                    .into(),
                 },
                 GnosisVpnInstallStep {
                     label: "2. Verify package checksum and GPG signature".into(),

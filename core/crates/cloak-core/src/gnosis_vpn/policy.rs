@@ -32,12 +32,13 @@ use crate::approval_contract::{
 };
 use crate::gnosis_vpn::protocol::{
     DEFAULT_KEEP_ALIVE, GnosisVpnConnectionPhase, GnosisVpnCtlRunner, GnosisVpnDaemonSnapshot,
-    GnosisVpnReachability, VerifiedProcessCtlRunner, parse_action_reply, query_daemon_snapshot,
+    GnosisVpnReachability, VerifiedProcessCtlRunner, parse_action_reply,
+    query_daemon_snapshot_with_options,
 };
 use crate::gnosis_vpn::verify::{
     DEFAULT_SOCKET_PATH, GnosisVpnBinaryReport, GnosisVpnBinaryRole, PinnedBinaryEntry,
     current_platform_label, inspect_binaries, is_safe_binary_path, normalize_sha256_hex,
-    standard_install_dirs, verify_ctl_for_execution,
+    standard_install_dirs, validate_pinned_binary_location, verify_ctl_for_execution,
 };
 use crate::jcs::sha256_prefixed_jcs;
 use crate::security_profile::SecurityProfile;
@@ -47,6 +48,7 @@ use crate::trust_bundle::sha256_file_hex;
 pub const GNOSIS_VPN_JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const GNOSIS_VPN_MAX_PROPOSALS: usize = 64;
 pub const GNOSIS_VPN_MAX_EVENTS: usize = 120;
+pub const GNOSIS_VPN_MAX_PENDING_APPROVALS: usize = 16;
 
 #[derive(Debug, Clone, Error)]
 pub enum GnosisVpnError {
@@ -139,6 +141,15 @@ pub struct GnosisVpnAuditEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GnosisVpnPendingApproval {
+    pub approval_id: Uuid,
+    pub challenge_nonce: String,
+    pub binding_sha256: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GnosisVpnJournal {
     pub schema_version: u32,
     pub revision: u64,
@@ -146,6 +157,8 @@ pub struct GnosisVpnJournal {
     pub pinned_binaries: BTreeMap<String, PinnedBinaryEntry>,
     #[serde(default)]
     pub proposals: Vec<GnosisVpnProposal>,
+    #[serde(default)]
+    pub pending_approvals: Vec<GnosisVpnPendingApproval>,
     #[serde(default)]
     pub events: Vec<GnosisVpnAuditEvent>,
     #[serde(default)]
@@ -161,6 +174,7 @@ impl Default for GnosisVpnJournal {
             revision: 0,
             pinned_binaries: BTreeMap::new(),
             proposals: Vec::new(),
+            pending_approvals: Vec::new(),
             events: Vec::new(),
             cloak_managed_session: false,
             last_connected_destination: None,
@@ -354,7 +368,7 @@ pub fn evaluate_gnosis_vpn_posture(
                 )
                 .into(),
             ),
-            false,
+            is_tunnel_active,
         ),
         SecurityProfile::PrivateCloud => {
             if !verification.ctl_verified {
@@ -395,28 +409,38 @@ pub fn evaluate_gnosis_vpn_posture(
     }
 }
 
+/// Reads the authoritative `PolicyEpochStore` strictly read-only and verifies that it matches the
+/// caller's reported security profile and offline state. Never mutates `PolicyEpochStore`.
 pub fn live_policy_snapshot(
     data_dir: &Path,
     profile: SecurityProfile,
     offline_session_enforced: bool,
     now: DateTime<Utc>,
 ) -> Result<PolicySnapshot, GnosisVpnError> {
-    let mut store = PolicyEpochStore::open(data_dir);
-    let current = store
+    let snap = PolicyEpochStore::open(data_dir)
         .current(now)
-        .map_err(|e| GnosisVpnError::new("policy_epoch_error", e.to_string()))?;
-    if let Some(snap) = current.as_ref()
-        && snap.dimensions.security_profile == profile
-        && snap.dimensions.offline_session_enforced == offline_session_enforced
-    {
-        return Ok(snap.clone());
+        .map_err(|e| GnosisVpnError::new("policy_epoch_error", e.to_string()))?
+        .ok_or_else(|| {
+            GnosisVpnError::new(
+                "policy_epoch_missing",
+                "Live policy snapshot is not initialized yet. Refresh posture and retry.",
+            )
+        })?;
+    if snap.policy_epoch == 0 {
+        return Err(GnosisVpnError::new(
+            "policy_epoch_missing",
+            "Live policy epoch is uninitialized. Refresh posture and retry.",
+        ));
     }
-    let mut dims = current.map(|s| s.dimensions).unwrap_or_default();
-    dims.security_profile = profile;
-    dims.offline_session_enforced = offline_session_enforced;
-    store
-        .observe(dims, now)
-        .map_err(|e| GnosisVpnError::new("policy_epoch_error", e.to_string()))
+    if snap.dimensions.security_profile != profile
+        || snap.dimensions.offline_session_enforced != offline_session_enforced
+    {
+        return Err(GnosisVpnError::new(
+            "posture_hash_drift",
+            "Security posture does not match live PolicyEpochStore; refresh and retry.",
+        ));
+    }
+    Ok(snap)
 }
 
 fn read_live_policy_epoch_read_only(data_dir: &Path, now: DateTime<Utc>) -> u64 {
@@ -434,6 +458,12 @@ pub fn validate_destination_id(raw: &str) -> Result<String, GnosisVpnError> {
         return Err(GnosisVpnError::new(
             "invalid_destination",
             "Destination ID must be between 1 and 128 characters.",
+        ));
+    }
+    if trimmed.starts_with('-') {
+        return Err(GnosisVpnError::new(
+            "invalid_destination",
+            "Destination ID cannot start with '-'.",
         ));
     }
     let ok = trimmed
@@ -483,12 +513,21 @@ pub fn inspect_gnosis_vpn_status(
     socket_override: Option<&Path>,
     now: DateTime<Utc>,
 ) -> Result<GnosisVpnWorkspaceSnapshot, GnosisVpnError> {
+    let default_sock = Path::new(DEFAULT_SOCKET_PATH);
+    if let Some(sock) = socket_override
+        && !sock.as_os_str().is_empty()
+        && sock != default_sock
+    {
+        return Err(GnosisVpnError::new(
+            "invalid_socket_path",
+            "Custom Gnosis VPN socket path overrides are not permitted.",
+        ));
+    }
     let runner = VerifiedProcessCtlRunner;
     let dirs = standard_install_dirs();
-    let sock = socket_override.unwrap_or_else(|| Path::new(DEFAULT_SOCKET_PATH));
     let env = GnosisVpnRuntimeEnv {
         search_dirs: &dirs,
-        socket_path: sock,
+        socket_path: default_sock,
         platform: current_platform_label(),
         runner: &runner,
     };
@@ -509,8 +548,15 @@ pub fn inspect_gnosis_vpn_status_with_runner(
         env.platform,
     );
 
+    let include_balance =
+        !posture_in.offline_session_enforced && posture_in.profile != SecurityProfile::LocalOnly;
     let daemon = match verify_ctl_for_execution(&journal.pinned_binaries, env.search_dirs) {
-        Ok((ctl_path, _)) => query_daemon_snapshot(env.runner, &ctl_path, Some(env.socket_path)),
+        Ok((ctl_path, _)) => query_daemon_snapshot_with_options(
+            env.runner,
+            &ctl_path,
+            Some(env.socket_path),
+            include_balance,
+        ),
         Err((code, msg)) => GnosisVpnDaemonSnapshot {
             reachability: if code == "gnosis_vpn_not_installed" {
                 GnosisVpnReachability::NotInstalled
@@ -550,6 +596,14 @@ pub fn inspect_gnosis_vpn_status_with_runner(
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct GnosisVpnPinRequest<'a> {
+    pub role: GnosisVpnBinaryRole,
+    pub binary_path: &'a Path,
+    pub expected_sha256: &'a str,
+    pub release_tag: Option<String>,
+}
+
 pub fn pin_verified_binary(
     data_dir: &Path,
     role: GnosisVpnBinaryRole,
@@ -558,32 +612,52 @@ pub fn pin_verified_binary(
     release_tag: Option<String>,
     now: DateTime<Utc>,
 ) -> Result<PinnedBinaryEntry, GnosisVpnError> {
-    let expected = normalize_sha256_hex(expected_sha256).ok_or_else(|| {
+    let dirs = standard_install_dirs();
+    pin_verified_binary_in_dirs(
+        data_dir,
+        GnosisVpnPinRequest {
+            role,
+            binary_path,
+            expected_sha256,
+            release_tag,
+        },
+        &dirs,
+        now,
+    )
+}
+
+pub fn pin_verified_binary_in_dirs(
+    data_dir: &Path,
+    req: GnosisVpnPinRequest<'_>,
+    allowed_dirs: &[PathBuf],
+    now: DateTime<Utc>,
+) -> Result<PinnedBinaryEntry, GnosisVpnError> {
+    let expected = normalize_sha256_hex(req.expected_sha256).ok_or_else(|| {
         GnosisVpnError::new(
             "invalid_sha256",
             "Expected SHA-256 digest must be 64 hexadecimal characters.",
         )
     })?;
-    is_safe_binary_path(binary_path)
+    validate_pinned_binary_location(req.role, req.binary_path, allowed_dirs)
         .map_err(|msg| GnosisVpnError::new("gnosis_vpn_unsafe_binary", msg))?;
-    let observed = sha256_file_hex(binary_path)
+    is_safe_binary_path(req.binary_path)
+        .map_err(|msg| GnosisVpnError::new("gnosis_vpn_unsafe_binary", msg))?;
+    let observed = sha256_file_hex(req.binary_path)
         .map_err(|e| GnosisVpnError::new("gnosis_vpn_unreadable_binary", e.to_string()))?
         .to_ascii_lowercase();
     if !constant_time_eq(observed.as_bytes(), expected.as_bytes()) {
         return Err(GnosisVpnError::new(
             "gnosis_vpn_hash_mismatch",
-            format!(
-                "File SHA-256 ({observed}) does not match the expected digest you entered ({expected})."
-            ),
+            format!("File SHA-256 ({observed}) does not match expected digest ({expected})."),
         ));
     }
 
     let entry = PinnedBinaryEntry {
-        role,
-        path: binary_path.to_string_lossy().into_owned(),
+        role: req.role,
+        path: req.binary_path.to_string_lossy().into_owned(),
         sha256: observed,
         pinned_at: now.to_rfc3339(),
-        release_tag,
+        release_tag: req.release_tag,
     };
 
     let journal =
@@ -591,7 +665,8 @@ pub fn pin_verified_binary(
     journal
         .mutate(|j| {
             j.revision = j.revision.saturating_add(1);
-            j.pinned_binaries.insert(role.key().into(), entry.clone());
+            j.pinned_binaries
+                .insert(req.role.key().into(), entry.clone());
             push_event(
                 j,
                 "pin_binary",
@@ -599,7 +674,7 @@ pub fn pin_verified_binary(
                 "pinned",
                 format!(
                     "Pinned {} SHA-256 {}",
-                    role.binary_name(),
+                    req.role.binary_name(),
                     &entry.sha256[..12]
                 ),
                 now,
@@ -686,6 +761,19 @@ pub fn prepare_gnosis_vpn_approval(
             "Switch Connections to All modes before starting or connecting Gnosis VPN.",
         ));
     }
+    if req.approving_principal_id.is_nil() {
+        return Err(GnosisVpnError::new(
+            "invalid_approval_principal",
+            "Approving principal ID must be a non-nil owner UUID.",
+        ));
+    }
+    let clean_device = req.approving_device_id.trim();
+    if clean_device.is_empty() {
+        return Err(GnosisVpnError::new(
+            "invalid_approval_device",
+            "Approving device ID must not be empty.",
+        ));
+    }
     let clean_dest = match req.action {
         GnosisVpnActionKind::Connect => {
             let raw = req.destination_id.as_deref().ok_or_else(|| {
@@ -736,6 +824,26 @@ pub fn prepare_gnosis_vpn_approval(
     let binding_sha256 = binding
         .canonical_sha256()
         .map_err(|e| GnosisVpnError::new("jcs_error", e.to_string()))?;
+
+    // Persist pending single-use approval token without bumping `revision` so optimistic-lock
+    // callers keep matching the snapshot revision they reviewed.
+    let pending_record = GnosisVpnPendingApproval {
+        approval_id: binding.approval_id,
+        challenge_nonce: binding.challenge_nonce.clone(),
+        binding_sha256: binding_sha256.clone(),
+        expires_at: binding.expires_at_rfc3339.clone(),
+    };
+    let store =
+        OwnerOnlyJournal::<GnosisVpnJournal>::new(default_gnosis_vpn_journal_path(data_dir));
+    store
+        .mutate(|j| {
+            prune_expired_approvals(j, now);
+            j.pending_approvals.insert(0, pending_record.clone());
+            j.pending_approvals
+                .truncate(GNOSIS_VPN_MAX_PENDING_APPROVALS);
+            Ok(())
+        })
+        .map_err(|e| GnosisVpnError::new("gnosis_vpn_journal_error", e.to_string()))?;
 
     let summary = match req.action {
         GnosisVpnActionKind::Connect => format!(
@@ -810,6 +918,8 @@ pub fn execute_gnosis_vpn_action_with_runner(
         }
     }
 
+    let mut live_policy_for_proposal: Option<PolicySnapshot> = None;
+    let mut binding_to_consume: Option<(&ApprovalBindingV3, String)> = None;
     if req.action.requires_approval_binding() {
         let binding = req.approval_binding.as_ref().ok_or_else(|| {
             GnosisVpnError::new(
@@ -817,23 +927,24 @@ pub fn execute_gnosis_vpn_action_with_runner(
                 "Owner ApprovalBindingV3 confirmation is required before starting or connecting Gnosis VPN.",
             )
         })?;
-        let live_policy = PolicyEpochStore::open(data_dir)
-            .current(now)
-            .map_err(|e| GnosisVpnError::new("policy_epoch_error", e.to_string()))?
-            .ok_or_else(|| {
-                GnosisVpnError::new(
-                    "policy_epoch_missing",
-                    "Live policy snapshot missing; re-open confirmation to bind current posture.",
-                )
-            })?;
-        if live_policy.dimensions.security_profile != posture.profile
-            || live_policy.dimensions.offline_session_enforced != posture.offline_session_enforced
-        {
+        if binding.approving_principal_id.is_nil() {
             return Err(GnosisVpnError::new(
-                "posture_hash_drift",
-                "Security posture changed after approval; re-confirm before executing.",
+                "invalid_approval_principal",
+                "Approving principal ID must be a non-nil owner UUID.",
             ));
         }
+        if binding.approving_device_id.trim().is_empty() {
+            return Err(GnosisVpnError::new(
+                "invalid_approval_device",
+                "Approving device ID must not be empty.",
+            ));
+        }
+        let live_policy = live_policy_snapshot(
+            data_dir,
+            posture.profile,
+            posture.offline_session_enforced,
+            now,
+        )?;
         let live_digest = action_args_digest(
             req.action,
             clean_dest.as_deref(),
@@ -856,6 +967,64 @@ pub fn execute_gnosis_vpn_action_with_runner(
         };
         verify_approval_binding_for_execution(binding, &check)
             .map_err(|e| GnosisVpnError::new(e.code(), e.to_string()))?;
+        let binding_sha = binding
+            .canonical_sha256()
+            .map_err(|e| GnosisVpnError::new("jcs_error", e.to_string()))?;
+        live_policy_for_proposal = Some(live_policy);
+        binding_to_consume = Some((binding, binding_sha));
+    }
+
+    if let Some(pid) = req.source_proposal_id.as_deref() {
+        validate_source_proposal(
+            &journal,
+            pid,
+            req.action,
+            clean_dest.as_deref(),
+            live_policy_for_proposal.as_ref().map(|p| p.policy_epoch),
+            now,
+        )?;
+    }
+
+    let journal_store =
+        OwnerOnlyJournal::<GnosisVpnJournal>::new(default_gnosis_vpn_journal_path(data_dir));
+    if let Some((binding, binding_sha)) = binding_to_consume {
+        let consume_res = journal_store
+            .mutate(|j| {
+                prune_expired_approvals(j, now);
+                if let Some(expected_rev) = req.expected_revision
+                    && expected_rev != j.revision
+                {
+                    return Ok(Err(format!("stale:{}", j.revision)));
+                }
+                let pos = j.pending_approvals.iter().position(|p| {
+                    p.approval_id == binding.approval_id
+                        && constant_time_eq(
+                            p.challenge_nonce.as_bytes(),
+                            binding.challenge_nonce.as_bytes(),
+                        )
+                        && constant_time_eq(p.binding_sha256.as_bytes(), binding_sha.as_bytes())
+                });
+                let Some(idx) = pos else {
+                    return Ok(Err("missing".into()));
+                };
+                j.pending_approvals.remove(idx);
+                Ok(Ok(()))
+            })
+            .map_err(|e| GnosisVpnError::new("gnosis_vpn_journal_error", e.to_string()))?;
+        if let Err(reason) = consume_res {
+            if let Some(live_rev) = reason.strip_prefix("stale:") {
+                return Err(GnosisVpnError::new(
+                    "gnosis_vpn_stale_revision",
+                    format!(
+                        "Gnosis VPN state changed (live revision {live_rev}). Refresh and retry."
+                    ),
+                ));
+            }
+            return Err(GnosisVpnError::new(
+                "approval_binding_replayed_or_unknown",
+                "Approval token is missing, expired, or already used. Re-confirm to continue.",
+            ));
+        }
     }
 
     let output = match req.action {
@@ -871,7 +1040,7 @@ pub fn execute_gnosis_vpn_action_with_runner(
         GnosisVpnActionKind::Connect => env.runner.run_ctl(
             &ctl_path,
             Some(env.socket_path),
-            &["connect", clean_dest.as_deref().unwrap_or("")],
+            &["connect", "--", clean_dest.as_deref().unwrap_or("")],
         ),
         GnosisVpnActionKind::Disconnect => {
             env.runner
@@ -880,7 +1049,7 @@ pub fn execute_gnosis_vpn_action_with_runner(
         GnosisVpnActionKind::QuickProbe => env.runner.run_ctl(
             &ctl_path,
             Some(env.socket_path),
-            &["quickprobe", clean_dest.as_deref().unwrap_or("")],
+            &["quickprobe", "--", clean_dest.as_deref().unwrap_or("")],
         ),
     }
     .map_err(|e| GnosisVpnError::new("gnosis_vpn_ctl_exec_error", e))?;
@@ -888,8 +1057,6 @@ pub fn execute_gnosis_vpn_action_with_runner(
     let message = parse_action_reply(&output, req.action.op_id())
         .map_err(|(c, m)| GnosisVpnError::new(c, m))?;
 
-    let journal_store =
-        OwnerOnlyJournal::<GnosisVpnJournal>::new(default_gnosis_vpn_journal_path(data_dir));
     let next_revision = journal_store
         .mutate(|j| {
             j.revision = j.revision.saturating_add(1);
@@ -898,13 +1065,17 @@ pub fn execute_gnosis_vpn_action_with_runner(
                     j.cloak_managed_session = true;
                     j.last_connected_destination = clean_dest.clone();
                 }
+                GnosisVpnActionKind::StartWorker => {
+                    j.cloak_managed_session = true;
+                }
                 GnosisVpnActionKind::Disconnect | GnosisVpnActionKind::StopWorker => {
                     j.cloak_managed_session = false;
                 }
-                GnosisVpnActionKind::StartWorker | GnosisVpnActionKind::QuickProbe => {}
+                GnosisVpnActionKind::QuickProbe => {}
             }
             if let Some(pid) = req.source_proposal_id.as_deref()
                 && let Some(prop) = j.proposals.iter_mut().find(|p| p.proposal_id == pid)
+                && prop.status == GnosisVpnProposalStatus::PendingOwnerApproval
             {
                 prop.status = GnosisVpnProposalStatus::Approved;
             }
@@ -948,7 +1119,7 @@ pub fn teardown_gnosis_vpn_for_posture_with_runner(
         });
     };
 
-    let daemon = query_daemon_snapshot(runner, &ctl_path, Some(socket_path));
+    let daemon = query_daemon_snapshot_with_options(runner, &ctl_path, Some(socket_path), false);
     if daemon.reachability == GnosisVpnReachability::InUseByOtherUser {
         return Ok(GnosisVpnTeardownOutcome {
             disconnected: false,
@@ -966,7 +1137,14 @@ pub fn teardown_gnosis_vpn_for_posture_with_runner(
             | GnosisVpnConnectionPhase::Connecting
             | GnosisVpnConnectionPhase::Reconnecting
     );
-    if !active && !journal.cloak_managed_session {
+    let worker_running = !matches!(
+        daemon.reachability,
+        GnosisVpnReachability::WorkerOffline
+            | GnosisVpnReachability::DaemonStopped
+            | GnosisVpnReachability::NotInstalled
+            | GnosisVpnReachability::UnverifiedBinary
+    );
+    if !active && !journal.cloak_managed_session && !worker_running {
         return Ok(GnosisVpnTeardownOutcome {
             disconnected: false,
             note: "Gnosis VPN is already disconnected.".into(),
@@ -974,12 +1152,49 @@ pub fn teardown_gnosis_vpn_for_posture_with_runner(
         });
     }
 
-    let out = runner
-        .run_ctl(&ctl_path, Some(socket_path), &["disconnect"])
-        .map_err(|e| GnosisVpnError::new("gnosis_vpn_teardown_error", e))?;
-    let note = match parse_action_reply(&out, "disconnect") {
-        Ok(msg) => format!("Disconnected Gnosis VPN ({reason}): {msg}"),
-        Err((_, msg)) => format!("Teardown disconnect reported: {msg}"),
+    let mut notes = Vec::new();
+    let mut disconnect_ok = true;
+    if active || journal.cloak_managed_session {
+        match runner.run_ctl(&ctl_path, Some(socket_path), &["disconnect"]) {
+            Ok(out) => {
+                let parsed = parse_action_reply(&out, "disconnect");
+                disconnect_ok = teardown_step_ok(&parsed);
+                match parsed {
+                    Ok(msg) => notes.push(format!("disconnect: {msg}")),
+                    Err((_, msg)) => notes.push(format!("disconnect: {msg}")),
+                }
+            }
+            Err(e) => {
+                disconnect_ok = false;
+                notes.push(format!("disconnect exec error: {e}"));
+            }
+        }
+    }
+
+    let mut stop_ok = true;
+    if active || journal.cloak_managed_session || worker_running {
+        match runner.run_ctl(&ctl_path, Some(socket_path), &["stop-client"]) {
+            Ok(out) => {
+                let parsed = parse_action_reply(&out, "stop-client");
+                stop_ok = teardown_step_ok(&parsed);
+                match parsed {
+                    Ok(msg) => notes.push(format!("stop-client: {msg}")),
+                    Err((_, msg)) => notes.push(format!("stop-client: {msg}")),
+                }
+            }
+            Err(e) => {
+                stop_ok = false;
+                notes.push(format!("stop-client exec error: {e}"));
+            }
+        }
+    }
+
+    let fully_stopped = disconnect_ok && stop_ok;
+    let detail_joined = notes.join("; ");
+    let note = if fully_stopped {
+        format!("Stopped Gnosis VPN ({reason}): {detail_joined}")
+    } else {
+        format!("Gnosis VPN teardown incomplete ({reason}): {detail_joined}")
     };
 
     let store =
@@ -987,12 +1202,18 @@ pub fn teardown_gnosis_vpn_for_posture_with_runner(
     let revision = store
         .mutate(|j| {
             j.revision = j.revision.saturating_add(1);
-            j.cloak_managed_session = false;
+            if fully_stopped {
+                j.cloak_managed_session = false;
+            }
             push_event(
                 j,
                 "posture_teardown",
                 None,
-                "disconnected",
+                if fully_stopped {
+                    "disconnected"
+                } else {
+                    "failed"
+                },
                 note.clone(),
                 now,
             );
@@ -1000,8 +1221,12 @@ pub fn teardown_gnosis_vpn_for_posture_with_runner(
         })
         .map_err(|e| GnosisVpnError::new("gnosis_vpn_journal_error", e.to_string()))?;
 
+    if !fully_stopped {
+        return Err(GnosisVpnError::new("gnosis_vpn_teardown_failed", note));
+    }
+
     Ok(GnosisVpnTeardownOutcome {
-        disconnected: out.exit_code == 0,
+        disconnected: true,
         note,
         revision,
     })
@@ -1058,7 +1283,8 @@ pub fn create_agent_proposal(
             "Rationale must be between 1 and 280 characters.",
         ));
     }
-    let policy_epoch = read_live_policy_epoch_read_only(data_dir, now);
+    let live_policy = live_policy_snapshot(data_dir, profile, offline_session_enforced, now)?;
+    let policy_epoch = live_policy.policy_epoch;
     let posture_hash = compute_posture_hash(profile, offline_session_enforced, policy_epoch);
     let digests = mint_two_step_jcs_digests(
         "gnosis_vpn",
@@ -1162,7 +1388,7 @@ pub fn collect_gnosis_vpn_pending_proposals(
             .map(|dt| dt.with_timezone(&Utc) <= now)
             .unwrap_or(true);
         let epoch_drifted =
-            policy_epoch > 0 && prop.policy_epoch > 0 && prop.policy_epoch != policy_epoch;
+            prop.policy_epoch == 0 || (policy_epoch > 0 && prop.policy_epoch != policy_epoch);
         let stale_reason = if expired {
             Some("Gnosis VPN proposal expired — ask the agent to prepare a new one.".into())
         } else if prop.action == GnosisVpnActionKind::Connect && private_cloud_blocked {
@@ -1201,6 +1427,68 @@ pub fn collect_gnosis_vpn_pending_proposals(
         });
     }
     out
+}
+
+fn teardown_step_ok(res: &Result<String, (&'static str, String)>) -> bool {
+    res.is_ok() || matches!(res, Err(("gnosis_vpn_worker_offline", _)))
+}
+
+fn prune_expired_approvals(journal: &mut GnosisVpnJournal, now: DateTime<Utc>) {
+    journal.pending_approvals.retain(|p| {
+        DateTime::parse_from_rfc3339(&p.expires_at)
+            .map(|dt| dt.with_timezone(&Utc) > now)
+            .unwrap_or(false)
+    });
+}
+
+fn validate_source_proposal(
+    journal: &GnosisVpnJournal,
+    proposal_id: &str,
+    action: GnosisVpnActionKind,
+    destination_id: Option<&str>,
+    live_policy_epoch: Option<u64>,
+    now: DateTime<Utc>,
+) -> Result<(), GnosisVpnError> {
+    let prop = journal
+        .proposals
+        .iter()
+        .find(|p| p.proposal_id == proposal_id)
+        .ok_or_else(|| {
+            GnosisVpnError::new(
+                "gnosis_vpn_proposal_not_found",
+                format!("Unknown Gnosis VPN proposal: {proposal_id}"),
+            )
+        })?;
+    if prop.status != GnosisVpnProposalStatus::PendingOwnerApproval {
+        return Err(GnosisVpnError::new(
+            "gnosis_vpn_proposal_not_pending",
+            "Gnosis VPN proposal is no longer pending owner approval.",
+        ));
+    }
+    let expired = DateTime::parse_from_rfc3339(&prop.expires_at)
+        .map(|dt| dt.with_timezone(&Utc) <= now)
+        .unwrap_or(true);
+    if expired {
+        return Err(GnosisVpnError::new(
+            "gnosis_vpn_proposal_expired",
+            "Gnosis VPN proposal has expired; ask the agent for a fresh proposal.",
+        ));
+    }
+    if prop.action != action || prop.destination_id.as_deref() != destination_id {
+        return Err(GnosisVpnError::new(
+            "gnosis_vpn_proposal_mismatch",
+            "Requested action does not match the referenced Gnosis VPN proposal.",
+        ));
+    }
+    if prop.policy_epoch == 0
+        || live_policy_epoch.is_some_and(|live| live > 0 && prop.policy_epoch != live)
+    {
+        return Err(GnosisVpnError::new(
+            "gnosis_vpn_proposal_stale",
+            "Security posture changed since this proposal was created.",
+        ));
+    }
+    Ok(())
 }
 
 fn push_event(

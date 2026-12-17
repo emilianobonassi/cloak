@@ -1800,7 +1800,7 @@ pub fn collect_pending_proposals(
     items.extend(crate::gnosis_vpn::collect_gnosis_vpn_pending_proposals(
         data_dir,
         private_cloud_blocked,
-        policy_epoch,
+        effective_ah_epoch,
         now,
     ));
 

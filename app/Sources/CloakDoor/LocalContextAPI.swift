@@ -897,7 +897,10 @@ enum LocalContextAPI {
                 } else if op != "imd.mcp_call", name == "cloak_yukon_propose_submission" || (name == "cloak_yukon_ledger" && (args["action"] as? String) != "list") {
                     if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = "\((args["publicNote"] as? String) ?? "") \((args["hypothesis"] as? String) ?? "") \((args["notes"] as? String) ?? "")"
-                } else if name == "cloak_zama_propose_payment" || name == "cloak_gnosis_vpn_propose_switch" {
+                } else if name == "cloak_zama_propose_payment" {
+                    probe = (args["rationale"] as? String) ?? ""
+                } else if name == "cloak_gnosis_vpn_propose_switch" {
+                    if !effectiveTerms.isEmpty { payload["privateTerms"] = effectiveTerms }
                     probe = (args["rationale"] as? String) ?? ""
                 } else if name == "cloak_visa_draft_save"
                     || name == "cloak_visa_propose_submission"

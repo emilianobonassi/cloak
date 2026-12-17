@@ -184,3 +184,129 @@ async fn remote_taskmarket_mcp_fails_closed_under_local_anon_and_offline_posture
         );
     }
 }
+
+struct DenyWriteDraftsBackend {
+    dir: PathBuf,
+    seen_scopes: std::sync::Mutex<Vec<ContextPermissionScope>>,
+}
+
+impl ContextBackend for DenyWriteDraftsBackend {
+    fn check_permission(
+        &self,
+        _: Uuid,
+        _: &str,
+        scope: ContextPermissionScope,
+    ) -> PermissionCheckOutcome {
+        self.seen_scopes.lock().unwrap().push(scope);
+        PermissionCheckOutcome::NeedsPrompt
+    }
+    fn prompt_user<'a>(
+        &'a self,
+        _: Uuid,
+        _: &'a str,
+        _: ContextPermissionScope,
+        _: &'a str,
+    ) -> BoxFuture<'a, ContextPermissionDecision> {
+        Box::pin(async {
+            ContextPermissionDecision {
+                allowed: false,
+                duration: None,
+                allowed_profile_categories: vec![],
+            }
+        })
+    }
+    fn record_grant_and_consume(
+        &self,
+        _: Uuid,
+        _: &str,
+        _: ContextPermissionScope,
+        _: &ContextPermissionDecision,
+    ) -> Result<Vec<AiProfileCategory>, String> {
+        Ok(vec![])
+    }
+    fn record_denial(&self, _: Uuid, _: &str, _: ContextPermissionScope, _: &str) {}
+    fn read_profile(&self, _: Option<&[AiProfileCategory]>) -> Vec<AiProfileEntry> { vec![] }
+    fn read_memory(&self) -> ContextMemorySnapshot {
+        ContextMemorySnapshot { user_md: String::new(), memory_md: String::new() }
+    }
+    fn read_projects(&self) -> Vec<ProjectProfile> { vec![] }
+    fn search_library(&self, _: &str, _: usize) -> Vec<ContextSearchHit> { vec![] }
+    fn taskmarket_data_dir(&self) -> PathBuf { self.dir.clone() }
+    fn taskmarket_runtime_context(&self) -> Option<(SecurityProfile, Option<u16>, Option<String>)> {
+        Some((SecurityProfile::PrivateCloud, None, None))
+    }
+    fn offline_session_enforced(&self) -> bool { false }
+}
+
+#[tokio::test]
+async fn gnosis_vpn_mcp_requires_write_drafts_and_blocks_remote_mcp() {
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(DenyWriteDraftsBackend {
+        dir: tmp.path().to_path_buf(),
+        seen_scopes: std::sync::Mutex::new(Vec::new()),
+    });
+    let dyn_backend: Arc<dyn ContextBackend> = backend.clone();
+
+    // 1. Remote MCP MUST block both read and propose Gnosis VPN tools even under PrivateCloud.
+    let remote_backend: Arc<dyn ContextBackend> = Arc::new(MockContextBackend {
+        dir: tmp.path().to_path_buf(),
+        profile: SecurityProfile::PrivateCloud,
+        offline: false,
+    });
+    let allow = vec![
+        "cloak_gnosis_vpn_status".to_string(),
+        "cloak_gnosis_vpn_propose_switch".to_string(),
+    ];
+    for tool in ["cloak_gnosis_vpn_status", "cloak_gnosis_vpn_propose_switch"] {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": {}}
+        })
+        .to_string();
+        let (resp, _) = handle_mcp_jsonrpc_scoped(
+            &remote_backend,
+            Uuid::new_v4(),
+            "[Remote Agent]",
+            req.as_bytes(),
+            Some(&allow),
+            true,
+        )
+        .await;
+        let val = decode(resp).await;
+        assert_eq!(
+            val["error"]["data"]["code"],
+            json!("remote_mcp_tool_forbidden"),
+            "expected remote {tool} blocked with remote_mcp_tool_forbidden, got {val}"
+        );
+    }
+
+    // 2. Local cloak_gnosis_vpn_propose_switch MUST require WriteDrafts (denied with -32003).
+    let local_req = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "cloak_gnosis_vpn_propose_switch",
+            "arguments": {
+                "action": "connect",
+                "destinationId": "berlin-a1b2",
+                "rationale": "Switch to Berlin exit."
+            }
+        }
+    })
+    .to_string();
+    let local_resp =
+        handle_mcp_jsonrpc(&dyn_backend, Uuid::new_v4(), "local-agent", local_req.as_bytes()).await;
+    let local_val = decode(local_resp).await;
+    assert_eq!(local_val["error"]["code"], json!(-32003), "got {local_val}");
+    assert!(
+        backend
+            .seen_scopes
+            .lock()
+            .unwrap()
+            .contains(&ContextPermissionScope::WriteDrafts),
+        "expected WriteDrafts scope check for cloak_gnosis_vpn_propose_switch"
+    );
+}

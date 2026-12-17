@@ -91,14 +91,13 @@ struct GnosisVpnTests {
             dataDir: tmp.path,
             profile: .localOnly,
             offlineSessionEnforced: false,
-            cloakTorRunning: false,
-            socketPath: tmp.appendingPathComponent("missing.sock").path
+            cloakTorRunning: false
         )
         #expect(!snap.posture.connectAllowed)
         #expect(snap.posture.code == "blocked_local_only")
         #expect(snap.torVsMixnet.count == 4)
 
-        // Pinning with mismatched checksum must fail cleanly.
+        // Pinning a binary outside standard_install_dirs() must fail closed as unsafe.
         do {
             _ = try await GnosisVpnEngine.pinBinary(
                 dataDir: tmp.path,
@@ -106,9 +105,22 @@ struct GnosisVpnTests {
                 binaryPath: fakeCtl.path,
                 expectedSha256: String(repeating: "a", count: 64)
             )
-            Issue.record("Expected hash mismatch error when pinning wrong SHA-256")
+            Issue.record("Expected unsafe binary error when pinning outside standard install dirs")
         } catch let err as CloakFFIError {
-            #expect(err.code == "gnosis_vpn_hash_mismatch")
+            #expect(err.code == "gnosis_vpn_unsafe_binary")
+        }
+
+        // Pinning an arbitrary system binary with wrong basename must also be rejected.
+        do {
+            _ = try await GnosisVpnEngine.pinBinary(
+                dataDir: tmp.path,
+                role: "ctl",
+                binaryPath: "/usr/bin/true",
+                expectedSha256: String(repeating: "a", count: 64)
+            )
+            Issue.record("Expected unsafe binary error when pinning wrong basename")
+        } catch let err as CloakFFIError {
+            #expect(err.code == "gnosis_vpn_unsafe_binary")
         }
     }
 }

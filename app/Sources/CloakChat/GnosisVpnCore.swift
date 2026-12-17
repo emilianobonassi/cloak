@@ -331,7 +331,6 @@ public enum GnosisVpnEngine {
         let securityProfile: String
         let offlineSessionEnforced: Bool
         let cloakTorRunning: Bool
-        let socketPath: String?
     }
 
     private struct PinParams: Encodable, Sendable {
@@ -365,7 +364,6 @@ public enum GnosisVpnEngine {
         let securityProfile: String
         let offlineSessionEnforced: Bool
         let cloakTorRunning: Bool
-        let socketPath: String?
         let action: String
         let destinationId: String?
         let keepAlive: String?
@@ -377,7 +375,6 @@ public enum GnosisVpnEngine {
     private struct TeardownParams: Encodable, Sendable {
         let dataDir: String
         let reason: String
-        let socketPath: String?
     }
 
     private struct ResolveProposalParams: Encodable, Sendable {
@@ -394,8 +391,7 @@ public enum GnosisVpnEngine {
         dataDir: String,
         profile: SecurityProfile,
         offlineSessionEnforced: Bool,
-        cloakTorRunning: Bool,
-        socketPath: String? = nil
+        cloakTorRunning: Bool
     ) async throws -> GnosisVpnWorkspaceSnapshotDTO {
         try await CloakFFI.invokeDetached(
             "gnosis_vpn.status",
@@ -403,8 +399,7 @@ public enum GnosisVpnEngine {
                 dataDir: dataDir,
                 securityProfile: profile.rawValue,
                 offlineSessionEnforced: offlineSessionEnforced,
-                cloakTorRunning: cloakTorRunning,
-                socketPath: socketPath
+                cloakTorRunning: cloakTorRunning
             )
         )
     }
@@ -475,8 +470,7 @@ public enum GnosisVpnEngine {
         keepAlive: String?,
         expectedRevision: UInt64?,
         approvalBinding: GnosisVpnApprovalBindingDTO?,
-        sourceProposalId: String? = nil,
-        socketPath: String? = nil
+        sourceProposalId: String? = nil
     ) async throws -> GnosisVpnActionOutcomeDTO {
         try await CloakFFI.invokeDetached(
             "gnosis_vpn.execute_action",
@@ -485,7 +479,6 @@ public enum GnosisVpnEngine {
                 securityProfile: profile.rawValue,
                 offlineSessionEnforced: offlineSessionEnforced,
                 cloakTorRunning: cloakTorRunning,
-                socketPath: socketPath,
                 action: action,
                 destinationId: destinationId,
                 keepAlive: keepAlive,
@@ -498,12 +491,11 @@ public enum GnosisVpnEngine {
 
     public static func teardownForPosture(
         dataDir: String,
-        reason: String,
-        socketPath: String? = nil
+        reason: String
     ) async throws -> GnosisVpnTeardownOutcomeDTO {
         try await CloakFFI.invokeDetached(
             "gnosis_vpn.teardown_for_posture",
-            params: TeardownParams(dataDir: dataDir, reason: reason, socketPath: socketPath)
+            params: TeardownParams(dataDir: dataDir, reason: reason)
         )
     }
 
