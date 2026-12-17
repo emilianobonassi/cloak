@@ -52,7 +52,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -272,6 +272,7 @@ struct NotebookRuntimeState {
     probe: RuntimeProbeSnapshot,
 
     session_gen: u64,
+    session_gen_atomic: Arc<AtomicU64>,
     session_read_only: bool,
     session_phase: MarimoSessionPhase,
     session_handle: Option<ManagedMarimoHandle>,
@@ -313,6 +314,7 @@ impl Default for NotebookRuntimeState {
                 ..RuntimeProbeSnapshot::default()
             },
             session_gen: 1,
+            session_gen_atomic: Arc::new(AtomicU64::new(1)),
             session_read_only: false,
             session_phase: MarimoSessionPhase::Idle,
             session_handle: None,
@@ -357,6 +359,37 @@ impl NotebookRuntimeState {
         was_busy
     }
 
+    fn bump_session_gen(&mut self) -> u64 {
+        self.session_gen = self.session_gen.saturating_add(1);
+        self.session_gen_atomic
+            .store(self.session_gen, Ordering::Release);
+        self.session_gen
+    }
+
+    fn stash_active_editor_draft(&mut self, cx: &App) {
+        let (Some(prev_doc), Some(prev_cid)) =
+            (self.edit_doc_id.clone(), self.edit_cell_id.clone())
+        else {
+            return;
+        };
+        let prev_text = self
+            .edit_cell_textarea
+            .as_ref()
+            .map(|ta| ta.read(cx).value().to_string())
+            .or_else(|| self.edit_pending_sync.clone());
+        if let Some(mut text) = prev_text {
+            let key = (prev_doc, prev_cid);
+            if self.edit_saved_code.as_deref() == Some(text.as_str()) {
+                wipe_secret_string(&mut text);
+                if let Some(mut old) = self.edit_drafts.remove(&key) {
+                    wipe_secret_string(&mut old);
+                }
+            } else if let Some(mut old) = self.edit_drafts.insert(key, text) {
+                wipe_secret_string(&mut old);
+            }
+        }
+    }
+
     fn clear_editor(&mut self) {
         self.edit_doc_id = None;
         self.edit_cell_id = None;
@@ -393,7 +426,7 @@ impl NotebookRuntimeState {
         };
         let had_active =
             self.session_handle.is_some() || self.session_task.is_some() || stopped_doc.is_some();
-        self.session_gen = self.session_gen.saturating_add(1);
+        self.bump_session_gen();
         self.session_task = None;
         let (child, job) = match self.session_handle.take() {
             Some(mut h) => h.take_for_shutdown(),
@@ -1153,7 +1186,23 @@ fn build_marimo_command(
             .env
             .get("NO_PROXY")
             .map(String::as_str)
-            .filter(|v| v.contains("127.0.0.1") && v.contains("localhost"))
+            .filter(|v| {
+                let mut has_ip = false;
+                let mut has_lh = false;
+                let only_loopback = v.split(',').all(|raw| {
+                    let tok = raw.trim();
+                    if tok == "127.0.0.1" {
+                        has_ip = true;
+                        true
+                    } else if tok.eq_ignore_ascii_case("localhost") {
+                        has_lh = true;
+                        true
+                    } else {
+                        tok == "::1"
+                    }
+                });
+                only_loopback && has_ip && has_lh
+            })
             .unwrap_or("127.0.0.1,localhost");
         cmd.env("HF_HUB_OFFLINE", "1")
             .env("HTTP_PROXY", &http_proxy)
@@ -1646,6 +1695,8 @@ fn spawn_managed_marimo_blocking(
             });
         }
     }
+    drop(stdout);
+    drop(stderr);
     terminate_child_blocking(Some(child), job);
     Err("Session launch cancelled.".into())
 }
@@ -2159,28 +2210,23 @@ impl WorkspaceWindow {
             {
                 return None;
             }
-            if let (Some(prev_doc), Some(prev_cid)) =
-                (st.edit_doc_id.clone(), st.edit_cell_id.clone())
-            {
-                let prev_text = st
-                    .edit_cell_textarea
-                    .as_ref()
-                    .map(|ta| ta.read(rt_cx).value().to_string())
-                    .or_else(|| st.edit_pending_sync.clone());
-                if let Some(text) = prev_text {
-                    let key = (prev_doc, prev_cid);
-                    if st.edit_saved_code.as_deref() == Some(text.as_str()) {
-                        st.edit_drafts.remove(&key);
-                    } else {
-                        st.edit_drafts.insert(key, text);
-                    }
-                }
-            }
-            let next_text = st
+            st.stash_active_editor_draft(rt_cx);
+            let key = (doc_id.clone(), cell_id.clone());
+            let next_text = if st
                 .edit_drafts
-                .get(&(doc_id.clone(), cell_id.clone()))
-                .cloned()
-                .unwrap_or_else(|| initial_code.clone());
+                .get(&key)
+                .is_some_and(|draft| draft == &initial_code)
+            {
+                if let Some(mut old) = st.edit_drafts.remove(&key) {
+                    wipe_secret_string(&mut old);
+                }
+                initial_code.clone()
+            } else {
+                st.edit_drafts
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| initial_code.clone())
+            };
             st.edit_doc_id = Some(doc_id);
             st.edit_cell_id = Some(cell_id);
             st.edit_saved_code = Some(initial_code);
@@ -2305,23 +2351,35 @@ impl WorkspaceWindow {
                 })
                 .await;
             let save_ok = res.is_ok();
+            let same_session = weak
+                .read_with(cx, |this, cx| {
+                    let live = this.session.read(cx);
+                    !live.locked && live.service_generation == expected_svc_gen
+                })
+                .unwrap_or(false);
             let _ = rt_done.update(cx, |st, rt_cx| {
                 let mut changed = false;
-                if save_ok {
+                if save_ok
+                    && same_session
+                    && st.last_service_gen.is_none_or(|g| g == expected_svc_gen)
+                {
                     let key = (saved_doc, saved_cell);
                     let is_active = st.edit_doc_id.as_deref() == Some(key.0.as_str())
                         && st.edit_cell_id.as_deref() == Some(key.1.as_str());
                     if is_active {
-                        st.edit_drafts.remove(&key);
-                        if commit_now {
+                        if let Some(mut old) = st.edit_drafts.remove(&key) {
+                            wipe_secret_string(&mut old);
+                        }
+                        if commit_now && st.edit_save_gen == save_gen {
                             st.edit_saved_code = Some(saved_code);
                         }
                     } else if st
                         .edit_drafts
                         .get(&key)
                         .is_some_and(|draft| draft == &saved_code)
+                        && let Some(mut old) = st.edit_drafts.remove(&key)
                     {
-                        st.edit_drafts.remove(&key);
+                        wipe_secret_string(&mut old);
                     }
                 }
                 if st.edit_save_gen == save_gen {
@@ -2398,29 +2456,30 @@ impl WorkspaceWindow {
         let cancel = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let job_slot: Arc<Mutex<Option<ProcessJobObject>>> = Arc::new(Mutex::new(None));
-        let (captured_gen, read_only, prev_digest) = rt_ent.update(cx, |st, rt_cx| {
-            let (_, _, d) = st.stop_all(false, None);
-            let ro = st.session_read_only;
-            st.session_gen = st.session_gen.saturating_add(1);
-            st.session_logs.clear();
-            st.session_notice = None;
-            st.token_copied_at = None;
-            st.session_phase = MarimoSessionPhase::Starting {
-                doc_id: doc.document_id.clone(),
-                doc_title: doc.title.clone(),
-                port: 0,
-                read_only: ro,
-                network_policy: doc.network_policy.clone(),
-                stage: "Checking marimo runtime and launch policy…".into(),
-            };
-            st.session_handle = Some(ManagedMarimoHandle {
-                cancel: Arc::clone(&cancel),
-                child: Arc::clone(&child_slot),
-                job: Arc::clone(&job_slot),
+        let (captured_gen, session_gen_atomic, read_only, prev_digest) =
+            rt_ent.update(cx, |st, rt_cx| {
+                let (_, _, d) = st.stop_all(false, None);
+                let ro = st.session_read_only;
+                st.bump_session_gen();
+                st.session_logs.clear();
+                st.session_notice = None;
+                st.token_copied_at = None;
+                st.session_phase = MarimoSessionPhase::Starting {
+                    doc_id: doc.document_id.clone(),
+                    doc_title: doc.title.clone(),
+                    port: 0,
+                    read_only: ro,
+                    network_policy: doc.network_policy.clone(),
+                    stage: "Checking marimo runtime and launch policy…".into(),
+                };
+                st.session_handle = Some(ManagedMarimoHandle {
+                    cancel: Arc::clone(&cancel),
+                    child: Arc::clone(&child_slot),
+                    job: Arc::clone(&job_slot),
+                });
+                rt_cx.notify();
+                (st.session_gen, Arc::clone(&st.session_gen_atomic), ro, d)
             });
-            rt_cx.notify();
-            (st.session_gen, ro, d)
-        });
         scrub_clipboard_if_matching(prev_digest, &self.service, cx);
 
         let data_dir = self.service.data_dir();
@@ -2505,7 +2564,7 @@ impl WorkspaceWindow {
                         .read_with(cx, |u, _| u.break_ui_mode == BreakUiMode::Normal)
                         .unwrap_or(false)
             };
-            let abort_spawned = |cx: &mut AsyncApp| {
+            let abort_spawned = |cx: &mut AsyncApp| -> bool {
                 cancel.store(true, Ordering::SeqCst);
                 let (c, j) = {
                     let mut cg = child_slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -2513,14 +2572,19 @@ impl WorkspaceWindow {
                     (cg.take(), jg.take())
                 };
                 terminate_child_async(c, j);
-                let _ = weak_rt.update(cx, |st, rt_cx| {
-                    if st.session_gen == captured_gen {
-                        st.session_handle = None;
-                        st.session_token = None;
-                        st.session_phase = MarimoSessionPhase::Idle;
-                        rt_cx.notify();
-                    }
-                });
+                weak_rt
+                    .update(cx, |st, rt_cx| {
+                        if st.session_gen == captured_gen {
+                            st.session_handle = None;
+                            st.session_token = None;
+                            st.session_phase = MarimoSessionPhase::Idle;
+                            rt_cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false)
             };
 
             let still_ok = posture_ok(&net_policy, cx)
@@ -2696,7 +2760,26 @@ impl WorkspaceWindow {
                     })
                     .unwrap_or(false);
             if !became_running {
-                abort_spawned(cx);
+                let was_cancelled = cancel.load(Ordering::Acquire);
+                let owned = abort_spawned(cx);
+                if owned
+                    && !was_cancelled
+                    && session_gen_atomic.load(Ordering::Acquire) == captured_gen
+                {
+                    let dd_end = data_dir.clone();
+                    let did_end = doc_id.clone();
+                    let gen_end = Arc::clone(&session_gen_atomic);
+                    let _ = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if gen_end.load(Ordering::Acquire) == captured_gen
+                                && let Ok(mut svc) = NotebookService::open_live(&dd_end)
+                            {
+                                let _ = svc.interrupt(&did_end);
+                            }
+                        })
+                        .await;
+                }
                 return;
             }
 
@@ -2733,7 +2816,7 @@ impl WorkspaceWindow {
                     }
                 }
                 let mut exit_digest = None;
-                let mut recorded_own_exit = false;
+                let mut should_interrupt = false;
                 let keep_going = weak_rt
                     .update(cx, |st, rt_cx| {
                         if st.session_gen != captured_gen {
@@ -2741,7 +2824,9 @@ impl WorkspaceWindow {
                         }
                         let notify = drain_log_rx(st, &log_rx);
                         if let Some(status) = exited {
-                            recorded_own_exit = true;
+                            // Capture `!cancel` before dropping `session_handle`, whose `Drop`
+                            // impl calls `take_for_shutdown()` and sets `cancel = true`.
+                            should_interrupt = !cancel.load(Ordering::Acquire);
                             st.session_handle = None;
                             st.session_token = None;
                             st.token_copied_at = None;
@@ -2774,14 +2859,17 @@ impl WorkspaceWindow {
                     cx.update(|cx| scrub_clipboard_if_matching(exit_digest.take(), svc_ref, cx));
                 }
                 if !keep_going {
-                    if exited.is_some() && recorded_own_exit && !cancel.load(Ordering::Acquire) {
+                    if exited.is_some()
+                        && should_interrupt
+                        && session_gen_atomic.load(Ordering::Acquire) == captured_gen
+                    {
                         let dd_end = data_dir.clone();
                         let did_end = doc_id.clone();
-                        let cancel_end = Arc::clone(&cancel);
+                        let gen_end = Arc::clone(&session_gen_atomic);
                         let _ = cx
                             .background_executor()
                             .spawn(async move {
-                                if !cancel_end.load(Ordering::Acquire)
+                                if gen_end.load(Ordering::Acquire) == captured_gen
                                     && let Ok(mut svc) = NotebookService::open_live(&dd_end)
                                 {
                                     let _ = svc.interrupt(&did_end);
@@ -3344,6 +3432,7 @@ impl WorkspaceWindow {
                     false,
                     |t, cx| {
                         notebook_rt_entity(&t.window_id, cx).update(cx, |s, cx| {
+                            s.stash_active_editor_draft(cx);
                             s.clear_editor();
                             cx.notify();
                         });

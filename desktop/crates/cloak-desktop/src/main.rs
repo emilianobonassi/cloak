@@ -24,6 +24,7 @@ use cloak_desktop_service::{
     DesktopService, HostReadOnlyError, SingleInstanceLock, current_process_rss_mib,
     sample_process_memory_mib,
 };
+use cloak_platform::{TrayAction, set_tray_action_observer};
 use cloak_ui_kit::CloakAssets;
 use gpui_kit::*;
 use serde::Serialize;
@@ -163,7 +164,10 @@ fn spawn_reopened_main_window(cfg: MainWindowConfig, cx: &mut App) {
             eprintln!("cloak-desktop: failed to reopen native window: {err:#}");
             cx.update(|cx| {
                 if cx.has_global::<MainWindowRegistry>() {
-                    cx.update_global::<MainWindowRegistry, _>(|g, _| g.opening = false);
+                    cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                        g.opening = false;
+                        g.pending_urls.clear();
+                    });
                 }
             });
         }
@@ -196,6 +200,16 @@ fn reopen_main_window(cx: &mut App) {
     });
     cx.activate(true);
     spawn_reopened_main_window(cfg, cx);
+}
+
+fn reopen_main_window_if_closed(cx: &mut App) {
+    let has_live = cx
+        .try_global::<MainWindowRegistry>()
+        .and_then(|g| g.active.as_ref().map(|(h, _)| *h))
+        .is_some_and(|h| cx.update_window(h, |_, _, _| ()).is_ok());
+    if !has_live {
+        reopen_main_window(cx);
+    }
 }
 
 fn deliver_or_reopen_url(url: String, cx: &mut App) {
@@ -907,6 +921,7 @@ fn main() {
                     g.pending_urls.clear();
                 });
             }
+            set_tray_action_observer(None);
             cancel_active_update(None, cx);
             teardown_native_tray(cx);
             async {}
@@ -951,6 +966,13 @@ fn main() {
             _close_sub: close_sub,
         });
 
+        let tray_reopen_rx = allow_reopen.then(|| {
+            let (tx, rx) = smol::channel::bounded::<TrayAction>(16);
+            set_tray_action_observer(Some(Arc::new(move |action| {
+                let _ = tx.try_send(action);
+            })));
+            rx
+        });
         let open_task = open_main_window(&win_cfg, Some((process_start, frame_slot)), cx);
 
         cx.spawn(async move |cx| {
@@ -960,8 +982,12 @@ fn main() {
                     eprintln!("cloak-desktop: failed to open native window: {err:#}");
                     cx.update(|cx| {
                         if cx.has_global::<MainWindowRegistry>() {
-                            cx.update_global::<MainWindowRegistry, _>(|g, _| g.opening = false);
+                            cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                                g.opening = false;
+                                g.pending_urls.clear();
+                            });
                         }
+                        set_tray_action_observer(None);
                         cx.quit();
                     });
                     return;
@@ -971,6 +997,7 @@ fn main() {
                 finish_open_main_window(win_handle, &view_entity, initial_url, false, cx)
             });
             if !installed {
+                set_tray_action_observer(None);
                 return;
             }
             cx.spawn(async move |cx| {
@@ -979,6 +1006,16 @@ fn main() {
                 }
             })
             .detach();
+            if let Some(tray_rx) = tray_reopen_rx {
+                cx.spawn(async move |cx| {
+                    while let Ok(action) = tray_rx.recv().await {
+                        if !matches!(action, TrayAction::Quit | TrayAction::LockNow) {
+                            cx.update(reopen_main_window_if_closed);
+                        }
+                    }
+                })
+                .detach();
+            }
 
             if smoke_path.is_some() || bench_path.is_some() || activation_path.is_some() {
                 for _ in 0..80 {

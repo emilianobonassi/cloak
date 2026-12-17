@@ -1873,8 +1873,12 @@ mod windows_native_shell {
             let _ = ready_tx.send(Err("Win32 Shell_NotifyIconW(NIM_ADD) failed.".into()));
             return;
         }
-        let _ = ACTIVE_TRAY_HWND.compare_exchange(0, hwnd_raw, Ordering::SeqCst, Ordering::SeqCst);
         if ready_tx.send(Ok(hwnd_raw)).is_err() || shared.stopping.load(Ordering::SeqCst) {
+            cleanup(true);
+            return;
+        }
+        let _ = ACTIVE_TRAY_HWND.compare_exchange(0, hwnd_raw, Ordering::SeqCst, Ordering::SeqCst);
+        if shared.stopping.load(Ordering::SeqCst) {
             cleanup(true);
             return;
         }

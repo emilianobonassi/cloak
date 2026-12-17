@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
@@ -630,8 +630,32 @@ pub struct NativeTrayHandle {
     status: TrayStatus,
 }
 
+fn tray_action_observer() -> &'static Mutex<Option<TrayEventCallback>> {
+    static OBSERVER: OnceLock<Mutex<Option<TrayEventCallback>>> = OnceLock::new();
+    OBSERVER.get_or_init(|| Mutex::new(None))
+}
+
+/// Registers an optional process-wide observer notified after each native tray action callback.
+///
+/// The internal lock is released before invoking the observer so callbacks cannot deadlock.
+pub fn set_tray_action_observer(observer: Option<TrayEventCallback>) {
+    *tray_action_observer()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = observer;
+}
+
 impl NativeTrayHandle {
     pub fn attach(config: NativeTrayConfig, callback: TrayEventCallback) -> Self {
+        let callback: TrayEventCallback = Arc::new(move |action| {
+            callback(action);
+            let observer = tray_action_observer()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(observer) = observer {
+                observer(action);
+            }
+        });
         #[cfg(target_os = "macos")]
         {
             Self {
