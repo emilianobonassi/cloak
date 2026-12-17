@@ -285,21 +285,15 @@ pub(crate) fn swarm_rows_for_mode(mode: BreakUiMode) -> Vec<SwarmCatalogRow> {
 }
 
 pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
-    const SAMPLE_ONE: &[&str] = &[
-        "rag-n1|juniper-pottery/workshop.md|workshop.md:L1-L12|Updated workshop time: Saturday at 2 pm.|#events #schedule",
-    ];
-    let parse = |rows: &[&str]| {
-        pipe_parse(rows, 5, |p| RagHitRow {
-            id: p[0].into(),
-            rel_path: p[1].into(),
-            citation: p[2].into(),
-            snippet: p[3].into(),
-            tags: p[4].into(),
-        })
-    };
     match mode {
         BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => parse(SAMPLE_ONE),
+        BreakUiMode::One => vec![RagHitRow {
+            id: "rag-n1".into(),
+            rel_path: "juniper-pottery/workshop.md".into(),
+            citation: "workshop.md:L1-L12".into(),
+            snippet: "Updated workshop time: Saturday at 2 pm.".into(),
+            tags: "#events #schedule".into(),
+        }],
         BreakUiMode::WorstCase => vec![
             RagHitRow {
                 id: "rag-w1".into(),
@@ -331,33 +325,30 @@ pub(crate) fn rag_hits_for_mode(mode: BreakUiMode) -> Vec<RagHitRow> {
     }
 }
 
+fn one_or_sample<Row: Clone>(live: &[Row], sample: impl FnOnce() -> Row) -> Vec<Row> {
+    vec![live.first().cloned().unwrap_or_else(sample)]
+}
+
 pub(crate) fn benchmark_receipts_for_mode(
     live: &[BenchmarkReceiptRow],
     mode: BreakUiMode,
 ) -> Vec<BenchmarkReceiptRow> {
-    let sample_one = || BenchmarkReceiptRow {
-        id: "rcpt-nemotron".into(),
-        model_name: "NVIDIA Nemotron-3.5-Decision-8B".into(),
-        suite: "tool-call-v1 (12/12)".into(),
-        headline: "148.2 tok/s · TTFT 118 ms · 6.2 GB".into(),
-        sha256_short: "sha256:8a4f2c91e0b3".into(),
-        submitted: false,
-        verified_signature: true,
-        evidence_tier: "cloak_signed".into(),
-        signer_key_short: Some("ed25519:3c81ab90".into()),
-        permalink: None,
-        is_live: false,
-    };
     match mode {
         BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => {
-            if let Some(first) = live.first() {
-                vec![first.clone()]
-            } else {
-                vec![sample_one()]
-            }
-        }
+        BreakUiMode::One => one_or_sample(live, || BenchmarkReceiptRow {
+            id: "rcpt-nemotron".into(),
+            model_name: "NVIDIA Nemotron-3.5-Decision-8B".into(),
+            suite: "tool-call-v1 (12/12)".into(),
+            headline: "148.2 tok/s · TTFT 118 ms · 6.2 GB".into(),
+            sha256_short: "sha256:8a4f2c91e0b3".into(),
+            submitted: false,
+            verified_signature: true,
+            evidence_tier: "cloak_signed".into(),
+            signer_key_short: Some("ed25519:3c81ab90".into()),
+            permalink: None,
+            is_live: false,
+        }),
         BreakUiMode::WorstCase => vec![BenchmarkReceiptRow {
             id: "rcpt-worst".into(),
             model_name: WORST_REPO_ID.into(),
@@ -397,28 +388,21 @@ pub(crate) fn inbox_items_for_mode(
     live: &[LocalInboxEntry],
     mode: BreakUiMode,
 ) -> Vec<LocalInboxEntry> {
-    let sample_one = || LocalInboxEntry {
-        id: "inb-preview-1".into(),
-        title: "Juniper Pottery weekend workshop update".into(),
-        preview: "Saturday wheel-throwing workshop moved from 10 am to 2 pm.".into(),
-        content: "Saturday wheel-throwing workshop moved from 10 am to 2 pm.".into(),
-        source_label: "note".into(),
-        status: "Inbox",
-        created_at: "Preview".into(),
-        promoted: false,
-        promoted_to: Vec::new(),
-        is_live: false,
-    };
     match mode {
         BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => {
-            if let Some(first) = live.first() {
-                vec![first.clone()]
-            } else {
-                vec![sample_one()]
-            }
-        }
+        BreakUiMode::One => one_or_sample(live, || LocalInboxEntry {
+            id: "inb-preview-1".into(),
+            title: "Juniper Pottery weekend workshop update".into(),
+            preview: "Saturday wheel-throwing workshop moved from 10 am to 2 pm.".into(),
+            content: "Saturday wheel-throwing workshop moved from 10 am to 2 pm.".into(),
+            source_label: "note".into(),
+            status: "Inbox",
+            created_at: "Preview".into(),
+            promoted: false,
+            promoted_to: Vec::new(),
+            is_live: false,
+        }),
         BreakUiMode::WorstCase => vec![
             LocalInboxEntry {
                 id: "inb-w1".into(),
@@ -463,24 +447,17 @@ pub(crate) fn inbox_items_for_mode(
 }
 
 pub(crate) fn snapshots_for_mode(live: &[SnapshotRow], mode: BreakUiMode) -> Vec<SnapshotRow> {
-    let sample_one = || SnapshotRow {
-        id: "snap-preview-1".into(),
-        kind: "Combined",
-        label: "Sample workspace checkpoint".into(),
-        sha256_short: "a1b2c3d4e5f60718".into(),
-        created_at: "Preview".into(),
-        bytes: 12_480,
-    };
     match mode {
         BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => {
-            if let Some(first) = live.first() {
-                vec![first.clone()]
-            } else {
-                vec![sample_one()]
-            }
-        }
+        BreakUiMode::One => one_or_sample(live, || SnapshotRow {
+            id: "snap-preview-1".into(),
+            kind: "Combined",
+            label: "Sample workspace checkpoint".into(),
+            sha256_short: "a1b2c3d4e5f60718".into(),
+            created_at: "Preview".into(),
+            bytes: 12_480,
+        }),
         BreakUiMode::WorstCase => vec![SnapshotRow {
             id: "snap-worst".into(),
             kind: "Combined",
@@ -503,43 +480,32 @@ pub(crate) fn snapshots_for_mode(live: &[SnapshotRow], mode: BreakUiMode) -> Vec
 }
 
 pub(crate) fn media_items_for_mode(mode: BreakUiMode) -> Vec<MediaItemRow> {
-    let mk = |id: &str, filename: String, kind: &'static str, summary: String, size_bytes: u64| {
-        MediaItemRow {
-            id: id.into(),
-            filename,
-            kind,
-            summary,
-            size_bytes,
-        }
-    };
     match mode {
         BreakUiMode::Normal | BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => vec![mk(
-            "med-n1",
-            "workshop-flyer.png".into(),
-            "Image · OCR",
-            "Detected: Saturday Workshop 2 pm".into(),
-            1_840_000,
-        )],
-        BreakUiMode::WorstCase => vec![mk(
-            "med-w1",
-            format!("IMG_20261216_{WORST_LONG_NAME}_v12.heic"),
-            "Image · Vision",
-            format!("Local caption referencing {WORST_EMAIL} and {WORST_URL}."),
-            1_450_220_000,
-        )],
+        BreakUiMode::One => vec![MediaItemRow {
+            id: "med-n1".into(),
+            filename: "workshop-flyer.png".into(),
+            kind: "Image · OCR",
+            summary: "Detected: Saturday Workshop 2 pm".into(),
+            size_bytes: 1_840_000,
+        }],
+        BreakUiMode::WorstCase => vec![MediaItemRow {
+            id: "med-w1".into(),
+            filename: format!("IMG_20261216_{WORST_LONG_NAME}_v12.heic"),
+            kind: "Image · Vision",
+            summary: format!("Local caption referencing {WORST_EMAIL} and {WORST_URL}."),
+            size_bytes: 1_450_220_000,
+        }],
         BreakUiMode::Huge => (0..1_284usize)
-            .map(|i| {
-                mk(
-                    &format!("med-huge-{i:04}"),
-                    format!("local-capture-{i:04}.png"),
-                    pick(i % 2 == 0, "Image · OCR", "Audio · Transcript"),
-                    format!(
-                        "On-device indexed media entry #{} (zero cloud uploads).",
-                        i + 1
-                    ),
-                    512_000 + (i as u64 * 4_096),
-                )
+            .map(|index| MediaItemRow {
+                id: format!("med-huge-{index:04}"),
+                filename: format!("local-capture-{index:04}.png"),
+                kind: pick(index % 2 == 0, "Image · OCR", "Audio · Transcript"),
+                summary: format!(
+                    "On-device indexed media entry #{} (zero cloud uploads).",
+                    index + 1
+                ),
+                size_bytes: 512_000 + (index as u64 * 4_096),
             })
             .collect(),
     }
@@ -594,23 +560,16 @@ pub(crate) fn websites_for_mode(
     live: &[(String, String, String)],
     mode: BreakUiMode,
 ) -> Vec<(String, String, String)> {
-    let sample_one = || {
-        (
-            "https://docs.python.org/3.12/".into(),
-            "Python 3.12 Library Reference".into(),
-            "Saved offline · 142 pages · searchable".into(),
-        )
-    };
     match mode {
         BreakUiMode::Normal => live.to_vec(),
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::One => {
-            if let Some(first) = live.first() {
-                vec![first.clone()]
-            } else {
-                vec![sample_one()]
-            }
-        }
+        BreakUiMode::One => one_or_sample(live, || {
+            (
+                "https://docs.python.org/3.12/".into(),
+                "Python 3.12 Library Reference".into(),
+                "Saved offline · 142 pages · searchable".into(),
+            )
+        }),
         BreakUiMode::WorstCase => vec![
             (
                 WORST_URL.into(),
@@ -642,69 +601,53 @@ pub(crate) fn apply_packs_break_ui(
     live: Vec<CategorizedOfflinePack>,
     mode: BreakUiMode,
 ) -> Vec<CategorizedOfflinePack> {
-    let mk = |id: &str,
-              group,
-              name: String,
-              summary: String,
-              url: &str,
-              c: (usize, usize),
-              sz: &str,
-              f: (bool, bool)| {
-        CategorizedOfflinePack {
-            id: id.into(),
-            group,
-            name,
-            summary,
-            source_url: url.into(),
-            installed_files: c.0,
-            total_files: c.1,
-            size_label: sz.into(),
-            requires_tor: f.0,
-            searchable: f.1,
-        }
-    };
     match mode {
         BreakUiMode::Normal => live,
         BreakUiMode::Empty => Vec::new(),
         BreakUiMode::One => live.into_iter().take(1).collect(),
         BreakUiMode::WorstCase => vec![
-            mk(
-                "worst-pack-local",
-                OfflinePackGroup::LocalAi,
-                format!("Offline Pack · {WORST_LONG_NAME}"),
-                format!("Stress pack for {WORST_EMAIL}."),
-                WORST_URL,
-                (1, 12),
-                "48.6 GB",
-                (false, true),
-            ),
-            mk(
-                "worst-pack-tor",
-                OfflinePackGroup::PrivateMoneyTor,
-                "Private Money Prover Pack (Strict Tor)".into(),
-                "Tor-only proving bundle separate from Local AI.".into(),
-                WORST_URL,
-                (0, 3),
-                "244 MB",
-                (true, false),
-            ),
+            CategorizedOfflinePack {
+                id: "worst-pack-local".into(),
+                group: OfflinePackGroup::LocalAi,
+                name: format!("Offline Pack · {WORST_LONG_NAME}"),
+                summary: format!("Stress pack for {WORST_EMAIL}."),
+                source_url: WORST_URL.into(),
+                installed_files: 1,
+                total_files: 12,
+                size_label: "48.6 GB".into(),
+                requires_tor: false,
+                searchable: true,
+            },
+            CategorizedOfflinePack {
+                id: "worst-pack-tor".into(),
+                group: OfflinePackGroup::PrivateMoneyTor,
+                name: "Private Money Prover Pack (Strict Tor)".into(),
+                summary: "Tor-only proving bundle separate from Local AI.".into(),
+                source_url: WORST_URL.into(),
+                installed_files: 0,
+                total_files: 3,
+                size_label: "244 MB".into(),
+                requires_tor: true,
+                searchable: false,
+            },
         ],
         BreakUiMode::Huge => (0..1_284usize)
-            .map(|i| {
-                let g = OfflinePackGroup::ALL[i % 3];
-                mk(
-                    &format!("huge-pack-{i:04}"),
-                    g,
-                    format!("Offline Pack #{:04} ({})", i + 1, g.title()),
-                    "Virtualized offline pack stress row.".into(),
-                    &format!("https://github.com/regents-ai/cloak/releases/tag/pack-{i:04}"),
-                    (usize::from(i % 7 == 0), 3),
-                    &format!("{} MB", 24 + (i % 400)),
-                    (
-                        g == OfflinePackGroup::PrivateMoneyTor,
-                        g == OfflinePackGroup::LocalAi,
+            .map(|index| {
+                let group = OfflinePackGroup::ALL[index % 3];
+                CategorizedOfflinePack {
+                    id: format!("huge-pack-{index:04}"),
+                    group,
+                    name: format!("Offline Pack #{:04} ({})", index + 1, group.title()),
+                    summary: "Virtualized offline pack stress row.".into(),
+                    source_url: format!(
+                        "https://github.com/regents-ai/cloak/releases/tag/pack-{index:04}"
                     ),
-                )
+                    installed_files: usize::from(index % 7 == 0),
+                    total_files: 3,
+                    size_label: format!("{} MB", 24 + (index % 400)),
+                    requires_tor: group == OfflinePackGroup::PrivateMoneyTor,
+                    searchable: group == OfflinePackGroup::LocalAi,
+                }
             })
             .collect(),
     }

@@ -12,7 +12,9 @@ use crate::domains::types::{
 };
 use crate::domains::wallet_review::custody_bridge::{OWNED_CLIPBOARD_MARKER, wipe_string};
 use crate::domains::workspace_agent::runtime::OffRuntimeServiceHandle;
-use crate::service::{DesktopService, broadcast_event, profile_to_wire, wire_to_profile};
+use crate::service::{
+    DesktopService, ServiceInner, broadcast_event, profile_to_wire, wire_to_profile,
+};
 use uuid::Uuid;
 
 struct OsAuthInProgressGuard<'a> {
@@ -40,23 +42,71 @@ impl Drop for OsAuthInProgressGuard<'_> {
         }
         if let Ok(mut g) = self.service.inner.lock() {
             g.os_auth_in_progress = false;
-            let seq = g.ledger.last_audit_seq().unwrap_or(0);
-            let sgen = g.meta.service_generation;
-            let locked = g.meta.locked;
-            let reason = g.meta.lock_reason.clone();
-            broadcast_event(
-                &mut g,
-                ServiceEvent {
-                    seq,
-                    service_generation: sgen,
-                    kind: ServiceEventKind::LifecycleChanged {
-                        locked,
-                        reason,
-                        os_auth_in_progress: false,
-                    },
-                },
-            );
+            g.broadcast_presence();
         }
+    }
+}
+
+impl ServiceInner {
+    fn broadcast_current(&mut self, kind: ServiceEventKind) {
+        let event = ServiceEvent {
+            seq: self.ledger.last_audit_seq().unwrap_or(0),
+            service_generation: self.meta.service_generation,
+            kind,
+        };
+        broadcast_event(self, event);
+    }
+
+    fn broadcast_presence(&mut self) {
+        self.broadcast_current(ServiceEventKind::LifecycleChanged {
+            locked: self.meta.locked,
+            reason: self.meta.lock_reason.clone(),
+            os_auth_in_progress: self.os_auth_in_progress,
+        });
+    }
+
+    fn audit_system(&mut self, kind: &str, message: &str) {
+        let _ = self.ledger.record_audit("system", 0, kind, message);
+    }
+
+    fn save_lifecycle_meta(&mut self) -> Result<(), ServiceError> {
+        self.ledger.save_meta(&self.meta)?;
+        self.ledger_was_fresh = false;
+        Ok(())
+    }
+
+    fn invalidate_presence(&mut self) {
+        self.presence_lock_epoch = self.presence_lock_epoch.saturating_add(1);
+        self.pending_presence_nonces.clear();
+    }
+
+    fn unlock_session(&mut self) -> Result<(), ServiceError> {
+        self.meta.locked = false;
+        self.meta.lock_reason = None;
+        self.meta.service_generation = self.meta.service_generation.saturating_add(1);
+        self.invalidate_presence();
+        self.save_lifecycle_meta()?;
+        let live_gen = self.meta.service_generation;
+        self.audit_system(
+            "session_unlocked",
+            &format!("Fresh authorized session started at gen {live_gen}."),
+        );
+        Ok(())
+    }
+
+    fn claimed_attempt_ids(&self) -> Result<Vec<String>, ServiceError> {
+        Ok(self
+            .ledger
+            .list_attempts()?
+            .into_iter()
+            .filter(|attempt| {
+                matches!(
+                    attempt.stage.as_str(),
+                    "dispatch_claimed" | "submitted" | "outcome_unknown"
+                )
+            })
+            .map(|attempt| attempt.attempt_id)
+            .collect())
     }
 }
 
@@ -82,21 +132,22 @@ impl DesktopService {
         if generation < g.meta.service_generation {
             return false;
         }
-        let seq = g.ledger.last_audit_seq().unwrap_or(0);
-        let sgen = g.meta.service_generation;
-        broadcast_event(
-            &mut g,
-            ServiceEvent {
-                seq,
-                service_generation: sgen,
-                kind: ServiceEventKind::ProgressCoalesced {
-                    proposal_id: proposal_id.to_owned(),
-                    percent: percent.min(100),
-                    generation,
-                },
-            },
-        );
+        g.broadcast_current(ServiceEventKind::ProgressCoalesced {
+            proposal_id: proposal_id.to_owned(),
+            percent: percent.min(100),
+            generation,
+        });
         true
+    }
+
+    fn presence_authorized(&self, inner: &ServiceInner, evidence: &PresenceEvidence) -> bool {
+        evidence.is_authorized_for(
+            self.owner_principal_id,
+            &self.device_id,
+            inner.meta.service_generation,
+            inner.presence_lock_epoch,
+            inner.fixture_mode,
+        )
     }
 
     /// Runs OS owner presence verification off any service lock and issues a fresh,
@@ -127,22 +178,7 @@ impl DesktopService {
                 return Ok(PresenceEvidence::simulated_verified(expected_generation));
             }
             g.os_auth_in_progress = true;
-            let seq = g.ledger.last_audit_seq().unwrap_or(0);
-            let sgen = g.meta.service_generation;
-            let locked = g.meta.locked;
-            let lock_reason = g.meta.lock_reason.clone();
-            broadcast_event(
-                &mut g,
-                ServiceEvent {
-                    seq,
-                    service_generation: sgen,
-                    kind: ServiceEventKind::LifecycleChanged {
-                        locked,
-                        reason: lock_reason,
-                        os_auth_in_progress: true,
-                    },
-                },
-            );
+            g.broadcast_presence();
             g.presence_lock_epoch
         };
 
@@ -162,58 +198,47 @@ impl DesktopService {
         g.os_auth_in_progress = false;
         let live_gen = g.meta.service_generation;
         let live_lock_epoch = g.presence_lock_epoch;
-        let fixture_mode = g.fixture_mode;
         let outcome = match auth_res {
-            Ok(payload) => {
+            Ok(payload)
                 if !payload.verified
                     || payload.auth_generation != live_gen
                     || live_lock_epoch != start_lock_epoch
-                    || payload.nonce != nonce
-                {
-                    let _ = g.ledger.record_audit(
-                        "system",
-                        0,
-                        "stale_os_auth_discarded",
-                        &format!(
-                            "Discarded stale OS presence for gen {} (live gen {live_gen}).",
-                            payload.auth_generation
-                        ),
-                    );
-                    Err(ServiceError::PresenceFailed(format!(
-                        "Owner authentication completed for stale session gen {} (live gen {live_gen}).",
+                    || payload.nonce != nonce =>
+            {
+                g.audit_system(
+                    "stale_os_auth_discarded",
+                    &format!(
+                        "Discarded stale OS presence for gen {} (live gen {live_gen}).",
                         payload.auth_generation
-                    )))
-                } else {
-                    let ev = PresenceEvidence::from_platform_payload(
-                        self.owner_principal_id,
-                        &self.device_id,
-                        &nonce,
-                        live_lock_epoch,
-                        payload,
-                    );
-                    if ev.is_authorized_for(
-                        self.owner_principal_id,
-                        &self.device_id,
-                        live_gen,
-                        live_lock_epoch,
-                        fixture_mode,
-                    ) {
-                        if g.pending_presence_nonces.len() >= 32 {
-                            g.pending_presence_nonces.clear();
-                        }
-                        g.pending_presence_nonces.insert(ev.nonce.clone());
-                        Ok(ev)
-                    } else {
-                        Err(ServiceError::PresenceFailed(
-                            "Owner presence evidence was not valid for this session.".into(),
-                        ))
+                    ),
+                );
+                Err(ServiceError::PresenceFailed(format!(
+                    "Owner authentication completed for stale session gen {} (live gen {live_gen}).",
+                    payload.auth_generation
+                )))
+            }
+            Ok(payload) => {
+                let evidence = PresenceEvidence::from_platform_payload(
+                    self.owner_principal_id,
+                    &self.device_id,
+                    &nonce,
+                    live_lock_epoch,
+                    payload,
+                );
+                if self.presence_authorized(&g, &evidence) {
+                    if g.pending_presence_nonces.len() >= 32 {
+                        g.pending_presence_nonces.clear();
                     }
+                    g.pending_presence_nonces.insert(evidence.nonce.clone());
+                    Ok(evidence)
+                } else {
+                    Err(ServiceError::PresenceFailed(
+                        "Owner presence evidence was not valid for this session.".into(),
+                    ))
                 }
             }
             Err(err) => {
-                let _ = g.ledger.record_audit(
-                    "system",
-                    0,
+                g.audit_system(
                     "os_presence_failed",
                     &format!("Owner presence check did not verify: {err}"),
                 );
@@ -221,21 +246,7 @@ impl DesktopService {
             }
         };
 
-        let seq = g.ledger.last_audit_seq().unwrap_or(0);
-        let locked = g.meta.locked;
-        let lock_reason = g.meta.lock_reason.clone();
-        broadcast_event(
-            &mut g,
-            ServiceEvent {
-                seq,
-                service_generation: live_gen,
-                kind: ServiceEventKind::LifecycleChanged {
-                    locked,
-                    reason: lock_reason,
-                    os_auth_in_progress: false,
-                },
-            },
-        );
+        g.broadcast_presence();
         outcome
     }
 
@@ -272,13 +283,12 @@ impl DesktopService {
         let mut door_action: Option<DoorLifecycleAction> = None;
         let mut custody_teardown_reason: Option<&'static str> = None;
         let mut custody_clear_tor_cache = false;
-        let message: String;
 
-        match event {
+        let message = match event {
             LifecycleEvent::ForegroundLossForOsAuth => {
                 // Differentiate expected OS auth prompt from genuine lock!
                 g.os_auth_in_progress = true;
-                message = "OS presence prompt active; unrelated controls disabled.".into();
+                "OS presence prompt active; unrelated controls disabled.".into()
             }
             LifecycleEvent::OsAuthCompleted {
                 auth_generation,
@@ -286,17 +296,15 @@ impl DesktopService {
             } => {
                 g.os_auth_in_progress = false;
                 if auth_generation != g.meta.service_generation {
-                    let _ = g.ledger.record_audit(
-                        "system",
-                        0,
+                    g.audit_system(
                         "stale_os_auth_discarded",
                         &format!("Discarded stale OS auth result for gen {auth_generation}."),
                     );
-                    message = "Stale OS auth result discarded.".into();
+                    "Stale OS auth result discarded.".into()
                 } else if succeeded {
-                    message = "OS presence completed for active revision.".into();
+                    "OS presence completed for active revision.".into()
                 } else {
-                    message = "OS presence cancelled.".into();
+                    "OS presence cancelled.".into()
                 }
             }
             LifecycleEvent::UnlockWithFreshPresence => {
@@ -306,9 +314,7 @@ impl DesktopService {
                 let allow_fixture_shortcut = false;
 
                 if !allow_fixture_shortcut {
-                    let _ = g.ledger.record_audit(
-                        "system",
-                        0,
+                    g.audit_system(
                         "unlock_rejected_unverified_presence",
                         "Refused unverified unlock request without OS owner presence.",
                     );
@@ -316,35 +322,15 @@ impl DesktopService {
                         "Unlock requires verified OS owner presence.".into(),
                     ));
                 }
-                g.meta.locked = false;
-                g.meta.lock_reason = None;
-                g.meta.service_generation = g.meta.service_generation.saturating_add(1);
-                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
-                g.pending_presence_nonces.clear();
-                let live_gen = g.meta.service_generation;
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
-                let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
-                let _ = g
-                    .ledger
-                    .record_audit("system", 0, "session_unlocked", &unlock_msg);
+                g.unlock_session()?;
                 door_action = Some(DoorLifecycleAction::Unlocked);
-                message = "Unlocked with fresh authorized snapshot.".into();
+                "Unlocked with fresh authorized snapshot.".into()
             }
             LifecycleEvent::UnlockWithVerifiedPresence(presence) => {
-                let authorized = presence.is_authorized_for(
-                    self.owner_principal_id,
-                    &self.device_id,
-                    g.meta.service_generation,
-                    g.presence_lock_epoch,
-                    g.fixture_mode,
-                );
-                let nonce_ok = authorized
+                let nonce_ok = self.presence_authorized(&g, &presence)
                     && (presence.simulated || g.pending_presence_nonces.remove(&presence.nonce));
                 if !nonce_ok {
-                    let _ = g.ledger.record_audit(
-                        "system",
-                        0,
+                    g.audit_system(
                         "unlock_rejected_unverified_presence",
                         "Refused unlock request with unverified, replayed, or stale owner presence.",
                     );
@@ -354,20 +340,9 @@ impl DesktopService {
                         }),
                     ));
                 }
-                g.meta.locked = false;
-                g.meta.lock_reason = None;
-                g.meta.service_generation = g.meta.service_generation.saturating_add(1);
-                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
-                g.pending_presence_nonces.clear();
-                let live_gen = g.meta.service_generation;
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
-                let unlock_msg = format!("Fresh authorized session started at gen {live_gen}.");
-                let _ = g
-                    .ledger
-                    .record_audit("system", 0, "session_unlocked", &unlock_msg);
+                g.unlock_session()?;
                 door_action = Some(DoorLifecycleAction::Unlocked);
-                message = "Unlocked with verified owner presence.".into();
+                "Unlocked with verified owner presence.".into()
             }
             LifecycleEvent::DoorPaused(paused) => {
                 if g.meta.locked {
@@ -377,59 +352,49 @@ impl DesktopService {
                 }
                 g.meta.apps_paused = paused;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
+                g.save_lifecycle_meta()?;
                 door_action = Some(DoorLifecycleAction::DoorPaused(paused));
-                message = if paused {
+                if paused {
                     "Connected Apps paused.".into()
                 } else {
                     "Connected Apps resumed.".into()
-                };
+                }
             }
             LifecycleEvent::TorAvailabilityChanged(avail) => {
                 g.meta.tor_available = avail;
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
+                g.save_lifecycle_meta()?;
                 door_action = Some(DoorLifecycleAction::TorChanged(avail));
-                if !avail {
-                    custody_teardown_reason = Some("Tor route unavailable");
-                    custody_clear_tor_cache = true;
-                }
-                message = if avail {
+                if avail {
                     "Tor route available.".into()
                 } else {
+                    custody_teardown_reason = Some("Tor route unavailable");
+                    custody_clear_tor_cache = true;
                     "Tor route unavailable.".into()
-                };
+                }
             }
             LifecycleEvent::ForkReset { new_instance_gen } => {
                 g.meta.chain_instance_gen = new_instance_gen.clone();
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
-                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
-                g.pending_presence_nonces.clear();
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
-                let _ = g.ledger.record_audit(
-                    "system",
-                    0,
+                g.invalidate_presence();
+                g.save_lifecycle_meta()?;
+                g.audit_system(
                     "fork_reset_detected",
                     &format!("Local chain instance changed to {new_instance_gen}."),
                 );
-                message = format!("Detected local chain fork reset ({new_instance_gen}).");
+                format!("Detected local chain fork reset ({new_instance_gen}).")
             }
             LifecycleEvent::RevokeGrant { grant_id } => {
-                let affected = g.ledger.mark_grant_revoked(&grant_id)?;
-                cancelled_unclaimed = affected;
+                cancelled_unclaimed = g.ledger.mark_grant_revoked(&grant_id)?;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
-                message = format!("Revoked grant {grant_id}.");
+                g.save_lifecycle_meta()?;
+                format!("Revoked grant {grant_id}.")
             }
             LifecycleEvent::RpcCallerDisconnected { proposal_id } => {
                 if let Some(mut att) = g.ledger.latest_attempt_for_proposal(&proposal_id)? {
+                    att.rpc_caller_disconnected = true;
+                    att.updated_at = Utc::now().to_rfc3339();
                     if matches!(att.stage.as_str(), "authorized" | "prepared_in_custody") {
                         att.stage = "cancelled_before_dispatch".into();
-                        att.rpc_caller_disconnected = true;
-                        att.updated_at = Utc::now().to_rfc3339();
                         let mut positions = g.ledger.list_positions()?;
                         let p_hold = format!("hold-principal-{}", att.attempt_id);
                         let f_hold = format!("hold-fee-{}", att.attempt_id);
@@ -447,11 +412,8 @@ impl DesktopService {
                             ),
                         )?;
                         cancelled_unclaimed.push(proposal_id);
-                        message = "Pending caller disconnected before dispatch; cancelled cleanly."
-                            .into();
+                        "Pending caller disconnected before dispatch; cancelled cleanly.".into()
                     } else {
-                        att.rpc_caller_disconnected = true;
-                        att.updated_at = Utc::now().to_rfc3339();
                         g.ledger.upsert_attempt_and_positions(
                             &att,
                             &[],
@@ -463,7 +425,7 @@ impl DesktopService {
                             ),
                         )?;
                         preserved_claimed.push(att.attempt_id);
-                        message = "Caller disconnected after dispatch claim; preserving attempt for reconciliation.".into();
+                        "Caller disconnected after dispatch claim; preserving attempt for reconciliation.".into()
                     }
                 } else if let Some(rec) = g.ledger.get_proposal(&proposal_id)? {
                     if rec.review_state == "awaiting_review" {
@@ -474,9 +436,9 @@ impl DesktopService {
                         )?;
                         cancelled_unclaimed.push(proposal_id);
                     }
-                    message = "Pending request cancelled on caller disconnect.".into();
+                    "Pending request cancelled on caller disconnect.".into()
                 } else {
-                    message = "Caller disconnect recorded.".into();
+                    "Caller disconnect recorded.".into()
                 }
             }
             LifecycleEvent::LeavePrivateFunds
@@ -484,31 +446,21 @@ impl DesktopService {
             | LifecycleEvent::WindowHidden
             | LifecycleEvent::WindowMinimized
             | LifecycleEvent::WindowClosed => {
-                if g.meta.owned_clipboard_token.take().is_some() {
-                    clipboard_cleared = true;
-                }
+                clipboard_cleared = g.meta.owned_clipboard_token.take().is_some();
                 g.meta.locked = true;
-                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
-                g.pending_presence_nonces.clear();
+                g.invalidate_presence();
                 crate::domains::preferences::clear_all_chat_notes(&mut g);
-                g.meta.lock_reason = Some(match event {
+                let reason: String = match event {
                     LifecycleEvent::LeavePrivateFunds => "Locked when leaving Private Funds".into(),
                     LifecycleEvent::RailChanged { ref new_rail } => {
                         format!("Locked after switching rail to {new_rail}")
                     }
                     _ => "Locked when window closed or hid".into(),
-                });
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
-                for att in g.ledger.list_attempts()? {
-                    if matches!(
-                        att.stage.as_str(),
-                        "dispatch_claimed" | "submitted" | "outcome_unknown"
-                    ) {
-                        preserved_claimed.push(att.attempt_id);
-                    }
-                }
-                message = g.meta.lock_reason.clone().unwrap_or_default();
+                };
+                g.meta.lock_reason = Some(reason.clone());
+                g.save_lifecycle_meta()?;
+                preserved_claimed = g.claimed_attempt_ids()?;
+                reason
             }
             LifecycleEvent::SystemSleep
             | LifecycleEvent::ScreenSleep
@@ -544,9 +496,7 @@ impl DesktopService {
                 }
                 hard_locked = true;
                 g.pending_oauth_callbacks.clear();
-                if g.meta.owned_clipboard_token.take().is_some() {
-                    clipboard_cleared = true;
-                }
+                clipboard_cleared = g.meta.owned_clipboard_token.take().is_some();
                 let reason = match event {
                     LifecycleEvent::SystemSleep | LifecycleEvent::ScreenSleep => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
@@ -598,11 +548,9 @@ impl DesktopService {
                 g.meta.lock_reason = Some(reason.clone());
                 g.meta.service_generation = g.meta.service_generation.saturating_add(1);
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
-                g.presence_lock_epoch = g.presence_lock_epoch.saturating_add(1);
-                g.pending_presence_nonces.clear();
+                g.invalidate_presence();
                 crate::domains::preferences::clear_all_chat_notes(&mut g);
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
+                g.save_lifecycle_meta()?;
                 #[cfg(any(test, feature = "fixture-pilot"))]
                 {
                     let new_gen = g.meta.service_generation;
@@ -610,14 +558,7 @@ impl DesktopService {
                         let _ = worker.fence_session(new_gen);
                     }
                 }
-                for att in g.ledger.list_attempts()? {
-                    if matches!(
-                        att.stage.as_str(),
-                        "dispatch_claimed" | "submitted" | "outcome_unknown"
-                    ) {
-                        preserved_claimed.push(att.attempt_id);
-                    }
-                }
+                preserved_claimed = g.claimed_attempt_ids()?;
                 let live_gen = g.meta.service_generation;
                 let live_epoch = g.meta.policy_epoch;
                 let cur_prof = wire_to_profile(&g.meta.security_profile);
@@ -630,10 +571,8 @@ impl DesktopService {
                     paranoid_enabled,
                 );
                 let lock_msg = format!("Hard lock teardown at gen {live_gen} epoch {live_epoch}.");
-                let _ = g
-                    .ledger
-                    .record_audit("system", 0, "hard_lock_teardown", &lock_msg);
-                message = reason;
+                g.audit_system("hard_lock_teardown", &lock_msg);
+                reason
             }
             LifecycleEvent::OfflineEnforced(false) => {
                 if g.meta.locked {
@@ -643,12 +582,11 @@ impl DesktopService {
                 }
                 g.meta.offline_session_enforced = false;
                 g.meta.policy_epoch = g.meta.policy_epoch.saturating_add(1);
-                g.ledger.save_meta(&g.meta)?;
-                g.ledger_was_fresh = false;
+                g.save_lifecycle_meta()?;
                 door_action = Some(DoorLifecycleAction::OfflineChanged(false));
-                message = "Offline Session disabled.".into();
+                "Offline Session disabled.".into()
             }
-        }
+        };
 
         let mut seq = g.ledger.last_audit_seq().unwrap_or(0);
         let sgen = g.meta.service_generation;
@@ -666,12 +604,8 @@ impl DesktopService {
             preserved_claimed_attempts: preserved_claimed,
             message,
         };
-        if locked
-            || cur_profile == SecurityProfile::LocalOnly
-            || cur_offline
-            || door_action.is_some()
-            || custody_teardown_reason.is_some()
-        {
+        let enforce_broker = locked || cur_profile == SecurityProfile::LocalOnly || cur_offline;
+        if enforce_broker || door_action.is_some() || custody_teardown_reason.is_some() {
             drop(g);
             if custody_clear_tor_cache {
                 self.clear_custody_cached_tor();
@@ -679,7 +613,7 @@ impl DesktopService {
             if let Some(reason) = custody_teardown_reason {
                 self.teardown_custody_sidecars(reason);
             }
-            if locked || cur_profile == SecurityProfile::LocalOnly || cur_offline {
+            if enforce_broker {
                 let _ =
                     self.secrets_broker_enforce_policy_or_lock(locked, cur_profile, cur_offline);
             }

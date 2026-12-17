@@ -164,20 +164,21 @@ impl MissingModelRecommendation {
             .iter()
             .find(|f| f.is_weights_gguf())
             .or_else(|| spec.files.first());
-        let download_url = weights_file
-            .map(|f| f.download_url(DEFAULT_HUGGINGFACE_BASE_URL))
-            .unwrap_or_else(|| {
+        let (download_url, sha256_prefix) = if let Some(file) = weights_file {
+            let prefix = &file.sha256[..8.min(file.sha256.len())];
+            (
+                file.download_url(DEFAULT_HUGGINGFACE_BASE_URL),
+                format!("sha256:{prefix}...verified"),
+            )
+        } else {
+            (
                 format!(
-                    "{}/{}/tree/{}",
-                    DEFAULT_HUGGINGFACE_BASE_URL, spec.repo, spec.revision
-                )
-            });
-        let sha256_prefix = weights_file
-            .map(|f| {
-                let prefix = &f.sha256[..8.min(f.sha256.len())];
-                format!("sha256:{prefix}...verified")
-            })
-            .unwrap_or_else(|| "Pinned SHA-256 verified".into());
+                    "{DEFAULT_HUGGINGFACE_BASE_URL}/{}/tree/{}",
+                    spec.repo, spec.revision
+                ),
+                "Pinned SHA-256 verified".into(),
+            )
+        };
         let quant_label = if spec.is_gguf {
             format!("GGUF · {} · Pinned SHA-256", spec.engine)
         } else {
@@ -204,13 +205,11 @@ impl MissingModelRecommendation {
     }
 }
 
-const fn m(
+/// Each model lists context in thousands of tokens, then input and output micro-USD per 1k.
+const fn tool_model(
     id: &'static str,
     display_name: &'static str,
-    context_k: u32,
-    input_micro_usd_per_1k: u64,
-    output_micro_usd_per_1k: u64,
-    supports_tools: bool,
+    (context_k, input_micro_usd_per_1k, output_micro_usd_per_1k): (u32, u64, u64),
 ) -> RouteModelDef {
     RouteModelDef {
         id,
@@ -218,12 +217,12 @@ const fn m(
         context_k,
         input_micro_usd_per_1k,
         output_micro_usd_per_1k,
-        supports_tools,
+        supports_tools: true,
     }
 }
 
 const fn cloud_route(
-    id_group: (&'static str, &'static str),
+    (route_id, provider_group): (&'static str, &'static str),
     display_name: &'static str,
     privacy_label: &'static str,
     destination_host: &'static str,
@@ -232,8 +231,8 @@ const fn cloud_route(
     models: &'static [RouteModelDef],
 ) -> RouteCatalogDef {
     RouteCatalogDef {
-        route_id: id_group.0,
-        provider_group: id_group.1,
+        route_id,
+        provider_group,
         display_name,
         privacy_label,
         destination_host,
@@ -279,13 +278,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         requires_tor: false,
         supports_tools: true,
         privacy_tags: &["Loopback"],
-        models: &[m(
+        models: &[tool_model(
             "ollama:qwen3:8b",
             "Ollama · qwen3:8b (127.0.0.1:11434)",
-            32,
-            0,
-            0,
-            true,
+            (32, 0, 0),
         )],
     },
     RouteCatalogDef {
@@ -298,13 +294,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
             "zkapi.regents.sh (via Tor)",
             "Unlinkable one-time ZK tickets over Tor; upstream host retention varies.",
             &["Unlinkable", "Anon Net"],
-            &[m(
+            &[tool_model(
                 "zkapi:qwen3-235b",
                 "Qwen3 235B (zkAPI)",
-                128,
-                450,
-                1_800,
-                true,
+                (128, 450, 1_800),
             )],
         )
     },
@@ -318,21 +311,15 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
             "The local bridge encrypts prompts for the GPU at bt-api.arcium.com. Arcium tracks usage by account.",
             &["E2EE", "Attested"],
             &[
-                m(
+                tool_model(
                     "blackthorn:qwen4-35b-a3b-bllm",
                     "Qwen4-35B-A3B Abliterated (Blackthorn GPU-CC)",
-                    262,
-                    400,
-                    1_200,
-                    true,
+                    (262, 400, 1_200),
                 ),
-                m(
+                tool_model(
                     "blackthorn:qwen3.8-27b-bllm",
                     "Qwen 3.8 27B Abliterated (Blackthorn GPU-CC)",
-                    262,
-                    300,
-                    900,
-                    true,
+                    (262, 300, 900),
                 ),
             ],
         )
@@ -346,37 +333,25 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         &["Standard"],
         &[
             // Round fractional microdollars up for the picker's per-1k estimates.
-            m(
+            tool_model(
                 "gray:deepseek/deepseek-v4.1-flash",
                 "DeepSeek V4.1 Flash (Gray.ai)",
-                131,
-                174,
-                693,
-                true,
+                (131, 174, 693),
             ),
-            m(
+            tool_model(
                 "gray:anthropic/claude-sonnet-5.5",
                 "Claude Sonnet 5.5 (Gray.ai)",
-                1_000,
-                588,
-                2_940,
-                true,
+                (1_000, 588, 2_940),
             ),
-            m(
+            tool_model(
                 "gray:anthropic/claude-opus-5.5",
                 "Claude Opus 5.5 (Gray.ai)",
-                1_000,
-                1_187,
-                5_933,
-                true,
+                (1_000, 1_187, 5_933),
             ),
-            m(
+            tool_model(
                 "gray:openai/gpt-6.3-astra",
                 "GPT-6.3 Astra (Gray.ai)",
-                400,
-                1_500,
-                6_000,
-                true,
+                (400, 1_500, 6_000),
             ),
         ],
     ),
@@ -388,21 +363,15 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "Whole-body E2EE v4 to attested Intel TDX/GPU enclave; ZDR contract.",
         &["E2EE", "Attested", "ZDR"],
         &[
-            m(
+            tool_model(
                 "near:deepseek-v3.1",
                 "DeepSeek V3.1 (NEAR TEE)",
-                128,
-                400,
-                1_250,
-                true,
+                (128, 400, 1_250),
             ),
-            m(
+            tool_model(
                 "near:glm-5.3-flash",
                 "GLM 5.3 Flash (NEAR TEE)",
-                128,
-                200,
-                600,
-                true,
+                (128, 200, 600),
             ),
         ],
     ),
@@ -413,13 +382,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.venice.ai",
         "Contractual zero retention; Venice proxy sees plaintext over TLS.",
         &["ZDR"],
-        &[m(
+        &[tool_model(
             "venice:llama-3.3-70b",
             "Llama 3.3 70B (Venice Private)",
-            128,
-            350,
-            1_100,
-            true,
+            (128, 350, 1_100),
         )],
     ),
     cloud_route(
@@ -429,13 +395,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "inference.phala.com",
         "Gateway hardware verified locally + signed receipts; ZDR requested.",
         &["Attested", "ZDR"],
-        &[m(
+        &[tool_model(
             "phala:deepseek-v3.2",
             "DeepSeek V3.2 (Phala TEE)",
-            128,
-            350,
-            1_100,
-            true,
+            (128, 350, 1_100),
         )],
     ),
     cloud_route(
@@ -445,13 +408,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "inference.pearlresearch.ai",
         "Prepaid USD balance; supports strict Enterprise EU host pinning.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "pearl:qwen3-coder-480b",
             "Qwen3 Coder 480B (Pearl)",
-            128,
-            450,
-            1_500,
-            true,
+            (128, 450, 1_500),
         )],
     ),
     cloud_route(
@@ -461,13 +421,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.malibu.tech",
         "1M free tokens/day on GLM 5.3 Flash; serving hosts read plaintext.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "malibu:glm-5.3-flash-uncensored",
             "GLM 5.3 Flash Uncensored (Malibu)",
-            128,
-            0,
-            0,
-            true,
+            (128, 0, 0),
         )],
     ),
     RouteCatalogDef {
@@ -479,13 +436,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
             "http://127.0.0.1:8377/v1",
             "Local Antseed P2P buyer proxy; forwards plaintext to remote P2P peers (no API key).",
             &["Standard", "Loopback"],
-            &[m(
+            &[tool_model(
                 "antseed:qwen3-32b",
                 "Antseed P2P Peer (127.0.0.1:8377)",
-                128,
-                0,
-                0,
-                true,
+                (128, 0, 0),
             )],
         )
     },
@@ -496,13 +450,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.surplusintelligence.ai",
         "Strict /zdr route with x-si-require: data.zdr.",
         &["ZDR"],
-        &[m(
+        &[tool_model(
             "surplus:claude-sonnet-4.5:zdr",
             "Claude Sonnet 4.5 (:zdr)",
-            200,
-            3_000,
-            15_000,
-            true,
+            (200, 3_000, 15_000),
         )],
     ),
     cloud_route(
@@ -512,13 +463,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.boundless.computer",
         "Accountless pay-per-prompt in USDC.e; wallet remains linkable.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "tempo:qwen3-235b",
             "Qwen3 235B (Boundless)",
-            128,
-            450,
-            1_800,
-            true,
+            (128, 450, 1_800),
         )],
     ),
     cloud_route(
@@ -528,13 +476,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.pinference.ai",
         "Prime Hosted / Prime Gateway; Cloak local spend cap enforced.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "prime_inference:qwen/qwen3-235b-a22b",
             "Qwen3 235B A22B (Prime Hosted)",
-            131,
-            450,
-            1_800,
-            true,
+            (131, 450, 1_800),
         )],
     ),
     cloud_route(
@@ -544,13 +489,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "openrouter.ai",
         "Supports ZDR pinning (allow_fallbacks: false); check account settings.",
         &["ZDR", "Standard"],
-        &[m(
+        &[tool_model(
             "openrouter:anthropic/claude-sonnet-4.5",
             "Claude Sonnet 4.5 (OpenRouter)",
-            200,
-            3_000,
-            15_000,
-            true,
+            (200, 3_000, 15_000),
         )],
     ),
     cloud_route(
@@ -560,13 +502,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.engy.ai",
         "Certified ZDR (strict 503 if unavailable) + TOPLOC math proof.",
         &["ZDR"],
-        &[m(
+        &[tool_model(
             "engy:deepseek-ai/DeepSeek-V3",
             "DeepSeek V3 (Engy SN53)",
-            131,
-            300,
-            900,
-            true,
+            (131, 300, 900),
         )],
     ),
     cloud_route(
@@ -576,13 +515,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.deepinfra.com",
         "Direct hosted models document ZDR with third-party exceptions.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "deepinfra:Qwen/Qwen3-235B-A22B",
             "Qwen3 235B A22B (DeepInfra)",
-            131,
-            250,
-            950,
-            true,
+            (131, 250, 950),
         )],
     ),
     cloud_route(
@@ -592,13 +528,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.akashml.com",
         "Transient inputs with up to 30-day error-log retention exception.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "akashml:meta-llama/Llama-3.3-70B-Instruct",
             "Llama 3.3 70B (AkashML)",
-            131,
-            200,
-            600,
-            true,
+            (131, 200, 600),
         )],
     ),
     cloud_route(
@@ -608,13 +541,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "llm.chutes.ai",
         "Standard HTTPS active; gateway sees routing & billing metadata.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "chutes:deepseek-ai/DeepSeek-R1-TEE",
             "DeepSeek R1 TEE (Chutes)",
-            131,
-            500,
-            2_000,
-            true,
+            (131, 500, 2_000),
         )],
     ),
     RouteCatalogDef {
@@ -626,14 +556,14 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
             "api.orbio.so",
             "Encrypted to attested enclave; text-only (tools unsupported).",
             &["E2EE", "Attested", "ZDR"],
-            &[m(
-                "orbio_incognito:phala/deepseek/deepseek-v3.2",
-                "DeepSeek V3.2 (Orbio TEE)",
-                131,
-                350,
-                1_100,
-                false,
-            )],
+            &[RouteModelDef {
+                id: "orbio_incognito:phala/deepseek/deepseek-v3.2",
+                display_name: "DeepSeek V3.2 (Orbio TEE)",
+                context_k: 131,
+                input_micro_usd_per_1k: 350,
+                output_micro_usd_per_1k: 1_100,
+                supports_tools: false,
+            }],
         )
     },
     cloud_route(
@@ -643,13 +573,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "api.orbio.so",
         "Standard OAuth gateway over TLS; gateway & host see plaintext.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "orbio_gateway:anthropic/claude-sonnet-4.5",
             "Claude Sonnet 4.5 (Orbio Gateway)",
-            200,
-            3_000,
-            15_000,
-            true,
+            (200, 3_000, 15_000),
         )],
     ),
     cloud_route(
@@ -659,13 +586,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "chat-api.memchat.io",
         "OHTTP hides client IP from enclave; upstream commercial host sees plaintext.",
         &["Anon Net"],
-        &[m(
+        &[tool_model(
             "opengradient_private:anthropic/claude-haiku-4-5",
             "Claude Haiku 4.5 (OG OHTTP)",
-            200,
-            1_000,
-            5_000,
-            true,
+            (200, 1_000, 5_000),
         )],
     ),
     cloud_route(
@@ -675,13 +599,10 @@ pub const ROUTE_CATALOG: &[RouteCatalogDef] = &[
         "ogevmdevnet.opengradient.ai",
         "Pinned TLS + RSA-PSS verification over Base $OPG x402.",
         &["Standard"],
-        &[m(
+        &[tool_model(
             "opengradient_verified:anthropic/claude-haiku-4-5",
             "Claude Haiku 4.5 (OG $OPG)",
-            200,
-            1_000,
-            5_000,
-            true,
+            (200, 1_000, 5_000),
         )],
     ),
 ];
