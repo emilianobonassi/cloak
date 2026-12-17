@@ -1,11 +1,12 @@
-//! Cross-OS confined `tacit-prover` subprocess supervisor and binary integrity verifier.
-//! Enforces SHA-256 verification, symlink/world-writable/size limits, Linux `bubblewrap` +
-//! `setpgid` + `PR_SET_PDEATHSIG` + process-group reaping, Windows Job Object tree reaping,
-//! and bounded ANSI/bidi-scrubbed log capture.
+//! Cross-OS managed `tacit-prover` subprocess supervisor and binary integrity stager.
+//! Enforces required SHA-256 verification, strict basename/ownership/mode checks, `O_NOFOLLOW`
+//! single-fd copy into an owner-only `0700` staging directory (`0500` executable), managed child
+//! spawning (`cloak_core::spawn_managed_child`), Windows Job Object tree reaping, and bounded
+//! ANSI/bidi-scrubbed log capture.
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -14,6 +15,7 @@ use chrono::Utc;
 use cloak_core::security_profile::SecurityProfile;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::{AppError, CloakRuntime};
 
@@ -48,7 +50,7 @@ struct RunningProver {
     binary_sha256: String,
     started_at: String,
     #[cfg(windows)]
-    _job: Option<cloak_core::ProcessJobObject>,
+    job: cloak_core::ProcessJobObject,
 }
 
 struct ProverState {
@@ -124,7 +126,7 @@ fn push_log_line(logs: &Arc<Mutex<VecDeque<String>>>, line: String) {
 }
 
 fn terminate_running(mut proc_slot: RunningProver) {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     unsafe {
         let pgid = -(proc_slot.pid as libc::pid_t);
         let _ = libc::kill(pgid, libc::SIGKILL);
@@ -132,7 +134,7 @@ fn terminate_running(mut proc_slot: RunningProver) {
     let _ = proc_slot.child.kill();
     let _ = proc_slot.child.wait();
     #[cfg(windows)]
-    drop(proc_slot._job);
+    proc_slot.job.terminate_all();
 }
 
 impl TacitRuntime {
@@ -191,14 +193,8 @@ impl TacitRuntime {
     pub(crate) fn on_policy_change(&self, profile: SecurityProfile, offline: bool) {
         let should_stop = {
             let guard = self.prover.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.running.as_ref() {
-                None => false,
-                Some(_) if offline || matches!(profile, SecurityProfile::LocalOnly) => true,
-                Some(r) if r.pool_mining && !matches!(profile, SecurityProfile::PrivateCloud) => {
-                    true
-                }
-                Some(_) => false,
-            }
+            guard.running.is_some()
+                && (offline || !matches!(profile, SecurityProfile::PrivateCloud))
         };
         if should_stop {
             let _ = self.stop_prover();
@@ -215,196 +211,357 @@ fn default_platform_sandbox_summary() -> String {
     {
         let caps = cloak_core::probe_linux_sandbox_capabilities();
         if caps.bwrap_path.is_some() && caps.unprivileged_userns_allowed != Some(false) {
-            "bubblewrap + process-group reaping (loopback 127.0.0.1:47815)".into()
+            "Linux: bubblewrap FS/PID/IPC isolation (no netns) + process-group reaping \
+             (All modes only)"
+                .into()
         } else {
-            "process-group + PR_SET_PDEATHSIG reaping (bubblewrap unavailable or restricted)".into()
+            "Linux: process-group + PR_SET_PDEATHSIG reaping (unsandboxed; All modes only)".into()
         }
     }
     #[cfg(windows)]
     {
-        "Windows Job Object tree reaping (loopback 127.0.0.1:47815)".into()
+        "Windows: Job Object tree reaping (no network/FS sandbox; All modes only)".into()
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        "process-group reaping (loopback 127.0.0.1:47815)".into()
+        "Process-group reaping (unsandboxed; All modes only)".into()
     }
 }
 
-pub(crate) fn verify_prover_binary(
+fn ensure_owner_only_real_dir(dir: &Path, label: &str) -> Result<(), AppError> {
+    if let Ok(meta) = fs::symlink_metadata(dir)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
+        return Err(AppError::Storage(format!(
+            "{label} must be a real directory (symlinks rejected)."
+        )));
+    }
+    cloak_core::storage::make_owner_only_dir(dir)
+        .map_err(|e| AppError::Storage(format!("Could not prepare {label}: {e}")))?;
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| AppError::Storage(format!("Could not inspect {label}: {e}")))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(AppError::Storage(format!(
+            "{label} must remain a real directory."
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_and_stage_prover_binary(
     path: &Path,
-    expected_sha256: Option<&str>,
+    expected_sha256: &str,
+    staging_dir: &Path,
 ) -> Result<(PathBuf, String, u64), AppError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|_| AppError::InvalidInput("Prover binary path was not found.".into()))?;
-    if meta.file_type().is_symlink() {
+    let trimmed = expected_sha256.trim();
+    let clean_expected = trimmed
+        .strip_prefix("sha256:")
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if clean_expected.len() != 64 || !clean_expected.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(AppError::InvalidInput(
-            "Symlinks are rejected for security. Select the real tacit-prover executable.".into(),
+            "Expected SHA-256 checksum is required (64 hexadecimal characters).".into(),
         ));
     }
-    if !meta.is_file() {
-        return Err(AppError::InvalidInput(
-            "Select a regular tacit-prover executable file.".into(),
-        ));
+    let expected_name = if cfg!(windows) {
+        "tacit-prover.exe"
+    } else {
+        "tacit-prover"
+    };
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if file_name != expected_name {
+        return Err(AppError::InvalidInput(format!(
+            "Select the exact {expected_name} executable (got '{file_name}')."
+        )));
     }
-    let size = meta.len();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            AppError::InvalidInput("Prover binary path must include a parent directory.".into())
+        })?;
+
+    #[cfg(unix)]
+    let (mut src, size) = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let parent_meta = fs::symlink_metadata(parent).map_err(|_| {
+            AppError::InvalidInput("Prover binary parent directory was not found.".into())
+        })?;
+        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+            return Err(AppError::InvalidInput(
+                "Prover binary parent directory must be a real directory (not a symlink).".into(),
+            ));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if parent_meta.uid() != euid && parent_meta.uid() != 0 {
+            return Err(AppError::InvalidInput(
+                "Prover binary parent directory must be owned by you or root.".into(),
+            ));
+        }
+        if parent_meta.permissions().mode() & 0o022 != 0 {
+            return Err(AppError::InvalidInput(
+                "Group- or world-writable prover parent directories are rejected.".into(),
+            ));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    AppError::InvalidInput(
+                        "Symlinks are rejected. Select the real tacit-prover executable.".into(),
+                    )
+                } else {
+                    AppError::InvalidInput(format!("Could not open prover binary: {e}"))
+                }
+            })?;
+        let meta = file
+            .metadata()
+            .map_err(|e| AppError::InvalidInput(format!("Could not inspect prover binary: {e}")))?;
+        if !meta.is_file() {
+            return Err(AppError::InvalidInput(
+                "Select a regular tacit-prover executable file.".into(),
+            ));
+        }
+        if meta.uid() != euid && meta.uid() != 0 {
+            return Err(AppError::InvalidInput(
+                "Prover binary must be owned by you or root.".into(),
+            ));
+        }
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(AppError::InvalidInput(
+                "Group- or world-writable prover binaries are rejected.".into(),
+            ));
+        }
+        (file, meta.len())
+    };
+    #[cfg(not(unix))]
+    let (mut src, size) = {
+        let _ = parent;
+        let sym = fs::symlink_metadata(path)
+            .map_err(|_| AppError::InvalidInput("Prover binary path was not found.".into()))?;
+        if sym.file_type().is_symlink() || !sym.is_file() {
+            return Err(AppError::InvalidInput(
+                "Select a regular tacit-prover.exe file (symlinks are rejected).".into(),
+            ));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .open(path)
+            .map_err(|e| AppError::InvalidInput(format!("Could not open prover binary: {e}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| AppError::InvalidInput(format!("Could not inspect prover binary: {e}")))?;
+        (file, meta.len())
+    };
+
     if size == 0 || size > MAX_PROVER_BINARY_BYTES {
         return Err(AppError::InvalidInput(
             "Prover binary must be non-empty and 256 MiB or smaller.".into(),
         ));
     }
+    ensure_owner_only_real_dir(staging_dir, "prover staging dir")?;
+
+    let tmp_path = staging_dir.join(format!(".stage-{}.tmp", Uuid::new_v4().simple()));
+    let mut dst_opts = OpenOptions::new();
+    dst_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        dst_opts.mode(0o600);
+    }
+    let mut dst = dst_opts
+        .open(&tmp_path)
+        .map_err(|e| AppError::Storage(format!("Could not create staged prover file: {e}")))?;
+
+    let copy_res = (|| -> Result<(String, u64), AppError> {
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65_536];
+        let mut copied = 0u64;
+        loop {
+            let n = src.read(&mut buf).map_err(|e| {
+                AppError::InvalidInput(format!("Reading prover binary failed: {e}"))
+            })?;
+            if n == 0 {
+                break;
+            }
+            copied = copied.saturating_add(n as u64);
+            if copied > MAX_PROVER_BINARY_BYTES {
+                return Err(AppError::InvalidInput(
+                    "Prover binary exceeded 256 MiB safety limit while reading.".into(),
+                ));
+            }
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n])
+                .map_err(|e| AppError::Storage(format!("Staging prover binary failed: {e}")))?;
+        }
+        dst.flush()
+            .map_err(|e| AppError::Storage(format!("Flushing staged prover binary failed: {e}")))?;
+        Ok((hex::encode(hasher.finalize()), copied))
+    })();
+    drop(dst);
+
+    let (digest, copied) = match copy_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+    if copied != size {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::InvalidInput(
+            "Prover binary changed size while staging; retry with a stable file.".into(),
+        ));
+    }
+    if digest != clean_expected {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::InvalidInput(format!(
+            "SHA-256 mismatch: expected {}…, got {}….",
+            &clean_expected[..12],
+            &digest[..12]
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o002 != 0 {
-            return Err(AppError::InvalidInput(
-                "World-writable prover binaries are rejected. Restrict file permissions first."
-                    .into(),
-            ));
-        }
-    }
-    let mut file = File::open(path)
-        .map_err(|e| AppError::InvalidInput(format!("Could not read prover binary: {e}")))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 65_536];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| AppError::InvalidInput(format!("Hashing prover binary failed: {e}")))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hex::encode(hasher.finalize());
-    if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-        let clean = exp
-            .strip_prefix("sha256:")
-            .unwrap_or(exp)
-            .to_ascii_lowercase();
-        if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(AppError::InvalidInput(
-                "Expected SHA-256 must be 64 lowercase hex characters.".into(),
-            ));
-        }
-        if digest != clean {
-            return Err(AppError::InvalidInput(format!(
-                "SHA-256 mismatch: expected {}…, got {}….",
-                &clean[..12],
-                &digest[..12]
+        if let Err(e) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o500)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(AppError::Storage(format!(
+                "Could not mark staged prover executable: {e}"
             )));
         }
     }
-    let canonical = fs::canonicalize(path)
-        .map_err(|e| AppError::InvalidInput(format!("Could not resolve binary path: {e}")))?;
-    Ok((canonical, digest, size))
+    let final_name = if cfg!(windows) {
+        format!("tacit-prover-{}.exe", &digest[..16])
+    } else {
+        format!("tacit-prover-{}", &digest[..16])
+    };
+    let final_path = staging_dir.join(final_name);
+    #[cfg(windows)]
+    let _ = fs::remove_file(&final_path);
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Storage(format!(
+            "Could not finalize staged prover binary: {e}"
+        )));
+    }
+    Ok((final_path, digest, copied))
 }
 
-pub(super) fn spawn_confined_prover(
+pub(super) fn spawn_managed_prover(
     rt: &CloakRuntime,
     binary: &Path,
     binary_sha256: String,
     pool_mining: bool,
     payout_address: Option<&str>,
 ) -> Result<TacitProverStatusDto, AppError> {
-    let mut worker_args = vec![
-        "--host".to_string(),
-        "127.0.0.1".to_string(),
-        "--port".to_string(),
-        "47815".to_string(),
-    ];
-    if pool_mining {
-        let payout = payout_address.ok_or_else(|| {
+    let payout = if pool_mining {
+        Some(payout_address.ok_or_else(|| {
             AppError::InvalidInput("Valid payout address required for remote pool mining.".into())
-        })?;
-        worker_args.push("--pool-payout".into());
-        worker_args.push(payout.into());
-    }
+        })?)
+    } else {
+        None
+    };
+    let worker_args = vec!["serve".to_string()];
+
+    // Stop any previous managed instance before spawning so port/file handles are released first.
+    let _ = rt.tacit.stop_prover();
 
     let work_dir = rt.data_dir.join("tacit").join("prover-work");
-    cloak_core::storage::make_owner_only_dir(&work_dir)
-        .map_err(|e| AppError::Storage(format!("Could not prepare prover dir: {e}")))?;
+    let tmp_dir = work_dir.join("tmp");
+    ensure_owner_only_real_dir(&work_dir, "prover work dir")?;
+    ensure_owner_only_real_dir(&tmp_dir, "prover temp dir")?;
 
-    let (mut cmd, sandbox_summary) =
-        build_prover_command(binary, &work_dir, &worker_args, pool_mining);
+    let (mut cmd, sandbox_summary) = build_prover_command(
+        binary,
+        &work_dir,
+        &tmp_dir,
+        &worker_args,
+        pool_mining,
+        payout,
+    );
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let parent_pid = unsafe { libc::getpid() };
-        unsafe {
-            cmd.pre_exec(move || {
-                let _ = libc::setpgid(0, 0);
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    if libc::getppid() != parent_pid {
-                        libc::_exit(1);
-                    }
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = parent_pid;
-                Ok(())
-            });
-        }
-    }
-
-    let mut child = cmd
-        .spawn()
+    let mut child = cloak_core::spawn_managed_child(cmd)
         .map_err(|e| AppError::Runtime(format!("Could not launch tacit-prover: {e}")))?;
     let pid = child.id();
 
     #[cfg(windows)]
-    let job = cloak_core::ProcessJobObject::attach_pid(pid).ok();
+    let job = match cloak_core::ProcessJobObject::attach_pid(pid) {
+        Ok(job) => job,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AppError::Runtime(format!(
+                "Could not attach Windows Job Object to tacit-prover (pid {pid}): {e}"
+            )));
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let proc_slot = RunningProver {
+        child,
+        pid,
+        pool_mining,
+        sandbox_summary: sandbox_summary.clone(),
+        binary_sha256,
+        started_at: Utc::now().to_rfc3339(),
+        #[cfg(windows)]
+        job,
+    };
 
     let logs = {
-        let guard = rt.tacit.prover.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = rt.tacit.prover.lock().unwrap_or_else(|e| e.into_inner());
+        let (live_profile, live_offline) = super::effective_policy(rt);
+        if live_offline || !matches!(live_profile, SecurityProfile::PrivateCloud) {
+            drop(guard);
+            terminate_running(proc_slot);
+            return Err(AppError::SecurityProfileBlocked(
+                "Security profile changed before tacit-prover registered; process terminated."
+                    .into(),
+            ));
+        }
+        if guard.running.is_some() {
+            drop(guard);
+            terminate_running(proc_slot);
+            return Err(AppError::InvalidInput(
+                "Another managed tacit-prover is already running; stop it first.".into(),
+            ));
+        }
+        guard.last_error = None;
+        guard.last_exit_code = None;
+        guard.running = Some(proc_slot);
         Arc::clone(&guard.logs)
     };
+
     if let Ok(mut ring) = logs.lock() {
         ring.clear();
     }
     push_log_line(
         &logs,
-        format!("Started tacit-prover (pid {pid}) under {sandbox_summary}"),
+        format!("Started managed tacit-prover (pid {pid}) under {sandbox_summary}"),
     );
 
-    if let Some(stdout) = child.stdout.take() {
+    if let Some(out) = stdout {
         let logs_out = Arc::clone(&logs);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
                 push_log_line(&logs_out, sanitize_log_line(&line));
             }
         });
     }
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(err) = stderr {
         let logs_err = Arc::clone(&logs);
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
                 push_log_line(&logs_err, sanitize_log_line(&line));
             }
         });
-    }
-
-    let prev = {
-        let mut guard = rt.tacit.prover.lock().unwrap_or_else(|e| e.into_inner());
-        guard.last_error = None;
-        guard.last_exit_code = None;
-        guard.running.replace(RunningProver {
-            child,
-            pid,
-            pool_mining,
-            sandbox_summary,
-            binary_sha256,
-            started_at: Utc::now().to_rfc3339(),
-            #[cfg(windows)]
-            _job: job,
-        })
-    };
-    if let Some(old) = prev {
-        terminate_running(old);
     }
     Ok(rt.tacit.prover_status())
 }
@@ -412,8 +569,10 @@ pub(super) fn spawn_confined_prover(
 fn build_prover_command(
     binary: &Path,
     work_dir: &Path,
+    tmp_dir: &Path,
     worker_args: &[String],
     pool_mining: bool,
+    payout_address: Option<&str>,
 ) -> (Command, String) {
     #[cfg(target_os = "linux")]
     {
@@ -427,16 +586,39 @@ fn build_prover_command(
             );
             if caps.bwrap_path.is_some()
                 && caps.unprivileged_userns_allowed != Some(false)
-                && let (Some(bwrap), Ok(bwrap_args)) = (
+                && let (Some(bwrap), Ok(mut bwrap_args)) = (
                     cloak_core::locate_bwrap_binary(),
                     cloak_core::build_bwrap_args(&policy, binary, worker_args),
                 )
             {
+                let work_s = work_dir.to_string_lossy().into_owned();
+                let tmp_s = tmp_dir.to_string_lossy().into_owned();
+                if let Some(sep) = bwrap_args.iter().position(|a| a == "--") {
+                    let mut extra = vec![
+                        "--chdir".into(),
+                        work_s.clone(),
+                        "--setenv".into(),
+                        "TACIT_PROVER_DIR".into(),
+                        work_s.clone(),
+                        "--setenv".into(),
+                        "HOME".into(),
+                        work_s,
+                        "--setenv".into(),
+                        "TMPDIR".into(),
+                        tmp_s,
+                    ];
+                    if let Some(payout) = payout_address.filter(|_| pool_mining) {
+                        extra.extend(["--setenv".into(), "TACIT_MINE".into(), payout.into()]);
+                    }
+                    bwrap_args.splice(sep..sep, extra);
+                }
                 let mut cmd = Command::new(bwrap);
                 cmd.args(bwrap_args);
                 return (
                     cmd,
-                    "bubblewrap + process-group reaping (loopback 127.0.0.1:47815)".into(),
+                    "Linux: bubblewrap FS/PID/IPC isolation (no netns) + process-group reaping \
+                     (All modes only)"
+                        .into(),
                 );
             }
         }
@@ -444,29 +626,42 @@ fn build_prover_command(
         cmd.env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", work_dir)
-            .env("TMPDIR", work_dir)
+            .env("TMPDIR", tmp_dir)
+            .env("TACIT_PROVER_DIR", work_dir)
             .current_dir(work_dir)
             .args(worker_args);
+        if let Some(payout) = payout_address.filter(|_| pool_mining) {
+            cmd.env("TACIT_MINE", payout);
+        }
         let summary = if pool_mining {
-            "process-group + PR_SET_PDEATHSIG reaping (direct pool mining opted in)".into()
+            "Linux: process-group + PR_SET_PDEATHSIG reaping (unsandboxed; direct pool mining)"
+                .into()
         } else {
-            "process-group + PR_SET_PDEATHSIG reaping (bubblewrap unavailable or restricted)".into()
+            "Linux: process-group + PR_SET_PDEATHSIG reaping (unsandboxed; All modes only)".into()
         };
         (cmd, summary)
     }
     #[cfg(windows)]
     {
         let mut cmd = Command::new(binary);
-        cmd.env_clear().current_dir(work_dir).args(worker_args);
+        cmd.env_clear()
+            .env("HOME", work_dir)
+            .env("TMPDIR", tmp_dir)
+            .env("TACIT_PROVER_DIR", work_dir)
+            .current_dir(work_dir)
+            .args(worker_args);
         for key in ["SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP"] {
             if let Ok(v) = std::env::var(key) {
                 cmd.env(key, v);
             }
         }
+        if let Some(payout) = payout_address.filter(|_| pool_mining) {
+            cmd.env("TACIT_MINE", payout);
+        }
         let summary = if pool_mining {
-            "Windows Job Object tree reaping (direct pool mining opted in)".into()
+            "Windows: Job Object tree reaping (no network/FS sandbox; direct pool mining)".into()
         } else {
-            "Windows Job Object tree reaping (loopback 127.0.0.1:47815)".into()
+            "Windows: Job Object tree reaping (no network/FS sandbox; All modes only)".into()
         };
         (cmd, summary)
     }
@@ -476,12 +671,17 @@ fn build_prover_command(
         cmd.env_clear()
             .env("PATH", "/usr/local/bin:/usr/bin:/bin")
             .env("HOME", work_dir)
+            .env("TMPDIR", tmp_dir)
+            .env("TACIT_PROVER_DIR", work_dir)
             .current_dir(work_dir)
             .args(worker_args);
+        if let Some(payout) = payout_address.filter(|_| pool_mining) {
+            cmd.env("TACIT_MINE", payout);
+        }
         let summary = if pool_mining {
-            "process-group reaping (direct pool mining opted in)".into()
+            "Process-group reaping (unsandboxed; direct pool mining)".into()
         } else {
-            "process-group reaping (loopback 127.0.0.1:47815)".into()
+            "Process-group reaping (unsandboxed; All modes only)".into()
         };
         (cmd, summary)
     }

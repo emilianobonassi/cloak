@@ -7,7 +7,7 @@ const REPO_ROOT = resolve(import.meta.dirname, "../..");
 const LOGOS_DIR = resolve(REPO_ROOT, "windows/public/logos");
 const PROVIDER_LOGOS_TSX = resolve(REPO_ROOT, "windows/src/components/ProviderLogos.tsx");
 
-const FORBIDDEN_PREVIEW_TOKENS = ["aztec"];
+const FORBIDDEN_PREVIEW_TOKENS = ["aztec", "seal"];
 
 test("bundled Windows/Linux logos exist, are compact, and contain zero dev-preview leaks", () => {
   const src = readFileSync(PROVIDER_LOGOS_TSX, "utf8");

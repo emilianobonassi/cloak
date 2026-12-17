@@ -436,6 +436,7 @@ async fn handle_companion_callback(runtime: &Arc<CloakRuntime>, req: &GoCompanio
                     let _ = runtime.shred_kv_cache_internal();
                     runtime.phone_companion.lock_mesh_on_emergency();
                     runtime.phone_companion.shutdown();
+                    runtime.tacit.shutdown();
                     runtime.door_nudge.notify_one();
                 }
                 return (200, None, true);

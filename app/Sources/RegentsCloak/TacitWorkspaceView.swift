@@ -69,7 +69,7 @@ struct TacitWorkspaceView: View {
         }
         .onChange(of: session.selectedTab) { _, next in
             if next == .swarm { session.refreshPreFlight() }
-            if next == .payPQ { session.loadJournal(reconcile: true) }
+            if next == .payPQ { session.loadJournal(reconcile: false) }
         }
         .onChange(of: session.ceremonyTransportOptIn) { _, _ in
             session.refreshPreFlight()
@@ -1151,28 +1151,35 @@ struct TacitWorkspaceView: View {
             if let hash = op.txHash {
                 CaptionNote("Tx: \(Self.shortHex(hash, lead: 12, tail: 8))", font: .caption2.monospaced(), color: .green)
             }
-            if op.phase == .staged || op.phase == .awaitingExecution {
+            if op.phase == .staged || op.phase == .awaitingExecution || op.phase == .submitted {
                 let txBinding = Binding<String>(
                     get: { opTxDrafts[op.opId] ?? "" },
                     set: { opTxDrafts[op.opId] = $0 }
                 )
+                let canConfirm = op.phase == .awaitingExecution || op.phase == .submitted
                 TMFlowLayout(spacing: 6, lineSpacing: 6) {
-                    actionButton("Verify Live Posture", prominent: true, disabled: session.journalBusy) {
-                        session.revalidateOperation(op.opId)
+                    if op.phase == .staged || op.phase == .awaitingExecution {
+                        actionButton("Verify Live Posture", prominent: true, disabled: session.journalBusy) {
+                            session.revalidateOperation(op.opId)
+                        }
                     }
-                    TextField("0x tx hash…", text: txBinding)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.caption2.monospaced())
-                        .frame(minWidth: 140, maxWidth: 220)
-                    actionButton(
-                        "Mark Confirmed",
-                        disabled: session.journalBusy
-                            || (opTxDrafts[op.opId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ) {
-                        session.resolveOperation(op.opId, targetPhase: .confirmed, txHash: opTxDrafts[op.opId])
+                    if canConfirm {
+                        TextField("0x tx hash…", text: txBinding)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption2.monospaced())
+                            .frame(minWidth: 140, maxWidth: 220)
+                        actionButton(
+                            "Mark Confirmed",
+                            disabled: session.journalBusy
+                                || (opTxDrafts[op.opId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ) {
+                            session.resolveOperation(op.opId, targetPhase: .confirmed, txHash: opTxDrafts[op.opId])
+                        }
                     }
-                    actionButton("Cancel", disabled: session.journalBusy) {
-                        session.resolveOperation(op.opId, targetPhase: .cancelled)
+                    if op.phase == .staged || op.phase == .awaitingExecution {
+                        actionButton("Cancel", disabled: session.journalBusy) {
+                            session.resolveOperation(op.opId, targetPhase: .cancelled)
+                        }
                     }
                 }
             }
@@ -1182,7 +1189,7 @@ struct TacitWorkspaceView: View {
 
     private func opPhaseColor(_ phase: StarfishOpPhaseDTO) -> Color {
         switch phase {
-        case .confirmed: .green
+        case .confirmed, .executed: .green
         case .stalePosture, .failed: .red
         case .staged, .awaitingExecution, .submitted: .orange
         case .cancelled: .secondary

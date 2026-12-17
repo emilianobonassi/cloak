@@ -8,11 +8,13 @@ export type StarfishOpKind =
   | "starfishExit"
   | "starfishSuccessorMigration"
   | "erc8810BackupRegister"
+  | "proverLocalLaunch"
   | "proverPoolMiningLaunch";
 export type StarfishOpPhase =
   | "staged"
   | "awaitingExecution"
   | "submitted"
+  | "executed"
   | "confirmed"
   | "cancelled"
   | "failed"
@@ -145,6 +147,7 @@ export interface StarfishOpRecordDto {
   amountHuman: string;
   destination: string;
   memo: string;
+  binarySha256?: string | null;
   approvalBinding: ApprovalBindingV3Dto;
   approvalBindingDigest: string;
   needsReconcileOnReopen: boolean;
@@ -272,6 +275,7 @@ export const OP_KIND_LABELS: Record<StarfishOpKind, string> = {
   starfishExit: "STARFISH Pool Exit",
   starfishSuccessorMigration: "Successor Pool Migration",
   erc8810BackupRegister: "Post-Quantum Backup Registration",
+  proverLocalLaunch: "Local Prover Launch",
   proverPoolMiningLaunch: "Remote Proof-Pool Launch",
 };
 
@@ -295,8 +299,29 @@ export function isNonZeroBytes32Hex(raw: string): boolean {
   return /[1-9a-fA-F]/.test(s.slice(2));
 }
 
+export function normalizeSha256Hex(raw: string): string {
+  const s = raw.trim();
+  const body = s.startsWith("sha256:") ? s.slice(7) : s;
+  return body.toLowerCase();
+}
+
+export function isValidSha256Hex(raw: string): boolean {
+  return /^[0-9a-f]{64}$/.test(normalizeSha256Hex(raw));
+}
+
+export function isValidProverBasename(rawPath: string): boolean {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const parts = trimmed.split(/[/\\]/);
+  const base = parts[parts.length - 1] ?? "";
+  return base === "tacit-prover" || base === "tacit-prover.exe";
+}
+
 export function computeProverBlockers(opts: {
   binaryPath: string;
+  expectedSha256: string;
   networkBlocked: boolean;
   clearnetAllowed: boolean;
   poolMiningOptIn: boolean;
@@ -306,16 +331,27 @@ export function computeProverBlockers(opts: {
   const out: string[] = [];
   if (!opts.binaryPath.trim()) {
     out.push("Choose your local tacit-prover binary to verify its SHA-256 hash.");
+  } else if (!isValidProverBasename(opts.binaryPath)) {
+    out.push("Binary filename must be exactly tacit-prover or tacit-prover.exe.");
+  }
+  if (!isValidSha256Hex(opts.expectedSha256)) {
+    out.push("Enter the required 64-hex expected SHA-256 checksum for this binary.");
   }
   if (opts.networkBlocked) {
     out.push("Switch out of Local only / Offline mode to start managed proving.");
+  } else if (!opts.clearnetAllowed) {
+    out.push(
+      "Switch to All modes — Anon only blocks managed proving on Windows/Linux until "
+      + "loopback-only network isolation is available.",
+    );
   }
-  if (opts.poolMiningOptIn && !opts.clearnetAllowed) {
-    out.push("Remote pool mining needs All modes — uncheck pool mining for local-only proving.");
-  } else if (opts.poolMiningOptIn && !isNonZeroAddressHex(opts.payoutAddress)) {
+  if (opts.poolMiningOptIn && !isNonZeroAddressHex(opts.payoutAddress)) {
     out.push("Enter a valid non-zero 0x Ethereum payout address for remote pool mining.");
-  } else if (opts.poolMiningOptIn && !opts.hasApprovalOp) {
-    out.push("Stage a Remote Proof-Pool Launch approval below before connecting to a remote pool.");
+  } else if (!opts.hasApprovalOp) {
+    const label = opts.poolMiningOptIn ? "Remote Proof-Pool Launch" : "Local Prover Launch";
+    out.push(
+      `Stage a matching ${label} approval (bound to this SHA-256) in PQ Backup & Journal first.`,
+    );
   }
   return out;
 }

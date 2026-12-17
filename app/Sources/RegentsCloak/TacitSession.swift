@@ -149,6 +149,7 @@ enum StarfishOpKindDTO: String, CaseIterable, Identifiable, Codable, Sendable {
     case starfishExit
     case starfishSuccessorMigration
     case erc8810BackupRegister
+    case proverLocalLaunch
     case proverPoolMiningLaunch
 
     var id: Self { self }
@@ -160,6 +161,7 @@ enum StarfishOpKindDTO: String, CaseIterable, Identifiable, Codable, Sendable {
         case .starfishExit: "STARFISH Pool Exit"
         case .starfishSuccessorMigration: "Successor Pool Migration"
         case .erc8810BackupRegister: "Post-Quantum Backup Registration"
+        case .proverLocalLaunch: "Local Prover Launch"
         case .proverPoolMiningLaunch: "Remote Proof-Pool Launch"
         }
     }
@@ -169,6 +171,7 @@ enum StarfishOpPhaseDTO: String, Codable, Equatable, Sendable {
     case staged
     case awaitingExecution
     case submitted
+    case executed
     case confirmed
     case cancelled
     case failed
@@ -230,6 +233,7 @@ struct StarfishOpRecordDTO: Decodable, Equatable, Sendable, Identifiable {
     let amountHuman: String
     let destination: String
     let memo: String
+    let binarySha256: String?
     let approvalBinding: StarfishApprovalBindingDTO
     let approvalBindingDigest: String
     let needsReconcileOnReopen: Bool
@@ -445,6 +449,7 @@ final class TacitPreviewSession {
     var stageOpMemo = ""
     var vaultNoteFilter = ""
     @ObservationIgnored private var paneVisible = false
+    @ObservationIgnored private var hasReconciledJournalThisLaunch = false
     @ObservationIgnored private var journalRunID: UInt64 = 0
     @ObservationIgnored private var journalTask: Task<Void, Never>?
 
@@ -504,7 +509,7 @@ final class TacitPreviewSession {
                     if case .unavailable = self.proverState { self.proverState = .unchecked }
                     if case .failed = self.managedWorkerState { self.managedWorkerState = .stopped }
                     self.refreshPreFlight()
-                    self.loadJournal(reconcile: true)
+                    self.loadJournal(reconcile: false)
                 }
             },
             stopForQuit: { [weak self] in
@@ -552,11 +557,16 @@ final class TacitPreviewSession {
         if visible {
             ensureRegistryLoaded()
             refreshPreFlight()
-            loadJournal(reconcile: true)
+            let shouldReconcile = !hasReconciledJournalThisLaunch
+            hasReconciledJournalThisLaunch = true
+            loadJournal(reconcile: shouldReconcile)
         } else {
             if vanityState.isMining {
                 stopVanityMining(clearResult: false)
             }
+            cancelLiveRefresh()
+            cancelPQCoverageCheck()
+            cancelJournalTask()
             cancelProverProbe()
         }
     }
@@ -566,11 +576,22 @@ final class TacitPreviewSession {
         activePanel?.cancel(nil)
         cancelLiveRefresh()
         cancelPQCoverageCheck()
+        cancelJournalTask()
         cancelProverProbe()
         cancelArchiveVerification()
         stopVanityMining(clearResult: true)
         stopManagedWorker(resetState: true)
         torLauncher.stop()
+
+        journalView = nil
+        journalBusy = false
+        journalError = nil
+        stageOpKind = .starfishExit
+        stageOpAsset = .eth
+        stageOpAmount = ""
+        stageOpDestination = ""
+        stageOpMemo = ""
+        vaultNoteFilter = ""
 
         selectedTab = .starfish
         liveState = .idle
@@ -1227,6 +1248,27 @@ final class TacitPreviewSession {
             return
         }
 
+        let poolMining = proverPoolMiningOptIn
+        let matchingPoolOp: StarfishOpRecordDTO?
+        if poolMining {
+            matchingPoolOp = (journalView?.journal.operations ?? []).first { op in
+                op.kind == .proverPoolMiningLaunch
+                    && (op.phase == .staged || op.phase == .awaitingExecution)
+                    && !op.needsReconcileOnReopen
+                    && op.destination.caseInsensitiveCompare(payout) == .orderedSame
+                    && op.binarySha256?.lowercased() == binary.sha256Hex.lowercased()
+            }
+            if matchingPoolOp == nil {
+                managedWorkerState = .failed(
+                    "Stage a Remote Proof-Pool Launch approval matching this payout address "
+                        + "and binary SHA-256 first."
+                )
+                return
+            }
+        } else {
+            matchingPoolOp = nil
+        }
+
         let workDir = managedSwarmRoot.appending(path: "prover-home")
         var env: [String: String] = [
             "PATH": "/usr/bin:/bin",
@@ -1234,22 +1276,131 @@ final class TacitPreviewSession {
             "TMPDIR": workDir.appending(path: "tmp").path,
             "TACIT_PROVER_DIR": workDir.path,
         ]
-        if proverPoolMiningOptIn { env["TACIT_MINE"] = payout }
-        launchVerifiedWorker(
-            binary: binary,
-            arguments: ["serve"],
-            workDirectory: workDir,
-            sandboxPolicy: TacitSwarmSandboxPolicy.forProver(
-                port: TacitBinaryPins.proverLoopbackPort,
-                allowPoolHTTPS: proverPoolMiningOptIn
-            ),
-            environment: env,
-            usesClearnet: proverPoolMiningOptIn,
-            sandboxSummary: proverPoolMiningOptIn
-                ? "sandbox-exec: localhost:47815 + HTTPS pool (443)"
-                : "sandbox-exec: loopback localhost:47815 only",
-            sleepReason: "Regents Cloak sandboxed tacit-prover"
-        )
+        if poolMining { env["TACIT_MINE"] = payout }
+        let finalEnv = env
+        let dir = Launch.layout.support.path
+
+        workerRunID &+= 1
+        let runID = workerRunID
+        managedWorkerState = .starting(.prover)
+
+        struct StageLocalReq: Encodable, Sendable {
+            let dataDir: String
+            let kind: StarfishOpKindDTO
+            let asset: String
+            let amountHuman: String
+            let destination: String
+            let memo: String
+            let securityProfile: SecurityProfile
+            let offlineSessionEnforced: Bool
+            let approvingPrincipalId: String
+            let approvingDeviceId: String
+            let binarySha256: String
+        }
+        struct StageLocalRes: Decodable, Sendable {
+            let operation: StarfishOpRecordDTO
+            let view: StarfishJournalViewDTO
+        }
+        struct ConsumeReq: Encodable, Sendable {
+            let dataDir: String
+            let opId: String
+            let expectedKind: StarfishOpKindDTO
+            let expectedDestination: String
+            let expectedBinarySha256: String
+            let securityProfile: SecurityProfile
+            let offlineSessionEnforced: Bool
+        }
+        struct ConsumeRes: Decodable, Sendable {
+            let view: StarfishJournalViewDTO
+        }
+
+        workerTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let authReason = poolMining
+                    ? "Authenticate to launch tacit-prover with remote pool mining to \(payout)."
+                    : "Authenticate to launch sandboxed local tacit-prover."
+                try await OwnerAuth.authenticateForSigning(reason: authReason, bypassGrace: true)
+                guard self.workerRunID == runID, !Task.isCancelled else { return }
+                await self.observeLivePolicyEpoch()
+                guard self.workerRunID == runID, !Task.isCancelled else { return }
+                let liveProfile = AppSettings.standard.effectiveSecurityProfile
+                let liveOffline = AppSettings.standard.offlineSessionEnforced
+                guard !self.isNetworkBlocked else {
+                    self.managedWorkerState = .failed(
+                        "Managed prover is paused while Local only / Offline mode is active."
+                    )
+                    return
+                }
+                if poolMining && !self.isClearnetAllowed {
+                    self.managedWorkerState = .failed(
+                        "Security profile changed — remote pool mining requires All modes."
+                    )
+                    return
+                }
+                let expectedKind: StarfishOpKindDTO = poolMining
+                    ? .proverPoolMiningLaunch
+                    : .proverLocalLaunch
+                let expectedDest = poolMining ? payout : "tacit-local-prover"
+                let opId: String
+                if let existing = matchingPoolOp {
+                    opId = existing.opId
+                } else {
+                    let principalID = self.persistentOwnerPrincipalID
+                    let staged: StageLocalRes = try await CloakFFI.invokeDetached(
+                        "starfish.journal_stage_op",
+                        params: StageLocalReq(
+                            dataDir: dir,
+                            kind: .proverLocalLaunch,
+                            asset: "ETH",
+                            amountHuman: "0",
+                            destination: expectedDest,
+                            memo: "Managed local prover launch",
+                            securityProfile: liveProfile,
+                            offlineSessionEnforced: liveOffline,
+                            approvingPrincipalId: principalID.uuidString,
+                            approvingDeviceId: "cloak-macos",
+                            binarySha256: binary.sha256Hex
+                        )
+                    )
+                    guard self.workerRunID == runID, !Task.isCancelled else { return }
+                    self.journalView = staged.view
+                    opId = staged.operation.opId
+                }
+                let consumed: ConsumeRes = try await CloakFFI.invokeDetached(
+                    "starfish.journal_consume_op",
+                    params: ConsumeReq(
+                        dataDir: dir,
+                        opId: opId,
+                        expectedKind: expectedKind,
+                        expectedDestination: expectedDest,
+                        expectedBinarySha256: binary.sha256Hex,
+                        securityProfile: liveProfile,
+                        offlineSessionEnforced: liveOffline
+                    )
+                )
+                guard self.workerRunID == runID, !Task.isCancelled else { return }
+                self.journalView = consumed.view
+                self.launchVerifiedWorker(
+                    binary: binary,
+                    arguments: ["serve"],
+                    workDirectory: workDir,
+                    sandboxPolicy: TacitSwarmSandboxPolicy.forProver(
+                        port: TacitBinaryPins.proverLoopbackPort,
+                        allowPoolHTTPS: poolMining
+                    ),
+                    environment: finalEnv,
+                    usesClearnet: poolMining,
+                    sandboxSummary: poolMining
+                        ? "sandbox-exec: localhost:47815 + HTTPS pool (443)"
+                        : "sandbox-exec: loopback localhost:47815 only",
+                    sleepReason: "Regents Cloak sandboxed tacit-prover"
+                )
+            } catch {
+                guard self.workerRunID == runID, !Task.isCancelled else { return }
+                self.managedWorkerState = .failed(error.localizedDescription)
+            }
+        }
     }
 
     func startManagedCeremony() {
@@ -1574,18 +1725,39 @@ final class TacitPreviewSession {
         if proverState.isProbing { proverState = .unchecked }
     }
 
+    private static let ownerPrincipalDefaultsKey = "sh.regents.cloak.tacit.ownerPrincipalId"
+
+    private var persistentOwnerPrincipalID: UUID {
+        let nilID = "00000000-0000-0000-0000-000000000000"
+        if let raw = UserDefaults.standard.string(forKey: Self.ownerPrincipalDefaultsKey),
+           raw != nilID,
+           let parsed = UUID(uuidString: raw) {
+            return parsed
+        }
+        let created = UUID()
+        UserDefaults.standard.set(created.uuidString, forKey: Self.ownerPrincipalDefaultsKey)
+        return created
+    }
+
+    private func cancelJournalTask() {
+        journalRunID &+= 1
+        journalTask?.cancel()
+        journalTask = nil
+        journalBusy = false
+    }
+
     private func observeLivePolicyEpoch() async {
         let s = AppSettings.standard
         let dims = PolicyDimensions(
             securityProfile: s.effectiveSecurityProfile.rawValue,
             offlineSessionEnforced: s.offlineSessionEnforced,
-            torRunning: torLauncher.isRunning,
+            torRunning: Launch.supervisor.torSocket != nil,
             appsPaused: s.doorPaused,
             servingEnabled: s.effectiveSecurityProfile.allowsNetworkServing,
             requireTorForWork: s.tokenTor
         )
         _ = try? await PersonalAgentHomeClient.observePolicy(
-            dataDir: Places.support.path,
+            dataDir: Launch.layout.support.path,
             dimensions: dims
         )
     }
@@ -1647,13 +1819,23 @@ final class TacitPreviewSession {
     }
 
     func stageOperation() {
+        let kind = stageOpKind
+        let needsBinary = kind == .proverPoolMiningLaunch || kind == .proverLocalLaunch
+        let binarySha = needsBinary ? verifiedProverBinary?.sha256Hex : nil
+        if needsBinary && binarySha == nil {
+            journalError = "Verify and stage tacit-prover-macos-arm64.tar.gz first "
+                + "before staging a prover launch approval."
+            return
+        }
         journalRunID &+= 1
         let runID = journalRunID
         journalBusy = true
         journalError = nil
-        let dir = Places.support.path
-        let profile = AppSettings.standard.effectiveSecurityProfile
-        let offline = AppSettings.standard.offlineSessionEnforced
+        let dir = Launch.layout.support.path
+        let asset = stageOpAsset.rawValue
+        let amountHuman = stageOpAmount.trimmingCharacters(in: .whitespacesAndNewlines)
+        let destination = stageOpDestination.trimmingCharacters(in: .whitespacesAndNewlines)
+        let memo = stageOpMemo.trimmingCharacters(in: .whitespacesAndNewlines)
         struct StageReq: Encodable, Sendable {
             let dataDir: String
             let kind: StarfishOpKindDTO
@@ -1663,27 +1845,39 @@ final class TacitPreviewSession {
             let memo: String
             let securityProfile: SecurityProfile
             let offlineSessionEnforced: Bool
+            let approvingPrincipalId: String
             let approvingDeviceId: String
+            let binarySha256: String?
         }
         struct StageRes: Decodable, Sendable {
             let view: StarfishJournalViewDTO
         }
-        let req = StageReq(
-            dataDir: dir,
-            kind: stageOpKind,
-            asset: stageOpAsset.rawValue,
-            amountHuman: stageOpAmount.trimmingCharacters(in: .whitespacesAndNewlines),
-            destination: stageOpDestination.trimmingCharacters(in: .whitespacesAndNewlines),
-            memo: stageOpMemo.trimmingCharacters(in: .whitespacesAndNewlines),
-            securityProfile: profile,
-            offlineSessionEnforced: offline,
-            approvingDeviceId: "cloak-macos"
-        )
         journalTask?.cancel()
         journalTask = Task { [weak self] in
             guard let self else { return }
-            await self.observeLivePolicyEpoch()
             do {
+                try await OwnerAuth.authenticateForSigning(
+                    reason: "Authenticate to stage \(kind.title) approval binding.",
+                    bypassGrace: true
+                )
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                await self.observeLivePolicyEpoch()
+                guard self.journalRunID == runID, !Task.isCancelled else { return }
+                let profile = AppSettings.standard.effectiveSecurityProfile
+                let offline = AppSettings.standard.offlineSessionEnforced
+                let req = StageReq(
+                    dataDir: dir,
+                    kind: kind,
+                    asset: asset,
+                    amountHuman: amountHuman,
+                    destination: destination,
+                    memo: memo,
+                    securityProfile: profile,
+                    offlineSessionEnforced: offline,
+                    approvingPrincipalId: self.persistentOwnerPrincipalID.uuidString,
+                    approvingDeviceId: "cloak-macos",
+                    binarySha256: binarySha
+                )
                 let res: StageRes = try await CloakFFI.invokeDetached(
                     "starfish.journal_stage_op",
                     params: req
@@ -1706,9 +1900,7 @@ final class TacitPreviewSession {
         let runID = journalRunID
         journalBusy = true
         journalError = nil
-        let dir = Places.support.path
-        let profile = AppSettings.standard.effectiveSecurityProfile
-        let offline = AppSettings.standard.offlineSessionEnforced
+        let dir = Launch.layout.support.path
         struct RevalReq: Encodable, Sendable {
             let dataDir: String
             let opId: String
@@ -1722,6 +1914,9 @@ final class TacitPreviewSession {
         journalTask = Task { [weak self] in
             guard let self else { return }
             await self.observeLivePolicyEpoch()
+            guard self.journalRunID == runID, !Task.isCancelled else { return }
+            let profile = AppSettings.standard.effectiveSecurityProfile
+            let offline = AppSettings.standard.offlineSessionEnforced
             do {
                 let res: OpRes = try await CloakFFI.invokeDetached(
                     "starfish.journal_revalidate_op",

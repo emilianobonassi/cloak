@@ -113,9 +113,9 @@ pub(crate) fn rate_limit_message(headers: &HeaderMap, suffix: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum BoundedReadError { Oversized, Transport }
+pub enum BoundedReadError { Oversized, Transport }
 
-pub(crate) async fn read_bounded_bytes(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, BoundedReadError> {
+pub async fn read_bounded_bytes(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, BoundedReadError> {
     if response.content_length().is_some_and(|n| n > limit as u64) { return Err(BoundedReadError::Oversized) }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| BoundedReadError::Transport)? {

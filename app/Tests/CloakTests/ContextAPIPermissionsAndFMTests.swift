@@ -2,6 +2,7 @@
 @testable import CloakControl
 @testable import CloakDoor
 @testable import CloakSupervisor
+import CloakFFI
 import CryptoKit
 import Foundation
 import FoundationModels
@@ -285,6 +286,58 @@ struct ContextAPIPermissionsAndFMTests {
         _ = await door.verifyConnection(using: apiKey)
         #expect(door.apps.first { $0.id == app.id }?.requests == reqsBeforeHealth)
         door.remove(app.id); #expect(permCenter.activeGrants(for: app.id).isEmpty)
+    }
+
+    @Test("LocalContextAPI rejects cloak_tacit_journal_status (-32003) on Remote MCP leases")
+    @MainActor
+    func remoteMCPLeaseRejectsTacitJournalStatus() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tacit-remote-mcp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pc = PermissionCenter(folder: dir.appendingPathComponent("perms"))
+        let snap = LocalContextSnapshot(
+            taskmarketDataDir: dir.path,
+            taskmarketSecurityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        )
+        let lease = try CloakFFI.createHermesRemoteMCPLease(
+            dataDir: dir.path,
+            doorPort: 8742,
+            label: "Remote Tacit Scout",
+            ttlMinutes: 15,
+            allowMemory: false,
+            allowWriteDraft: false,
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        )
+        let validated = try #require(try CloakFFI.validateHermesRemoteMCPToken(
+            dataDir: dir.path,
+            token: lease.oneTimeToken,
+            securityProfile: "privateCloud",
+            offlineSessionEnforced: false
+        ))
+        let body = try JSONSerialization.data(withJSONObject: [
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": ["name": "cloak_tacit_journal_status", "arguments": [:]],
+        ])
+        let rawHead = Array("POST /v1/context/mcp HTTP/1.1\r\nHost: 127.0.0.1".utf8)
+        let req = try HTTPRequest(head: rawHead[...])
+        let res = await LocalContextAPI.handleRemoteBridge(
+            req,
+            body: Array(body),
+            lease: validated,
+            dataDir: dir.path,
+            permissionCenter: pc,
+            snapshot: snap
+        )
+        #expect(res.status == 200)
+        let obj = try #require(try JSONSerialization.jsonObject(with: res.body) as? [String: Any])
+        let err = try #require(obj["error"] as? [String: Any])
+        #expect(err["code"] as? Int == -32003)
     }
     // MARK: - Apple FoundationModels Integration
     @Test("AppleFoundationEngine reports honest system availability, builds @Generable schemas, and fails closed when unready")

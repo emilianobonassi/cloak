@@ -9,6 +9,8 @@ import {
   isNetworkBlockedForTacit,
   isNonZeroAddressHex,
   isNonZeroBytes32Hex,
+  isValidProverBasename,
+  isValidSha256Hex,
   shortHex,
 } from "../src/lib/tacit.ts";
 
@@ -24,18 +26,28 @@ test("Tacit address, bytes32, and blocker helpers enforce strict validation", ()
   assert.equal(isNetworkBlockedForTacit("anonCloud", true), true);
   assert.equal(isNetworkBlockedForTacit("anonCloud", false), false);
 
+  const validSha = "a".repeat(64);
+  assert.equal(isValidSha256Hex(validSha), true);
+  assert.equal(isValidSha256Hex(`sha256:${validSha.toUpperCase()}`), true);
+  assert.equal(isValidSha256Hex("not-a-sha"), false);
+  assert.equal(isValidProverBasename("/usr/local/bin/tacit-prover"), true);
+  assert.equal(isValidProverBasename("C:\\bin\\tacit-prover.exe"), true);
+  assert.equal(isValidProverBasename("/usr/bin/bash"), false);
+
   const proverBlocked = computeProverBlockers({
-    binaryPath: "",
+    binaryPath: "/usr/bin/bash",
+    expectedSha256: "",
     networkBlocked: false,
     clearnetAllowed: false,
-    poolMiningOptIn: true,
+    poolMiningOptIn: false,
     payoutAddress: "",
     hasApprovalOp: false,
   });
-  assert.equal(proverBlocked.length, 2);
+  assert.equal(proverBlocked.length, 4);
 
   const poolNeedApproval = computeProverBlockers({
     binaryPath: "/usr/local/bin/tacit-prover",
+    expectedSha256: validSha,
     networkBlocked: false,
     clearnetAllowed: true,
     poolMiningOptIn: true,
@@ -44,6 +56,17 @@ test("Tacit address, bytes32, and blocker helpers enforce strict validation", ()
   });
   assert.equal(poolNeedApproval.length, 1);
   assert.match(poolNeedApproval[0], /Remote Proof-Pool Launch/);
+
+  const localReady = computeProverBlockers({
+    binaryPath: "/usr/local/bin/tacit-prover",
+    expectedSha256: validSha,
+    networkBlocked: false,
+    clearnetAllowed: true,
+    poolMiningOptIn: false,
+    payoutAddress: "",
+    hasApprovalOp: true,
+  });
+  assert.equal(localReady.length, 0);
 
   const pqBlocked = computePqAuditBlockers({
     networkBlocked: false,
@@ -91,4 +114,6 @@ test("TacitView contains zero banned public copy and zero pagination footers", (
   assert.equal(lower.includes("failing closed"), false);
   assert.equal(viewSrc.includes("PaginatedList"), false);
   assert.equal(viewSrc.includes("Show more"), false);
+  assert.equal(viewSrc.includes("Confined"), false);
+  assert.equal(lower.includes("confined local"), false);
 });

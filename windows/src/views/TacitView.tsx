@@ -34,6 +34,8 @@ import {
   isNetworkBlockedForTacit,
   isNonZeroAddressHex,
   isNonZeroBytes32Hex,
+  isValidSha256Hex,
+  normalizeSha256Hex,
   shortHex,
   type PqCoverageReportDto,
   type StarfishArchiveReportDto,
@@ -63,11 +65,12 @@ const OP_KIND_OPTIONS: StarfishOpKind[] = [
   "starfishExit",
   "starfishSuccessorMigration",
   "erc8810BackupRegister",
+  "proverLocalLaunch",
   "proverPoolMiningLaunch",
 ];
 
 function phaseTone(phase: StarfishOpPhase): "green" | "amber" | "red" | "neutral" {
-  if (phase === "confirmed") {
+  if (phase === "confirmed" || phase === "executed") {
     return "green";
   }
   if (phase === "stalePosture" || phase === "failed") {
@@ -155,6 +158,10 @@ export function TacitView({
   const [journalError, setJournalError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
+  const hostSeqRef = useRef(0);
+  const archiveSeqRef = useRef(0);
+  const proverSeqRef = useRef(0);
+  const journalSeqRef = useRef(0);
   const liveSeqRef = useRef(0);
   const liveReqIdRef = useRef<string | null>(null);
   const pqSeqRef = useRef(0);
@@ -174,20 +181,33 @@ export function TacitView({
     [recoveredNotes, noteFilter],
   );
   const operations = journalView?.journal.operations ?? [];
-  const latestPoolOp = useMemo(
-    () =>
+  const matchingProverOp = useMemo(() => {
+    if (!isValidSha256Hex(proverSha)) {
+      return null;
+    }
+    const wantSha = normalizeSha256Hex(proverSha);
+    const wantKind: StarfishOpKind = poolMiningOptIn
+      ? "proverPoolMiningLaunch"
+      : "proverLocalLaunch";
+    const wantDest = poolMiningOptIn ? payoutAddress.trim().toLowerCase() : "tacit-local-prover";
+    return (
       operations.find(
         (op) =>
-          op.kind === "proverPoolMiningLaunch" &&
-          (op.phase === "staged" || op.phase === "awaitingExecution"),
-      ) ?? null,
-    [operations],
-  );
+          op.kind === wantKind &&
+          (op.phase === "staged" || op.phase === "awaitingExecution") &&
+          !op.needsReconcileOnReopen &&
+          (op.binarySha256 ?? "").toLowerCase() === wantSha &&
+          op.destination.toLowerCase() === wantDest,
+      ) ?? null
+    );
+  }, [operations, poolMiningOptIn, payoutAddress, proverSha]);
 
   const refreshHost = useCallback(async () => {
+    const seq = hostSeqRef.current + 1;
+    hostSeqRef.current = seq;
     try {
       const next = await cloakIpc.tacitAction<TacitHostStatusDto>("host_status");
-      if (mountedRef.current) {
+      if (mountedRef.current && hostSeqRef.current === seq) {
         setHost(next);
       }
     } catch {
@@ -270,6 +290,8 @@ export function TacitView({
     if (!archiveText.trim()) {
       return;
     }
+    const seq = archiveSeqRef.current + 1;
+    archiveSeqRef.current = seq;
     setArchiveBusy(true);
     setArchiveError(null);
     try {
@@ -278,18 +300,18 @@ export function TacitView({
         newlyAdded: number;
         view: StarfishJournalViewDto;
       }>("journal_ingest_archive", { rawJson: archiveText });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || archiveSeqRef.current !== seq) {
         return;
       }
       setArchiveReport(res.report);
       setHost((prev) => (prev ? { ...prev, journalView: res.view } : prev));
       onAnnounce(`Verified archive (${res.newlyAdded} new bookmark(s) saved offline)`);
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && archiveSeqRef.current === seq) {
         setArchiveError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && archiveSeqRef.current === seq) {
         setArchiveBusy(false);
       }
     }
@@ -297,9 +319,11 @@ export function TacitView({
 
   const handlePickArchiveFile = async () => {
     const picked = await pickLocalFile("Open public STARFISH V2 archive (.json)", ["json"]);
-    if (!picked) {
+    if (!picked || !mountedRef.current) {
       return;
     }
+    const seq = archiveSeqRef.current + 1;
+    archiveSeqRef.current = seq;
     setArchiveBusy(true);
     setArchiveError(null);
     try {
@@ -308,67 +332,75 @@ export function TacitView({
         newlyAdded: number;
         journalView: StarfishJournalViewDto;
       }>("verify_archive_file", { path: picked, saveToJournal: true });
-      if (!mountedRef.current) {
+      if (!mountedRef.current || archiveSeqRef.current !== seq) {
         return;
       }
       setArchiveReport(res.report);
       setHost((prev) => (prev ? { ...prev, journalView: res.journalView } : prev));
       onAnnounce(`Verified file (${res.newlyAdded} new bookmark(s) saved offline)`);
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && archiveSeqRef.current === seq) {
         setArchiveError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && archiveSeqRef.current === seq) {
         setArchiveBusy(false);
       }
     }
   };
 
   const handleRemoveNote = async (bookmark: string) => {
+    const seq = archiveSeqRef.current + 1;
+    archiveSeqRef.current = seq;
     try {
       const view = await cloakIpc.tacitAction<StarfishJournalViewDto>("journal_remove_note", {
         bookmark,
       });
-      if (mountedRef.current) {
+      if (mountedRef.current && archiveSeqRef.current === seq) {
         setHost((prev) => (prev ? { ...prev, journalView: view } : prev));
       }
     } catch (err) {
-      setArchiveError(errText(err));
+      if (mountedRef.current && archiveSeqRef.current === seq) {
+        setArchiveError(errText(err));
+      }
     }
   };
 
   const handlePickProver = async () => {
     const picked = await pickLocalFile("Select local tacit-prover binary");
-    if (picked) {
+    if (picked && mountedRef.current) {
       setProverPath(picked);
       setProverError(null);
     }
   };
 
   const handleProbeProver = async () => {
+    const seq = proverSeqRef.current + 1;
+    proverSeqRef.current = seq;
     setProverBusy(true);
     setProverError(null);
     try {
       const res = await cloakIpc.tacitAction<{ healthy: boolean; summary: string }>(
         "prover_health",
       );
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setProverHealth(res.healthy ? `Healthy · ${res.summary}` : `Unhealthy · ${res.summary}`);
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setProverHealth(null);
         setProverError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setProverBusy(false);
       }
     }
   };
 
   const handleStartProver = async () => {
+    const seq = proverSeqRef.current + 1;
+    proverSeqRef.current = seq;
     setProverBusy(true);
     setProverError(null);
     try {
@@ -376,42 +408,45 @@ export function TacitView({
         "prover_start",
         {
           binaryPath: proverPath.trim(),
-          expectedSha256: proverSha.trim() || null,
+          expectedSha256: normalizeSha256Hex(proverSha),
           poolMiningOptIn,
           payoutAddress: poolMiningOptIn ? payoutAddress.trim() : null,
-          approvalOpId: poolMiningOptIn ? latestPoolOp?.opId ?? null : null,
+          approvalOpId: matchingProverOp?.opId ?? null,
         },
       );
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setHost((prev) => (prev ? { ...prev, proverStatus: status } : prev));
-        onAnnounce("Started confined local tacit-prover");
+        onAnnounce("Started managed tacit-prover");
+        void refreshHost();
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setProverError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setProverBusy(false);
       }
     }
   };
 
   const handleStopProver = async () => {
+    const seq = proverSeqRef.current + 1;
+    proverSeqRef.current = seq;
     setProverBusy(true);
     setProverError(null);
     try {
       const status = await cloakIpc.tacitAction<TacitHostStatusDto["proverStatus"]>("prover_stop");
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setHost((prev) => (prev ? { ...prev, proverStatus: status } : prev));
         onAnnounce("Stopped tacit-prover");
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setProverError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && proverSeqRef.current === seq) {
         setProverBusy(false);
       }
     }
@@ -504,8 +539,11 @@ export function TacitView({
   };
 
   const handleStageOp = async () => {
+    const seq = journalSeqRef.current + 1;
+    journalSeqRef.current = seq;
     setJournalBusy(true);
     setJournalError(null);
+    const isProverOp = stageKind === "proverLocalLaunch" || stageKind === "proverPoolMiningLaunch";
     try {
       const res = await cloakIpc.tacitAction<{ view: StarfishJournalViewDto }>(
         "journal_stage_op",
@@ -515,26 +553,29 @@ export function TacitView({
           amountHuman: stageAmount.trim(),
           destination: stageDest.trim(),
           memo: stageMemo.trim(),
+          binarySha256: isProverOp && proverSha.trim() ? normalizeSha256Hex(proverSha) : null,
         },
       );
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setHost((prev) => (prev ? { ...prev, journalView: res.view } : prev));
         setStageAmount("");
         setStageMemo("");
         onAnnounce(`Staged ${OP_KIND_LABELS[stageKind]} bound to live PolicyEpoch`);
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalBusy(false);
       }
     }
   };
 
   const handleRevalidateOp = async (opId: string) => {
+    const seq = journalSeqRef.current + 1;
+    journalSeqRef.current = seq;
     setJournalBusy(true);
     setJournalError(null);
     try {
@@ -542,17 +583,17 @@ export function TacitView({
         "journal_revalidate_op",
         { opId },
       );
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setHost((prev) => (prev ? { ...prev, journalView: res.view } : prev));
         onAnnounce("Approval posture verified against live PolicyEpoch");
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalError(errText(err));
         void refreshHost();
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalBusy(false);
       }
     }
@@ -563,6 +604,8 @@ export function TacitView({
     targetPhase: StarfishOpPhase,
     txHash?: string,
   ) => {
+    const seq = journalSeqRef.current + 1;
+    journalSeqRef.current = seq;
     setJournalBusy(true);
     setJournalError(null);
     try {
@@ -570,21 +613,23 @@ export function TacitView({
         "journal_resolve_op",
         { opId, targetPhase, txHash: txHash?.trim() || null },
       );
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setHost((prev) => (prev ? { ...prev, journalView: res.view } : prev));
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalBusy(false);
       }
     }
   };
 
   const handleReconcile = async () => {
+    const seq = journalSeqRef.current + 1;
+    journalSeqRef.current = seq;
     setJournalBusy(true);
     setJournalError(null);
     try {
@@ -592,16 +637,16 @@ export function TacitView({
         view: StarfishJournalViewDto;
         reconciledCount: number;
       }>("journal_reconcile");
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setHost((prev) => (prev ? { ...prev, journalView: res.view } : prev));
         onAnnounce(`Checked ${res.reconciledCount} operation(s) against live posture`);
       }
     } catch (err) {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalError(errText(err));
       }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && journalSeqRef.current === seq) {
         setJournalBusy(false);
       }
     }
@@ -609,11 +654,12 @@ export function TacitView({
 
   const proverBlockers = computeProverBlockers({
     binaryPath: proverPath,
+    expectedSha256: proverSha,
     networkBlocked,
     clearnetAllowed,
     poolMiningOptIn,
     payoutAddress,
-    hasApprovalOp: Boolean(latestPoolOp),
+    hasApprovalOp: Boolean(matchingProverOp),
   });
   const pqBlockers = computePqAuditBlockers({
     networkBlocked,
@@ -632,7 +678,7 @@ export function TacitView({
               Tacit · STARFISH V2
             </h2>
             <p className="text-[12px] text-sec">
-              Post-quantum hash + curve privacy pool over Tor, offline note recovery, and sandboxed proving.
+              Post-quantum hash + curve privacy pool over Tor, offline note recovery, and managed proving.
             </p>
           </div>
         </div>
@@ -933,8 +979,8 @@ export function TacitView({
       {tab === "swarm" && (
         <div className="space-y-4">
           <SectionCard
-            title="Confined Local tacit-prover Supervisor"
-            subtitle={host?.proverStatus.sandboxSummary ?? "Isolated local proving on 127.0.0.1:47815."}
+            title="Managed Local tacit-prover Supervisor"
+            subtitle={host?.proverStatus.sandboxSummary ?? "Managed local proving (All modes only)."}
             icon={<Cpu aria-hidden="true" className="h-4 w-4 text-sec" />}
             badge={
               <StatusPill tone={host?.proverStatus.running ? "green" : "neutral"}>
@@ -962,7 +1008,7 @@ export function TacitView({
               type="text"
               value={proverSha}
               onChange={(e) => setProverSha(e.target.value)}
-              placeholder="Optional expected SHA-256 checksum (64 hex chars)"
+              placeholder="Required expected SHA-256 checksum (64 hex chars)"
               className="cloak-input font-mono-cloak w-full text-[12px]"
             />
 
@@ -978,7 +1024,7 @@ export function TacitView({
                 }}
               />
               <span>
-                Connect to remote proof-mining pool (requires All modes + staged approval; leave unchecked for local-only proving)
+                Connect to remote proof-mining pool (requires All modes + staged approval; leave unchecked for local proving)
               </span>
             </label>
 
@@ -1011,7 +1057,7 @@ export function TacitView({
                   onClick={() => void handleStartProver()}
                 >
                   <Play aria-hidden="true" className="h-3.5 w-3.5" />
-                  Start Confined Prover
+                  Start Managed Prover
                 </button>
               )}
               <button
@@ -1022,19 +1068,19 @@ export function TacitView({
               >
                 Check Local Health
               </button>
-              {poolMiningOptIn && !clearnetAllowed && (
+              {!networkBlocked && !clearnetAllowed && (
                 <button
                   type="button"
                   className="cloak-btn-secondary"
-                  onClick={() => setPoolMiningOptIn(false)}
+                  onClick={onOpenGeneral}
                 >
-                  Use Local Only
+                  Security Settings
                 </button>
               )}
             </div>
 
             {!host?.proverStatus.running && (
-              <BlockerList title="To start confined prover:" items={proverBlockers} />
+              <BlockerList title="To start managed prover:" items={proverBlockers} />
             )}
             {proverHealth && <p className="text-[12px] text-sec">{proverHealth}</p>}
             <TechnicalErrorBanner error={proverError} />
@@ -1335,6 +1381,15 @@ export function TacitView({
                 className="cloak-input font-mono-cloak text-[12px]"
               />
             </div>
+            {(stageKind === "proverLocalLaunch" || stageKind === "proverPoolMiningLaunch") && (
+              <input
+                type="text"
+                value={proverSha}
+                onChange={(e) => setProverSha(e.target.value)}
+                placeholder="Required tacit-prover SHA-256 checksum (64 hex chars)"
+                className="cloak-input font-mono-cloak w-full text-[12px]"
+              />
+            )}
             <div className="flex flex-wrap gap-2">
               <input
                 type="text"
@@ -1380,43 +1435,53 @@ export function TacitView({
                         Tx: {op.txHash}
                       </p>
                     )}
-                    {(op.phase === "staged" || op.phase === "awaitingExecution") && (
+                    {(op.phase === "staged"
+                      || op.phase === "awaitingExecution"
+                      || op.phase === "submitted") && (
                       <div className="flex flex-wrap items-center gap-2 pt-1">
-                        <button
-                          type="button"
-                          className="cloak-btn-primary py-1 text-[11.5px]"
-                          disabled={journalBusy}
-                          onClick={() => void handleRevalidateOp(op.opId)}
-                        >
-                          Verify Live Posture
-                        </button>
-                        <input
-                          type="text"
-                          value={opTxDrafts[op.opId] ?? ""}
-                          onChange={(e) =>
-                            setOpTxDrafts((prev) => ({ ...prev, [op.opId]: e.target.value }))
-                          }
-                          placeholder="0x tx hash to confirm…"
-                          className="cloak-input font-mono-cloak min-w-[160px] flex-1 py-1 text-[11px]"
-                        />
-                        <button
-                          type="button"
-                          className="cloak-btn-secondary py-1 text-[11.5px]"
-                          disabled={journalBusy || !(opTxDrafts[op.opId] ?? "").trim()}
-                          onClick={() =>
-                            void handleResolveOp(op.opId, "confirmed", opTxDrafts[op.opId])
-                          }
-                        >
-                          Mark Confirmed
-                        </button>
-                        <button
-                          type="button"
-                          className="cloak-btn-secondary py-1 text-[11.5px]"
-                          disabled={journalBusy}
-                          onClick={() => void handleResolveOp(op.opId, "cancelled")}
-                        >
-                          Cancel
-                        </button>
+                        {(op.phase === "staged" || op.phase === "awaitingExecution") && (
+                          <button
+                            type="button"
+                            className="cloak-btn-primary py-1 text-[11.5px]"
+                            disabled={journalBusy}
+                            onClick={() => void handleRevalidateOp(op.opId)}
+                          >
+                            Verify Live Posture
+                          </button>
+                        )}
+                        {(op.phase === "awaitingExecution" || op.phase === "submitted") && (
+                          <>
+                            <input
+                              type="text"
+                              value={opTxDrafts[op.opId] ?? ""}
+                              onChange={(e) =>
+                                setOpTxDrafts((prev) => ({ ...prev, [op.opId]: e.target.value }))
+                              }
+                              placeholder="0x tx hash to confirm…"
+                              className="cloak-input font-mono-cloak min-w-[160px] flex-1 py-1 text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              className="cloak-btn-secondary py-1 text-[11.5px]"
+                              disabled={journalBusy || !(opTxDrafts[op.opId] ?? "").trim()}
+                              onClick={() =>
+                                void handleResolveOp(op.opId, "confirmed", opTxDrafts[op.opId])
+                              }
+                            >
+                              Mark Confirmed
+                            </button>
+                          </>
+                        )}
+                        {(op.phase === "staged" || op.phase === "awaitingExecution") && (
+                          <button
+                            type="button"
+                            className="cloak-btn-secondary py-1 text-[11.5px]"
+                            disabled={journalBusy}
+                            onClick={() => void handleResolveOp(op.opId, "cancelled")}
+                          >
+                            Cancel
+                          </button>
+                        )}
                       </div>
                     )}
                   </SubtlePanel>
