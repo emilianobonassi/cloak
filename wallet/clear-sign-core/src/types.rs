@@ -574,6 +574,7 @@ pub enum TxStatus {
     AwaitingConfirmation,
     Confirmed,
     RevertedWithFees,
+    Expired,
     ReorgedMissing,
     OutcomeUnknown,
 }

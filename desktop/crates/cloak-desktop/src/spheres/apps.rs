@@ -1300,6 +1300,7 @@ impl WorkspaceWindow {
                                 TxStatus::Submitted => "Submitted",
                                 TxStatus::AwaitingConfirmation => "Awaiting confirmation",
                                 TxStatus::RevertedWithFees => "Reverted (fees charged)",
+                                TxStatus::Expired => "Expired (not included)",
                                 TxStatus::ReorgedMissing => "Receipt disappeared (reorg)",
                                 TxStatus::OutcomeUnknown => "Status unknown",
                                 TxStatus::PreparedNotSent => "Prepared (not sent)",

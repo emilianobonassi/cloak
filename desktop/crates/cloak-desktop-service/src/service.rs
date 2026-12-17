@@ -359,6 +359,7 @@ impl DesktopService {
             reserved_principal: None,
             reserved_fee: None,
             actual_fee: None,
+            held_positions: Vec::new(),
             chain_instance_gen: p2_op.chain_instance_generation.clone(),
             nonce_allocated: None,
             rpc_caller_disconnected: false,

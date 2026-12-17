@@ -80,6 +80,100 @@ pub struct ProposalRecord {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HoldEffectRole {
+    Principal,
+    Fee,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldPositionBinding {
+    pub hold_id: String,
+    pub account_id: String,
+    pub chain_ref: String,
+    pub asset_id: String,
+    pub role: HoldEffectRole,
+    pub reserved_amount: AssetAmount,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_amount: Option<AssetAmount>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivityOutcome {
+    PreviewDryRun,
+    AwaitingSignature,
+    Submitted,
+    Confirmed,
+    RevertedWithFees,
+    Expired,
+    OutcomeUnknown,
+}
+
+impl ActivityOutcome {
+    pub fn from_stage(stage: &str, receipt_verified: bool) -> Self {
+        match stage {
+            "preview" | "dry_run" => Self::PreviewDryRun,
+            "awaiting_hardware_signature" | "awaiting_signature" => Self::AwaitingSignature,
+            "confirmed" if receipt_verified => Self::Confirmed,
+            "confirmed" => Self::Submitted,
+            "reverted_with_fees" | "reverted" | "failed" => Self::RevertedWithFees,
+            "expired" => Self::Expired,
+            "submitted" | "broadcast" | "awaiting_confirmation" => Self::Submitted,
+            _ => Self::OutcomeUnknown,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PreviewDryRun => "Dry-run only",
+            Self::AwaitingSignature => "Awaiting signature",
+            Self::Submitted => "Broadcast · Receipt pending",
+            Self::Confirmed => "Confirmed",
+            Self::RevertedWithFees => "Reverted (fees charged)",
+            Self::Expired => "Expired",
+            Self::OutcomeUnknown => "Outcome unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClearSignActivityRecord {
+    pub attempt_id: String,
+    pub proposal_id: String,
+    pub rail_key: String,
+    pub headline: String,
+    pub detail: String,
+    pub amount_display: String,
+    pub outcome: ActivityOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_hash: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizeCommitOutcome {
+    Committed,
+    DecisionAlreadyRecorded,
+    AccountingConflict,
+}
+
+pub fn clear_sign_proposal_id(revision: u64, plan_jcs_sha256: &str) -> String {
+    let hex = plan_jcs_sha256
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(plan_jcs_sha256.trim());
+    let short: String = hex.chars().take(12).collect();
+    if short.is_empty() {
+        format!("pf-plan-r{revision}")
+    } else {
+        format!("pf-plan-r{revision}-{short}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttemptRecord {
     pub attempt_id: String,
@@ -94,6 +188,7 @@ pub struct AttemptRecord {
     pub reserved_principal: Option<AssetAmount>,
     pub reserved_fee: Option<AssetAmount>,
     pub actual_fee: Option<AssetAmount>,
+    pub held_positions: Vec<HeldPositionBinding>,
     pub chain_instance_gen: String,
     pub nonce_allocated: Option<u64>,
     pub rpc_caller_disconnected: bool,
@@ -117,6 +212,7 @@ pub enum IdempotencyLookup {
 pub struct AuthorizeAttemptCommit<'a> {
     pub proposal_id: &'a str,
     pub expected_revision: u64,
+    pub expected_accounting_revision: u64,
     pub winner_id: &'a str,
     pub acks: &'a BTreeSet<String>,
     pub binding_json: &'a str,
@@ -194,6 +290,7 @@ impl HostLedger {
                 reserved_principal_json TEXT,
                 reserved_fee_json TEXT,
                 actual_fee_json TEXT,
+                held_positions_json TEXT,
                 chain_instance_gen TEXT NOT NULL,
                 nonce_allocated INTEGER,
                 rpc_caller_disconnected INTEGER NOT NULL DEFAULT 0,
@@ -215,8 +312,18 @@ impl HostLedger {
                 event_kind TEXT NOT NULL,
                 opaque_message TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS clear_sign_outcomes (
+                attempt_id TEXT PRIMARY KEY,
+                proposal_id TEXT NOT NULL,
+                record_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );",
         )?;
+        let _ = self.conn.execute(
+            "ALTER TABLE attempts ADD COLUMN held_positions_json TEXT",
+            [],
+        );
         if self.load_meta_raw()?.is_none() {
             self.save_meta(&ServiceMeta::default())?;
         }
@@ -280,6 +387,38 @@ impl HostLedger {
             Some(s) => Ok(Some(serde_json::from_str(&s)?)),
             None => Ok(None),
         }
+    }
+
+    pub fn upsert_clear_sign_outcome(
+        &self,
+        rec: &ClearSignActivityRecord,
+    ) -> Result<(), LedgerError> {
+        let json = serde_json::to_string(rec)?;
+        self.conn.execute(
+            "INSERT INTO clear_sign_outcomes (attempt_id, proposal_id, record_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(attempt_id) DO UPDATE SET
+               proposal_id = excluded.proposal_id,
+               record_json = excluded.record_json,
+               updated_at = excluded.updated_at",
+            params![rec.attempt_id, rec.proposal_id, json, rec.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_clear_sign_outcomes(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ClearSignActivityRecord>, LedgerError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT record_json FROM clear_sign_outcomes ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(serde_json::from_str(&r?)?);
+        }
+        Ok(out)
     }
 
     pub fn save_preferences(&self, doc: &PreferencesDocument) -> Result<(), LedgerError> {
@@ -511,11 +650,25 @@ impl HostLedger {
     pub fn commit_authorize_attempt_cas(
         &mut self,
         commit: &AuthorizeAttemptCommit<'_>,
-    ) -> Result<Option<RedactedEventSummary>, LedgerError> {
+    ) -> Result<(AuthorizeCommitOutcome, Option<RedactedEventSummary>), LedgerError> {
         let now = Utc::now().to_rfc3339();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let live_meta_json: Option<String> = tx
+            .query_row(
+                "SELECT value FROM service_meta WHERE key = 'meta_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ref raw) = live_meta_json {
+            let live_meta: ServiceMeta = serde_json::from_str(raw)?;
+            if live_meta.accounting_revision != commit.expected_accounting_revision {
+                tx.rollback()?;
+                return Ok((AuthorizeCommitOutcome::AccountingConflict, None));
+            }
+        }
         let ack_json = serde_json::to_string(commit.acks)?;
         let changed = tx.execute(
             "UPDATE proposals SET
@@ -543,7 +696,7 @@ impl HostLedger {
         )?;
         if changed == 0 {
             tx.rollback()?;
-            return Ok(None);
+            return Ok((AuthorizeCommitOutcome::DecisionAlreadyRecorded, None));
         }
         insert_attempt_tx(&tx, commit.attempt)?;
         for pos in commit.updated_positions {
@@ -566,7 +719,7 @@ impl HostLedger {
             ),
         )?;
         tx.commit()?;
-        Ok(Some(ev))
+        Ok((AuthorizeCommitOutcome::Committed, Some(ev)))
     }
 
     pub fn upsert_attempt_and_positions(
@@ -583,6 +736,24 @@ impl HostLedger {
         insert_attempt_tx(&tx, attempt)?;
         for pos in positions {
             upsert_position_tx(&tx, pos)?;
+        }
+        if !positions.is_empty()
+            && let Some(raw_meta) = tx
+                .query_row(
+                    "SELECT value FROM service_meta WHERE key = 'meta_v1'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            let mut meta: ServiceMeta = serde_json::from_str(&raw_meta)?;
+            meta.accounting_revision = meta.accounting_revision.saturating_add(1);
+            let encoded = Self::encode_meta_json(&meta)?;
+            tx.execute(
+                "INSERT INTO service_meta (key, value) VALUES ('meta_v1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![encoded],
+            )?;
         }
         if let Some(state) = proposal_review_state {
             tx.execute(
@@ -683,8 +854,8 @@ impl HostLedger {
             "SELECT attempt_id, proposal_id, revision, attempt_index, stage, worker_session_gen,
                     worker_opaque_ref, expected_tx_refs_json, tx_observations_json,
                     reserved_principal_json, reserved_fee_json, actual_fee_json,
-                    chain_instance_gen, nonce_allocated, rpc_caller_disconnected, last_error,
-                    created_at, updated_at
+                    held_positions_json, chain_instance_gen, nonce_allocated,
+                    rpc_caller_disconnected, last_error, created_at, updated_at
              FROM attempts WHERE attempt_id = ?1",
         )?;
         let row = stmt
@@ -698,8 +869,8 @@ impl HostLedger {
             "SELECT attempt_id, proposal_id, revision, attempt_index, stage, worker_session_gen,
                     worker_opaque_ref, expected_tx_refs_json, tx_observations_json,
                     reserved_principal_json, reserved_fee_json, actual_fee_json,
-                    chain_instance_gen, nonce_allocated, rpc_caller_disconnected, last_error,
-                    created_at, updated_at
+                    held_positions_json, chain_instance_gen, nonce_allocated,
+                    rpc_caller_disconnected, last_error, created_at, updated_at
              FROM attempts ORDER BY attempt_index ASC, created_at ASC",
         )?;
         let rows = stmt.query_map([], decode_attempt_row)?;
@@ -718,8 +889,8 @@ impl HostLedger {
             "SELECT attempt_id, proposal_id, revision, attempt_index, stage, worker_session_gen,
                     worker_opaque_ref, expected_tx_refs_json, tx_observations_json,
                     reserved_principal_json, reserved_fee_json, actual_fee_json,
-                    chain_instance_gen, nonce_allocated, rpc_caller_disconnected, last_error,
-                    created_at, updated_at
+                    held_positions_json, chain_instance_gen, nonce_allocated,
+                    rpc_caller_disconnected, last_error, created_at, updated_at
              FROM attempts WHERE proposal_id = ?1
              ORDER BY attempt_index DESC LIMIT 1",
         )?;
@@ -729,13 +900,23 @@ impl HostLedger {
         row.transpose()
     }
 
-    pub fn next_nonce_for_account(&self, proposal_count_seed: u64) -> Result<u64, LedgerError> {
-        let max_nonce: Option<i64> =
-            self.conn
-                .query_row("SELECT MAX(nonce_allocated) FROM attempts", [], |r| {
-                    r.get(0)
-                })?;
-        Ok(max_nonce.map_or(proposal_count_seed, |n| (n as u64).saturating_add(1)))
+    pub fn next_nonce_for_account(
+        &self,
+        account_id: &str,
+        caip2: &str,
+        initial_seed: u64,
+    ) -> Result<u64, LedgerError> {
+        let max_nonce: Option<i64> = self.conn.query_row(
+            "SELECT MAX(a.nonce_allocated)
+             FROM attempts a
+             JOIN proposals p ON p.proposal_id = a.proposal_id
+             WHERE COALESCE(json_extract(p.plan_json, '$.submittingAccount'),
+                            json_extract(p.plan_json, '$.accountId')) = ?1
+               AND json_extract(p.plan_json, '$.chainContext.caip2') = ?2",
+            params![account_id, caip2],
+            |r| r.get(0),
+        )?;
+        Ok(max_nonce.map_or(initial_seed, |n| (n as u64).saturating_add(1)))
     }
 
     pub fn list_positions(&self) -> Result<Vec<Position>, LedgerError> {
@@ -756,6 +937,24 @@ impl HostLedger {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for pos in positions {
             upsert_position_tx(&tx, pos)?;
+        }
+        if !positions.is_empty()
+            && let Some(raw_meta) = tx
+                .query_row(
+                    "SELECT value FROM service_meta WHERE key = 'meta_v1'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            let mut meta: ServiceMeta = serde_json::from_str(&raw_meta)?;
+            meta.accounting_revision = meta.accounting_revision.saturating_add(1);
+            let encoded = Self::encode_meta_json(&meta)?;
+            tx.execute(
+                "INSERT INTO service_meta (key, value) VALUES ('meta_v1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![encoded],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -835,14 +1034,15 @@ fn insert_attempt_tx(tx: &rusqlite::Transaction<'_>, a: &AttemptRecord) -> Resul
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let held_json = serde_json::to_string(&a.held_positions)?;
     tx.execute(
         "INSERT OR REPLACE INTO attempts (
             attempt_id, proposal_id, revision, attempt_index, stage, worker_session_gen,
             worker_opaque_ref, expected_tx_refs_json, tx_observations_json,
             reserved_principal_json, reserved_fee_json, actual_fee_json,
-            chain_instance_gen, nonce_allocated, rpc_caller_disconnected, last_error,
-            created_at, updated_at
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            held_positions_json, chain_instance_gen, nonce_allocated,
+            rpc_caller_disconnected, last_error, created_at, updated_at
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             a.attempt_id,
             a.proposal_id,
@@ -856,6 +1056,7 @@ fn insert_attempt_tx(tx: &rusqlite::Transaction<'_>, a: &AttemptRecord) -> Resul
             rp_json,
             rf_json,
             af_json,
+            held_json,
             a.chain_instance_gen,
             a.nonce_allocated.map(|n| n as i64),
             i64::from(a.rpc_caller_disconnected),
@@ -944,14 +1145,19 @@ fn decode_attempt_row(
     let rp_json: Option<String> = row.get(9)?;
     let rf_json: Option<String> = row.get(10)?;
     let af_json: Option<String> = row.get(11)?;
-    let chain_instance_gen: String = row.get(12)?;
-    let nonce_allocated: Option<i64> = row.get(13)?;
-    let rpc_disc: i64 = row.get(14)?;
-    let last_error: Option<String> = row.get(15)?;
-    let created_at: String = row.get(16)?;
-    let updated_at: String = row.get(17)?;
+    let held_json: Option<String> = row.get(12)?;
+    let chain_instance_gen: String = row.get(13)?;
+    let nonce_allocated: Option<i64> = row.get(14)?;
+    let rpc_disc: i64 = row.get(15)?;
+    let last_error: Option<String> = row.get(16)?;
+    let created_at: String = row.get(17)?;
+    let updated_at: String = row.get(18)?;
 
     let parsed = (|| -> Result<AttemptRecord, LedgerError> {
+        let held_positions: Vec<HeldPositionBinding> = match held_json.as_deref() {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(raw)?,
+            _ => Vec::new(),
+        };
         Ok(AttemptRecord {
             attempt_id,
             proposal_id,
@@ -965,6 +1171,7 @@ fn decode_attempt_row(
             reserved_principal: rp_json.as_deref().map(serde_json::from_str).transpose()?,
             reserved_fee: rf_json.as_deref().map(serde_json::from_str).transpose()?,
             actual_fee: af_json.as_deref().map(serde_json::from_str).transpose()?,
+            held_positions,
             chain_instance_gen,
             nonce_allocated: nonce_allocated.map(|n| n as u64),
             rpc_caller_disconnected: rpc_disc != 0,

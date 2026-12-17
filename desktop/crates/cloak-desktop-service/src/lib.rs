@@ -47,7 +47,10 @@ pub use host_readonly::{
     evaluate_update_channel, inspect_readonly_host_dir, parse_deep_link_url,
     parse_deep_link_with_oauth_params, sample_process_memory_mib,
 };
-pub use ledger::{AttemptRecord, HostLedger, LedgerError, ProposalRecord, ServiceMeta};
+pub use ledger::{
+    ActivityOutcome, AttemptRecord, ClearSignActivityRecord, HeldPositionBinding, HoldEffectRole,
+    HostLedger, LedgerError, ProposalRecord, ServiceMeta, clear_sign_proposal_id,
+};
 pub use offline_docs::{
     GuideHeading, GuideLinkTarget, GuidePageMeta, GuideSearchHit, OfflineGuideCatalog,
     RECOVERY_GUIDE_KEY,

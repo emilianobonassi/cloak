@@ -297,21 +297,46 @@ impl WorkspaceWindow {
                     && !g.posture_blocked
                     && !dispatching
                     && !st.clear_sign_dry_run_confirmed;
-                let plan_proposal_id = format!("pf-plan-r{}", plan.revision);
+                let plan_proposal_id = cloak_desktop_service::clear_sign_proposal_id(
+                    plan.revision,
+                    &plan.plan_jcs_sha256,
+                );
                 let plan_receipt = st
                     .clear_sign_live_receipt
                     .as_ref()
                     .filter(|r| r.proposal_id == plan_proposal_id)
                     .cloned();
+                let persisted_live_outcome = self
+                    .service
+                    .list_clear_sign_outcomes()
+                    .into_iter()
+                    .find(|r| r.proposal_id == plan_proposal_id)
+                    .map(|r| r.outcome);
+                let effective_live_outcome = plan_receipt
+                    .as_ref()
+                    .map(|r| {
+                        cloak_desktop_service::ActivityOutcome::from_stage(
+                            &r.stage,
+                            r.receipt_verified,
+                        )
+                    })
+                    .or(persisted_live_outcome);
+                let live_blocks_resubmit = matches!(
+                    effective_live_outcome,
+                    Some(
+                        cloak_desktop_service::ActivityOutcome::AwaitingSignature
+                            | cloak_desktop_service::ActivityOutcome::Submitted
+                            | cloak_desktop_service::ActivityOutcome::Confirmed
+                            | cloak_desktop_service::ActivityOutcome::OutcomeUnknown
+                    )
+                );
+                let can_confirm = can_confirm && !live_blocks_resubmit;
                 let confirm_lbl = if dispatching {
                     "Authorizing & Broadcasting…"
+                } else if let Some(outcome) = effective_live_outcome {
+                    outcome.label()
                 } else if st.clear_sign_dry_run_confirmed {
-                    match plan_receipt.as_ref().map(|r| r.stage.as_str()) {
-                        Some("confirmed") => "Receipt Verified On Chain",
-                        Some("awaiting_hardware_signature") => "Awaiting Hardware Signature",
-                        Some(_) => "Dispatched to Sidecar",
-                        None => "Dry-Run Recorded",
-                    }
+                    "Dry-Run Recorded"
                 } else if live_custody_path {
                     "Confirm with Owner Presence & Broadcast"
                 } else {
@@ -696,30 +721,9 @@ impl WorkspaceWindow {
                                 };
                             }
                             if !is_awaiting_hw && !is_failed {
-                                let tx_tag = rec
-                                    .tx_hash
-                                    .as_deref()
-                                    .map(|h| middle_truncate(h, 18))
-                                    .unwrap_or_else(|| "pending-hash".into());
-                                let status_tag = if rec.receipt_verified {
-                                    "Receipt verified"
-                                } else {
-                                    "Broadcast · Receipt pending"
-                                };
-                                s.dry_run_records.insert(
-                                    0,
-                                    LocalDryRunRecord {
-                                        id: rec.attempt_id.clone(),
-                                        rail: plan.rail,
-                                        headline: plan.headline.clone(),
-                                        detail: format!(
-                                            "{tx_tag} · Chain {} · {status_tag}",
-                                            plan.chain_id
-                                        ),
-                                        amount_display: plan.amount_display.clone(),
-                                    },
-                                );
-                                s.dry_run_records.truncate(64);
+                                // Live outcomes are persisted as typed `ClearSignActivityRecord`
+                                // rows in `DesktopService` before returning — never inserted into
+                                // `dry_run_records` (which renders strictly as "Dry-run only").
                                 s.staged_effect = None;
                                 s.clear_sign_dry_run_confirmed = true;
                             }

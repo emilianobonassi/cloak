@@ -3713,6 +3713,59 @@ impl DesktopService {
         }
     }
 
+    pub fn list_clear_sign_outcomes(&self) -> Vec<crate::ledger::ClearSignActivityRecord> {
+        self.inner
+            .lock()
+            .expect("service lock")
+            .ledger
+            .list_clear_sign_outcomes(64)
+            .unwrap_or_default()
+    }
+
+    pub fn record_clear_sign_outcome(
+        &self,
+        rec: &crate::ledger::ClearSignActivityRecord,
+    ) -> Result<(), ServiceError> {
+        self.inner
+            .lock()
+            .expect("service lock")
+            .ledger
+            .upsert_clear_sign_outcome(rec)?;
+        Ok(())
+    }
+
+    fn persist_clear_sign_dispatch_outcome(
+        &self,
+        plan: &PrivateClearSignPlan,
+        outcome: &LiveClearSignDispatchOutcome,
+    ) {
+        let tx_tag = outcome
+            .tx_hash
+            .as_deref()
+            .map(|h| {
+                if h.len() > 18 {
+                    format!("{}…{}", &h[..10], &h[h.len() - 6..])
+                } else {
+                    h.to_owned()
+                }
+            })
+            .unwrap_or_else(|| "pending-hash".into());
+        let typed =
+            crate::ledger::ActivityOutcome::from_stage(&outcome.stage, outcome.receipt_verified);
+        let rec = crate::ledger::ClearSignActivityRecord {
+            attempt_id: outcome.attempt_id.clone(),
+            proposal_id: outcome.proposal_id.clone(),
+            rail_key: format!("{:?}", plan.rail),
+            headline: plan.headline.clone(),
+            detail: format!("{tx_tag} · Chain {} · {}", plan.chain_id, typed.label()),
+            amount_display: plan.amount_display.clone(),
+            outcome: typed,
+            tx_hash: outcome.tx_hash.clone(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        let _ = self.record_clear_sign_outcome(&rec);
+    }
+
     /// Executes a staged `PrivateClearSignPlan` via the verified custody sidecar after fresh OS
     /// Owner Presence verification and `ApprovalBindingV3` revalidation (NEVER fabricates success!).
     pub fn dispatch_live_clear_sign_plan(
@@ -3745,6 +3798,13 @@ impl DesktopService {
                 build_policy_snapshot(&g.meta)?,
             )
         };
+        let proposal_id =
+            crate::ledger::clear_sign_proposal_id(plan.revision, &plan.plan_jcs_sha256);
+        let attempt_id = format!(
+            "att-pf-r{}-{}",
+            plan.revision,
+            uuid::Uuid::new_v4().simple()
+        );
         let expected_dest_prefix = format!("eip155:{}:", plan.chain_id);
         let Some(bound_addr) = plan
             .approval_binding
@@ -3824,11 +3884,11 @@ impl DesktopService {
             let mut bc_fields = Map::new();
             match self.maybe_sign_with_hardware(
                 plan,
+                (&proposal_id, &attempt_id),
                 hardware_device,
                 hardware_signature_hex,
                 &binding_val,
-                Some(&tx_val),
-                None,
+                (Some(&tx_val), None),
             )? {
                 HardwareSignStep::ProceedSoftware => {}
                 HardwareSignStep::ProceedHardware {
@@ -3886,11 +3946,11 @@ impl DesktopService {
             })?;
             let signatures = match self.maybe_sign_with_hardware(
                 plan,
+                (&proposal_id, &attempt_id),
                 hardware_device,
                 hardware_signature_hex,
                 &binding_val,
-                None,
-                Some(&safe_tx_val),
+                (None, Some(&safe_tx_val)),
             )? {
                 HardwareSignStep::ProceedSoftware => json!([{ "kind": "local_wallet" }]),
                 HardwareSignStep::ProceedHardware {
@@ -4051,11 +4111,11 @@ impl DesktopService {
             let mut tx_fields = Map::new();
             match self.maybe_sign_with_hardware(
                 plan,
+                (&proposal_id, &attempt_id),
                 hardware_device,
                 hardware_signature_hex,
                 &binding_val,
-                Some(&tx_val),
-                None,
+                (Some(&tx_val), None),
             )? {
                 HardwareSignStep::ProceedSoftware => {}
                 HardwareSignStep::ProceedHardware {
@@ -4121,39 +4181,50 @@ impl DesktopService {
             && tx_hash.as_deref().is_some_and(|h| !h.is_empty());
         let stage = if receipt_verified {
             "confirmed"
+        } else if matches!(raw_status.as_str(), "expired") {
+            "expired"
         } else if matches!(raw_status.as_str(), "reverted" | "reverted_with_fees") {
             "reverted_with_fees"
         } else if matches!(raw_status.as_str(), "failed" | "rejected") {
             "failed"
-        } else {
+        } else if matches!(
+            raw_status.as_str(),
+            "submitted" | "broadcast" | "pending" | "awaiting_confirmation"
+        ) {
             "submitted"
+        } else {
+            "outcome_unknown"
         };
         let summary = resp
             .get("actionSummary")
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Custody sidecar returned stage '{stage}'."));
-        Ok(LiveClearSignDispatchOutcome {
-            proposal_id: format!("pf-plan-r{}", plan.revision),
-            attempt_id: format!("att-pf-r{}", plan.revision),
+        let outcome = LiveClearSignDispatchOutcome {
+            proposal_id,
+            attempt_id,
             stage: stage.to_owned(),
             tx_hash,
             receipt_verified,
             routed_via_tor,
             hardware_packets_hex: hw_packets,
             summary,
-        })
+        };
+        self.persist_clear_sign_dispatch_outcome(plan, &outcome);
+        Ok(outcome)
     }
 
     fn maybe_sign_with_hardware(
         &self,
         plan: &PrivateClearSignPlan,
+        dispatch_ids: (&str, &str),
         hardware_device: Option<&LiveHardwareDevice>,
         hardware_signature_hex: Option<&str>,
         binding_val: &Value,
-        tx_val: Option<&Value>,
-        safe_tx_val: Option<&Value>,
+        payloads: (Option<&Value>, Option<&Value>),
     ) -> Result<HardwareSignStep, ServiceError> {
+        let (proposal_id, attempt_id) = dispatch_ids;
+        let (tx_val, safe_tx_val) = payloads;
         let Some(hw) = hardware_device else {
             return Ok(HardwareSignStep::ProceedSoftware);
         };
@@ -4231,21 +4302,21 @@ impl DesktopService {
                 packets_hex,
             })
         } else {
-            Ok(HardwareSignStep::AwaitingSignature(
-                LiveClearSignDispatchOutcome {
-                    proposal_id: format!("pf-plan-r{}", plan.revision),
-                    attempt_id: format!("att-pf-r{}", plan.revision),
-                    stage: "awaiting_hardware_signature".into(),
-                    tx_hash: None,
-                    receipt_verified: false,
-                    routed_via_tor: true,
-                    hardware_packets_hex: packets_hex,
-                    summary: format!(
-                        "Prepared USB HID Clear-Sign packets for {} {}; confirm signature on hardware device before broadcast.",
-                        hw.vendor, hw.model
-                    ),
-                },
-            ))
+            let outcome = LiveClearSignDispatchOutcome {
+                proposal_id: proposal_id.to_owned(),
+                attempt_id: attempt_id.to_owned(),
+                stage: "awaiting_hardware_signature".into(),
+                tx_hash: None,
+                receipt_verified: false,
+                routed_via_tor: true,
+                hardware_packets_hex: packets_hex,
+                summary: format!(
+                    "Prepared USB HID Clear-Sign packets for {} {}; confirm signature on hardware device before broadcast.",
+                    hw.vendor, hw.model
+                ),
+            };
+            self.persist_clear_sign_dispatch_outcome(plan, &outcome);
+            Ok(HardwareSignStep::AwaitingSignature(outcome))
         }
     }
 
@@ -4801,6 +4872,11 @@ fn map_status_str_to_tx(status_str: &str) -> (TxStatus, bool, &'static str) {
             true,
             "Transaction reverted on chain; network fee was charged.",
         ),
+        "expired" => (
+            TxStatus::Expired,
+            true,
+            "Transaction expired before block inclusion; no network fee was charged.",
+        ),
         "reorged" | "reorged_missing" => (
             TxStatus::ReorgedMissing,
             false,
@@ -4952,9 +5028,9 @@ fn interpret_live_dispatch_reply(
             ),
             (
                 "expired",
-                TxStatus::RevertedWithFees,
+                TxStatus::Expired,
                 true,
-                "Zcash transaction expired before block inclusion.",
+                "Zcash transaction expired before block inclusion; no fee charged.",
             ),
             (
                 "outcomeUnknown",
@@ -5052,6 +5128,11 @@ fn interpret_live_dispatch_reply(
             TxStatus::RevertedWithFees,
             true,
             "Transaction reverted on chain; network fee was charged.",
+        ),
+        "expired" => (
+            TxStatus::Expired,
+            true,
+            "Transaction expired before block inclusion; no network fee was charged.",
         ),
         "reorged" | "reorged_missing" => (
             TxStatus::ReorgedMissing,

@@ -68,6 +68,8 @@ pub enum ServiceError {
     ApprovalRevalidation(String),
     #[error("insufficient spendable balance for {asset_id}")]
     InsufficientBalance { asset_id: String },
+    #[error("accounting inconsistency: {0}")]
+    AccountingInconsistency(String),
     #[error("interrupted at host stage {0:?}")]
     InjectedHostInterruption(HostInterruptionPoint),
     #[error("worker unavailable or failed: {0}")]

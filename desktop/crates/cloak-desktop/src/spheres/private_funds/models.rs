@@ -5,6 +5,7 @@ use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, PrivateFundsRailId, format_eur_cents, format_iban_display,
     format_zatoshis_exact,
 };
+use cloak_desktop_service::{ActivityOutcome, ClearSignActivityRecord};
 use cloak_ui_kit::{BreakUiMode, NoticeTone, middle_truncate};
 use wallet_clear_sign_core::{UntrustedSource, UntrustedText};
 
@@ -315,15 +316,41 @@ pub fn allowances_for_mode(base: &[AllowanceItem], mode: BreakUiMode) -> Vec<All
     }
 }
 
-pub fn rail_rows_for_mode(
+pub fn activity_outcome_badge(outcome: ActivityOutcome) -> (&'static str, NoticeTone) {
+    use NoticeTone as T;
+    let tone = match outcome {
+        ActivityOutcome::PreviewDryRun => T::InfoBlue,
+        ActivityOutcome::AwaitingSignature
+        | ActivityOutcome::Submitted
+        | ActivityOutcome::OutcomeUnknown => T::SecurityOrange,
+        ActivityOutcome::Confirmed => T::LiveGreen,
+        ActivityOutcome::RevertedWithFees => T::ErrorRed,
+        ActivityOutcome::Expired => T::Neutral,
+    };
+    (outcome.label(), tone)
+}
+
+pub fn live_clear_sign_row(rec: &ClearSignActivityRecord, hidden: bool) -> PrivateListRow {
+    PrivateListRow::new(
+        &rec.attempt_id,
+        &rec.headline,
+        &rec.detail,
+        mask_if_shielded(&rec.amount_display, hidden),
+        activity_outcome_badge(rec.outcome),
+        None,
+    )
+}
+
+pub fn rail_rows_for_mode_with_live(
     st: &PrivateFundsUiState,
     rail: PrivateFundsRailId,
     mode: BreakUiMode,
+    service_live_outcomes: &[ClearSignActivityRecord],
 ) -> Vec<PrivateListRow> {
     let h = st.privacy_shield_hidden;
     let raw = match mode {
         BreakUiMode::Empty => Vec::new(),
-        BreakUiMode::Normal => live_honest_rows(st, rail, h),
+        BreakUiMode::Normal => live_honest_rows(st, rail, h, service_live_outcomes),
         BreakUiMode::One => one_sample_row(rail, h),
         BreakUiMode::WorstCase => worst_case_rows(rail, h),
         BreakUiMode::Huge => huge_rows(rail, h),
@@ -345,23 +372,30 @@ fn live_honest_rows(
     st: &PrivateFundsUiState,
     rail: PrivateFundsRailId,
     h: bool,
+    service_live_outcomes: &[ClearSignActivityRecord],
 ) -> Vec<PrivateListRow> {
     use NoticeTone as T;
-    let mut rows: Vec<PrivateListRow> = st
-        .dry_run_records
+    let rail_key = format!("{rail:?}");
+    let mut rows: Vec<PrivateListRow> = service_live_outcomes
         .iter()
-        .filter(|r| r.rail == rail)
-        .map(|r| {
-            PrivateListRow::new(
-                &r.id,
-                &r.headline,
-                &r.detail,
-                mask_if_shielded(&r.amount_display, h),
-                ("Dry-run only", T::InfoBlue),
-                None,
-            )
-        })
+        .filter(|r| r.rail_key == rail_key)
+        .map(|r| live_clear_sign_row(r, h))
         .collect();
+    rows.extend(
+        st.dry_run_records
+            .iter()
+            .filter(|r| r.rail == rail)
+            .map(|r| {
+                PrivateListRow::new(
+                    &r.id,
+                    &r.headline,
+                    &r.detail,
+                    mask_if_shielded(&r.amount_display, h),
+                    activity_outcome_badge(ActivityOutcome::PreviewDryRun),
+                    None,
+                )
+            }),
+    );
     match rail {
         PrivateFundsRailId::PqaiEthereum => rows.extend([
             PrivateListRow::new(
@@ -484,4 +518,61 @@ fn huge_rows(rail: PrivateFundsRailId, h: bool) -> Vec<PrivateListRow> {
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod n2_activity_projection_tests {
+    use super::*;
+    use crate::spheres::private_funds::state::LocalDryRunRecord;
+
+    #[test]
+    fn live_clear_sign_outcomes_never_render_as_dry_run_only() {
+        let mut st = PrivateFundsUiState::default();
+        st.dry_run_records.push(LocalDryRunRecord {
+            id: "dryrun-1".into(),
+            rail: PrivateFundsRailId::NativeSignerDefi,
+            headline: "Preview Swap".into(),
+            detail: "Not broadcast".into(),
+            amount_display: "1.0 USDC".into(),
+        });
+        let live = [
+            ActivityOutcome::AwaitingSignature,
+            ActivityOutcome::Submitted,
+            ActivityOutcome::Confirmed,
+            ActivityOutcome::RevertedWithFees,
+            ActivityOutcome::Expired,
+            ActivityOutcome::OutcomeUnknown,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, outcome)| ClearSignActivityRecord {
+            attempt_id: format!("att-live-{i}"),
+            proposal_id: format!("pf-plan-r1-{i:012}"),
+            rail_key: format!("{:?}", PrivateFundsRailId::NativeSignerDefi),
+            headline: format!("Live #{i}"),
+            detail: "0xabc".into(),
+            amount_display: "10.0 USDC".into(),
+            outcome,
+            tx_hash: Some("0xabc".into()),
+            updated_at: "2026-12-17T00:00:00Z".into(),
+        })
+        .collect::<Vec<_>>();
+
+        let rows = rail_rows_for_mode_with_live(
+            &st,
+            PrivateFundsRailId::NativeSignerDefi,
+            BreakUiMode::Normal,
+            &live,
+        );
+        for rec in &live {
+            let row = rows
+                .iter()
+                .find(|r| r.id == rec.attempt_id)
+                .expect("live row");
+            assert_ne!(row.status_label, "Dry-run only");
+            assert_eq!(row.status_label, rec.outcome.label());
+        }
+        let dry = rows.iter().find(|r| r.id == "dryrun-1").expect("dry row");
+        assert_eq!(dry.status_label, "Dry-run only");
+    }
 }

@@ -24,7 +24,7 @@ use wallet_clear_sign_core::{ReviewPlanV1, SafeTxInputCore, TxStatus, parse_chec
 
 use crate::workspace::WorkspaceWindow;
 
-use self::models::rail_rows_for_mode;
+use self::models::rail_rows_for_mode_with_live;
 use self::state::{
     ActivePrivateModal, MoneriumEnvChoice, PqaiDevnetChoice, PrivateFundsUiState,
     StagedConfirmEffect, ensure_window_eviction, ensure_window_inputs, sync_inputs_for_rail,
@@ -217,7 +217,13 @@ impl WorkspaceWindow {
         let modal_el = self.render_active_private_modal(&st, sess.tor_available, locked_or_off, cx);
         let content_el = self.render_active_rail_content(&st, &sess, &funds, &posture, cx);
         let shared_list_el = st.active_rail.spec().list_heading.map(|heading| {
-            let rows = rail_rows_for_mode(&st, st.active_rail, self.break_ui_mode(cx));
+            let live_outcomes = self.service.list_clear_sign_outcomes();
+            let rows = rail_rows_for_mode_with_live(
+                &st,
+                st.active_rail,
+                self.break_ui_mode(cx),
+                &live_outcomes,
+            );
             self.render_virtualized_rail_rows(
                 &st,
                 heading,

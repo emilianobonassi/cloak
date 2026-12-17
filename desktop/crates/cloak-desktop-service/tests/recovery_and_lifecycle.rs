@@ -161,10 +161,11 @@ fn competing_windows_grant_revocation_and_mid_review_mutation() {
         "confirmed"
     );
     // Verify policy_epoch did NOT drift merely from reserving our own attempt's spend,
-    // while accounting_revision DID increment cleanly (§5 Accounting rules).
+    // while accounting_revision DID increment on every position mutation (reservation,
+    // dispatch-claim hold transition, and final settlement — N4).
     let snap_after = svc.snapshot().unwrap();
     assert_eq!(snap_after.policy_epoch, policy_before);
-    assert_eq!(snap_after.accounting_revision, acct_before + 1);
+    assert!(snap_after.accounting_revision > acct_before);
 
     let win_b = svc.submit_owner_decision(&req, "win-B", &pres, &DispatchFaultInjector::default());
     assert!(matches!(win_b, Err(ServiceError::DecisionAlreadyRecorded)));

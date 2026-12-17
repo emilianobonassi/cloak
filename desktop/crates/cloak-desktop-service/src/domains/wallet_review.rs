@@ -9,7 +9,7 @@ use cloak_core::approval_contract::{
     verify_approval_binding_for_execution,
 };
 use cloak_core::security_profile::SecurityProfile;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use wallet_clear_sign_core::{
     AssetAmount, CallerStatusProjection, DecisionKind, DecisionRequest, ExecutionMode, HoldKind,
@@ -26,7 +26,10 @@ use crate::domains::types::{
 };
 #[cfg(any(test, feature = "fixture-pilot"))]
 use crate::fake_worker::WorkerError;
-use crate::ledger::{AttemptRecord, AuthorizeAttemptCommit, IdempotencyLookup, ProposalRecord};
+use crate::ledger::{
+    AttemptRecord, AuthorizeAttemptCommit, AuthorizeCommitOutcome, HeldPositionBinding,
+    HoldEffectRole, IdempotencyLookup, ProposalRecord,
+};
 use crate::service::{
     DesktopService, ServiceInner, broadcast_event, build_policy_snapshot, wire_to_profile,
 };
@@ -373,6 +376,11 @@ impl DesktopService {
         self.ensure_custody_ready_for_rail(rec.plan.chain_context.rail_kind)?;
 
         let now = Utc::now();
+        let (actual_cost_micro_usd, max_cost_micro_usd, binding_currency) =
+            match estimate_plan_micro_usd(&rec.plan, &positions_snap) {
+                Some((actual, max)) => (actual, max, "USD"),
+                None => (0, 0, "UNVALUED"),
+            };
         let binding = ApprovalBindingV3 {
             schema_version: APPROVAL_BINDING_SCHEMA_VERSION,
             approval_id: Uuid::new_v4(),
@@ -380,8 +388,8 @@ impl DesktopService {
             stage: ApprovalStage::from_op_id(&rec.plan.operation_kind),
             destination: rec.plan.chain_context.caip2.clone(),
             artifact_or_args_sha256: rec.plan_digest.clone(),
-            max_cost_micro_usd: 100_000_000,
-            currency: "USD".into(),
+            max_cost_micro_usd,
+            currency: binding_currency.into(),
             expires_at_rfc3339: (now + Duration::minutes(5)).to_rfc3339(),
             policy_epoch: live_policy.policy_epoch,
             posture_hash: live_policy.posture_hash.clone(),
@@ -395,8 +403,8 @@ impl DesktopService {
             expected_stage: binding.stage,
             expected_destination: &rec.plan.chain_context.caip2,
             live_artifact_or_args_sha256: &rec.plan_digest,
-            actual_cost_micro_usd: 25_000_000,
-            expected_currency: "USD",
+            actual_cost_micro_usd,
+            expected_currency: binding_currency,
             now,
         };
         verify_approval_binding_for_execution(&binding, &reval_input)
@@ -417,9 +425,7 @@ impl DesktopService {
             rec.revision,
             Uuid::new_v4().simple()
         );
-        let reserved = reserve_holds_for_plan(&rec.plan, &attempt_id, &positions_snap)?;
-        let (reserved_principal, reserved_fee, updated_positions) =
-            (reserved.principal, reserved.fee, reserved.updated_positions);
+        let nonce_account = plan_fee_payer_account(&rec.plan);
 
         let attempt = {
             let mut g = self.inner.lock().expect("service lock");
@@ -443,14 +449,6 @@ impl DesktopService {
                 return Err(ServiceError::ApprovalRevalidation(
                     "Security policy epoch changed before authorization commit.".into(),
                 ));
-            }
-            if let Some(live_rec) = g.ledger.get_proposal(&rec.proposal_id)? {
-                if live_rec.grant_revoked {
-                    return Err(ServiceError::GrantRevoked);
-                }
-                if live_rec.revision != rec.revision || live_rec.plan_digest != rec.plan_digest {
-                    return Err(ServiceError::PlanDigestMismatch);
-                }
             }
             if g.fixture_mode {
                 ensure_fixture_custody_ready_locked(&g)?;
@@ -478,49 +476,84 @@ impl DesktopService {
                     "Owner presence expired or was already consumed before commit.".into(),
                 ));
             }
-            let nonce = g.ledger.next_nonce_for_account(1)?;
-            let ts = Utc::now().to_rfc3339();
-            let attempt = AttemptRecord {
-                attempt_id: attempt_id.clone(),
-                proposal_id: rec.proposal_id.clone(),
-                revision: rec.revision,
-                attempt_index: 1,
-                stage: "authorized".into(),
-                worker_session_gen: g.meta.service_generation,
-                worker_opaque_ref: None,
-                expected_tx_refs: Vec::new(),
-                tx_observations: Vec::new(),
-                reserved_principal,
-                reserved_fee,
-                actual_fee: None,
-                chain_instance_gen: g.meta.chain_instance_gen.clone(),
-                nonce_allocated: Some(nonce),
-                rpc_caller_disconnected: false,
-                last_error: None,
-                created_at: ts.clone(),
-                updated_at: ts,
-            };
-            let mut new_meta = g.meta.clone();
-            new_meta.accounting_revision = new_meta.accounting_revision.saturating_add(1);
-            let commit = AuthorizeAttemptCommit {
-                proposal_id: &rec.proposal_id,
-                expected_revision: rec.revision,
-                winner_id: winner_window_id,
-                acks: &req.acknowledged_risk_ids,
-                binding_json: &binding_jcs,
-                decision_signing_sha256: &decision_sig_sha256,
-                attempt: &attempt,
-                updated_positions: &updated_positions,
-                updated_meta: &new_meta,
-            };
-            let Some(_ev) = g.ledger.commit_authorize_attempt_cas(&commit)? else {
-                return Err(ServiceError::DecisionAlreadyRecorded);
-            };
-            if !presence.simulated {
-                g.pending_presence_nonces.remove(&presence.nonce);
+
+            let mut committed_attempt = None;
+            for _ in 0..4 {
+                if let Some(live_rec) = g.ledger.get_proposal(&rec.proposal_id)? {
+                    if live_rec.grant_revoked {
+                        return Err(ServiceError::GrantRevoked);
+                    }
+                    if live_rec.revision != rec.revision || live_rec.plan_digest != rec.plan_digest
+                    {
+                        return Err(ServiceError::PlanDigestMismatch);
+                    }
+                }
+                let live_meta = g.ledger.load_meta()?;
+                g.meta.accounting_revision = live_meta.accounting_revision;
+                let live_positions = g.ledger.list_positions()?;
+                let reserved = reserve_holds_for_plan(&rec.plan, &attempt_id, &live_positions)?;
+                let nonce = g.ledger.next_nonce_for_account(
+                    nonce_account,
+                    &rec.plan.chain_context.caip2,
+                    1,
+                )?;
+                let ts = Utc::now().to_rfc3339();
+                let attempt = AttemptRecord {
+                    attempt_id: attempt_id.clone(),
+                    proposal_id: rec.proposal_id.clone(),
+                    revision: rec.revision,
+                    attempt_index: 1,
+                    stage: "authorized".into(),
+                    worker_session_gen: g.meta.service_generation,
+                    worker_opaque_ref: None,
+                    expected_tx_refs: Vec::new(),
+                    tx_observations: Vec::new(),
+                    reserved_principal: reserved.principal,
+                    reserved_fee: reserved.fee,
+                    actual_fee: None,
+                    held_positions: reserved.held_positions,
+                    chain_instance_gen: g.meta.chain_instance_gen.clone(),
+                    nonce_allocated: Some(nonce),
+                    rpc_caller_disconnected: false,
+                    last_error: None,
+                    created_at: ts.clone(),
+                    updated_at: ts,
+                };
+                let mut new_meta = g.meta.clone();
+                new_meta.accounting_revision = live_meta.accounting_revision.saturating_add(1);
+                let commit = AuthorizeAttemptCommit {
+                    proposal_id: &rec.proposal_id,
+                    expected_revision: rec.revision,
+                    expected_accounting_revision: live_meta.accounting_revision,
+                    winner_id: winner_window_id,
+                    acks: &req.acknowledged_risk_ids,
+                    binding_json: &binding_jcs,
+                    decision_signing_sha256: &decision_sig_sha256,
+                    attempt: &attempt,
+                    updated_positions: &reserved.touched_positions,
+                    updated_meta: &new_meta,
+                };
+                match g.ledger.commit_authorize_attempt_cas(&commit)?.0 {
+                    AuthorizeCommitOutcome::Committed => {
+                        if !presence.simulated {
+                            g.pending_presence_nonces.remove(&presence.nonce);
+                        }
+                        g.meta = new_meta;
+                        committed_attempt = Some(attempt);
+                        break;
+                    }
+                    AuthorizeCommitOutcome::DecisionAlreadyRecorded => {
+                        return Err(ServiceError::DecisionAlreadyRecorded);
+                    }
+                    AuthorizeCommitOutcome::AccountingConflict => continue,
+                }
             }
-            g.meta = new_meta;
-            attempt
+            committed_attempt.ok_or_else(|| {
+                ServiceError::AccountingInconsistency(
+                    "Concurrent accounting updates prevented atomic reservation; please retry."
+                        .into(),
+                )
+            })?
         };
 
         if faults.host_interrupt
@@ -1134,75 +1167,17 @@ impl DesktopService {
             .get_attempt(attempt_id)?
             .ok_or_else(|| ServiceError::NotFound(attempt_id.to_owned()))?;
         let mut positions = g.ledger.list_positions()?;
+        let proposal_opt = g.ledger.get_proposal(&att.proposal_id)?;
+        ensure_held_bindings_populated(&mut att, proposal_opt.as_ref().map(|p| &p.plan));
 
+        let chain_instance_changed = observed_chain_instance
+            .as_deref()
+            .is_some_and(|inst| inst != att.chain_instance_gen);
         if let Some(inst) = observed_chain_instance {
             att.chain_instance_gen = inst;
         }
-        let all_confirmed = !obs.is_empty() && obs.iter().all(|t| t.status == TxStatus::Confirmed);
-        let any_reverted = obs.iter().any(|t| t.status == TxStatus::RevertedWithFees);
-        let any_reorg = obs.iter().any(|t| t.status == TxStatus::ReorgedMissing);
-        let any_unknown = obs.iter().any(|t| t.status == TxStatus::OutcomeUnknown);
-
-        let actual_fee = obs.iter().find_map(|t| t.fee_charged.clone());
-        let prev_stage = att.stage.clone();
-
-        let new_stage = if all_confirmed {
-            "confirmed"
-        } else if any_reverted {
-            "reverted_with_fees"
-        } else if any_reorg {
-            "reorged_missing"
-        } else if any_unknown {
-            "outcome_unknown"
-        } else if prev_stage == "confirmed" {
-            "confirmed"
-        } else {
-            "submitted"
-        };
-
-        let principal_hold_id = format!("hold-principal-{}", att.attempt_id);
-        let fee_hold_id = format!("hold-fee-{}", att.attempt_id);
-
-        if new_stage == "confirmed" && prev_stage != "confirmed" {
-            if let Some(ref principal) = att.reserved_principal {
-                apply_settled_deduction(&mut positions, &principal_hold_id, principal)?;
-            }
-            if let Some(fee) = actual_fee.as_ref().or(att.reserved_fee.as_ref()) {
-                apply_settled_deduction(&mut positions, &fee_hold_id, fee)?;
-            }
-            att.actual_fee = actual_fee;
-        } else if new_stage == "reverted_with_fees" && prev_stage != "reverted_with_fees" {
-            for pos in &mut positions {
-                pos.release_hold(&principal_hold_id);
-            }
-            if let Some(fee) = actual_fee.as_ref().or(att.reserved_fee.as_ref()) {
-                apply_settled_deduction(&mut positions, &fee_hold_id, fee)?;
-            }
-            att.actual_fee = actual_fee;
-        } else if new_stage == "reorged_missing" && prev_stage == "confirmed" {
-            if let Some(ref principal) = att.reserved_principal {
-                restore_reorged_hold(
-                    &mut positions,
-                    &principal_hold_id,
-                    &att.attempt_id,
-                    principal,
-                )?;
-            }
-            if let Some(fee) = att.actual_fee.as_ref().or(att.reserved_fee.as_ref()) {
-                restore_reorged_hold(&mut positions, &fee_hold_id, &att.attempt_id, fee)?;
-            }
-        } else if new_stage == "outcome_unknown" {
-            for pos in &mut positions {
-                for h in &mut pos.holds {
-                    if h.operation_id == att.attempt_id {
-                        h.kind = HoldKind::UnknownOutcome;
-                    }
-                }
-            }
-        }
-
-        att.stage = new_stage.into();
-        for o in &obs {
+        let merged = merge_tx_observations(&att.tx_observations, &obs, chain_instance_changed);
+        for o in &merged {
             if !o.tx_ref.is_empty()
                 && !att
                     .expected_tx_refs
@@ -1212,11 +1187,150 @@ impl DesktopService {
                 att.expected_tx_refs.push(o.tx_ref.clone());
             }
         }
-        att.tx_observations = obs;
+        let merged_by_ref: BTreeMap<String, &TxObservation> = merged
+            .iter()
+            .filter(|o| !o.tx_ref.is_empty())
+            .map(|o| (o.tx_ref.to_ascii_lowercase(), o))
+            .collect();
+        let required_refs: Vec<String> = if !att.expected_tx_refs.is_empty() {
+            att.expected_tx_refs
+                .iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| r.to_ascii_lowercase())
+                .collect()
+        } else {
+            merged_by_ref.keys().cloned().collect()
+        };
+        let all_refs_present = !required_refs.is_empty()
+            && required_refs.iter().all(|r| merged_by_ref.contains_key(r));
+        let all_confirmed = all_refs_present
+            && required_refs
+                .iter()
+                .all(|r| merged_by_ref[r].status == TxStatus::Confirmed);
+        let all_expired = all_refs_present
+            && required_refs
+                .iter()
+                .all(|r| merged_by_ref[r].status == TxStatus::Expired);
+        let any_reorg = merged.iter().any(|t| t.status == TxStatus::ReorgedMissing);
+        let any_reverted = merged
+            .iter()
+            .any(|t| t.status == TxStatus::RevertedWithFees);
+        let any_unknown = merged.iter().any(|t| t.status == TxStatus::OutcomeUnknown);
+
+        let actual_fees_by_asset = sum_observed_fees(&merged)?;
+        let prev_stage = att.stage.clone();
+
+        let new_stage = if all_confirmed {
+            "confirmed"
+        } else if all_expired {
+            "expired"
+        } else if any_reverted {
+            "reverted_with_fees"
+        } else if any_reorg {
+            "reorged_missing"
+        } else if any_unknown {
+            "outcome_unknown"
+        } else if prev_stage == "confirmed" && all_refs_present {
+            "confirmed"
+        } else {
+            "submitted"
+        };
+
+        let mut touched_indices = BTreeSet::new();
+        if new_stage == "confirmed" {
+            for binding in &mut att.held_positions {
+                match binding.role {
+                    HoldEffectRole::Principal => {
+                        let amt = binding.reserved_amount.clone();
+                        if let Some(idx) =
+                            apply_settled_deduction_exact(&mut positions, binding, &amt)?
+                        {
+                            touched_indices.insert(idx);
+                        }
+                    }
+                    HoldEffectRole::Fee => {
+                        let key = (binding.chain_ref.clone(), binding.asset_id.clone());
+                        if let Some(fee) = actual_fees_by_asset.get(&key) {
+                            if let Some(idx) =
+                                apply_settled_deduction_exact(&mut positions, binding, fee)?
+                            {
+                                touched_indices.insert(idx);
+                            }
+                        } else if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
+                            touched_indices.insert(idx);
+                        }
+                    }
+                }
+            }
+            if let Some(first_fee) = actual_fees_by_asset.values().next() {
+                att.actual_fee = Some(first_fee.clone());
+            }
+        } else if new_stage == "expired" {
+            for binding in &mut att.held_positions {
+                if binding.settled_amount.is_some()
+                    && let Some(idx) =
+                        restore_reorged_hold_exact(&mut positions, binding, &att.attempt_id)?
+                {
+                    touched_indices.insert(idx);
+                }
+                if let Some(idx) = release_hold_exact(&mut positions, binding) {
+                    touched_indices.insert(idx);
+                }
+            }
+            att.actual_fee = None;
+        } else if new_stage == "reverted_with_fees" {
+            for binding in &mut att.held_positions {
+                match binding.role {
+                    HoldEffectRole::Principal => {
+                        if let Some(idx) = release_hold_exact(&mut positions, binding) {
+                            touched_indices.insert(idx);
+                        }
+                    }
+                    HoldEffectRole::Fee => {
+                        let key = (binding.chain_ref.clone(), binding.asset_id.clone());
+                        if let Some(fee) = actual_fees_by_asset.get(&key) {
+                            if let Some(idx) =
+                                apply_settled_deduction_exact(&mut positions, binding, fee)?
+                            {
+                                touched_indices.insert(idx);
+                            }
+                        } else if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
+                            touched_indices.insert(idx);
+                        }
+                    }
+                }
+            }
+            if let Some(first_fee) = actual_fees_by_asset.values().next() {
+                att.actual_fee = Some(first_fee.clone());
+            }
+        } else if new_stage == "reorged_missing" {
+            for binding in &mut att.held_positions {
+                if let Some(idx) =
+                    restore_reorged_hold_exact(&mut positions, binding, &att.attempt_id)?
+                {
+                    touched_indices.insert(idx);
+                } else if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
+                    touched_indices.insert(idx);
+                }
+            }
+        } else if new_stage == "outcome_unknown" {
+            for binding in &att.held_positions {
+                if let Some(idx) = mark_hold_unknown_exact(&mut positions, binding) {
+                    touched_indices.insert(idx);
+                }
+            }
+        }
+
+        att.stage = new_stage.into();
+        att.tx_observations = merged;
         att.updated_at = Utc::now().to_rfc3339();
+        let touched_positions: Vec<Position> = touched_indices
+            .into_iter()
+            .filter_map(|i| positions.get(i).cloned())
+            .collect();
         let ev = g.ledger.upsert_attempt_and_positions(
             &att,
-            &positions,
+            &touched_positions,
             None,
             "attempt_reconciled",
             &format!(
@@ -1224,6 +1338,11 @@ impl DesktopService {
                 att.attempt_id, att.stage
             ),
         )?;
+        if !touched_positions.is_empty()
+            && let Ok(live_meta) = g.ledger.load_meta()
+        {
+            g.meta.accounting_revision = live_meta.accounting_revision;
+        }
         let a11y = project_for_accessibility(&att.proposal_id, &att.stage);
         let sgen = g.meta.service_generation;
         broadcast_event(
@@ -1261,7 +1380,11 @@ impl DesktopService {
         for att in attempts {
             if matches!(
                 att.stage.as_str(),
-                "confirmed" | "reverted_with_fees" | "cancelled_before_dispatch" | "failed"
+                "confirmed"
+                    | "reverted_with_fees"
+                    | "expired"
+                    | "cancelled_before_dispatch"
+                    | "failed"
             ) {
                 continue;
             }
@@ -1395,7 +1518,8 @@ impl DesktopService {
 struct ReservedHolds {
     principal: Option<AssetAmount>,
     fee: Option<AssetAmount>,
-    updated_positions: Vec<Position>,
+    held_positions: Vec<HeldPositionBinding>,
+    touched_positions: Vec<Position>,
 }
 
 fn ensure_fixture_custody_ready_locked(g: &ServiceInner) -> Result<(), ServiceError> {
@@ -1411,106 +1535,411 @@ fn ensure_fixture_custody_ready_locked(g: &ServiceInner) -> Result<(), ServiceEr
     ))
 }
 
+fn plan_fee_payer_account(plan: &ReviewPlanV1) -> &str {
+    if let ReviewSemantics::SafeBatchV141(ref safe) = plan.semantics
+        && !safe.fee_payer_account.trim().is_empty()
+    {
+        return safe.fee_payer_account.trim();
+    }
+    plan.submitting_account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&plan.account_id)
+}
+
+fn estimate_plan_micro_usd(plan: &ReviewPlanV1, positions: &[Position]) -> Option<(u64, u64)> {
+    let mut principal_total: u128 = 0;
+    let mut fee_total: u128 = 0;
+    let mut any_quoted = false;
+    let value_of = |amt: &AssetAmount| -> Option<u128> {
+        let quote = positions
+            .iter()
+            .find(|p| p.observed.same_asset(amt))
+            .and_then(|p| p.valuation.as_ref())
+            .filter(|v| v.fresh)?;
+        let raw = amt.atomic_u256().ok()?;
+        if raw.0[2] != 0 || raw.0[3] != 0 || amt.decimals > 38 {
+            return None;
+        }
+        let atomic = u128::from(raw.0[0]) | (u128::from(raw.0[1]) << 64);
+        let scale = 10u128.checked_pow(u32::from(amt.decimals))?;
+        atomic
+            .checked_mul(u128::from(quote.micro_usd_per_unit))?
+            .checked_div(scale)
+    };
+    if let ReviewSemantics::EvmTransfer { ref amount, .. } = plan.semantics {
+        principal_total = principal_total.checked_add(value_of(amount)?)?;
+        any_quoted = true;
+    }
+    for fee in &plan.max_fees {
+        fee_total = fee_total.checked_add(value_of(fee)?)?;
+        any_quoted = true;
+    }
+    if !any_quoted {
+        return None;
+    }
+    let max_u64 = u64::try_from(principal_total.checked_add(fee_total)?).ok()?;
+    let actual_u64 = u64::try_from(principal_total).ok()?;
+    Some((actual_u64, max_u64))
+}
+
 fn reserve_holds_for_plan(
     plan: &ReviewPlanV1,
     attempt_id: &str,
     positions: &[Position],
 ) -> Result<ReservedHolds, ServiceError> {
     let mut updated = positions.to_vec();
-    let principal = match &plan.semantics {
-        ReviewSemantics::EvmTransfer { amount, .. } => Some(amount.clone()),
-        _ => None,
-    };
-    let fee = plan.max_fees.first().cloned();
+    let mut touched_indices = BTreeSet::new();
+    let mut held_positions = Vec::new();
+    let mut principal_items: Vec<(&str, AssetAmount)> = Vec::new();
+    match &plan.semantics {
+        ReviewSemantics::EvmTransfer { amount, .. } => {
+            principal_items.push((&plan.account_id, amount.clone()));
+        }
+        ReviewSemantics::EvmUnknownCall { value_amount, .. } => {
+            if !value_amount.atomic_u256()?.is_zero() {
+                principal_items.push((&plan.account_id, value_amount.clone()));
+            }
+        }
+        ReviewSemantics::SafeBatchV141(safe) => {
+            let safe_acct = if !safe.safe_address.trim().is_empty()
+                && updated
+                    .iter()
+                    .any(|p| p.account_id == safe.safe_address.trim())
+            {
+                safe.safe_address.trim()
+            } else {
+                &plan.account_id
+            };
+            for eff in &plan.effects {
+                let act = eff.action.to_ascii_lowercase();
+                if act.contains("approve") || act.contains("allowance") {
+                    continue;
+                }
+                if let Some(ref amt) = eff.amount
+                    && !amt.atomic_u256()?.is_zero()
+                    && updated
+                        .iter()
+                        .any(|p| p.account_id == safe_acct && p.observed.same_asset(amt))
+                {
+                    principal_items.push((safe_acct, amt.clone()));
+                }
+            }
+        }
+        ReviewSemantics::EvmAllowanceChange { .. } | ReviewSemantics::PrivateMultiTx { .. } => {}
+    }
 
-    if let Some(ref p_amt) = principal {
+    let principal = principal_items.first().map(|(_, a)| a.clone());
+    let fee = plan.max_fees.first().cloned();
+    let fee_payer = plan_fee_payer_account(plan);
+    let resolved_fee_payer = if updated.iter().any(|p| p.account_id == fee_payer) {
+        fee_payer
+    } else {
+        &plan.account_id
+    };
+
+    for (idx, (acct, p_amt)) in principal_items.into_iter().enumerate() {
         let p_need = p_amt.atomic_u256()?;
-        let pos = updated
-            .iter_mut()
-            .find(|p| p.account_id == plan.account_id && p.observed.same_asset(p_amt))
+        let pos_idx = updated
+            .iter()
+            .position(|p| p.account_id == acct && p.observed.same_asset(&p_amt))
             .ok_or_else(|| ServiceError::InsufficientBalance {
                 asset_id: p_amt.asset_id.clone(),
             })?;
+        let pos = &mut updated[pos_idx];
         if pos.available_spendable()? < p_need {
             return Err(ServiceError::InsufficientBalance {
                 asset_id: p_amt.asset_id.clone(),
             });
         }
+        let hold_id = if idx == 0 {
+            format!("hold-principal-{attempt_id}")
+        } else {
+            format!("hold-principal-{attempt_id}-{idx}")
+        };
         pos.upsert_hold(PositionHold {
-            hold_id: format!("hold-principal-{attempt_id}"),
+            hold_id: hold_id.clone(),
             operation_id: attempt_id.to_owned(),
             kind: HoldKind::Reserved,
             amount: p_amt.clone(),
             reflected_in_observed: false,
         })?;
+        touched_indices.insert(pos_idx);
+        held_positions.push(HeldPositionBinding {
+            hold_id,
+            account_id: acct.to_owned(),
+            chain_ref: p_amt.chain_ref.clone(),
+            asset_id: p_amt.asset_id.clone(),
+            role: HoldEffectRole::Principal,
+            reserved_amount: p_amt,
+            settled_amount: None,
+        });
     }
-    if let Some(ref f_amt) = fee {
+    for (idx, f_amt) in plan.max_fees.iter().enumerate() {
         let f_need = f_amt.atomic_u256()?;
-        let pos = updated
-            .iter_mut()
-            .find(|p| p.account_id == plan.account_id && p.observed.same_asset(f_amt))
+        let pos_idx = updated
+            .iter()
+            .position(|p| p.account_id == resolved_fee_payer && p.observed.same_asset(f_amt))
             .ok_or_else(|| ServiceError::InsufficientBalance {
                 asset_id: f_amt.asset_id.clone(),
             })?;
+        let pos = &mut updated[pos_idx];
         if pos.available_spendable()? < f_need {
             return Err(ServiceError::InsufficientBalance {
                 asset_id: f_amt.asset_id.clone(),
             });
         }
+        let hold_id = if idx == 0 {
+            format!("hold-fee-{attempt_id}")
+        } else {
+            format!("hold-fee-{attempt_id}-{idx}")
+        };
         pos.upsert_hold(PositionHold {
-            hold_id: format!("hold-fee-{attempt_id}"),
+            hold_id: hold_id.clone(),
             operation_id: attempt_id.to_owned(),
             kind: HoldKind::Reserved,
             amount: f_amt.clone(),
             reflected_in_observed: false,
         })?;
+        touched_indices.insert(pos_idx);
+        held_positions.push(HeldPositionBinding {
+            hold_id,
+            account_id: resolved_fee_payer.to_owned(),
+            chain_ref: f_amt.chain_ref.clone(),
+            asset_id: f_amt.asset_id.clone(),
+            role: HoldEffectRole::Fee,
+            reserved_amount: f_amt.clone(),
+            settled_amount: None,
+        });
     }
+    let touched_positions = touched_indices
+        .into_iter()
+        .map(|i| updated[i].clone())
+        .collect();
     Ok(ReservedHolds {
         principal,
         fee,
-        updated_positions: updated,
+        held_positions,
+        touched_positions,
     })
 }
 
-fn apply_settled_deduction(
-    positions: &mut [Position],
-    hold_id: &str,
-    settled_amt: &AssetAmount,
-) -> Result<(), ServiceError> {
-    let dec = settled_amt.atomic_u256()?;
-    for pos in positions.iter_mut() {
-        if pos.observed.same_asset(settled_amt) {
-            let cur = pos.observed.atomic_u256()?;
-            let next = cur.saturating_sub(dec);
-            pos.observed.atomic_decimal = next.to_dec_string();
-            pos.release_hold(hold_id);
-        }
+fn ensure_held_bindings_populated(att: &mut AttemptRecord, plan: Option<&ReviewPlanV1>) {
+    if !att.held_positions.is_empty() {
+        return;
     }
-    Ok(())
+    let Some(plan) = plan else {
+        return;
+    };
+    if let Some(ref p) = att.reserved_principal {
+        att.held_positions.push(HeldPositionBinding {
+            hold_id: format!("hold-principal-{}", att.attempt_id),
+            account_id: plan.account_id.clone(),
+            chain_ref: p.chain_ref.clone(),
+            asset_id: p.asset_id.clone(),
+            role: HoldEffectRole::Principal,
+            reserved_amount: p.clone(),
+            settled_amount: (att.stage == "confirmed").then(|| p.clone()),
+        });
+    }
+    if let Some(ref f) = att.reserved_fee {
+        att.held_positions.push(HeldPositionBinding {
+            hold_id: format!("hold-fee-{}", att.attempt_id),
+            account_id: plan_fee_payer_account(plan).to_owned(),
+            chain_ref: f.chain_ref.clone(),
+            asset_id: f.asset_id.clone(),
+            role: HoldEffectRole::Fee,
+            reserved_amount: f.clone(),
+            settled_amount: matches!(att.stage.as_str(), "confirmed" | "reverted_with_fees")
+                .then(|| att.actual_fee.clone())
+                .flatten(),
+        });
+    }
 }
 
-fn restore_reorged_hold(
+fn find_bound_position_idx(positions: &[Position], binding: &HeldPositionBinding) -> Option<usize> {
+    positions.iter().position(|p| {
+        p.account_id == binding.account_id
+            && p.observed.chain_ref == binding.chain_ref
+            && p.observed.asset_id == binding.asset_id
+    })
+}
+
+fn apply_settled_deduction_exact(
     positions: &mut [Position],
-    hold_id: &str,
+    binding: &mut HeldPositionBinding,
+    settled_amt: &AssetAmount,
+) -> Result<Option<usize>, ServiceError> {
+    if binding.settled_amount.is_some() {
+        return Ok(None);
+    }
+    let idx = find_bound_position_idx(positions, binding).ok_or_else(|| {
+        ServiceError::AccountingInconsistency(format!(
+            "Missing position for account {} asset {}:{}.",
+            binding.account_id, binding.chain_ref, binding.asset_id
+        ))
+    })?;
+    let pos = &mut positions[idx];
+    if !pos.holds.iter().any(|h| h.hold_id == binding.hold_id) {
+        return Err(ServiceError::AccountingInconsistency(format!(
+            "Missing hold {} on account {} asset {}; refusing guessed deduction.",
+            binding.hold_id, binding.account_id, binding.asset_id
+        )));
+    }
+    let dec = settled_amt.atomic_u256()?;
+    let cur = pos.observed.atomic_u256()?;
+    if cur < dec {
+        return Err(ServiceError::AccountingInconsistency(format!(
+            "Observed balance on {} is below settled amount for {}.",
+            binding.account_id, binding.asset_id
+        )));
+    }
+    let next = cur.saturating_sub(dec);
+    pos.observed.atomic_decimal = next.to_dec_string();
+    pos.release_hold(&binding.hold_id);
+    binding.settled_amount = Some(settled_amt.clone());
+    Ok(Some(idx))
+}
+
+fn restore_reorged_hold_exact(
+    positions: &mut [Position],
+    binding: &mut HeldPositionBinding,
     attempt_id: &str,
-    amt: &AssetAmount,
-) -> Result<(), ServiceError> {
-    let add = amt.atomic_u256()?;
-    for pos in positions.iter_mut() {
-        if pos.observed.same_asset(amt) {
-            let cur = pos.observed.atomic_u256()?;
-            let restored = cur.checked_add(add).unwrap_or(U256::MAX);
-            pos.observed.atomic_decimal = restored.to_dec_string();
-            pos.upsert_hold(PositionHold {
-                hold_id: hold_id.to_owned(),
-                operation_id: attempt_id.to_owned(),
-                kind: HoldKind::UnknownOutcome,
-                amount: amt.clone(),
-                reflected_in_observed: false,
-            })?;
+) -> Result<Option<usize>, ServiceError> {
+    let Some(prev) = binding.settled_amount.take() else {
+        return Ok(None);
+    };
+    let idx = find_bound_position_idx(positions, binding).ok_or_else(|| {
+        ServiceError::AccountingInconsistency(format!(
+            "Missing position for reorg restore on account {} asset {}:{}.",
+            binding.account_id, binding.chain_ref, binding.asset_id
+        ))
+    })?;
+    let add = prev.atomic_u256()?;
+    let pos = &mut positions[idx];
+    let cur = pos.observed.atomic_u256()?;
+    let restored = cur.checked_add(add).ok_or_else(|| {
+        ServiceError::AccountingInconsistency("Overflow restoring reorged balance.".into())
+    })?;
+    pos.observed.atomic_decimal = restored.to_dec_string();
+    pos.upsert_hold(PositionHold {
+        hold_id: binding.hold_id.clone(),
+        operation_id: attempt_id.to_owned(),
+        kind: HoldKind::UnknownOutcome,
+        amount: binding.reserved_amount.clone(),
+        reflected_in_observed: false,
+    })?;
+    Ok(Some(idx))
+}
+
+fn release_hold_exact(positions: &mut [Position], binding: &HeldPositionBinding) -> Option<usize> {
+    let idx = find_bound_position_idx(positions, binding)?;
+    positions[idx].release_hold(&binding.hold_id).then_some(idx)
+}
+
+fn mark_hold_unknown_exact(
+    positions: &mut [Position],
+    binding: &HeldPositionBinding,
+) -> Option<usize> {
+    let idx = find_bound_position_idx(positions, binding)?;
+    let mut changed = false;
+    for h in &mut positions[idx].holds {
+        if h.hold_id == binding.hold_id && h.kind != HoldKind::UnknownOutcome {
+            h.kind = HoldKind::UnknownOutcome;
+            changed = true;
         }
     }
-    Ok(())
+    changed.then_some(idx)
+}
+
+fn tx_status_rank(status: TxStatus) -> u8 {
+    match status {
+        TxStatus::PreparedNotSent => 0,
+        TxStatus::Submitted => 1,
+        TxStatus::AwaitingConfirmation => 2,
+        TxStatus::OutcomeUnknown => 3,
+        TxStatus::ReorgedMissing => 4,
+        TxStatus::Expired | TxStatus::RevertedWithFees | TxStatus::Confirmed => 5,
+    }
+}
+
+fn merge_tx_observations(
+    existing: &[TxObservation],
+    incoming: &[TxObservation],
+    chain_instance_changed: bool,
+) -> Vec<TxObservation> {
+    let mut order: Vec<String> = Vec::new();
+    let mut by_key: BTreeMap<String, TxObservation> = BTreeMap::new();
+    for item in existing {
+        if item.tx_ref.is_empty() {
+            continue;
+        }
+        let key = item.tx_ref.to_ascii_lowercase();
+        if !by_key.contains_key(&key) {
+            order.push(key.clone());
+        }
+        by_key.insert(key, item.clone());
+    }
+    for item in incoming {
+        if item.tx_ref.is_empty() {
+            continue;
+        }
+        let key = item.tx_ref.to_ascii_lowercase();
+        if let Some(prev) = by_key.get_mut(&key) {
+            let allow_replace = chain_instance_changed
+                || matches!(
+                    (prev.status, item.status),
+                    (TxStatus::Confirmed, TxStatus::ReorgedMissing)
+                        | (TxStatus::ReorgedMissing, TxStatus::Confirmed)
+                )
+                || tx_status_rank(item.status) >= tx_status_rank(prev.status);
+            if allow_replace {
+                let kept_fee = item
+                    .fee_charged
+                    .clone()
+                    .or_else(|| prev.fee_charged.clone());
+                *prev = item.clone();
+                prev.fee_charged = kept_fee;
+            } else if prev.fee_charged.is_none() && item.fee_charged.is_some() {
+                prev.fee_charged = item.fee_charged.clone();
+            }
+        } else {
+            order.push(key.clone());
+            by_key.insert(key, item.clone());
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|k| by_key.remove(&k))
+        .collect()
+}
+
+fn sum_observed_fees(
+    obs: &[TxObservation],
+) -> Result<BTreeMap<(String, String), AssetAmount>, ServiceError> {
+    let mut totals: BTreeMap<(String, String), (AssetAmount, U256)> = BTreeMap::new();
+    for item in obs {
+        let Some(ref fee) = item.fee_charged else {
+            continue;
+        };
+        let add = fee.atomic_u256()?;
+        let key = (fee.chain_ref.clone(), fee.asset_id.clone());
+        if let Some((_, sum)) = totals.get_mut(&key) {
+            *sum = sum.checked_add(add).ok_or_else(|| {
+                ServiceError::AccountingInconsistency("Overflow summing observed fees.".into())
+            })?;
+        } else {
+            totals.insert(key, (fee.clone(), add));
+        }
+    }
+    Ok(totals
+        .into_iter()
+        .map(|(k, (mut template, sum))| {
+            template.atomic_decimal = sum.to_dec_string();
+            (k, template)
+        })
+        .collect())
 }
 
 fn build_operation_snapshot_locked(
@@ -1522,7 +1951,7 @@ fn build_operation_snapshot_locked(
     };
     let recovery_actions = match att.stage.as_str() {
         "confirmed" => vec![RecoveryAction::InspectDetails],
-        "reverted_with_fees" | "failed" => vec![
+        "reverted_with_fees" | "expired" | "failed" => vec![
             RecoveryAction::InspectDetails,
             RecoveryAction::DismissFailed,
         ],
@@ -1541,6 +1970,10 @@ fn build_operation_snapshot_locked(
             }
         }
         "reverted_with_fees" => "Reverted on chain; network fee was charged.".into(),
+        "expired" => {
+            "Expired before block inclusion; no network fee was charged and holds were released."
+                .into()
+        }
         "failed" => att.last_error.clone().unwrap_or_else(|| {
             "Custody sidecar rejected or failed before broadcast.".into()
         }),
@@ -2945,5 +3378,471 @@ pub mod private_funds_policy {
             safe_tx: req.safe_tx.clone(),
             token_symbol: req.token_symbol.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod n2_to_n5_wallet_correctness_tests {
+    use super::*;
+    use crate::ledger::{ActivityOutcome, ClearSignActivityRecord, clear_sign_proposal_id};
+    use tempfile::TempDir;
+    use wallet_clear_sign_core::{
+        FreshnessStatus, PrivacyContext, amount::PrecisionProvenance, fixtures,
+    };
+
+    fn make_amt(chain: &str, asset: &str, val: &str) -> AssetAmount {
+        AssetAmount::new(
+            chain,
+            asset,
+            Some(asset.into()),
+            val,
+            6,
+            PrecisionProvenance::VerifiedFixture,
+        )
+        .unwrap()
+    }
+
+    fn make_pos(account: &str, chain: &str, asset: &str, val: &str) -> Position {
+        Position {
+            account_id: account.into(),
+            privacy_context: PrivacyContext::Public,
+            observed: make_amt(chain, asset, val),
+            observed_source: "test".into(),
+            observed_block_ref: "b1".into(),
+            freshness: FreshnessStatus::Fresh,
+            holds: Vec::new(),
+            valuation: None,
+        }
+    }
+
+    fn make_transfer_plan(
+        proposal_id: &str,
+        account_id: &str,
+        submitting: Option<&str>,
+        amount: &str,
+        fee: Option<&str>,
+    ) -> ReviewPlanV1 {
+        let mut plan = fixtures::fixture_p3_simulated_confirm();
+        plan.proposal_id = proposal_id.into();
+        plan.account_id = account_id.into();
+        plan.submitting_account = submitting.map(str::to_owned);
+        plan.chain_context.caip2 = "eip155:1".into();
+        plan.semantics = ReviewSemantics::EvmTransfer {
+            from_label: account_id.into(),
+            from_address: "0x1111111111111111111111111111111111111111".into(),
+            to_label: "bob".into(),
+            to_address: "0x2222222222222222222222222222222222222222".into(),
+            token_contract: None,
+            amount: make_amt("eip155:1", "erc20:usdc", amount),
+        };
+        plan.max_fees = fee
+            .map(|f| vec![make_amt("eip155:1", "native:eth", f)])
+            .unwrap_or_default();
+        plan
+    }
+
+    #[test]
+    fn n2_clear_sign_outcomes_persist_across_reopen_and_distinguish_same_revision_plans() {
+        let dir = TempDir::new().unwrap();
+        let p_a = clear_sign_proposal_id(1, "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let p_b = clear_sign_proposal_id(1, "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_ne!(p_a, p_b);
+
+        let rec = ClearSignActivityRecord {
+            attempt_id: format!("att-pf-r1-{}", Uuid::new_v4().simple()),
+            proposal_id: p_a.clone(),
+            rail_key: "NativeSignerDefi".into(),
+            headline: "Revoke USDC".into(),
+            detail: "0x1234 · Chain 1 · Broadcast · Receipt pending".into(),
+            amount_display: "0 USDC".into(),
+            outcome: ActivityOutcome::from_stage("submitted", false),
+            tx_hash: Some("0x1234".into()),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        {
+            let svc = DesktopService::open_production(dir.path(), None).unwrap();
+            svc.record_clear_sign_outcome(&rec).unwrap();
+        }
+        let reopened = DesktopService::open_production(dir.path(), None).unwrap();
+        let loaded = reopened.list_clear_sign_outcomes();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].proposal_id, p_a);
+        assert_eq!(loaded[0].outcome, ActivityOutcome::Submitted);
+        assert_ne!(loaded[0].outcome.label(), "Dry-run only");
+    }
+
+    #[test]
+    fn n3_settlement_and_reorg_touch_only_bound_account_and_third_party_gas_payer() {
+        let plan = make_transfer_plan("prop-1", "acct-a", Some("acct-gas"), "10", Some("5"));
+        let mut positions = vec![
+            make_pos("acct-a", "eip155:1", "erc20:usdc", "100"),
+            make_pos("acct-b", "eip155:1", "erc20:usdc", "50"),
+            make_pos("acct-gas", "eip155:1", "native:eth", "20"),
+            make_pos("acct-b", "eip155:1", "native:eth", "30"),
+        ];
+        let mut res = reserve_holds_for_plan(&plan, "att-1", &positions).unwrap();
+        assert_eq!(res.touched_positions.len(), 2);
+        for tp in &res.touched_positions {
+            let slot = positions
+                .iter_mut()
+                .find(|p| p.account_id == tp.account_id && p.observed.same_asset(&tp.observed))
+                .unwrap();
+            *slot = tp.clone();
+        }
+        // Settle principal 10 and actual fee 3 (not 5).
+        let p_amt = res.held_positions[0].reserved_amount.clone();
+        apply_settled_deduction_exact(&mut positions, &mut res.held_positions[0], &p_amt).unwrap();
+        let fee_actual = make_amt("eip155:1", "native:eth", "3");
+        apply_settled_deduction_exact(&mut positions, &mut res.held_positions[1], &fee_actual)
+            .unwrap();
+        assert_eq!(positions[0].observed.atomic_decimal, "90");
+        assert_eq!(positions[1].observed.atomic_decimal, "50");
+        assert!(positions[1].holds.is_empty());
+        assert_eq!(positions[2].observed.atomic_decimal, "17");
+        assert_eq!(positions[3].observed.atomic_decimal, "30");
+
+        // Reorg restores exact settled amounts (100 and 20) with UnknownOutcome holds on A/gas only.
+        restore_reorged_hold_exact(&mut positions, &mut res.held_positions[0], "att-1").unwrap();
+        restore_reorged_hold_exact(&mut positions, &mut res.held_positions[1], "att-1").unwrap();
+        assert_eq!(positions[0].observed.atomic_decimal, "100");
+        assert_eq!(positions[1].observed.atomic_decimal, "50");
+        assert!(positions[1].holds.is_empty());
+        assert_eq!(positions[2].observed.atomic_decimal, "20");
+
+        // Reconfirm twice -> idempotent, A stays 90 (not 80!).
+        for _ in 0..2 {
+            apply_settled_deduction_exact(&mut positions, &mut res.held_positions[0], &p_amt)
+                .unwrap();
+        }
+        assert_eq!(positions[0].observed.atomic_decimal, "90");
+        assert_eq!(positions[1].observed.atomic_decimal, "50");
+
+        // Missing hold must error rather than guess a deduction.
+        let mut bogus = HeldPositionBinding {
+            hold_id: "hold-missing".into(),
+            account_id: "acct-b".into(),
+            chain_ref: "eip155:1".into(),
+            asset_id: "erc20:usdc".into(),
+            role: HoldEffectRole::Principal,
+            reserved_amount: make_amt("eip155:1", "erc20:usdc", "10"),
+            settled_amount: None,
+        };
+        let err = apply_settled_deduction_exact(
+            &mut positions,
+            &mut bogus,
+            &make_amt("eip155:1", "erc20:usdc", "10"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ServiceError::AccountingInconsistency(_)));
+        assert_eq!(positions[1].observed.atomic_decimal, "50");
+
+        // Allowance change alone produces zero principal debit.
+        let mut allow_plan = fixtures::fixture_p1_rev7();
+        allow_plan.max_fees.clear();
+        allow_plan.semantics = ReviewSemantics::EvmAllowanceChange {
+            owner_address: "0x1111111111111111111111111111111111111111".into(),
+            token_contract: "0x3333333333333333333333333333333333333333".into(),
+            spender_address: "0x4444444444444444444444444444444444444444".into(),
+            spender_label: None,
+            current_allowance: None,
+            requested_allowance: make_amt("eip155:1", "erc20:usdc", "1000"),
+            remaining_rights_summary: "1000".into(),
+            is_unlimited: false,
+        };
+        let allow_res = reserve_holds_for_plan(&allow_plan, "att-allow", &[]).unwrap();
+        assert!(allow_res.principal.is_none());
+        assert!(allow_res.held_positions.is_empty());
+    }
+
+    #[test]
+    fn n4_concurrent_distinct_proposals_cannot_double_reserve_and_nonces_are_per_account() {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_production(dir.path(), None).unwrap();
+        let initial_positions = vec![
+            make_pos("acct-a", "eip155:1", "erc20:usdc", "10"),
+            make_pos("acct-b", "eip155:1", "erc20:usdc", "50"),
+        ];
+        {
+            svc.inner
+                .lock()
+                .unwrap()
+                .ledger
+                .save_positions(&initial_positions)
+                .unwrap();
+        }
+        let p1 = make_transfer_plan("q1", "acct-a", None, "7", None);
+        let p2 = make_transfer_plan("q2", "acct-a", None, "7", None);
+        let p3 = make_transfer_plan("q3", "acct-b", None, "5", None);
+        assert!(estimate_plan_micro_usd(&p1, &initial_positions).is_none());
+        for (id, plan) in [("q1", &p1), ("q2", &p2), ("q3", &p3)] {
+            svc.admit_proposal("caller", id, plan.clone(), id).unwrap();
+        }
+        let mut g = svc.inner.lock().unwrap();
+        let ledger = &mut g.ledger;
+        let meta0 = ledger.load_meta().unwrap();
+        // Both read snapshot 10 before either commits.
+        let r1 = reserve_holds_for_plan(&p1, "att-q1", &initial_positions).unwrap();
+        let r2 = reserve_holds_for_plan(&p2, "att-q2", &initial_positions).unwrap();
+        let mut meta1 = meta0.clone();
+        meta1.accounting_revision += 1;
+        let mk_att =
+            |aid: &str, pid: &str, nonce: u64, held: Vec<HeldPositionBinding>| AttemptRecord {
+                attempt_id: aid.into(),
+                proposal_id: pid.into(),
+                revision: 1,
+                attempt_index: 1,
+                stage: "authorized".into(),
+                worker_session_gen: 1,
+                worker_opaque_ref: None,
+                expected_tx_refs: Vec::new(),
+                tx_observations: Vec::new(),
+                reserved_principal: None,
+                reserved_fee: None,
+                actual_fee: None,
+                held_positions: held,
+                chain_instance_gen: "g1".into(),
+                nonce_allocated: Some(nonce),
+                rpc_caller_disconnected: false,
+                last_error: None,
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            };
+        let n1 = ledger
+            .next_nonce_for_account("acct-a", "eip155:1", 1)
+            .unwrap();
+        let a1 = mk_att("att-q1", "q1", n1, r1.held_positions);
+        let c1 = AuthorizeAttemptCommit {
+            proposal_id: "q1",
+            expected_revision: 1,
+            expected_accounting_revision: meta0.accounting_revision,
+            winner_id: "w1",
+            acks: &BTreeSet::new(),
+            binding_json: "{}",
+            decision_signing_sha256: "sig1",
+            attempt: &a1,
+            updated_positions: &r1.touched_positions,
+            updated_meta: &meta1,
+        };
+        assert_eq!(
+            ledger.commit_authorize_attempt_cas(&c1).unwrap().0,
+            AuthorizeCommitOutcome::Committed
+        );
+        // Second proposal using stale accounting_revision gets AccountingConflict, not clobber!
+        let a2 = mk_att("att-q2", "q2", n1, r2.held_positions);
+        let c2 = AuthorizeAttemptCommit {
+            proposal_id: "q2",
+            expected_revision: 1,
+            expected_accounting_revision: meta0.accounting_revision,
+            winner_id: "w2",
+            acks: &BTreeSet::new(),
+            binding_json: "{}",
+            decision_signing_sha256: "sig2",
+            attempt: &a2,
+            updated_positions: &r2.touched_positions,
+            updated_meta: &meta1,
+        };
+        assert_eq!(
+            ledger.commit_authorize_attempt_cas(&c2).unwrap().0,
+            AuthorizeCommitOutcome::AccountingConflict
+        );
+        // Recomputing q2 against live positions fails InsufficientBalance (only 3 left).
+        let live = ledger.list_positions().unwrap();
+        assert!(matches!(
+            reserve_holds_for_plan(&p2, "att-q2", &live),
+            Err(ServiceError::InsufficientBalance { .. })
+        ));
+        // Nonces are per-account: acct-a advances to 2, acct-b starts independently at 1.
+        assert_eq!(
+            ledger
+                .next_nonce_for_account("acct-a", "eip155:1", 1)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            ledger
+                .next_nonce_for_account("acct-b", "eip155:1", 1)
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn n5_partial_multi_tx_polls_missing_fee_and_zcash_expiry_reconcile_honestly() {
+        let dir = TempDir::new().unwrap();
+        let svc = DesktopService::open_production(dir.path(), None).unwrap();
+        let plan = make_transfer_plan("pm", "acct-a", None, "40", Some("50"));
+        svc.admit_proposal("caller", "idem-pm", plan.clone(), "req-pm")
+            .unwrap();
+        let init_pos = vec![
+            make_pos("acct-a", "eip155:1", "erc20:usdc", "100"),
+            make_pos("acct-a", "eip155:1", "native:eth", "200"),
+        ];
+        let res = reserve_holds_for_plan(&plan, "att-pm", &init_pos).unwrap();
+        let mut att_pos = init_pos.clone();
+        for tp in &res.touched_positions {
+            let slot = att_pos
+                .iter_mut()
+                .find(|p| p.account_id == tp.account_id && p.observed.same_asset(&tp.observed))
+                .unwrap();
+            *slot = tp.clone();
+        }
+        {
+            let mut g = svc.inner.lock().unwrap();
+            let att = AttemptRecord {
+                attempt_id: "att-pm".into(),
+                proposal_id: "pm".into(),
+                revision: 1,
+                attempt_index: 1,
+                stage: "submitted".into(),
+                worker_session_gen: 1,
+                worker_opaque_ref: None,
+                expected_tx_refs: vec!["0xaaa".into(), "0xbbb".into()],
+                tx_observations: Vec::new(),
+                reserved_principal: res.principal,
+                reserved_fee: res.fee,
+                actual_fee: None,
+                held_positions: res.held_positions,
+                chain_instance_gen: "g1".into(),
+                nonce_allocated: Some(1),
+                rpc_caller_disconnected: false,
+                last_error: None,
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            };
+            g.ledger
+                .upsert_attempt_and_positions(&att, &att_pos, Some("authorized"), "test", "seed")
+                .unwrap();
+        }
+        let obs_a_conf = TxObservation {
+            tx_ref: "0xaaa".into(),
+            status: TxStatus::Confirmed,
+            status_message: "ok".into(),
+            block_ref: Some("10".into()),
+            fee_charged: None,
+            principal_settled: true,
+            receipt_verified: true,
+        };
+        // A-only & duplicate A must NOT confirm when 0xbbb is still missing!
+        for _ in 0..2 {
+            let proj = svc
+                .apply_observations_and_reconcile("att-pm", vec![obs_a_conf.clone()], None)
+                .unwrap();
+            assert_eq!(proj.operation.unwrap().execution_stage, "submitted");
+        }
+        // B-only confirmed with NO fee -> principal 40 settles (60 left), fee hold stays UnknownOutcome!
+        let obs_b_conf = TxObservation {
+            tx_ref: "0xbbb".into(),
+            status: TxStatus::Confirmed,
+            status_message: "ok".into(),
+            block_ref: Some("11".into()),
+            fee_charged: None,
+            principal_settled: true,
+            receipt_verified: true,
+        };
+        let proj = svc
+            .apply_observations_and_reconcile("att-pm", vec![obs_b_conf.clone()], None)
+            .unwrap();
+        let op = proj.operation.unwrap();
+        assert_eq!(op.execution_stage, "confirmed");
+        assert_eq!(op.transactions.len(), 2);
+        let pos_after_b = svc.inner.lock().unwrap().ledger.list_positions().unwrap();
+        assert_eq!(pos_after_b[0].observed.atomic_decimal, "60");
+        assert_eq!(pos_after_b[1].observed.atomic_decimal, "200");
+        assert_eq!(pos_after_b[1].holds[0].kind, HoldKind::UnknownOutcome);
+
+        // Stale lower-rank poll for A cannot downgrade Confirmed.
+        let obs_a_stale = TxObservation {
+            tx_ref: "0xaaa".into(),
+            status: TxStatus::Submitted,
+            status_message: "stale".into(),
+            block_ref: None,
+            fee_charged: None,
+            principal_settled: false,
+            receipt_verified: false,
+        };
+        let proj_stale = svc
+            .apply_observations_and_reconcile("att-pm", vec![obs_a_stale], None)
+            .unwrap();
+        assert_eq!(proj_stale.operation.unwrap().execution_stage, "confirmed");
+
+        // Actual fee 15 arrives on B -> settles exact 15 (200 -> 185), NOT reserved 50!
+        let mut obs_b_fee = obs_b_conf;
+        obs_b_fee.fee_charged = Some(make_amt("eip155:1", "native:eth", "15"));
+        let _ = svc
+            .apply_observations_and_reconcile("att-pm", vec![obs_b_fee], None)
+            .unwrap();
+        let pos_after_fee = svc.inner.lock().unwrap().ledger.list_positions().unwrap();
+        assert_eq!(pos_after_fee[0].observed.atomic_decimal, "60");
+        assert_eq!(pos_after_fee[1].observed.atomic_decimal, "185");
+        assert!(pos_after_fee[1].holds.is_empty());
+
+        // Zcash expiry releases holds with zero deduction.
+        let zplan = make_transfer_plan("pz", "acct-z", None, "25", Some("10"));
+        svc.admit_proposal("caller", "idem-pz", zplan.clone(), "req-pz")
+            .unwrap();
+        let zinit = vec![
+            make_pos("acct-z", "eip155:1", "erc20:usdc", "100"),
+            make_pos("acct-z", "eip155:1", "native:eth", "50"),
+        ];
+        let zres = reserve_holds_for_plan(&zplan, "att-pz", &zinit).unwrap();
+        {
+            let mut g = svc.inner.lock().unwrap();
+            let zatt = AttemptRecord {
+                attempt_id: "att-pz".into(),
+                proposal_id: "pz".into(),
+                revision: 1,
+                attempt_index: 1,
+                stage: "submitted".into(),
+                worker_session_gen: 1,
+                worker_opaque_ref: None,
+                expected_tx_refs: vec!["ztx1".into()],
+                tx_observations: Vec::new(),
+                reserved_principal: zres.principal,
+                reserved_fee: zres.fee,
+                actual_fee: None,
+                held_positions: zres.held_positions,
+                chain_instance_gen: "g1".into(),
+                nonce_allocated: Some(1),
+                rpc_caller_disconnected: false,
+                last_error: None,
+                created_at: Utc::now().to_rfc3339(),
+                updated_at: Utc::now().to_rfc3339(),
+            };
+            g.ledger
+                .upsert_attempt_and_positions(
+                    &zatt,
+                    &zres.touched_positions,
+                    Some("authorized"),
+                    "test",
+                    "seed",
+                )
+                .unwrap();
+        }
+        let zexp = TxObservation {
+            tx_ref: "ztx1".into(),
+            status: TxStatus::Expired,
+            status_message: "expired".into(),
+            block_ref: None,
+            fee_charged: None,
+            principal_settled: false,
+            receipt_verified: true,
+        };
+        let zproj = svc
+            .apply_observations_and_reconcile("att-pz", vec![zexp], None)
+            .unwrap();
+        assert_eq!(zproj.operation.unwrap().execution_stage, "expired");
+        let zpos = svc.inner.lock().unwrap().ledger.list_positions().unwrap();
+        let za_u = zpos
+            .iter()
+            .find(|p| p.account_id == "acct-z" && p.observed.asset_id == "erc20:usdc")
+            .unwrap();
+        let za_e = zpos
+            .iter()
+            .find(|p| p.account_id == "acct-z" && p.observed.asset_id == "native:eth")
+            .unwrap();
+        assert_eq!(za_u.observed.atomic_decimal, "100");
+        assert!(za_u.holds.is_empty());
+        assert_eq!(za_e.observed.atomic_decimal, "50");
+        assert!(za_e.holds.is_empty());
     }
 }
