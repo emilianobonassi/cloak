@@ -120,10 +120,29 @@ impl WorkspaceWindow {
 
     /// Refreshes sidecar, daemon, and balance status across all 11 rails off the UI thread
     /// with strict generation and policy-epoch fencing.
+    pub(super) fn pf_posture_stale(&self, sgen: u64, epoch: u64) -> bool {
+        self.service.snapshot().map_or(true, |now| {
+            now.locked
+                || now.offline_session_enforced
+                || now.security_profile == SecurityProfile::LocalOnly
+                || now.service_generation != sgen
+                || now.policy_epoch != epoch
+        })
+    }
+
     pub(super) fn refresh_private_rails_runtime_status(&self, cx: &mut Context<Self>) {
         let Ok(live) = self.service.snapshot() else {
             return;
         };
+        if live.locked
+            || live.offline_session_enforced
+            || live.security_profile == SecurityProfile::LocalOnly
+        {
+            let win_id = self.window_id.clone();
+            with_window_state(cx, &win_id, |s| s.rails_status_gen = None);
+            cx.notify();
+            return;
+        }
         let win_id = self.window_id.clone();
         let (ui_gen, seq) = with_window_state(cx, &win_id, |s| {
             let seq = s.next_async_seq();
@@ -139,15 +158,13 @@ impl WorkspaceWindow {
                 .spawn(async move { svc.probe_all_private_rails_status() })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let Ok(now) = this.service.snapshot() else {
-                    return;
-                };
-                if now.service_generation != sgen || now.policy_epoch != epoch {
+                if this.pf_posture_stale(sgen, epoch) {
                     with_window_state(cx, &win_id, |s| {
                         if s.rails_status_gen == Some(seq) {
                             s.rails_status_gen = None;
                         }
                     });
+                    cx.notify();
                     return;
                 }
                 let applied = with_window_state(cx, &win_id, |s| {
@@ -322,6 +339,7 @@ impl WorkspaceWindow {
         st: &PrivateFundsUiState,
         sess: &AppSession,
         posture: &PrivateFundsPostureDecision,
+        show_sidebar: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (pill_text, pill_tone) = if sess.offline_session_enforced {
@@ -520,7 +538,8 @@ impl WorkspaceWindow {
                     )
                     .child(
                         row_wrap()
-                            .flex_shrink_0()
+                            .min_w_0()
+                            .max_w_full()
                             .child(act_btn(
                                 "private-toggle-shield",
                                 pick(st.privacy_shield_hidden, "Show Balances", "Hide Balances"),
@@ -553,7 +572,7 @@ impl WorkspaceWindow {
                             )),
                     ),
             )
-            .when(!st.rail_sidebar_open, |el| {
+            .when(!show_sidebar, |el| {
                 el.child(h_flex().w_full().gap_1().flex_wrap().children(
                     PrivateFundsRailId::ALL.iter().copied().map(|r| {
                         choice_btn(

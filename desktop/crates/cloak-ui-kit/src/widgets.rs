@@ -518,7 +518,12 @@ pub fn col() -> Div {
 }
 
 pub fn row_wrap() -> Div {
-    h_flex().gap_1p5().items_center().flex_wrap()
+    h_flex()
+        .max_w_full()
+        .min_w_0()
+        .gap_1p5()
+        .items_center()
+        .flex_wrap()
 }
 
 pub fn wrap_bar() -> Div {

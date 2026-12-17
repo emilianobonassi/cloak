@@ -654,7 +654,7 @@ async fn execute_taskmarket_op(
     tor_unix: Option<String>,
     require_tor: bool,
 ) -> TaskmarketFetchOutcome {
-    let mut ctrl = match TaskmarketController::open(dir.clone()) {
+    let mut ctrl = match TaskmarketController::open_readonly(dir.clone()) {
         Ok(c) => c,
         Err(e) => return TaskmarketFetchOutcome::err(format!("Taskmarket unavailable: {e}")),
     };

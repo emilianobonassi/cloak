@@ -3300,8 +3300,13 @@ pub mod private_funds_policy {
             stage: ApprovalStage::from_op_id(&req.operation_kind),
             destination: format!("eip155:{}:{}", req.chain_id, req.target_address),
             artifact_or_args_sha256: plan_jcs_sha256.clone(),
-            max_cost_micro_usd: req.requested_micro_usd.unwrap_or(100_000_000),
-            currency: "USD".into(),
+            max_cost_micro_usd: req.requested_micro_usd.unwrap_or(0),
+            currency: if req.requested_micro_usd.is_some() {
+                "USD"
+            } else {
+                "UNVALUED"
+            }
+            .into(),
             expires_at_rfc3339: (now + Duration::minutes(5)).to_rfc3339(),
             policy_epoch: live_policy.policy_epoch,
             posture_hash: live_policy.posture_hash.clone(),

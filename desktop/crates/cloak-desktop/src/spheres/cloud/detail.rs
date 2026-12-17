@@ -213,30 +213,48 @@ fn save_provider_api_key_in(
         return Err("API key must not contain control or newline characters.".into());
     }
     let cred_path = data_dir.join("credentials.enc");
-    read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    store
-        .set_provider_api_key(route_id, Some(trimmed.to_owned()))
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    Ok(mask_secret_hint(trimmed))
+    cloak_core::storage::with_file_lock(&cred_path, || {
+        Ok::<Result<String, String>, std::io::Error>((|| {
+            read_bounded_regular_file_if_present(
+                &cred_path,
+                MAX_VAULT_FILE_BYTES,
+                "credentials.enc",
+            )
+            .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            store
+                .set_provider_api_key(route_id, Some(trimmed.to_owned()))
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            Ok(mask_secret_hint(trimmed))
+        })())
+    })
+    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
 }
 
 fn clear_provider_api_key_in(data_dir: &Path, route_id: &str) -> Result<(), String> {
     let cred_path = data_dir.join("credentials.enc");
-    if read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?
-        .is_none()
-    {
-        return Ok(());
-    }
-    let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    store
-        .set_provider_api_key(route_id, None)
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))
+    cloak_core::storage::with_file_lock(&cred_path, || {
+        Ok::<Result<(), String>, std::io::Error>((|| {
+            if read_bounded_regular_file_if_present(
+                &cred_path,
+                MAX_VAULT_FILE_BYTES,
+                "credentials.enc",
+            )
+            .map_err(|e| redact_diagnostic_text(&e.to_string()))?
+            .is_none()
+            {
+                return Ok(());
+            }
+            let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            store
+                .set_provider_api_key(route_id, None)
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))
+        })())
+    })
+    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
 }
 
 fn load_provider_key_readonly(

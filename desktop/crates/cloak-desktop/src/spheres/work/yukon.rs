@@ -1355,12 +1355,20 @@ impl YukonPanelView {
             None => format!("{} accepted", points.len()),
         };
 
-        let bars = shown.into_iter().enumerate().map(|(ix, pt)| {
-            let norm = if span.abs() < 1e-12 {
+        let norm_in_range = |val: f64, lo: f64, span: f64| -> f64 {
+            if !span.is_finite() || span.abs() < 1e-12 {
                 0.5
             } else {
-                ((pt.score_value - lo) / span).clamp(0.0, 1.0)
-            };
+                let n = (val - lo) / span;
+                if n.is_finite() {
+                    n.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            }
+        };
+        let bars = shown.into_iter().enumerate().map(|(ix, pt)| {
+            let norm = norm_in_range(pt.score_value, lo, span);
             let fill_frac = if higher_wins {
                 0.20 + 0.80 * norm
             } else {
@@ -1504,17 +1512,21 @@ impl YukonPanelView {
         let y_hi = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
         let y_span = y_hi - y_lo;
 
+        let norm_axis = |val: f64, lo: f64, span: f64| -> f64 {
+            if !span.is_finite() || span.abs() < 1e-12 {
+                0.5
+            } else {
+                let n = (val - lo) / span;
+                if n.is_finite() {
+                    n.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            }
+        };
         let rows = points.iter().take(8).enumerate().map(|(ix, pt)| {
-            let x_norm = if x_span.abs() < 1e-12 {
-                0.5
-            } else {
-                ((pt.x - x_lo) / x_span).clamp(0.0, 1.0)
-            };
-            let y_norm = if y_span.abs() < 1e-12 {
-                0.5
-            } else {
-                ((pt.y - y_lo) / y_span).clamp(0.0, 1.0)
-            };
+            let x_norm = norm_axis(pt.x, x_lo, x_span);
+            let y_norm = norm_axis(pt.y, y_lo, y_span);
             let x_pct = (12.0 + 88.0 * x_norm).round() as f32;
             let y_pct = (12.0 + 88.0 * y_norm).round() as f32;
             let dot_color = if pt.promoted {

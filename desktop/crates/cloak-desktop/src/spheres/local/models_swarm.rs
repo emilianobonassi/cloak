@@ -3529,7 +3529,7 @@ fn render_swarm_reports_and_transfers(
                         btn(
                             format!(
                                 "swarm-cross-seed-ingest-{}",
-                                &m.infohash_v2[..12.min(m.infohash_v2.len())]
+                                m.infohash_v2.chars().take(12).collect::<String>()
                             ),
                             "CoW Ingest",
                             Btn::Primary,

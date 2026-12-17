@@ -699,10 +699,13 @@ impl WorkspaceWindow {
                 Ok(Ok(p)) => p,
                 Ok(Err(err)) => {
                     let _ = weak.update(cx, |this, cx| {
+                        let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
                             if s.ui_generation == ui_gen && s.railgun_vk_busy_gen == Some(seq) {
                                 s.railgun_vk_busy_gen = None;
-                                s.set_error(err.to_string());
+                                if !restricted {
+                                    s.set_error(err.to_string());
+                                }
                             }
                         });
                     });
@@ -710,10 +713,13 @@ impl WorkspaceWindow {
                 }
                 Err(_) => {
                     let _ = weak.update(cx, |this, cx| {
+                        let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
                             if s.ui_generation == ui_gen && s.railgun_vk_busy_gen == Some(seq) {
                                 s.railgun_vk_busy_gen = None;
-                                s.set_error("Owner authentication did not complete.");
+                                if !restricted {
+                                    s.set_error("Owner authentication did not complete.");
+                                }
                             }
                         });
                     });
@@ -2873,10 +2879,26 @@ impl WorkspaceWindow {
                         cx,
                     ));
                 }
+                let live_outcomes = self.service.list_clear_sign_outcomes();
+                if let Some(last_live) = live_outcomes.first() {
+                    let tx_note = last_live
+                        .tx_hash
+                        .as_deref()
+                        .map(|h| format!(" · {}", middle_truncate(h, 14)))
+                        .unwrap_or_default();
+                    hw_rows.push(selectable_row(
+                        "signer-last-live-outcome",
+                        format!("Latest Live Outcome · {}", last_live.headline),
+                        format!("{:?} · {}{tx_note}", last_live.outcome, last_live.detail),
+                        true,
+                        quiet_value(last_live.amount_display.clone(), cx),
+                        cx,
+                    ));
+                }
                 if let Some(last) = st.dry_run_records.first() {
                     hw_rows.push(selectable_row(
                         "signer-last-dryrun-receipt",
-                        format!("Latest Receipt · {}", last.headline),
+                        format!("Latest Dry-Run Receipt · {}", last.headline),
                         format!("{} · {}", last.id, last.detail),
                         true,
                         quiet_value(last.amount_display.clone(), cx),

@@ -104,16 +104,48 @@ fn set_pending_dock(thread_id: &str, pending: bool, cx: &mut App) {
     }
 }
 
+fn ensure_main_window_for_dock(service: &DesktopService, tid: &str, cx: &mut App) -> bool {
+    if crate::workspace::pick_live_workspace_target(cx).is_none()
+        && service.snapshot().is_ok_and(|s| !s.locked)
+        && service.workspace_thread_by_id(tid).is_some()
+    {
+        let _ = service.workspace_select_thread(tid);
+        crate::workspace::dispatch_tray_action_on_app(cloak_platform::TrayAction::OpenChat, cx);
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when `closed_id` is a pop-out chat window closing because it is docking back
+/// into the main window (so non-macOS `on_window_closed` does not quit before reopening Chat).
+pub fn has_pending_dock_for_window(closed_id: WindowId, cx: &App) -> bool {
+    cx.try_global::<PopOutChatGlobal>().is_some_and(|g| {
+        g.entries
+            .values()
+            .any(|e| e.window_id == closed_id && e.pending_dock)
+    })
+}
+
 fn focus_thread_in_main_deferred(
-    parent_handle: AnyWindowHandle,
-    parent_entity: WeakEntity<WorkspaceWindow>,
+    service: DesktopService,
+    fallback_handle: AnyWindowHandle,
+    fallback_entity: WeakEntity<WorkspaceWindow>,
     tid: String,
     cx: &mut App,
 ) {
     cx.defer(move |cx| {
         cx.activate(true);
-        let _ = cx.update_window(parent_handle, |_, main_win, cx| {
-            let _ = parent_entity.update(cx, |ws, cx| {
+        let target = crate::workspace::pick_live_workspace_target(cx).or_else(|| {
+            fallback_entity
+                .upgrade()
+                .map(|_| (fallback_handle, fallback_entity))
+        });
+        let Some((main_handle, main_entity)) = target else {
+            let _ = ensure_main_window_for_dock(&service, &tid, cx);
+            return;
+        };
+        let _ = cx.update_window(main_handle, |_, main_win, cx| {
+            let _ = main_entity.update(cx, |ws, cx| {
                 if ws.session.read(cx).locked || ws.service.workspace_thread_by_id(&tid).is_none() {
                     return;
                 }
@@ -399,6 +431,8 @@ fn dock_thread_from_main(
                     v._stream_task = None;
                 });
                 pop_win.remove_window();
+            } else {
+                pop_win.activate_window();
             }
             allow
         })
@@ -604,6 +638,7 @@ fn popout_or_focus_thread(
             }
             let live_win_id = win_handle.window_id();
             let tid_close = tid.clone();
+            let svc_close = svc.clone();
             let parent_close = parent_entity.clone();
             let close_sub = cx.on_window_closed(move |cx, closed_id| {
                 if closed_id == live_win_id && cx.has_global::<PopOutChatGlobal>() {
@@ -625,16 +660,23 @@ fn popout_or_focus_thread(
                             save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, frame);
                         }
                         if entry.pending_dock && !quitting {
-                            focus_thread_in_main_deferred(
-                                entry.parent_handle,
-                                entry.parent_window,
-                                tid_close.clone(),
-                                cx,
-                            );
+                            if !ensure_main_window_for_dock(&svc_close, &tid_close, cx) {
+                                focus_thread_in_main_deferred(
+                                    svc_close.clone(),
+                                    entry.parent_handle,
+                                    entry.parent_window,
+                                    tid_close.clone(),
+                                    cx,
+                                );
+                            }
                         } else {
                             let par = parent_close.clone();
                             cx.defer(move |cx| {
-                                let _ = par.update(cx, |_, cx| cx.notify());
+                                if par.update(cx, |_, cx| cx.notify()).is_err()
+                                    && let Some(live) = crate::workspace::any_workspace_entity(cx)
+                                {
+                                    live.update(cx, |_, cx| cx.notify());
+                                }
                             });
                         }
                     }
@@ -851,7 +893,11 @@ impl PopOutChatWindow {
         self._stream_task = None;
         let par = self.parent_entity.clone();
         cx.defer(move |cx| {
-            let _ = par.update(cx, |_, cx| cx.notify());
+            if par.update(cx, |_, cx| cx.notify()).is_err()
+                && let Some(live) = crate::workspace::any_workspace_entity(cx)
+            {
+                live.update(cx, |_, cx| cx.notify());
+            }
         });
     }
 
@@ -900,10 +946,14 @@ impl PopOutChatWindow {
             save_window_frame_atomic(dir, POPOUT_WINDOW_FRAME, &frame);
         }
 
+        let svc = self.service.clone();
+        let reopened = ensure_main_window_for_dock(&svc, &tid, cx);
         self._stream_task = None;
         window.remove_window();
 
-        focus_thread_in_main_deferred(parent_handle, parent_entity, tid, cx);
+        if !reopened {
+            focus_thread_in_main_deferred(svc, parent_handle, parent_entity, tid, cx);
+        }
     }
 
     fn sync_scroller_count(&mut self, count: usize, cx: &mut Context<Self>) {

@@ -1276,7 +1276,11 @@ pub(crate) fn sanitize_loopback_endpoint(raw: &str) -> Option<String> {
         return None;
     }
     let no_q = t.split(['?', '#']).next().unwrap_or("");
-    if no_q.len() < 7 || !no_q[..7].eq_ignore_ascii_case("http://") {
+    if !no_q
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         return None;
     }
     let rest = &no_q[7..];

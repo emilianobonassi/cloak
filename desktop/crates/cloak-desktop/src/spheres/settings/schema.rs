@@ -34,8 +34,7 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use uuid::Uuid;
@@ -2157,6 +2156,18 @@ impl SettingsGlobal {
                 if !dirty {
                     return (out, true, Vec::new());
                 }
+                if let Some(load_err) = g.load_error_by_path.get(&pkey).cloned() {
+                    ui.d.status_banner = prev_banner;
+                    ui.d.drafts = prev_drafts;
+                    ui.d.sync_inputs_mask = prev_mask;
+                    ui.d.recording_shortcut_id = None;
+                    ui.d.save_error = Some(format!(
+                        "Settings file could not be loaded ({load_err}). \
+                         Refusing to overwrite it with defaults; \
+                         repair or restore settings-prefs.json first."
+                    ));
+                    return (out, false, Vec::new());
+                }
                 let recording_committed =
                     prev_recording.is_some() && ui.d.recording_shortcut_id.is_none();
                 let shortcuts_changed = candidate.shortcuts != prev_prefs.shortcuts;
@@ -2489,26 +2500,12 @@ fn load_persisted_settings(path: &Path) -> Result<PersistedSettings, String> {
 }
 
 fn save_persisted_settings(path: &Path, prefs: &PersistedSettings) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
+    cloak_core::storage::reject_symlink_path(path)?;
     let bytes = serde_json::to_vec_pretty(prefs)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = parent.join(format!("settings-prefs.{}.part", Uuid::new_v4().simple()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    cloak_core::storage::with_file_lock(path, || {
+        cloak_core::storage::write_owner_only_atomically(path, &bytes)
+    })
 }
 
 pub fn receipt_schema_version_label() -> String {

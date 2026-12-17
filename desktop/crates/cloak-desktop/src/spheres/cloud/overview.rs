@@ -119,6 +119,20 @@ fn ptr_str<'a>(v: &'a Value, path: &str, default: &'a str) -> &'a str {
     v.pointer(path).and_then(Value::as_str).unwrap_or(default)
 }
 
+fn ptr_usd_str(v: &Value, path: &str, label: &str) -> Result<(String, f64), String> {
+    let raw = match v.pointer(path) {
+        None | Some(Value::Null) => "0",
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => return Err(format!("Relay quote {label} must be a USD string.")),
+    };
+    let parsed = raw
+        .parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .ok_or_else(|| format!("Relay quote {label} is not a finite non-negative amount."))?;
+    Ok((raw.to_owned(), parsed))
+}
+
 fn parse_relay_quote_v2(
     payload: &Value,
     origin: BridgeAsset,
@@ -237,6 +251,14 @@ fn parse_relay_quote_v2(
         )
     };
 
+    let (amount_in_usd, _) = ptr_usd_str(payload, "/details/currencyIn/amountUsd", "input USD")?;
+    let (amount_out_usd, _) = ptr_usd_str(payload, "/details/currencyOut/amountUsd", "output USD")?;
+    let (relayer_fee_usd, relayer_fee_val) =
+        ptr_usd_str(payload, "/fees/relayer/amountUsd", "relayer fee USD")?;
+    let (gas_fee_usd, gas_fee_val) = ptr_usd_str(payload, "/fees/gas/amountUsd", "gas fee USD")?;
+    if !(relayer_fee_val + gas_fee_val).is_finite() {
+        return Err("Relay quote total fee USD overflows finite bounds.".to_owned());
+    }
     Ok(RelayBridgeQuote {
         request_id,
         origin_chain_id: origin.chain_id(),
@@ -252,7 +274,7 @@ fn parse_relay_quote_v2(
             origin.symbol(),
         )
         .to_owned(),
-        amount_in_usd: ptr_str(payload, "/details/currencyIn/amountUsd", "0").to_owned(),
+        amount_in_usd,
         amount_out_formatted: ptr_str(payload, "/details/currencyOut/amountFormatted", "")
             .to_owned(),
         amount_out_symbol: ptr_str(
@@ -261,9 +283,9 @@ fn parse_relay_quote_v2(
             dest.symbol(),
         )
         .to_owned(),
-        amount_out_usd: ptr_str(payload, "/details/currencyOut/amountUsd", "0").to_owned(),
-        relayer_fee_usd: ptr_str(payload, "/fees/relayer/amountUsd", "0").to_owned(),
-        gas_fee_usd: ptr_str(payload, "/fees/gas/amountUsd", "0").to_owned(),
+        amount_out_usd,
+        relayer_fee_usd,
+        gas_fee_usd,
         time_estimate_seconds: payload
             .pointer("/details/timeEstimate")
             .and_then(Value::as_u64)
@@ -701,14 +723,22 @@ fn export_cloakvault_to_path(
     reject_symlink_path(dest).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
     let cred_path = data_dir.join("credentials.enc");
     reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    let _ =
-        read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
+    cloak_core::storage::with_file_lock(&cred_path, || {
+        Ok::<Result<VaultExportSummary, String>, std::io::Error>((|| {
+            let _ = read_bounded_regular_file_if_present(
+                &cred_path,
+                MAX_VAULT_FILE_BYTES,
+                "credentials.enc",
+            )
             .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    store
-        .export_cloakvault(passphrase, dest)
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))
+            let store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            store
+                .export_cloakvault(passphrase, dest)
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))
+        })())
+    })
+    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
 }
 
 fn verify_cloakvault_file(source: &Path, passphrase: &str) -> Result<String, String> {
@@ -748,14 +778,22 @@ fn import_cloakvault_from_path(
     .ok_or_else(|| "Selected .cloakvault file was not found.".to_owned())?;
     let cred_path = data_dir.join("credentials.enc");
     reject_symlink_path(&cred_path).map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    let _ =
-        read_bounded_regular_file_if_present(&cred_path, MAX_VAULT_FILE_BYTES, "credentials.enc")
+    cloak_core::storage::with_file_lock(&cred_path, || {
+        Ok::<Result<VaultImportSummary, String>, std::io::Error>((|| {
+            let _ = read_bounded_regular_file_if_present(
+                &cred_path,
+                MAX_VAULT_FILE_BYTES,
+                "credentials.enc",
+            )
             .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
-    store
-        .import_cloakvault(source, passphrase)
-        .map_err(|e| redact_diagnostic_text(&e.to_string()))
+            let mut store = EncryptedCredentialStore::open(&cred_path, SecretStore::new(data_dir))
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))?;
+            store
+                .import_cloakvault(source, passphrase)
+                .map_err(|e| redact_diagnostic_text(&e.to_string()))
+        })())
+    })
+    .map_err(|e| redact_diagnostic_text(&e.to_string()))?
 }
 
 pub(super) fn render_privacy_tag_chip(meta: &PrivacyTagMeta, dark: bool) -> Div {

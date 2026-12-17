@@ -483,6 +483,7 @@ impl WorkspaceWindow {
                 cx.notify();
             });
             self.active_review = None;
+            self.teardown_private_funds_on_leave(cx);
             self.refresh_all_stores(cx);
         }
         if self.help_open {

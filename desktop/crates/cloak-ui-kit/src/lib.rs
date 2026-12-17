@@ -346,7 +346,15 @@ pub fn page_header(
         .flex_wrap()
         .child(left)
         .when_some(right_slot, |el, right| {
-            el.child(h_flex().flex_shrink_0().items_center().gap_2().child(right))
+            el.child(
+                h_flex()
+                    .max_w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(right),
+            )
         })
 }
 

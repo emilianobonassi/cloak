@@ -150,7 +150,17 @@ impl WorkspaceWindow {
         });
     }
 
-    pub(crate) fn render_private_funds_sphere(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn teardown_private_funds_on_leave(&mut self, cx: &mut Context<Self>) {
+        let wid = self.window_id.clone();
+        state::teardown_window_if_present(cx, &wid);
+        self.evict_private_funds_qr_slot(cx);
+    }
+
+    pub(crate) fn render_private_funds_sphere(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let win_id = self.window_id.clone();
         let pending_sub = crate::router::consume_destination_for_window(&win_id, cx, |d| {
             matches!(d, CloakDestination::PrivateFunds { .. })
@@ -211,8 +221,9 @@ impl WorkspaceWindow {
             || sess.security_profile == SecurityProfile::LocalOnly
             || sess.locked;
 
+        let show_sidebar = st.rail_sidebar_open && window.viewport_size().width >= px(900.);
         let toolbar_el = self
-            .render_shared_toolbar(&st, &sess, &posture, cx)
+            .render_shared_toolbar(&st, &sess, &posture, show_sidebar, cx)
             .into_any_element();
         let modal_el = self.render_active_private_modal(&st, sess.tor_available, locked_or_off, cx);
         let content_el = self.render_active_rail_content(&st, &sess, &funds, &posture, cx);
@@ -237,6 +248,7 @@ impl WorkspaceWindow {
         v_flex()
             .id("private-funds-surface")
             .size_full()
+            .min_w_0()
             .overflow_hidden()
             .when_some(st.inputs.as_ref(), |el, inp| {
                 el.track_focus(&inp.surface_focus)
@@ -266,15 +278,8 @@ impl WorkspaceWindow {
                 }
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape"
-                    && with_window_state(cx, &this.window_id, |s| {
-                        let open = s.active_modal != ActivePrivateModal::None;
-                        s.active_modal = ActivePrivateModal::None;
-                        open
-                    })
-                {
+                if ev.keystroke.key == "escape" && this.close_private_modal(cx) {
                     cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .child(
@@ -283,7 +288,7 @@ impl WorkspaceWindow {
                     .min_h_0()
                     .min_w_0()
                     .w_full()
-                    .when(st.rail_sidebar_open, |el| {
+                    .when(show_sidebar, |el| {
                         el.child(self.render_rail_sidebar(st.active_rail, cx))
                     })
                     .child(

@@ -148,7 +148,11 @@ impl WorkspaceWindow {
     }
 
     /// Unified 7-Pillar / 17-Page Local sphere renderer.
-    pub(crate) fn render_local_sphere_with_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_local_sphere_with_tabs(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         self.sync_private_inbox_from_disk(false, cx);
         let sess = self.session.read(cx).clone();
         let host_store = self.host_readonly.read(cx).clone();
@@ -227,7 +231,7 @@ impl WorkspaceWindow {
             (
                 st.active_page,
                 st.status_notice.clone(),
-                st.narrow_320_preview,
+                st.narrow_320_preview || window.viewport_size().width < px(640.),
                 st.show_agent_details,
                 inbox_n,
                 aborted,

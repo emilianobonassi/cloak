@@ -1457,7 +1457,10 @@ impl WorkspaceWindow {
                                 "WAV Import (Runtime N/A)"
                             },
                             Btn::Ghost,
-                            wav_importing || !snap.local_wav_import_available,
+                            wav_importing
+                                || !snap.local_wav_import_available
+                                || self.session.read(cx).locked
+                                || self.is_any_break_ui_active(cx),
                             cx.listener(move |this, _, window, cx| {
                                 let raw_path = wav_inp_click.read(cx).value().trim().to_owned();
                                 if raw_path.is_empty() {
@@ -1728,6 +1731,22 @@ impl WorkspaceWindow {
             )
     }
 
+    pub(crate) fn on_voice_ui_session_locked(&self, cx: &mut App) {
+        let Some(ent) = cx
+            .try_global::<VoiceUiGlobal>()
+            .and_then(|g| g.windows.get(&self.window_id).cloned())
+        else {
+            return;
+        };
+        ent.update(cx, |st, cx| {
+            st.wav_import_gen = st.wav_import_gen.saturating_add(1);
+            st.summary_gen = st.summary_gen.saturating_add(1);
+            st.wav_importing = false;
+            st.summarizing_note_id = None;
+            cx.notify();
+        });
+    }
+
     fn trigger_local_wav_import(
         &mut self,
         path: PathBuf,
@@ -1736,6 +1755,13 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (locked, expected_sgen) = {
+            let s = self.session.read(cx);
+            (s.locked, s.service_generation)
+        };
+        if locked || self.is_any_break_ui_active(cx) {
+            return;
+        }
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1751,45 +1777,68 @@ impl WorkspaceWindow {
         let rx = self.service.voice_spawn_transcribe_local_wav(path);
         let win_handle = window.window_handle();
         cx.spawn(async move |weak_self, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = cx.update_window(win_handle, |_, w, cx| {
-                    let _ = weak_self.update(cx, |this, cx| {
-                        let ent = voice_ui_entity(&this.window_id, cx);
-                        if ent.read(cx).wav_import_gen != wav_gen {
-                            return;
-                        }
-                        ent.update(cx, |st, _| st.wav_importing = false);
-                        match res {
-                            Ok(done) => {
-                                if let Some(ti) = &title_inp
-                                    && ti.read(cx).value().trim().is_empty()
-                                {
-                                    ti.update(cx, |i, cx| i.set_value(stem, w, cx));
-                                }
-                                if let Some(tri) = &transcript_inp {
-                                    tri.update(cx, |i, cx| i.set_value(done.transcript, w, cx));
-                                }
-                                ent.update(cx, |st, _| {
-                                    st.pending_source = VoiceNoteSource::ImportedAudio;
-                                    st.pending_duration_secs = done.duration_seconds;
-                                });
-                                this.set_local_status_notice(
-                                    "Transcribed local WAV on this device. Click Save Encrypted \
-                                     Note to store it."
-                                        .into(),
-                                    cx,
-                                );
+            let recv_res = rx.recv().await;
+            let _ = cx.update_window(win_handle, |_, w, cx| {
+                let _ = weak_self.update(cx, |this, cx| {
+                    let ent = voice_ui_entity(&this.window_id, cx);
+                    if ent.read(cx).wav_import_gen != wav_gen {
+                        return;
+                    }
+                    ent.update(cx, |st, _| st.wav_importing = false);
+                    let now_ok = {
+                        let s = this.session.read(cx);
+                        !s.locked
+                            && s.service_generation == expected_sgen
+                            && !this.is_any_break_ui_active(cx)
+                    };
+                    if !now_ok {
+                        cx.notify();
+                        return;
+                    }
+                    let Ok(res) = recv_res else {
+                        this.set_local_status_notice(
+                            "Local WAV transcription ended unexpectedly.".into(),
+                            cx,
+                        );
+                        return;
+                    };
+                    match res {
+                        Ok(done) => {
+                            if let Some(ti) = &title_inp
+                                && ti.read(cx).value().trim().is_empty()
+                            {
+                                ti.update(cx, |i, cx| i.set_value(stem, w, cx));
                             }
-                            Err(err) => this.set_local_status_notice(err, cx),
+                            if let Some(tri) = &transcript_inp {
+                                tri.update(cx, |i, cx| i.set_value(done.transcript, w, cx));
+                            }
+                            ent.update(cx, |st, _| {
+                                st.pending_source = VoiceNoteSource::ImportedAudio;
+                                st.pending_duration_secs = done.duration_seconds;
+                            });
+                            this.set_local_status_notice(
+                                "Transcribed local WAV on this device. Click Save Encrypted \
+                                 Note to store it."
+                                    .into(),
+                                cx,
+                            );
                         }
-                    });
+                        Err(err) => this.set_local_status_notice(err, cx),
+                    }
                 });
-            }
+            });
         })
         .detach();
     }
 
     fn trigger_local_voice_note_summary(&mut self, note_id: Uuid, cx: &mut Context<Self>) {
+        let (locked, expected_sgen) = {
+            let s = self.session.read(cx);
+            (s.locked, s.service_generation)
+        };
+        if locked || self.is_any_break_ui_active(cx) {
+            return;
+        }
         let ent = voice_ui_entity(&self.window_id, cx);
         let sum_gen = ent.update(cx, |st, cx| {
             st.summary_gen = st.summary_gen.saturating_add(1);
@@ -1803,32 +1852,48 @@ impl WorkspaceWindow {
             .service
             .voice_spawn_summarize_note_loopback(note_id, None, None);
         cx.spawn(async move |weak_self, cx| {
-            if let Ok(res) = rx.recv().await {
-                let _ = weak_self.update(cx, |this, cx| {
-                    let ent = voice_ui_entity(&this.window_id, cx);
-                    if ent.read(cx).summary_gen != sum_gen {
-                        return;
+            let recv_res = rx.recv().await;
+            let _ = weak_self.update(cx, |this, cx| {
+                let ent = voice_ui_entity(&this.window_id, cx);
+                if ent.read(cx).summary_gen != sum_gen {
+                    return;
+                }
+                ent.update(cx, |st, _| st.summarizing_note_id = None);
+                let now_ok = {
+                    let s = this.session.read(cx);
+                    !s.locked
+                        && s.service_generation == expected_sgen
+                        && !this.is_any_break_ui_active(cx)
+                };
+                if !now_ok {
+                    cx.notify();
+                    return;
+                }
+                let Ok(res) = recv_res else {
+                    this.set_local_status_notice(
+                        "Local voice note summary ended unexpectedly.".into(),
+                        cx,
+                    );
+                    return;
+                };
+                match res {
+                    Ok(updated) => {
+                        let model = updated
+                            .model_used
+                            .clone()
+                            .unwrap_or_else(|| "local model".to_owned());
+                        this.reload_voice_notes_state(Some(updated.id), cx);
+                        this.set_local_status_notice(
+                            format!(
+                                "Summarized voice note locally via {model} \
+                                 (127.0.0.1 · 0 bytes out)."
+                            ),
+                            cx,
+                        );
                     }
-                    ent.update(cx, |st, _| st.summarizing_note_id = None);
-                    match res {
-                        Ok(updated) => {
-                            let model = updated
-                                .model_used
-                                .clone()
-                                .unwrap_or_else(|| "local model".to_owned());
-                            this.reload_voice_notes_state(Some(updated.id), cx);
-                            this.set_local_status_notice(
-                                format!(
-                                    "Summarized voice note locally via {model} \
-                                     (127.0.0.1 · 0 bytes out)."
-                                ),
-                                cx,
-                            );
-                        }
-                        Err(err) => this.set_local_status_notice(err, cx),
-                    }
-                });
-            }
+                    Err(err) => this.set_local_status_notice(err, cx),
+                }
+            });
         })
         .detach();
     }

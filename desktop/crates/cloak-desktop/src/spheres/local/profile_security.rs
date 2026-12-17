@@ -335,7 +335,7 @@ impl WorkspaceWindow {
             .cloned();
         let note_for_save = note_input.clone();
 
-        let actions = h_flex()
+        let actions = row_wrap()
             .gap_1p5()
             .child(act_btn(
                 "inbox-refresh-btn",
@@ -1116,7 +1116,7 @@ impl WorkspaceWindow {
             ),
             break_mode,
         );
-        let header_actions = h_flex()
+        let header_actions = row_wrap()
             .gap_1p5()
             .items_center()
             .child(act_btn(

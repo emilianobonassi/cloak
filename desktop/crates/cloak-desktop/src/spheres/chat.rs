@@ -4,6 +4,7 @@ mod break_ui;
 mod details;
 mod picker;
 pub(crate) mod popout;
+pub use popout::has_pending_dock_for_window;
 mod review;
 pub mod saved_work;
 mod sidebar;

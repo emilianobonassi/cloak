@@ -102,7 +102,7 @@ pub(crate) fn any_workspace_entity(cx: &App) -> Option<Entity<WorkspaceWindow>> 
         .and_then(|g| g.targets.values().find_map(|(_, weak)| weak.upgrade()))
 }
 
-fn pick_live_workspace_target(
+pub(crate) fn pick_live_workspace_target(
     cx: &mut App,
 ) -> Option<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> {
     let targets: Vec<(AnyWindowHandle, WeakEntity<WorkspaceWindow>)> = cx
@@ -1109,7 +1109,7 @@ impl WorkspaceWindow {
                 });
             }
             self.active_review = None;
-            self.evict_private_funds_qr_slot(cx);
+            self.teardown_private_funds_on_leave(cx);
             self.refresh_all_stores(cx);
         }
         cx.notify();
@@ -1351,7 +1351,7 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        if self.session.read(cx).os_auth_in_progress {
+        if self.session.read(cx).os_auth_in_progress || self.pending_presence_task.is_some() {
             return;
         }
         let expected_gen = self.session.read(cx).service_generation;
@@ -1385,6 +1385,7 @@ impl WorkspaceWindow {
                     Err(_) => "Owner authentication did not complete.".into(),
                 };
                 this.session.update(cx, |s, cx| {
+                    s.os_auth_in_progress = false;
                     s.last_notice = Some(msg);
                     cx.notify();
                 });
@@ -1525,7 +1526,8 @@ impl WorkspaceWindow {
                         self.onboarding.close_for_lock();
                         self.close_transient_popovers();
                         self.active_review = None;
-                        self.evict_private_funds_qr_slot(cx);
+                        self.teardown_private_funds_on_leave(cx);
+                        self.on_voice_ui_session_locked(cx);
                         self.purge_shell_overlays_on_lock_event(cx);
                         if !prev_locked {
                             self.last_locked_title_cleared = true;
@@ -1540,7 +1542,8 @@ impl WorkspaceWindow {
                     if locked {
                         self.onboarding.close_for_lock();
                         self.active_review = None;
-                        self.evict_private_funds_qr_slot(cx);
+                        self.teardown_private_funds_on_leave(cx);
+                        self.on_voice_ui_session_locked(cx);
                         self.purge_shell_overlays_on_lock_event(cx);
                     }
                     self.session.update(cx, |s, cx| {
@@ -1677,6 +1680,10 @@ impl WorkspaceWindow {
 
     pub(crate) fn break_ui_mode(&self, cx: &App) -> BreakUiMode {
         break_ui_mode_for(&self.window_id, cx)
+    }
+
+    pub fn retain_subscriptions(&mut self, subs: impl IntoIterator<Item = Subscription>) {
+        self._subscriptions.extend(subs);
     }
 
     pub(crate) fn is_any_break_ui_active(&self, cx: &App) -> bool {
@@ -3271,7 +3278,7 @@ impl Render for WorkspaceWindow {
                                     match self.active_sphere {
                                         CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
                                         CloakSphere::Local => {
-                                            el.child(self.render_local_sphere_with_tabs(cx))
+                                            el.child(self.render_local_sphere_with_tabs(window, cx))
                                         }
                                         CloakSphere::Cloud => {
                                             el.child(self.render_cloud_sphere(cx))
@@ -3280,7 +3287,7 @@ impl Render for WorkspaceWindow {
                                             el.child(self.render_apps_and_review(cx))
                                         }
                                         CloakSphere::PrivateFunds => {
-                                            el.child(self.render_private_funds_sphere(cx))
+                                            el.child(self.render_private_funds_sphere(window, cx))
                                         }
                                         CloakSphere::Work => el.child(self.render_work_sphere(cx)),
                                         CloakSphere::Regents => {

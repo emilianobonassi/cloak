@@ -1410,6 +1410,16 @@ pub fn with_window_state<R>(
     cx.update_global::<PrivateFundsUiRegistry, R>(|reg, _| f(reg.0.entry_mut(window_id)))
 }
 
+pub(crate) fn teardown_window_if_present(cx: &mut App, window_id: &str) {
+    if cx.has_global::<PrivateFundsUiRegistry>() {
+        cx.update_global::<PrivateFundsUiRegistry, ()>(|reg, _| {
+            if let Some(st) = reg.0.windows.get_mut(window_id) {
+                st.force_volatile_teardown(None, true);
+            }
+        });
+    }
+}
+
 pub fn update_window_state(
     cx: &mut App,
     window_id: &str,

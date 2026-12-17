@@ -118,16 +118,15 @@ fn open_main_window(
                 )
             });
             if persist_window_frame {
-                for sub in entity.update(cx, |_, cx| {
-                    attach_window_frame_debounced_quit(
+                entity.update(cx, |ws, cx| {
+                    let subs = attach_window_frame_debounced_quit(
                         frame_dir_for_win,
                         MAIN_WINDOW_FRAME,
                         window,
                         cx,
-                    )
-                }) {
-                    sub.detach();
-                }
+                    );
+                    ws.retain_subscriptions(subs);
+                });
             }
             entity
         },
@@ -269,13 +268,18 @@ fn handle_tray_action_if_closed(action: TrayAction, cx: &mut App) {
             reopen_main_window(cx);
             return;
         }
-        cx.update_global::<MainWindowRegistry, _>(|g, _| {
-            g.quit_flush_reopen_requested = true;
-        });
+        if cx.windows().is_empty() {
+            cx.update_global::<MainWindowRegistry, _>(|g, _| {
+                g.quit_flush_reopen_requested = true;
+            });
+        }
         request_quit(service, cx);
         return;
     }
     if action == TrayAction::LockNow {
+        cx.update_global::<MainWindowRegistry, _>(|g, _| {
+            g.quit_flush_reopen_requested = false;
+        });
         set_pending_tray_action(None, cx);
         cancel_active_update(None, cx);
         cx.spawn(async move |cx| {
@@ -1111,7 +1115,9 @@ fn main() {
     let first_frame_slot = Arc::clone(&first_frame_ms);
     let window_title = bundle.window_title(fixture_pilot);
     let (open_url_tx, open_url_rx) = smol::channel::unbounded::<String>();
-    let app = gpui_kit::application().with_assets(CloakAssets);
+    let app = gpui_kit::application()
+        .with_quit_mode(gpui_kit::QuitMode::Explicit)
+        .with_assets(CloakAssets);
     app.on_open_urls(move |urls| {
         for url in urls {
             let _ = open_url_tx.try_send(url);
@@ -1174,6 +1180,7 @@ fn main() {
             allow_reopen,
         };
         let close_sub = cx.on_window_closed(|cx, closed_id| {
+            let mut should_quit = false;
             if cx.has_global::<MainWindowRegistry>() {
                 cx.update_global::<MainWindowRegistry, _>(|g, _| {
                     if g.active
@@ -1182,7 +1189,17 @@ fn main() {
                     {
                         g.active = None;
                     }
+                    should_quit = cfg!(not(target_os = "macos"))
+                        && g.config.allow_reopen
+                        && !g.quitting
+                        && !g.opening;
                 });
+            }
+            if should_quit
+                && !cloak_desktop::spheres::chat::has_pending_dock_for_window(closed_id, cx)
+                && cx.windows().is_empty()
+            {
+                handle_tray_action_if_closed(TrayAction::Quit, cx);
             }
         });
         cx.set_global(MainWindowRegistry {

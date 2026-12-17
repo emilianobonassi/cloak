@@ -3836,7 +3836,11 @@ impl DesktopService {
                 expected_destination: &plan.approval_binding.destination,
                 live_artifact_or_args_sha256: &plan.plan_jcs_sha256,
                 actual_cost_micro_usd: plan.requested_micro_usd.unwrap_or(0),
-                expected_currency: "USD",
+                expected_currency: if plan.requested_micro_usd.is_some() {
+                    "USD"
+                } else {
+                    "UNVALUED"
+                },
                 now: Utc::now(),
             },
         )
@@ -5179,6 +5183,11 @@ fn interpret_live_dispatch_reply(
             other => other.to_string(),
         });
 
+    let per_tx_fee = if tx_refs.len() == 1 {
+        fee_charged
+    } else {
+        None
+    };
     let observations = tx_refs
         .into_iter()
         .map(|tx_ref| TxObservation {
@@ -5186,7 +5195,7 @@ fn interpret_live_dispatch_reply(
             status: tx_status,
             status_message: status_message.to_owned(),
             block_ref: block_ref.clone(),
-            fee_charged: fee_charged.clone(),
+            fee_charged: per_tx_fee.clone(),
             principal_settled: tx_status == TxStatus::Confirmed,
             receipt_verified,
         })

@@ -169,27 +169,41 @@ impl WorkspaceWindow {
             Some(subtitle.into()),
             format!("{id}-close"),
             cx.listener(|this, _, _, cx| {
-                let wid = this.window_id.clone();
-                let had_seed = with_window_state(cx, &wid, |s| {
-                    let revealed = s.seed_phrase_revealed.is_some()
-                        || s.zcash_seed_revealed.is_some()
-                        || s.owned_clipboard_digest.is_some();
-                    wipe_opt_secret(&mut s.seed_phrase_revealed);
-                    wipe_opt_secret(&mut s.zcash_seed_revealed);
-                    wipe_secret_string(&mut s.seed_import_draft);
-                    wipe_secret_string(&mut s.vault_passphrase_draft);
-                    s.pending_input_sync = Some(s.active_rail);
-                    s.active_modal = ActivePrivateModal::None;
-                    revealed
-                });
-                if had_seed {
-                    scrub_owned_clipboard_if_matching(cx, &wid, None, &this.service);
-                }
-                cx.notify();
+                this.close_private_modal(cx);
             }),
             cx,
         )
         .child(body)
+    }
+
+    pub(crate) fn close_private_modal(&mut self, cx: &mut Context<Self>) -> bool {
+        let wid = self.window_id.clone();
+        let (was_open, had_seed) = with_window_state(cx, &wid, |s| {
+            let open = s.active_modal != ActivePrivateModal::None;
+            if !open {
+                return (false, false);
+            }
+            let revealed = s.seed_phrase_revealed.is_some()
+                || s.zcash_seed_revealed.is_some()
+                || s.owned_clipboard_digest.is_some();
+            wipe_opt_secret(&mut s.seed_phrase_revealed);
+            wipe_opt_secret(&mut s.zcash_seed_revealed);
+            wipe_secret_string(&mut s.seed_import_draft);
+            wipe_secret_string(&mut s.vault_passphrase_draft);
+            s.clear_sign_dispatch_gen = None;
+            s.seed_busy_gen = None;
+            s.bump_generation();
+            s.pending_input_sync = Some(s.active_rail);
+            s.active_modal = ActivePrivateModal::None;
+            (true, revealed)
+        });
+        if was_open {
+            if had_seed {
+                scrub_owned_clipboard_if_matching(cx, &wid, None, &self.service);
+            }
+            cx.notify();
+        }
+        was_open
     }
 
     fn render_clear_sign_modal(
@@ -451,6 +465,16 @@ impl WorkspaceWindow {
                                 "Transaction Reverted On Chain (Fee Charged)",
                                 rec.summary,
                             ),
+                            "outcome_unknown" => (
+                                NoticeTone::SecurityOrange,
+                                "Outcome Unknown (Check Status Before Retrying)",
+                                rec.summary,
+                            ),
+                            "expired" => (
+                                NoticeTone::SecurityOrange,
+                                "Transaction Expired (Not Included On Chain)",
+                                rec.summary,
+                            ),
                             _ => (
                                 NoticeTone::SecurityOrange,
                                 "Broadcast Submitted (Receipt Pending)",
@@ -459,7 +483,55 @@ impl WorkspaceWindow {
                         };
                         el.child(banner(tone, head, detail, cx))
                     })
-                    .when(st.clear_sign_dry_run_confirmed && plan_receipt.is_none(), |el| {
+                    .when_some(
+                        plan_receipt
+                            .is_none()
+                            .then_some(persisted_live_outcome)
+                            .flatten(),
+                        |el, outcome| {
+                            use cloak_desktop_service::ActivityOutcome as O;
+                            let (tone, head, detail) = match outcome {
+                            O::Confirmed => (
+                                NoticeTone::LiveGreen,
+                                "Recorded Live Outcome: Confirmed",
+                                "A confirmed receipt is recorded in Activity for this plan.",
+                            ),
+                            O::AwaitingSignature => (
+                                NoticeTone::InfoBlue,
+                                "Recorded Live Outcome: Awaiting Signature",
+                                "Pending device signature in Activity — do not resubmit blindly.",
+                            ),
+                            O::Submitted => (
+                                NoticeTone::SecurityOrange,
+                                "Recorded Live Outcome: Submitted",
+                                "Broadcast submitted; check Activity before retrying.",
+                            ),
+                            O::OutcomeUnknown => (
+                                NoticeTone::SecurityOrange,
+                                "Recorded Live Outcome: Unknown",
+                                "Status uncertain; verify on-chain or in Activity before retrying.",
+                            ),
+                            O::RevertedWithFees => (
+                                NoticeTone::ErrorRed,
+                                "Recorded Live Outcome: Reverted (Fee Charged)",
+                                "Previous attempt reverted on chain; see Activity for details.",
+                            ),
+                            O::Expired => (
+                                NoticeTone::SecurityOrange,
+                                "Recorded Live Outcome: Expired",
+                                "Previous attempt expired without inclusion.",
+                            ),
+                            O::PreviewDryRun => (
+                                NoticeTone::InfoBlue,
+                                "Dry-run review recorded (not broadcast)",
+                                "ApprovalBindingV3 verified locally; not broadcast.",
+                            ),
+                        };
+                        el.child(banner(tone, head, detail, cx))
+                    })
+                    .when(
+                        st.clear_sign_dry_run_confirmed && effective_live_outcome.is_none(),
+                        |el| {
                             el.child(banner(
                                 NoticeTone::InfoBlue,
                                 "Dry-run review recorded (not broadcast)",
@@ -599,10 +671,13 @@ impl WorkspaceWindow {
                 Ok(Ok(p)) => p,
                 Ok(Err(err)) => {
                     let _ = weak.update(cx, |this, cx| {
+                        let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
                             if s.ui_generation == ui_gen && s.clear_sign_dispatch_gen == Some(seq) {
                                 s.clear_sign_dispatch_gen = None;
-                                s.set_error(err.to_string());
+                                if !restricted {
+                                    s.set_error(err.to_string());
+                                }
                             }
                         });
                     });
@@ -610,10 +685,13 @@ impl WorkspaceWindow {
                 }
                 Err(_) => {
                     let _ = weak.update(cx, |this, cx| {
+                        let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
                             if s.ui_generation == ui_gen && s.clear_sign_dispatch_gen == Some(seq) {
                                 s.clear_sign_dispatch_gen = None;
-                                s.set_error("Owner authentication did not complete.");
+                                if !restricted {
+                                    s.set_error("Owner authentication did not complete.");
+                                }
                             }
                         });
                     });
@@ -645,6 +723,7 @@ impl WorkspaceWindow {
                     let ok = with_window_state(cx, &win_id, |s| {
                         let matches = s.ui_generation == ui_gen
                             && s.clear_sign_dispatch_gen == Some(seq)
+                            && s.active_modal == ActivePrivateModal::ClearSign
                             && s.clear_sign_plan
                                 .as_ref()
                                 .is_some_and(|p| p.revision == plan.revision);
@@ -684,15 +763,14 @@ impl WorkspaceWindow {
                 .await;
 
             let _ = weak.update(cx, |this, cx| {
-                let Ok(now) = this.service.snapshot() else {
-                    return;
-                };
-                if now.service_generation != sgen || now.policy_epoch != epoch {
+                let restricted = this.pf_posture_stale(sgen, epoch);
+                if restricted {
                     with_window_state(cx, &win_id, |s| {
                         if s.clear_sign_dispatch_gen == Some(seq) {
                             s.clear_sign_dispatch_gen = None;
                         }
                     });
+                    cx.notify();
                     return;
                 }
                 this.pf_update(cx, |s| {
@@ -720,12 +798,12 @@ impl WorkspaceWindow {
                                     AllowanceBadgeState::RevokePending
                                 };
                             }
-                            if !is_awaiting_hw && !is_failed {
+                            let is_expired = rec.stage == "expired";
+                            if !is_awaiting_hw && !is_failed && !is_expired {
                                 // Live outcomes are persisted as typed `ClearSignActivityRecord`
                                 // rows in `DesktopService` before returning — never inserted into
-                                // `dry_run_records` (which renders strictly as "Dry-run only").
+                                // `dry_run_records` or flagged as `clear_sign_dry_run_confirmed`.
                                 s.staged_effect = None;
-                                s.clear_sign_dry_run_confirmed = true;
                             }
                             if is_failed {
                                 s.set_error(rec.summary.clone());
@@ -1331,10 +1409,13 @@ impl WorkspaceWindow {
                 Ok(Ok(p)) => p,
                 Ok(Err(err)) => {
                     let _ = weak.update(cx, |this, cx| {
+                        let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
                             if s.ui_generation == ui_gen && s.seed_busy_gen == Some(seq) {
                                 s.seed_busy_gen = None;
-                                s.seed_status_note = Some(err.to_string());
+                                if !restricted {
+                                    s.seed_status_note = Some(err.to_string());
+                                }
                             }
                         });
                     });
@@ -1342,11 +1423,14 @@ impl WorkspaceWindow {
                 }
                 Err(_) => {
                     let _ = weak.update(cx, |this, cx| {
+                        let restricted = this.pf_posture_stale(sgen, epoch);
                         this.pf_update(cx, |s| {
                             if s.ui_generation == ui_gen && s.seed_busy_gen == Some(seq) {
                                 s.seed_busy_gen = None;
-                                s.seed_status_note =
-                                    Some("Owner authentication did not complete.".into());
+                                if !restricted {
+                                    s.seed_status_note =
+                                        Some("Owner authentication did not complete.".into());
+                                }
                             }
                         });
                     });
@@ -1365,7 +1449,9 @@ impl WorkspaceWindow {
                         && now.service_generation == sgen
                         && now.policy_epoch == epoch
                         && with_window_state(cx, &win_id, |s| {
-                            s.ui_generation == ui_gen && s.seed_busy_gen == Some(seq)
+                            s.ui_generation == ui_gen
+                                && s.seed_busy_gen == Some(seq)
+                                && s.active_modal == ActivePrivateModal::SeedRecovery
                         });
                     if !ok {
                         with_window_state(cx, &win_id, |s| {
@@ -1387,26 +1473,23 @@ impl WorkspaceWindow {
                 .spawn(async move { work(svc_bg, presence) })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let Ok(now) = this.service.snapshot() else {
-                    return;
-                };
-                if now.locked
-                    || now.offline_session_enforced
-                    || now.security_profile == SecurityProfile::LocalOnly
-                    || now.service_generation != sgen
-                    || now.policy_epoch != epoch
-                {
+                let restricted = this.pf_posture_stale(sgen, epoch);
+                if restricted {
                     with_window_state(cx, &win_id, |s| {
                         if s.seed_busy_gen == Some(seq) {
                             s.seed_busy_gen = None;
                         }
                     });
+                    cx.notify();
                     return;
                 }
                 let mut should_refresh = false;
                 let mut res_opt = Some(res);
                 with_window_state(cx, &win_id, |s| {
-                    if s.ui_generation != ui_gen || s.seed_busy_gen != Some(seq) {
+                    if s.ui_generation != ui_gen
+                        || s.seed_busy_gen != Some(seq)
+                        || s.active_modal != ActivePrivateModal::SeedRecovery
+                    {
                         return;
                     }
                     s.seed_busy_gen = None;
