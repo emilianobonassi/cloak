@@ -20,7 +20,11 @@ use cloak_ui_kit::{
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, button::Button, checkbox::Checkbox, h_flex, input::Input,
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    input::Input,
     v_flex, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -352,9 +356,11 @@ impl WorkWorkbenchView {
                             row.child(work_live_dot(format!("work-clive-dot-{}", spec.slug), cx))
                         }),
                 );
-            div()
+            h_flex()
                 .flex_shrink_0()
+                .items_center()
                 .child(cloak_ui_kit::sidebar_button(b, selected, cx))
+                .children(self.render_notify_dot(spec, "work-compact", cx))
         });
         h_flex()
             .id("work-compact-tabs")
@@ -368,98 +374,151 @@ impl WorkWorkbenchView {
             .children(tabs)
     }
 
-    fn render_tab_rail(&self, sess: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let fg = cx.theme().muted_foreground;
-        let pend_hex = NoticeTone::SecurityOrange.border_hex(cx.theme().is_dark());
-        let cats = WorkCategory::ALL.iter().copied().map(|cat| {
-            let head = div()
-                .px_2()
-                .py_0p5()
-                .text_xs()
-                .font_semibold()
-                .text_color(fg)
-                .child(cat.label());
+    fn render_tab_rail(&self, sess: &AppSession, cx: &Cx) -> impl IntoElement {
+        let pins = self
+            .workspace
+            .read_with(cx, |ws, cx| ws.command_wheel_state(cx).pinned_sphere_apps)
+            .unwrap_or_default();
+        let mut pinned = WORK_TAB_SPECS
+            .iter()
+            .filter(|spec| {
+                spec.id != WorkTabId::Overview
+                    && (pins.contains(&format!("work.{}", spec.slug))
+                        || (spec.id == WorkTabId::Arkhai && pins.contains("work.arkhai scm")))
+            })
+            .peekable();
+        let section = |title: &'static str| {
+            v_flex().w_full().flex_shrink_0().gap_0p5().pb_2().child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(title),
+            )
+        };
+        let mut categories = WorkCategory::ALL.iter().map(|&cat| {
             let tabs = WORK_TAB_SPECS
                 .iter()
-                .filter(|s| s.category == cat)
-                .map(|spec| {
-                    let (tab, p) = (spec.id, self.pending_reconcile_count(spec.id, cx));
-                    let selected = self.active_tab == tab;
-                    let is_live = self.is_work_tab_live_running(tab, sess, cx);
-                    let id = format!("work-tab-{}", spec.slug);
-                    let ax_lbl = work_tab_ax_label(spec.label, is_live);
-                    let cb = cx.listener(move |this, _, w, cx| this.select_tab(tab, w, cx));
-                    let b = Button::new(id)
-                        .xsmall()
-                        .w_full()
-                        .justify_start()
-                        .accessibility_label(ax_lbl)
-                        .on_click(cb)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .items_center()
-                                .justify_between()
-                                .gap_1p5()
-                                .child(
-                                    h_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(work_tab_mark(tab, 16.0, cx))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .font_medium()
-                                                .truncate()
-                                                .child(spec.label),
-                                        ),
-                                )
-                                .when(is_live || p > 0, |row| {
-                                    row.child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap_1()
-                                            .when(is_live, |r| {
-                                                r.child(work_live_dot(
-                                                    format!("work-live-dot-{}", spec.slug),
-                                                    cx,
-                                                ))
-                                            })
-                                            .when(p > 0, |r| {
-                                                let txt = if p > 99 {
-                                                    "99+".into()
-                                                } else {
-                                                    format!("{p}")
-                                                };
-                                                r.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(rgb(pend_hex))
-                                                        .child(txt),
-                                                )
-                                            }),
-                                    )
-                                }),
-                        );
-                    cloak_ui_kit::sidebar_button(b, selected, cx)
-                });
-            v_flex()
-                .w_full()
-                .gap_0p5()
-                .pb_2()
-                .child(head)
-                .children(tabs)
+                .filter(|spec| spec.category == cat)
+                .map(|spec| self.render_rail_tab(spec, "work", sess, cx));
+            section(cat.label()).children(tabs)
         });
         sidebar_rail("work-tab-rail", 188.0, cx)
             .p_2p5()
-            .children(cats)
+            .children(categories.next()) // Summary contains Overview.
+            .when(pinned.peek().is_some(), |rail| {
+                let tabs = pinned.map(|spec| self.render_rail_tab(spec, "work-pinned", sess, cx));
+                rail.child(section("Pinned").children(tabs))
+            })
+            .children(categories)
+    }
+
+    fn render_rail_tab(&self, spec: &WorkTabSpec, prefix: &str, sess: &AppSession, cx: &Cx) -> Div {
+        let tab = spec.id;
+        let selected = self.active_tab == tab;
+        let is_live = self.is_work_tab_live_running(tab, sess, cx);
+        let b = Button::new(format!("{prefix}-tab-{}", spec.slug))
+            .xsmall()
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .accessibility_label(work_tab_ax_label(spec.label, is_live))
+            .on_click(cx.listener(move |this, _, w, cx| this.select_tab(tab, w, cx)))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(work_tab_mark(tab, 16.0, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .font_medium()
+                            .truncate()
+                            .child(spec.label),
+                    )
+                    .when(is_live, |row| {
+                        row.child(work_live_dot(
+                            format!("{prefix}-live-dot-{}", spec.slug),
+                            cx,
+                        ))
+                    }),
+            );
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_1()
+            .child(cloak_ui_kit::sidebar_button(b, selected, cx))
+            .children(self.render_notify_dot(spec, prefix, cx))
+    }
+
+    fn render_notify_dot(&self, spec: &WorkTabSpec, prefix: &str, cx: &Cx) -> Option<Button> {
+        let tab = spec.id;
+        let p = self.pending_reconcile_count(tab, cx);
+        (p > 0).then(|| {
+            let label = format!("Open first pending notification for {} ({p})", spec.label);
+            Button::new(format!("{prefix}-notify-dot-{}", spec.slug))
+                .ghost()
+                .xsmall()
+                .size(px(18.))
+                .p_0()
+                .rounded_full()
+                .accessibility_label(label.clone())
+                .tooltip(label)
+                .on_click(cx.listener(move |this, _, w, cx| this.open_first_pending(tab, w, cx)))
+                .child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(rgb(NoticeTone::InfoBlue.border_hex(cx.theme().is_dark()))),
+                )
+        })
+    }
+
+    fn open_first_pending(&mut self, tab: WorkTabId, w: &mut Window, cx: &mut Cx) {
+        self.select_tab(tab, w, cx);
+        // Arkhai counts the current snapshot, which can change before its rows refresh.
+        if tab == WorkTabId::Arkhai {
+            self.sync_tab_rows(tab, cx);
+        }
+        // Prefer a reviewable proposal, then a pending record to inspect.
+        let Some((index, row)) = self
+            .rows_by_tab
+            .get(&tab)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, row)| row.needs_reconcile)
+            .min_by_key(|(_, row)| (row.flagged_untrusted, row.proposal_operation_id.is_none()))
+        else {
+            return;
+        };
+        let row = row.clone();
+        let index = if self.active_facet == "All" && self.filter_query.is_empty() {
+            index
+        } else if let Some(visible) = self.filtered_rows(cx).iter().position(|r| r.id == row.id) {
+            visible
+        } else {
+            self.active_facet = "All".into();
+            self.filter_query.clear();
+            self.pending_sync_search = Some(String::new());
+            index
+        };
+        self.select_row_id(row.id.clone(), cx);
+        self.scroll_handle
+            .scroll_to_item(index, ScrollStrategy::Top);
+        self.proposal_drawer = None;
+        if row.proposal_operation_id.is_some()
+            && !row.flagged_untrusted
+            && !self.session.read(cx).locked
+        {
+            self.open_proposal_for_row(&row, cx);
+        }
     }
 
     fn render_action_graph_strip(

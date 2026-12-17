@@ -242,7 +242,10 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
         (WorkTabId::Darkbloom, "darkbloom", "Darkbloom"),
         "Apple Silicon host console, MemoryGovernor lease, loopback MCP.",
         (Earn, MacHost, 1),
-        "cloak_darkbloom_status, cloak_darkbloom_models, cloak_darkbloom_hardware, cloak_darkbloom_earnings",
+        concat!(
+            "cloak_darkbloom_status, cloak_darkbloom_models, cloak_darkbloom_hardware, ",
+            "cloak_darkbloom_earnings, cloak_darkbloom_switch_model, cloak_darkbloom_autopilot",
+        ),
         "model or telemetry",
         ("serving model", "serving models"),
         "All|Downloaded|Autopilot|Hardware",
@@ -317,7 +320,7 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
         "cloak_pearl_status, cloak_pearl_models, cloak_pearl_spend_summary, cloak_pearl_gate_tool_call",
         "model, agent, or residency",
         ("Pearl entry", "Pearl entries"),
-        "All|Coding Agents|EU Residency|Verified",
+        "All|Coding Agents|EU Residency|Global & Custom",
     ),
     tab(
         (WorkTabId::Imd, "imd", "IMD"),
@@ -892,7 +895,7 @@ impl WorkItemRow {
     pub fn from_pearl_receipt(r: &PearlUsageReceipt) -> Self {
         let facet = match r.residency {
             PearlResidency::EnterpriseEu => "EU Residency",
-            _ => "Verified",
+            PearlResidency::Global | PearlResidency::EnterpriseCustom => "Global & Custom",
         };
         Self {
             title: format!("{} · {}", r.model_id, r.status),
