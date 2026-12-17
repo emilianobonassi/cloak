@@ -12,7 +12,8 @@ use std::path::Path;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::sidecar_integrity::{locate_bundled_manifest, verify_sidecar_against_manifest};
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
-    HEGOTA_DEVNET_CHAIN_ID, PQAI_MAINNET_LOCKED, PrivateClearSignRequest, PrivateFundsRailId,
+    HEGOTA_DEVNET_CHAIN_ID, PQAI_MAINNET_LOCKED, PrivateClearSignRequest,
+    PrivateFundsPostureDecision, PrivateFundsRailId,
 };
 use cloak_desktop_service::{DesktopService, LifecycleEvent, ServiceError};
 use cloak_platform::chrome::CloakDestination;
@@ -77,6 +78,29 @@ impl RailClearSignSpec {
             safe_tx: None,
             requested_micro_usd: None,
         }
+    }
+}
+
+impl PrivateFundsUiState {
+    fn rail_read_posture(
+        &self,
+        service: &DesktopService,
+        rail: PrivateFundsRailId,
+    ) -> PrivateFundsPostureDecision {
+        service.evaluate_rail_posture(
+            rail,
+            self.monerium_env == MoneriumEnvChoice::Production,
+            self.monerium_prod_opted_in,
+            false,
+        )
+    }
+
+    fn wallet_read_scope(&self) -> (u64, u64, u64) {
+        (
+            self.ui_generation,
+            self.last_service_generation,
+            self.last_policy_epoch,
+        )
     }
 }
 
@@ -228,13 +252,7 @@ impl WorkspaceWindow {
                 .into_any_element();
         }
 
-        let is_prod = st.monerium_env == MoneriumEnvChoice::Production;
-        let posture = self.service.evaluate_rail_posture(
-            st.active_rail,
-            is_prod,
-            st.monerium_prod_opted_in,
-            false,
-        );
+        let posture = st.rail_read_posture(&self.service, st.active_rail);
         let locked_or_off = sess.offline_session_enforced
             || sess.security_profile == SecurityProfile::LocalOnly
             || sess.locked;
@@ -366,14 +384,9 @@ impl WorkspaceWindow {
             let seq = s.next_async_seq();
             s.wallet_views.pending = Some((kind, seq));
             s.error_banner = None;
-            Some((
-                s.ui_generation,
-                seq,
-                s.last_service_generation,
-                s.last_policy_epoch,
-            ))
+            Some((seq, s.wallet_read_scope()))
         });
-        let Some((ui_gen, seq, generation, epoch)) = request else {
+        let Some((seq, (ui_gen, generation, epoch))) = request else {
             return;
         };
         cx.notify();
@@ -478,13 +491,8 @@ impl WorkspaceWindow {
     pub(super) fn export_wallet_activity(&self, csv: String, cx: &mut Context<Self>) {
         use cloak_core::storage::{reject_symlink_path, set_owner_only_file_permissions};
         use std::io::Write;
-        let (generation, epoch, ui) = with_window_state(cx, &self.window_id, |s| {
-            (
-                s.last_service_generation,
-                s.last_policy_epoch,
-                s.ui_generation,
-            )
-        });
+        let (ui, generation, epoch) =
+            with_window_state(cx, &self.window_id, |s| s.wallet_read_scope());
         let picker = cx.prompt_for_new_path(&self.service.data_dir(), Some("wallet-activity.csv"));
         cx.spawn(async move |weak, cx| {
             let Ok(Ok(Some(path))) = picker.await else {
@@ -663,52 +671,40 @@ impl WorkspaceWindow {
         tx_ref: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let (is_prod, opted) = with_window_state(cx, &self.window_id, |s| {
-            (
-                s.monerium_env == MoneriumEnvChoice::Production,
-                s.monerium_prod_opted_in,
-            )
+        let posture = with_window_state(cx, &self.window_id, |s| {
+            s.rail_read_posture(&self.service, rail)
         });
-        let posture = self
-            .service
-            .evaluate_rail_posture(rail, is_prod, opted, false);
+        let mut blocked = |reason: String| self.pf_update(cx, |s| s.set_error(reason));
         if !posture.network_allowed {
-            self.pf_update(cx, |s| {
-                s.set_error(format!(
-                    "Cannot reconcile while offline, locked, or without Tor: {}",
-                    posture.detail
-                ));
-            });
-            return;
+            return blocked(format!(
+                "Cannot reconcile while offline, locked, or without Tor: {}",
+                posture.detail
+            ));
         }
         let snap = match self.service.snapshot() {
             Ok(s) => s,
             Err(err) => {
-                self.pf_update(cx, |s| {
-                    s.set_error(format!(
-                        "Reconciliation blocked — could not read durable ledger: {err}"
-                    ));
-                });
-                return;
+                return blocked(format!(
+                    "Reconciliation blocked — could not read durable ledger: {err}"
+                ));
             }
         };
         if snap.locked
             || snap.offline_session_enforced
             || snap.security_profile == SecurityProfile::LocalOnly
         {
-            self.pf_update(cx, |s| {
-                s.set_error("Reconciliation blocked while locked, Offline Session, or Local only.");
-            });
-            return;
+            return blocked(
+                "Reconciliation blocked while locked, Offline Session, or Local only.".into(),
+            );
         }
 
-        let all_held_ops: BTreeSet<String> = snap
+        let all_held_ops: BTreeSet<_> = snap
             .positions
             .iter()
-            .flat_map(|p| p.holds.iter())
-            .map(|h| h.operation_id.clone())
+            .flat_map(|p| &p.holds)
+            .map(|h| h.operation_id.as_str())
             .collect();
-        let mut verified_settled_refs = BTreeSet::new();
+        let mut verified_settled_refs = BTreeSet::<String>::new();
         let mut rail_has_unresolved = false;
         for item in &snap.inbox {
             let Ok(proj) = self.service.open_owner_review(&item.proposal_id) else {
@@ -722,7 +718,7 @@ impl WorkspaceWindow {
             };
             let still_held = op
                 .attempt_id
-                .as_ref()
+                .as_deref()
                 .is_some_and(|aid| all_held_ops.contains(aid));
             let settled = matches!(
                 op.execution_stage.as_str(),
@@ -734,9 +730,7 @@ impl WorkspaceWindow {
                         && matches!(tx.status, TxStatus::Confirmed | TxStatus::RevertedWithFees)
                 });
             if settled {
-                for tx in &op.transactions {
-                    verified_settled_refs.insert(tx.tx_ref.clone());
-                }
+                verified_settled_refs.extend(op.transactions.into_iter().map(|tx| tx.tx_ref));
             } else if still_held
                 || matches!(
                     op.execution_stage.as_str(),
@@ -766,45 +760,38 @@ impl WorkspaceWindow {
                 }
             }
             PrivateFundsRailId::Zcash => {
+                // A specific receipt can be verified even after its pending entry was cleared.
+                let pending = &mut s.zcash_unknown_outcome_txs;
+                let before = pending.len();
                 if let Some(target_ref) = req_ref {
-                    if verified_settled_refs.contains(target_ref) {
-                        s.zcash_unknown_outcome_txs.retain(|tx| tx != target_ref);
-                        if s.zcash_unknown_outcome_txs.is_empty() {
-                            s.set_status(
-                                "Zcash pending transaction verified settled in durable ledger.",
-                            );
-                        } else {
-                            let rem = s.zcash_unknown_outcome_txs.len();
-                            s.set_status(format!(
-                                "Verified Zcash tx {target_ref} settled; {rem} pending tx(s) remain protected."
-                            ));
-                        }
-                    } else {
-                        s.set_error(format!(
+                    if !verified_settled_refs.contains(target_ref) {
+                        return s.set_error(format!(
                             "Cannot mark Zcash tx {target_ref} settled: no verified custody \
                              sidecar receipt confirmed block inclusion in the durable ledger. \
                              Pending holds remain protected."
                         ));
                     }
-                    return;
-                }
-                let before = s.zcash_unknown_outcome_txs.len();
-                s.zcash_unknown_outcome_txs
-                    .retain(|tx| !verified_settled_refs.contains(tx));
-                let cleared = before.saturating_sub(s.zcash_unknown_outcome_txs.len());
-                if cleared > 0 && s.zcash_unknown_outcome_txs.is_empty() {
-                    s.set_status("Zcash pending transaction verified settled in durable ledger.");
-                } else if cleared > 0 {
-                    let rem = s.zcash_unknown_outcome_txs.len();
-                    s.set_status(format!(
-                        "Verified {cleared} settled Zcash tx(s); {rem} pending tx(s) remain protected until confirmed."
-                    ));
+                    pending.retain(|tx| tx != target_ref);
                 } else {
-                    s.set_error(
+                    pending.retain(|tx| !verified_settled_refs.contains(tx));
+                }
+                let rem = pending.len();
+                let cleared = before.saturating_sub(rem);
+                match req_ref {
+                    None if cleared == 0 => s.set_error(
                         "Cannot mark Zcash pending transaction(s) settled: no verified custody \
                          sidecar receipt confirmed block inclusion in the durable ledger. Pending \
                          holds remain protected; attach pinned cloak-zcash-wallet over Tor first.",
-                    );
+                    ),
+                    _ if rem == 0 => {
+                        s.set_status("Zcash pending transaction verified settled in durable ledger.")
+                    }
+                    Some(target_ref) => s.set_status(format!(
+                        "Verified Zcash tx {target_ref} settled; {rem} pending tx(s) remain protected."
+                    )),
+                    None => s.set_status(format!(
+                        "Verified {cleared} settled Zcash tx(s); {rem} pending tx(s) remain protected until confirmed."
+                    )),
                 }
             }
             _ => {
@@ -864,26 +851,27 @@ impl WorkspaceWindow {
             // Repaint at expiry. Session sync checks the current plan, including any replacement.
             Self::repaint_at_expiry(deadline, cx);
         }
-        self.pf_update(cx, |s| match res {
-            Ok(plan) => {
-                let rev = plan.revision;
-                s.discard_quote();
-                if plan.rail == PrivateFundsRailId::Overview && self.service.is_fixture_mode() {
-                    s.record_local_preview(&plan);
+        self.pf_update(cx, |s| {
+            s.discard_quote();
+            match res {
+                Ok(plan) => {
+                    let rev = plan.revision;
+                    if plan.rail == PrivateFundsRailId::Overview && self.service.is_fixture_mode() {
+                        s.record_local_preview(&plan);
+                    }
+                    s.clear_sign_plan = Some(plan);
+                    s.clear_sign_acks.clear();
+                    s.clear_sign_mutated_banner = None;
+                    s.clear_sign_dry_run_confirmed = false;
+                    s.staged_effect = effect.map(|e| (rev, e));
+                    s.error_banner = None;
+                    s.active_modal = ActivePrivateModal::ClearSign;
+                    s.pending_modal_focus = true;
                 }
-                s.clear_sign_plan = Some(plan);
-                s.clear_sign_acks.clear();
-                s.clear_sign_mutated_banner = None;
-                s.clear_sign_dry_run_confirmed = false;
-                s.staged_effect = effect.map(|e| (rev, e));
-                s.error_banner = None;
-                s.active_modal = ActivePrivateModal::ClearSign;
-                s.pending_modal_focus = true;
-            }
-            Err(err) => {
-                s.discard_quote();
-                s.staged_effect = None;
-                s.error_banner = Some(err.to_string());
+                Err(err) => {
+                    s.staged_effect = None;
+                    s.error_banner = Some(err.to_string());
+                }
             }
         });
     }

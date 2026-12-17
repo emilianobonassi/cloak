@@ -47,48 +47,48 @@ use std::time::SystemTime;
 pub(crate) type FileStamp = (SystemTime, u64);
 pub(crate) type BenchStoreStamp = (Option<FileStamp>, Option<FileStamp>);
 
-/// Sub-workbench tabs inside `Local -> Models`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum StudioToolTab {
-    #[default]
-    StudioInspector,
-    LoraSpeculative,
-    KvCache,
-    PowerTools,
-    StagedDecision,
-    LocalServers,
+// Define each tab's position, element ID and label together.
+macro_rules! local_tabs {
+    (
+        $(#[$doc:meta])*
+        pub(crate) enum $tab:ident {
+            $($(#[$attr:meta])* $variant:ident => ($id:literal, $label:literal),)+
+        }
+    ) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub(crate) enum $tab {
+            $($(#[$attr])* $variant,)+
+        }
+
+        impl $tab {
+            pub const ALL: &'static [Self] = &[$(Self::$variant,)+];
+
+            pub const fn id(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $id,)+
+                }
+            }
+
+            pub const fn label(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
 }
 
-impl StudioToolTab {
-    pub const ALL: &'static [Self] = &[
-        Self::StudioInspector,
-        Self::LoraSpeculative,
-        Self::KvCache,
-        Self::PowerTools,
-        Self::StagedDecision,
-        Self::LocalServers,
-    ];
-
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::StudioInspector => "studio-tab-inspector",
-            Self::LoraSpeculative => "studio-tab-lora-spec",
-            Self::KvCache => "studio-tab-kv-cache",
-            Self::PowerTools => "studio-tab-power",
-            Self::StagedDecision => "studio-tab-decision",
-            Self::LocalServers => "studio-tab-servers",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::StudioInspector => "GGUF & HF Studio",
-            Self::LoraSpeculative => "LoRA & Speculative",
-            Self::KvCache => "KV Cache",
-            Self::PowerTools => "Power Tools",
-            Self::StagedDecision => "Staged Decision",
-            Self::LocalServers => "Local Servers & MLX",
-        }
+local_tabs! {
+    /// Sub-workbench tabs inside `Local -> Models`.
+    pub(crate) enum StudioToolTab {
+        #[default]
+        StudioInspector => ("studio-tab-inspector", "GGUF & HF Studio"),
+        LoraSpeculative => ("studio-tab-lora-spec", "LoRA & Speculative"),
+        KvCache => ("studio-tab-kv-cache", "KV Cache"),
+        PowerTools => ("studio-tab-power", "Power Tools"),
+        StagedDecision => ("studio-tab-decision", "Staged Decision"),
+        LocalServers => ("studio-tab-servers", "Local Servers & MLX"),
     }
 }
 
@@ -209,41 +209,15 @@ pub(crate) struct WebsiteSearchHit {
     pub snippet: String,
 }
 
-/// Sub-tabs inside `Local -> Recipes` separating the `0.11.5` document-recipe shelf from the
-/// Wave 6B Scrubbed Chat JSONL dataset builder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum RecipesSubTab {
-    #[default]
-    RunRecipe,
-    DraftManage,
-    OfflineReadiness,
-    ScrubbedJsonl,
-}
-
-impl RecipesSubTab {
-    pub const ALL: &'static [Self] = &[
-        Self::RunRecipe,
-        Self::DraftManage,
-        Self::OfflineReadiness,
-        Self::ScrubbedJsonl,
-    ];
-
-    pub const fn id(self) -> &'static str {
-        match self {
-            Self::RunRecipe => "recipes-tab-run",
-            Self::DraftManage => "recipes-tab-draft",
-            Self::OfflineReadiness => "recipes-tab-readiness",
-            Self::ScrubbedJsonl => "recipes-tab-jsonl",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::RunRecipe => "Run Recipe",
-            Self::DraftManage => "Draft & Manage",
-            Self::OfflineReadiness => "Offline Readiness",
-            Self::ScrubbedJsonl => "Scrubbed Chat JSONL",
-        }
+local_tabs! {
+    /// Sub-tabs inside `Local -> Recipes` separating the `0.11.5` document-recipe shelf from the
+    /// Wave 6B Scrubbed Chat JSONL dataset builder.
+    pub(crate) enum RecipesSubTab {
+        #[default]
+        RunRecipe => ("recipes-tab-run", "Run Recipe"),
+        DraftManage => ("recipes-tab-draft", "Draft & Manage"),
+        OfflineReadiness => ("recipes-tab-readiness", "Offline Readiness"),
+        ScrubbedJsonl => ("recipes-tab-jsonl", "Scrubbed Chat JSONL"),
     }
 }
 
@@ -687,23 +661,15 @@ impl LocalUiState {
         } else if self.last_online_allowed || self.last_policy_epoch != policy_epoch || has_online {
             aborted_model = self.cancel_online_jobs(false);
             let notice = match (aborted_model.is_some(), has_swarm) {
-                (true, true) => Some(
-                    "Privacy mode tightened: cancelled model download and stopped P2P seeding.",
-                ),
-                (true, false) => Some("Privacy mode tightened: cancelled active model download."),
-                (false, true) => Some(
-                    "Privacy mode tightened: stopped P2P seeding and cleared pending P2P request.",
-                ),
-                _ if has_bench_submit => Some(
-                    "Privacy mode tightened: cancelled opt-in benchmark submission immediately.",
-                ),
-                _ if has_website => {
-                    Some("Privacy mode tightened: cancelled active website capture.")
-                }
+                (true, true) => Some("cancelled model download and stopped P2P seeding."),
+                (true, false) => Some("cancelled active model download."),
+                (false, true) => Some("stopped P2P seeding and cleared pending P2P request."),
+                _ if has_bench_submit => Some("cancelled opt-in benchmark submission immediately."),
+                _ if has_website => Some("cancelled active website capture."),
                 _ => None,
             };
             if let Some(notice) = notice {
-                self.status_notice = Some(notice.into());
+                self.status_notice = Some(format!("Privacy mode tightened: {notice}"));
             }
         }
         self.last_policy_epoch = policy_epoch;
@@ -728,12 +694,9 @@ impl LocalUiState {
     }
 
     pub fn rebuild_notebook_diff(&mut self, cx: &mut App) {
-        let (rev, label, patch) = if let Some(doc) = self.selected_notebook_doc() {
-            let (l, p) = build_document_diff(doc);
-            (doc.local_document_revision, l, p)
-        } else {
-            let (l, p) = build_template_preview_diff(&self.notebook_selected_id);
-            (0, l, p)
+        let (rev, (label, patch)) = match self.selected_notebook_doc() {
+            Some(doc) => (doc.local_document_revision, build_document_diff(doc)),
+            None => (0, build_template_preview_diff(&self.notebook_selected_id)),
         };
         self.notebook_selected_revision = rev;
         let files = DiffFile::parse(&patch).unwrap_or_default();
@@ -849,18 +812,16 @@ pub(crate) struct LocalWorkspaceGlobal {
 
 impl Global for LocalWorkspaceGlobal {}
 
-/// Fetches or creates the isolated `Entity<LocalUiState>` for `window_id`.
-pub(crate) fn local_ui_entity(window_id: &str, cx: &mut App) -> Entity<LocalUiState> {
-    if !cx.has_global::<LocalWorkspaceGlobal>() {
-        cx.set_global(LocalWorkspaceGlobal::default());
-    }
-    if let Some(existing) = cx
-        .global::<LocalWorkspaceGlobal>()
+fn existing_local_ui(window_id: &str, cx: &App) -> Option<Entity<LocalUiState>> {
+    cx.try_global::<LocalWorkspaceGlobal>()?
         .windows
         .get(window_id)
         .cloned()
-    {
-        return existing;
+}
+
+fn new_local_ui(window_id: &str, cx: &mut App) -> Entity<LocalUiState> {
+    if !cx.has_global::<LocalWorkspaceGlobal>() {
+        cx.set_global(LocalWorkspaceGlobal::default());
     }
     let created = cx.new(|_| LocalUiState::default());
     cx.global_mut::<LocalWorkspaceGlobal>()
@@ -869,102 +830,57 @@ pub(crate) fn local_ui_entity(window_id: &str, cx: &mut App) -> Entity<LocalUiSt
     created
 }
 
+/// Fetches or creates the isolated `Entity<LocalUiState>` for `window_id`.
+pub(crate) fn local_ui_entity(window_id: &str, cx: &mut App) -> Entity<LocalUiState> {
+    existing_local_ui(window_id, cx).unwrap_or_else(|| new_local_ui(window_id, cx))
+}
+
 pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut App) {
     let live_win_id = window.window_handle().window_id();
     let mut entity = local_ui_entity(window_id, cx);
-    let (rebound, uninit) = {
-        let st = entity.read(cx);
-        (
-            st.bound_window_id.is_some_and(|prev| prev != live_win_id),
-            st.capture_input.is_none(),
-        )
-    };
-    if rebound {
+    let st = entity.read(cx);
+    if st.bound_window_id.is_some_and(|prev| prev != live_win_id) {
         entity.update(cx, |st, _| st.cancel_all_jobs());
-        entity = cx.new(|_| LocalUiState::default());
-        cx.global_mut::<LocalWorkspaceGlobal>()
-            .windows
-            .insert(window_id.to_owned(), entity.clone());
-    } else if !uninit {
+        entity = new_local_ui(window_id, cx);
+    } else if st.capture_input.is_some() {
         return;
     }
 
-    let mut input = |placeholder: &'static str, max_len| {
-        cx.new(|cx| cloak_ui_kit::capped_input(window, cx, placeholder, max_len))
+    // Create the inputs before borrowing the window state, then attach them in one update.
+    macro_rules! local_inputs {
+        ($($field:ident => ($hint:literal, $max_len:literal),)+) => {{
+            $(let $field = cx.new(|cx| cloak_ui_kit::capped_input(window, cx, $hint, $max_len));)+
+            move |st: &mut LocalUiState| {
+                $(st.$field = Some($field);)+
+            }
+        }};
+    }
+    let attach_inputs = local_inputs! {
+        capture_input => ("Remember that I want the change first...", 4_096),
+        pending_guide_edit_input => ("Review or edit full-length proposal before saving...", 16_384),
+        onefold_path_input => ("Choose or paste a Onefold folder path (imported read-only)...", 4_096),
+        swarm_filter_input => ("Search OpenFace offline witness catalog (Nemotron, Qwen, DeepSeek)...", 256),
+        rag_filter_input => ("Search approved local folders & citations...", 256),
+        website_url_input => ("https://docs.example.org/guide (import & preview offline Markdown)", 2_048),
+        website_search_input => ("Search saved offline website snapshots...", 256),
+        website_question_input => ("Ask Local AI about this saved page (e.g. What are the main points?)...", 4_096),
+        bench_endpoint_input => ("Loopback endpoint (default http://127.0.0.1:8742, localhost, or [::1])", 512),
+        bench_model_input => ("Optional model ID (leave blank to auto-discover via /v1/models)", 256),
+        inbox_note_input => ("Capture a local note into Private Inbox (saved to private-inbox/items.json)...", 8_192),
+        legacy_import_path_input => ("Optional legacy Cloak (0.11.x) data folder (blank uses default OS Cloak path)", 4_096),
+        notebook_import_path_input => ("Local .ipynb or .py file path to import as a read-only marimo notebook...", 4_096),
+        studio_local_path_input => ("Absolute path to a local .gguf file or MLX snapshot directory...", 4_096),
+        studio_hf_repo_input => ("Hugging Face repo (e.g. Qwen/Qwen3-8B-GGUF or mlx-community/Qwen3-8B-4bit)", 256),
+        studio_hf_search_input => ("Search Hugging Face GGUF / MLX repos (Private cloud only)...", 256),
+        recipes_brief_input => ("Describe clauses to find with fictional terms (e.g. auto-renewal and 30-day notice)...", 2_048),
+        recipes_title_input => ("Recipe title (e.g. Lease Notice Check)", 256),
+        recipes_phrases_input => ("1–12 search phrases separated by commas or newlines (e.g. renew, nonrenewal, 30 days)", 1_024),
     };
-    let capture_input = input("Remember that I want the change first...", 4_096);
-    let pending_guide_edit_input = input(
-        "Review or edit full-length proposal before saving...",
-        16_384,
-    );
-    let onefold_path_input = input(
-        "Choose or paste a Onefold folder path (imported read-only)...",
-        4_096,
-    );
-    let swarm_filter_input = input(
-        "Search OpenFace offline witness catalog (Nemotron, Qwen, DeepSeek)...",
-        256,
-    );
-    let rag_filter_input = input("Search approved local folders & citations...", 256);
-    let website_url_input = input(
-        "https://docs.example.org/guide (import & preview offline Markdown)",
-        2_048,
-    );
-    let website_search_input = input("Search saved offline website snapshots...", 256);
-    let website_question_input = input(
-        "Ask Local AI about this saved page (e.g. What are the main points?)...",
-        4_096,
-    );
-    let bench_endpoint_input = input(
-        "Loopback endpoint (default http://127.0.0.1:8742, localhost, or [::1])",
-        512,
-    );
-    let bench_model_input = input(
-        "Optional model ID (leave blank to auto-discover via /v1/models)",
-        256,
-    );
-    let inbox_note_input = input(
-        "Capture a local note into Private Inbox (saved to private-inbox/items.json)...",
-        8_192,
-    );
-    let legacy_import_path_input = input(
-        "Optional legacy Cloak (0.11.x) data folder (blank uses default OS Cloak path)",
-        4_096,
-    );
-    let notebook_import_path_input = input(
-        "Local .ipynb or .py file path to import as a read-only marimo notebook...",
-        4_096,
-    );
-    let studio_local_path_input = input(
-        "Absolute path to a local .gguf file or MLX snapshot directory...",
-        4_096,
-    );
-    let studio_hf_repo_input = input(
-        "Hugging Face repo (e.g. Qwen/Qwen3-8B-GGUF or mlx-community/Qwen3-8B-4bit)",
-        256,
-    );
-    let studio_hf_search_input = input(
-        "Search Hugging Face GGUF / MLX repos (Private cloud only)...",
-        256,
-    );
-    let recipes_brief_input = input(
-        "Describe clauses to find with fictional terms (e.g. auto-renewal and 30-day notice)...",
-        2_048,
-    );
-    let recipes_title_input = input("Recipe title (e.g. Lease Notice Check)", 256);
-    let recipes_phrases_input = input(
-        "1–12 search phrases separated by commas or newlines (e.g. renew, nonrenewal, 30 days)",
-        1_024,
-    );
     let engines_inputs = LocalEnginesInputs::init(window, cx);
     let win_key = window_id.to_owned();
     let close_sub = cx.on_window_closed(move |cx, closed_id| {
         if closed_id == live_win_id
-            && cx.has_global::<LocalWorkspaceGlobal>()
-            && cx
-                .global::<LocalWorkspaceGlobal>()
-                .windows
-                .get(&win_key)
+            && existing_local_ui(&win_key, cx)
                 .is_some_and(|e| e.read(cx).bound_window_id == Some(closed_id))
             && let Some(ent) = cx
                 .global_mut::<LocalWorkspaceGlobal>()
@@ -976,13 +892,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
     });
     let quit_key = window_id.to_owned();
     let quit_sub = cx.on_app_quit(move |cx| {
-        if cx.has_global::<LocalWorkspaceGlobal>()
-            && let Some(ent) = cx
-                .global::<LocalWorkspaceGlobal>()
-                .windows
-                .get(&quit_key)
-                .cloned()
-        {
+        if let Some(ent) = existing_local_ui(&quit_key, cx) {
             ent.update(cx, |st, _| st.cancel_all_jobs());
         }
         async {}
@@ -994,25 +904,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
             st._window_close_sub = Some(close_sub);
             st._app_quit_sub = Some(quit_sub);
             st.engines.inputs = engines_inputs;
-            st.capture_input = Some(capture_input);
-            st.pending_guide_edit_input = Some(pending_guide_edit_input);
-            st.onefold_path_input = Some(onefold_path_input);
-            st.swarm_filter_input = Some(swarm_filter_input);
-            st.rag_filter_input = Some(rag_filter_input);
-            st.website_url_input = Some(website_url_input);
-            st.website_search_input = Some(website_search_input);
-            st.website_question_input = Some(website_question_input);
-            st.bench_endpoint_input = Some(bench_endpoint_input);
-            st.bench_model_input = Some(bench_model_input);
-            st.inbox_note_input = Some(inbox_note_input);
-            st.legacy_import_path_input = Some(legacy_import_path_input);
-            st.notebook_import_path_input = Some(notebook_import_path_input);
-            st.studio_local_path_input = Some(studio_local_path_input);
-            st.studio_hf_repo_input = Some(studio_hf_repo_input);
-            st.studio_hf_search_input = Some(studio_hf_search_input);
-            st.recipes_brief_input = Some(recipes_brief_input);
-            st.recipes_title_input = Some(recipes_title_input);
-            st.recipes_phrases_input = Some(recipes_phrases_input);
+            attach_inputs(st);
             cx.notify();
         }
     });

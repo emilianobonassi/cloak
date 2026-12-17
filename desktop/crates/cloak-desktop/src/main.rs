@@ -29,7 +29,7 @@ use cloak_desktop_service::{
     sample_process_memory_mib,
 };
 use cloak_platform::{TrayAction, split_cloak_url_scheme};
-use cloak_ui_kit::CloakAssets;
+use cloak_ui_kit::{CloakAssets, pick};
 use gpui_kit::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -103,11 +103,7 @@ fn open_main_window(
             let entity = cx.new(|cx| {
                 WorkspaceWindow::new_with_first_frame_probe(
                     cfg.service,
-                    if cfg.fixture_pilot {
-                        "main-pilot-window"
-                    } else {
-                        "main-cloak-window"
-                    },
+                    pick(cfg.fixture_pilot, "main-pilot-window", "main-cloak-window"),
                     first_frame_probe,
                     Some(cfg.instance_lock),
                     window,
@@ -145,7 +141,7 @@ fn finish_open_main_window(
     let (win_handle, view_entity) = match opened {
         Ok(pair) => pair,
         Err(err) => {
-            let verb = if reopen { "reopen" } else { "open" };
+            let verb = pick(reopen, "reopen", "open");
             eprintln!("cloak-desktop: failed to {verb} native window: {err:#}");
             if cx.has_global::<MainWindowRegistry>() {
                 let registry = cx.global_mut::<MainWindowRegistry>();
@@ -791,6 +787,63 @@ fn detect_bundle_context(exe: Option<&Path>) -> BundleContext {
     bundle
 }
 
+// Search in install order. The wallet supplies its own platform-specific paths.
+const BUNDLE_HELPER_DIRS: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+    const HELPERS: &[&str] = &["../Helpers", "."];
+    &[
+        (
+            "cloak-agent",
+            &["../Helpers", "Helpers", "agent-worker", "binaries", "."],
+        ),
+        ("cloak-share-worker", HELPERS),
+        ("cloak-dictate", HELPERS),
+        ("cloak-handoff", &[".", "../Helpers", "Helpers", "binaries"]),
+        (
+            "cloak-web",
+            &[
+                "../Resources/web-tools",
+                "../Helpers/web-tools",
+                "../Helpers",
+                "web-tools",
+                ".",
+            ],
+        ),
+    ]
+} else if cfg!(windows) {
+    const HELPERS: &[&str] = &["binaries", ".", "helpers"];
+    &[
+        ("cloak-agent", &["binaries", "Helpers", "agent-worker", "."]),
+        ("cloak-share-worker", HELPERS),
+        ("cloak-dictate", &["binaries", "helpers", "."]),
+        ("cloak-handoff", HELPERS),
+        ("cloak-web", &["web-tools", "binaries", "helpers", "."]),
+    ]
+} else {
+    const HELPERS: &[&str] = &[
+        "../lib/regents-cloak",
+        "../lib/Regents Cloak",
+        "helpers",
+        ".",
+    ];
+    &[
+        ("cloak-agent", HELPERS),
+        ("cloak-share-worker", &[".", "helpers"]),
+        ("cloak-dictate", &["../lib/regents-cloak", "helpers", "."]),
+        ("cloak-handoff", HELPERS),
+        (
+            "cloak-web",
+            &[
+                "../lib/regents-cloak/web-tools",
+                "../lib/Regents Cloak/web-tools",
+                "../lib/regents-cloak",
+                "web-tools",
+                "helpers",
+                ".",
+            ],
+        ),
+    ]
+};
+
 impl BundleContext {
     fn bundled_helper(&self, unix_name: &str) -> Option<PathBuf> {
         let dir = self.helpers_dir.as_ref()?;
@@ -845,29 +898,21 @@ impl BundleContext {
         } else {
             None
         };
-        let lower = dev_letter.map(|ch| ch.to_ascii_lowercase());
-        let (default_id, default_name, url_scheme, update_channel) = match (is_dev, dev_letter) {
-            (true, Some(ch)) => {
-                let l = ch.to_ascii_lowercase();
-                (
-                    format!("sh.regents.cloak.dev.{l}"),
-                    format!("Cloak Dev {ch}"),
-                    format!("cloak-dev-{l}"),
-                    format!("dev-{l}"),
-                )
-            }
-            (true, None) => (
-                "sh.regents.cloak.dev".to_owned(),
-                "Cloak Dev".to_owned(),
-                "cloak-dev".to_owned(),
-                "dev".to_owned(),
-            ),
-            (false, _) => (
-                "sh.regents.cloak".to_owned(),
-                "Regents Cloak".to_owned(),
-                "cloak".to_owned(),
-                "prod".to_owned(),
-            ),
+        let (default_id, default_name, url_scheme, update_channel) = if let Some(ch) = dev_letter {
+            let lower = ch.to_ascii_lowercase();
+            (
+                format!("sh.regents.cloak.dev.{lower}"),
+                format!("Cloak Dev {ch}"),
+                format!("cloak-dev-{lower}"),
+                format!("dev-{lower}"),
+            )
+        } else {
+            (
+                pick(is_dev, "sh.regents.cloak.dev", "sh.regents.cloak").to_owned(),
+                pick(is_dev, "Cloak Dev", "Regents Cloak").to_owned(),
+                pick(is_dev, "cloak-dev", "cloak").to_owned(),
+                pick(is_dev, "dev", "prod").to_owned(),
+            )
         };
         let bundle_id = self.bundle_id.clone().unwrap_or(default_id);
         let key_namespace = bundle_id.clone();
@@ -885,13 +930,13 @@ impl BundleContext {
         let default_data_dir = if !is_dev {
             prod_data_dir.to_path_buf()
         } else {
-            let dev_folder = match (target_os, dev_letter, lower) {
-                ("macos", Some(ch), _) => format!("Regents Cloak GPUI Dev {ch}"),
-                ("macos", None, _) => "Regents Cloak GPUI Dev".to_owned(),
-                ("windows", Some(ch), _) => format!("CloakDev-{ch}"),
-                ("windows", None, _) => "CloakDev".to_owned(),
-                (_, _, Some(l)) => format!("regents-cloak-dev-{l}"),
-                (_, _, None) => "regents-cloak-dev".to_owned(),
+            let dev_folder = match (target_os, dev_letter) {
+                ("macos", Some(ch)) => format!("Regents Cloak GPUI Dev {ch}"),
+                ("macos", None) => "Regents Cloak GPUI Dev".to_owned(),
+                ("windows", Some(ch)) => format!("CloakDev-{ch}"),
+                ("windows", None) => "CloakDev".to_owned(),
+                (_, Some(ch)) => format!("regents-cloak-dev-{}", ch.to_ascii_lowercase()),
+                (_, None) => "regents-cloak-dev".to_owned(),
             };
             prod_data_dir
                 .parent()
@@ -959,65 +1004,7 @@ impl BundleContext {
         exe: Option<&Path>,
         launch: &ResolvedLaunchIdentity,
     ) -> BundleProbeReport {
-        let agent_dirs: &[&str] = if cfg!(target_os = "macos") {
-            &["../Helpers", "Helpers", "agent-worker", "binaries", "."]
-        } else if cfg!(windows) {
-            &["binaries", "Helpers", "agent-worker", "."]
-        } else {
-            &[
-                "../lib/regents-cloak",
-                "../lib/Regents Cloak",
-                "helpers",
-                ".",
-            ]
-        };
-        let share_dirs: &[&str] = if cfg!(target_os = "macos") {
-            &["../Helpers", "."]
-        } else if cfg!(windows) {
-            &["binaries", ".", "helpers"]
-        } else {
-            &[".", "helpers"]
-        };
-        let dictate_dirs: &[&str] = if cfg!(target_os = "macos") {
-            &["../Helpers", "."]
-        } else if cfg!(windows) {
-            &["binaries", "helpers", "."]
-        } else {
-            &["../lib/regents-cloak", "helpers", "."]
-        };
-        let handoff_dirs: &[&str] = if cfg!(target_os = "macos") {
-            &[".", "../Helpers", "Helpers", "binaries"]
-        } else if cfg!(windows) {
-            &["binaries", ".", "helpers"]
-        } else {
-            &[
-                "../lib/regents-cloak",
-                "../lib/Regents Cloak",
-                "helpers",
-                ".",
-            ]
-        };
-        let web_dirs: &[&str] = if cfg!(target_os = "macos") {
-            &[
-                "../Resources/web-tools",
-                "../Helpers/web-tools",
-                "../Helpers",
-                "web-tools",
-                ".",
-            ]
-        } else if cfg!(windows) {
-            &["web-tools", "binaries", "helpers", "."]
-        } else {
-            &[
-                "../lib/regents-cloak/web-tools",
-                "../lib/Regents Cloak/web-tools",
-                "../lib/regents-cloak",
-                "web-tools",
-                "helpers",
-                ".",
-            ]
-        };
-        let probe_one = |name: &'static str, install_dirs: &[&str]| -> BundledHelperStatus {
+        let probe_one = |(name, install_dirs): (&'static str, &[&str])| {
             let binary = format!("{name}{}", std::env::consts::EXE_SUFFIX);
             let resolved = resolve_sidecar_path(
                 exe,
@@ -1042,12 +1029,13 @@ impl BundleContext {
                 verify_error,
             }
         };
+        let wallet = CustodySidecarKind::CloakWallet;
         let manifest_path = locate_bundled_manifest(exe).map(|p| p.display().to_string());
         BundleProbeReport {
             platform: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             release_build: !cfg!(debug_assertions),
-            channel: if launch.app.is_dev { "dev" } else { "prod" },
+            channel: pick(launch.app.is_dev, "dev", "prod"),
             update_channel: launch.update_channel.clone(),
             url_scheme: launch.url_scheme.clone(),
             key_namespace: launch.key_namespace.clone(),
@@ -1059,17 +1047,12 @@ impl BundleContext {
             app_icon_exists: self.app_icon_path.is_some(),
             app_icon_path: self.app_icon_path.as_ref().map(|p| p.display().to_string()),
             manifest_path,
-            helpers: vec![
-                probe_one("cloak-agent", agent_dirs),
-                probe_one("cloak-share-worker", share_dirs),
-                probe_one("cloak-dictate", dictate_dirs),
-                probe_one("cloak-handoff", handoff_dirs),
-                probe_one("cloak-web", web_dirs),
-                probe_one(
-                    CustodySidecarKind::CloakWallet.binary_stem(),
-                    CustodySidecarKind::CloakWallet.install_rel_dirs(),
-                ),
-            ],
+            helpers: BUNDLE_HELPER_DIRS
+                .iter()
+                .copied()
+                .chain([(wallet.binary_stem(), wallet.install_rel_dirs())])
+                .map(probe_one)
+                .collect(),
         }
     }
 }
@@ -1148,17 +1131,38 @@ async fn measure_input_and_post_draw(
         window.refresh();
     });
     let deadline = Instant::now() + Duration::from_millis(500);
-    let pre_ms = smol::future::or(async { pre_rx.recv().await.ok().map(round2) }, async {
-        smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
-        None
-    })
-    .await;
-    let post_ms = smol::future::or(async { post_rx.recv().await.ok().map(round2) }, async {
-        smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
-        None
-    })
-    .await;
-    (pre_ms, post_ms)
+    let receive = async |rx: &smol::channel::Receiver<f64>| {
+        smol::future::or(async { rx.recv().await.ok().map(round2) }, async {
+            smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+            None
+        })
+        .await
+    };
+    (receive(&pre_rx).await, receive(&post_rx).await)
+}
+
+fn bench_step(
+    (handle, view): &MainWindow,
+    cx: &mut AsyncApp,
+    step: impl FnOnce(&mut WorkspaceWindow, &mut Window, &mut Context<WorkspaceWindow>),
+) {
+    let _ = cx.update_window(*handle, |_, window, cx| {
+        view.update(cx, |view, cx| step(view, window, cx));
+    });
+}
+
+async fn wait_for_probe(
+    attempts: usize,
+    interval_ms: u64,
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    for _ in 0..attempts {
+        smol::Timer::after(Duration::from_millis(interval_ms)).await;
+        if ready() {
+            return true;
+        }
+    }
+    false
 }
 
 fn main() {
@@ -1177,6 +1181,7 @@ fn main() {
     bundle.propagate_bundled_helper_env(&launch);
 
     let args: Vec<String> = std::env::args().collect();
+    let has_flag = |flag: &str| args.iter().any(|a| a == flag);
     let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
     let path = |flag: &str| value(flag).map(PathBuf::from);
     if let Some(target) = path("--bundle-probe-json") {
@@ -1185,7 +1190,7 @@ fn main() {
         std::process::exit(if written { 0 } else { 1 });
     }
 
-    let fixture_pilot = args.iter().any(|a| a == "--fixture-pilot");
+    let fixture_pilot = has_flag("--fixture-pilot");
     let explicit_db_dir = path("--db-dir").or_else(|| path("--data-dir"));
     let readonly_host_dir = path("--readonly-host-dir");
     let open_url =
@@ -1193,21 +1198,16 @@ fn main() {
     let smoke_path = path("--smoke-window-json");
     let bench_path = path("--perf-bench-json");
     let activation_path = path("--wait-for-activation-json");
-    let bench_withhold_focus = args.iter().any(|a| a == "--bench-withhold-focus");
+    let bench_withhold_focus = has_flag("--bench-withhold-focus");
     let allow_reopen = smoke_path.is_none() && bench_path.is_none() && activation_path.is_none();
 
-    let ephemeral_kind = if explicit_db_dir.is_some() {
-        None
-    } else if fixture_pilot {
-        Some("pilot")
-    } else if bench_path.is_some() {
-        Some("bench")
-    } else if smoke_path.is_some() {
-        Some("smoke")
-    } else if readonly_host_dir.is_some() {
-        Some("inspect")
-    } else {
-        None
+    let ephemeral_kind = match explicit_db_dir {
+        Some(_) => None,
+        None if fixture_pilot => Some("pilot"),
+        None if bench_path.is_some() => Some("bench"),
+        None if smoke_path.is_some() => Some("smoke"),
+        None if readonly_host_dir.is_some() => Some("inspect"),
+        None => None,
     };
     let db_dir = explicit_db_dir.unwrap_or_else(|| {
         if let Some(kind) = ephemeral_kind {
@@ -1234,24 +1234,17 @@ fn main() {
     let instance_lock = match SingleInstanceLock::acquire(&db_dir) {
         Ok(lock) => Arc::new(lock),
         Err(HostReadOnlyError::AlreadyRunning { owner_pid }) => {
-            match SingleInstanceLock::post_activation_signal(&db_dir, open_url, None) {
-                Ok(()) => {
-                    eprintln!(
-                        "cloak-desktop: active instance already owns {} (pid {:?}); activation signal queued.",
-                        db_dir.display(),
-                        owner_pid
-                    );
-                    std::process::exit(0);
-                }
-                Err(err) => {
-                    eprintln!(
-                        "cloak-desktop: active instance owns {} (pid {:?}), but activation handoff failed: {err}",
-                        db_dir.display(),
-                        owner_pid
-                    );
-                    std::process::exit(1);
-                }
+            let path = db_dir.display();
+            if let Err(err) = SingleInstanceLock::post_activation_signal(&db_dir, open_url, None) {
+                eprintln!(
+                    "cloak-desktop: active instance owns {path} (pid {owner_pid:?}), but activation handoff failed: {err}"
+                );
+                std::process::exit(1);
             }
+            eprintln!(
+                "cloak-desktop: active instance already owns {path} (pid {owner_pid:?}); activation signal queued."
+            );
+            std::process::exit(0);
         }
         Err(err) => {
             eprintln!("cloak-desktop: failed to acquire single-instance lock: {err}");
@@ -1260,32 +1253,28 @@ fn main() {
     };
 
     let service = if fixture_pilot {
-        match DesktopService::open_fixture_pilot(&db_dir) {
-            Ok(svc) => svc,
-            Err(cloak_desktop_service::ServiceError::FixtureDisabled) => {
-                eprintln!(
-                    "cloak-desktop: --fixture-pilot is disabled in this build (compile with --features fixture-pilot)."
-                );
-                std::process::exit(2);
-            }
-            Err(err) => {
-                eprintln!("cloak-desktop: failed to open isolated fixture service: {err}");
-                std::process::exit(1);
-            }
-        }
+        DesktopService::open_fixture_pilot(&db_dir)
     } else {
-        let host_dir = readonly_host_dir.as_deref().or(Some(db_dir.as_path()));
-        match DesktopService::open_production(&db_dir, host_dir) {
-            Ok(svc) => svc,
-            Err(err) => {
-                eprintln!(
-                    "cloak-desktop: failed to open desktop service in {}: {err}",
-                    db_dir.display()
-                );
-                std::process::exit(1);
-            }
+        let host_dir = readonly_host_dir.as_deref().unwrap_or(&db_dir);
+        DesktopService::open_production(&db_dir, Some(host_dir))
+    }
+    .unwrap_or_else(|err| {
+        if fixture_pilot && matches!(err, cloak_desktop_service::ServiceError::FixtureDisabled) {
+            eprintln!(
+                "cloak-desktop: --fixture-pilot is disabled in this build (compile with --features fixture-pilot)."
+            );
+            std::process::exit(2);
         }
-    };
+        if fixture_pilot {
+            eprintln!("cloak-desktop: failed to open isolated fixture service: {err}");
+        } else {
+            eprintln!(
+                "cloak-desktop: failed to open desktop service in {}: {err}",
+                db_dir.display()
+            );
+        }
+        std::process::exit(1);
+    });
     if fixture_pilot
         && let Some(ref host_dir) = readonly_host_dir
         && let Err(err) = service.attach_readonly_host_dir(host_dir)
@@ -1386,7 +1375,7 @@ fn main() {
         let open_task = open_main_window(win_cfg, Some(probe), cx);
         cx.spawn(async move |cx| {
             let opened = open_task.await;
-            let Some((win_handle, view_entity)) =
+            let Some(main_window) =
                 cx.update(|cx| finish_open_main_window(opened, open_url, false, cx))
             else {
                 return;
@@ -1418,50 +1407,34 @@ fn main() {
                 .detach();
             }
 
+            let (win_handle, ref view_entity) = main_window;
+            let first_frame = || first_frame_ms.lock().ok().and_then(|g| *g);
             if !allow_reopen {
-                for _ in 0..80 {
-                    smol::Timer::after(Duration::from_millis(25)).await;
-                    if first_frame_ms.lock().ok().and_then(|g| *g).is_some() {
-                        break;
-                    }
-                }
+                wait_for_probe(80, 25, || first_frame().is_some()).await;
             }
 
             if let Some(out_path) = activation_path {
                 let ready_path = out_path.with_extension("ready");
                 let _ = std::fs::write(&ready_path, format!("{owner_pid}\n"));
-                let mut handled = false;
-                for _ in 0..160 {
-                    smol::Timer::after(Duration::from_millis(50)).await;
-                    let done = cx.update(|cx| {
-                        view_entity
-                            .read(cx)
-                            .host_readonly_state(cx)
-                            .last_deep_link
-                            .is_some()
-                    });
-                    if done {
-                        handled = true;
-                        break;
+                let handled = wait_for_probe(160, 50, || {
+                    cx.update(|cx| {
+                        let host = view_entity.read(cx).host_readonly_state(cx);
+                        host.last_deep_link.is_some()
+                    })
+                })
+                .await;
+                let report = cx.update(|cx| {
+                    let view = view_entity.read(cx);
+                    let host = view.host_readonly_state(cx);
+                    SecondLaunchActivationReport {
+                        single_instance_owner_pid: owner_pid,
+                        second_launch_handled: handled,
+                        active_sphere: view.active_sphere().id().to_owned(),
+                        local_sub_tab: format!("{:?}", host.local_sub_tab),
+                        last_deep_link: host.last_deep_link,
+                        clean_close: true,
                     }
-                }
-                let (active_sphere, local_sub_tab, last_deep_link) = cx.update(|cx| {
-                    let v = view_entity.read(cx);
-                    let host_st = v.host_readonly_state(cx);
-                    (
-                        v.active_sphere().id().to_owned(),
-                        format!("{:?}", host_st.local_sub_tab),
-                        host_st.last_deep_link,
-                    )
                 });
-                let report = SecondLaunchActivationReport {
-                    single_instance_owner_pid: owner_pid,
-                    second_launch_handled: handled,
-                    active_sphere,
-                    local_sub_tab,
-                    last_deep_link,
-                    clean_close: true,
-                };
                 finish_probe(win_handle, &out_path, &report, "activation", cx);
                 return;
             }
@@ -1511,10 +1484,8 @@ fn main() {
                 let mut sphere_switches_post_draw = BTreeMap::new();
                 for sphere in CloakSphere::ALL {
                     let t0 = Instant::now();
-                    let _ = cx.update_window(win_handle, |_, window, cx| {
-                        view_entity.update(cx, |view, cx| {
-                            view.select_sphere(*sphere, window, cx);
-                        });
+                    bench_step(&main_window, cx, |view, window, cx| {
+                        view.select_sphere(*sphere, window, cx)
                     });
                     let (pre_ms, post_ms) = measure_input_and_post_draw(win_handle, cx, t0).await;
                     sphere_switches.insert(sphere.id().to_owned(), pre_ms);
@@ -1523,17 +1494,13 @@ fn main() {
 
                 let mut total_stream_ms = 0.0_f64;
                 let mut max_stream_ms = 0.0_f64;
-                let _ = cx.update_window(win_handle, |_, window, cx| {
-                    view_entity.update(cx, |view, cx| {
-                        view.select_sphere(CloakSphere::Chat, window, cx);
-                    });
+                bench_step(&main_window, cx, |view, window, cx| {
+                    view.select_sphere(CloakSphere::Chat, window, cx)
                 });
                 for _ in 0..40 {
                     let t0 = Instant::now();
-                    let _ = cx.update_window(win_handle, |_, _, cx| {
-                        view_entity.update(cx, |view, cx| {
-                            view.poll_service_and_chat(cx);
-                        });
+                    bench_step(&main_window, cx, |view, _, cx| {
+                        view.poll_service_and_chat(cx)
                     });
                     let dt = t0.elapsed().as_secs_f64() * 1000.0;
                     total_stream_ms += dt;
@@ -1541,18 +1508,14 @@ fn main() {
                 }
 
                 let t_open = Instant::now();
-                let _ = cx.update_window(win_handle, |_, window, cx| {
-                    view_entity.update(cx, |view, cx| {
-                        view.open_proposal_review("p1", window, cx);
-                    });
+                bench_step(&main_window, cx, |view, window, cx| {
+                    view.open_proposal_review("p1", window, cx)
                 });
                 let review_open_ms = round2(t_open.elapsed().as_secs_f64() * 1000.0);
 
                 let t_mut = Instant::now();
-                let _ = cx.update_window(win_handle, |_, _, cx| {
-                    view_entity.update(cx, |view, cx| {
-                        view.trigger_p1_mutation_amount(cx);
-                    });
+                bench_step(&main_window, cx, |view, _, cx| {
+                    view.trigger_p1_mutation_amount(cx)
                 });
                 let review_mut_ms = round2(t_mut.elapsed().as_secs_f64() * 1000.0);
 
@@ -1569,9 +1532,7 @@ fn main() {
                 let mut cycles_frames_rendered = 0u32;
                 for _ in 0..cycles {
                     for step in transitions {
-                        let _ = cx.update_window(win_handle, |_, window, cx| {
-                            view_entity.update(cx, |v, cx| step(v, window, cx));
-                        });
+                        bench_step(&main_window, cx, step);
                         if await_one_frame(win_handle, cx).await {
                             cycles_frames_rendered += 1;
                         }
@@ -1582,7 +1543,7 @@ fn main() {
                 let delta = |before: Option<f64>, after: Option<f64>| {
                     before.zip(after).map(|(a, b)| round2(b - a))
                 };
-                let elapsed = first_frame_ms.lock().ok().and_then(|g| *g);
+                let elapsed = first_frame();
                 let report = NativePerfBenchReport {
                     platform: std::env::consts::OS,
                     arch: std::env::consts::ARCH,
@@ -1622,7 +1583,7 @@ fn main() {
                     let v = view_entity.read(cx);
                     (v.inbox_count(cx), v.chat_chunks(cx))
                 });
-                let elapsed = first_frame_ms.lock().ok().and_then(|g| *g);
+                let elapsed = first_frame();
                 let mem = sample_process_memory_mib();
                 let rss_mib = mem.rss_mib.or_else(current_process_rss_mib);
                 let report = NativeWindowSmokeReport {
