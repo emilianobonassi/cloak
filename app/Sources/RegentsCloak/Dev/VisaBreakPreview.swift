@@ -163,6 +163,20 @@ struct VisaBreakPreview: View {
             allowance: nil,
             refreshed: now - 86_400
         )
+        let previewInspection = VisaSnapshot.Inspection(
+            state: mode == .empty ? .notInstalled : .ready,
+            version: mode == .empty ? nil : "5.0.1",
+            expectedVersion: "5.0.1",
+            fingerprint: mode == .empty ? nil : digest,
+            nodeVerified: true,
+            entryVerified: mode != .empty,
+            dependenciesVerified: mode != .empty,
+            canInstall: true,
+            ready: mode != .empty,
+            detail: mode == .empty
+                ? "Install Visa CLI 5.0.1 to verify your Visa card and connect."
+                : "Visa CLI 5.0.1 is verified and ready to connect."
+        )
         return VisaSnapshot(
             reviewClean: nil,
             settingUp: false,
@@ -179,7 +193,7 @@ struct VisaBreakPreview: View {
                 unrestricted: false
             ),
             account: mode == .empty ? nil : account,
-            inspection: nil,
+            inspection: previewInspection,
             message: nil,
             activity: activity,
             submissions: submissions,

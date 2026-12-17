@@ -25,10 +25,11 @@ struct VisaTab: View {
     @State private var importingTask: VisaBrief?
     @State private var removeFiles = false
     @State private var showFingerprint = false
-    @State private var showInstallGuide = false
+    @State private var showSetupDetails = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
 
+    private static let consoleURL = "https://app.visacli.sh"
     private static let guideURL = "https://app.visacli.sh/docs/client-integrations"
     private static let agentsURL = "https://app.visacli.sh/agents"
     private static let walletURL = "https://app.visacli.sh/wallet"
@@ -109,11 +110,15 @@ struct VisaTab: View {
                     Section {
                         AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .trailing) {
                             ProgressView(
-                                busy == .inspect ? "Checking installation…" : "Updating Visa…"
+                                busy == .install
+                                    ? "Installing verified Visa CLI 5.0.1…"
+                                    : busy == .inspect
+                                        ? "Checking Visa CLI…"
+                                        : "Updating Visa…"
                             )
                             .controlSize(.small)
                         } trailing: {
-                            if [.connect, .refresh, .find, .includeAll, .submit, .check]
+                            if [.install, .connect, .refresh, .find, .includeAll, .submit, .check]
                                 .contains(busy)
                             {
                                 Button("Stop") {
@@ -169,7 +174,7 @@ struct VisaTab: View {
             if visible {
                 workspace.selectProject(settings.activeProjectProfileID)
                 workspace.retainProjects(Set(settings.projectProfiles.map(\.id)))
-                send(.state)
+                send(.inspect)
             } else {
                 suspend()
             }
@@ -179,7 +184,28 @@ struct VisaTab: View {
             workspace.selectProject(project)
             workspace.retainProjects(Set(settings.projectProfiles.map(\.id)))
             if isVisible {
-                send(.state)
+                send(.inspect)
+            }
+        }
+        .onChange(of: workspace.inspection?.state) { _, state in
+            guard let state, let report = workspace.inspection else { return }
+            switch state {
+            case .ready:
+                showSetupDetails = false
+            case .nodeMissing, .nodeUnverified:
+                showSetupDetails = true
+            case .notInstalled, .dependenciesDrifted, .wrongVersion, .entryMismatch,
+                 .unsupportedPlatform, .error:
+                if !report.canInstall {
+                    showSetupDetails = true
+                }
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+        ) { _ in
+            if isVisible && workspace.busy == nil && !connected {
+                send(.inspect)
             }
         }
         .confirmationDialog("Replace your edits with the saved draft?", isPresented: $restore) {
@@ -188,9 +214,14 @@ struct VisaTab: View {
         .onDisappear { suspend() }
         .sheet(item: $workspace.handoff) { item in
             VStack(alignment: .leading, spacing: 16) {
-                Text(item.agent == nil ? "Connect Cloak to Visa" : "Review submission in Visa")
+                Text(item.agent == nil ? "Verify Visa card & connect" : "Review submission in Visa")
                     .font(.headline)
-                Text("Open app.visacli.sh in your browser. Check the agent and decline any request for payment.")
+                Text(
+                    item.agent == nil
+                        ? "Opens app.visacli.sh in your browser to verify a US personal Visa card "
+                            + "and approve Cloak. Your agent won’t charge the card."
+                        : "Open app.visacli.sh in your browser. Check the agent and decline any request for payment."
+                )
                     .fixedSize(horizontal: false, vertical: true)
                 Text("After approving, return to Cloak to continue.")
                     .foregroundStyle(.secondary)
@@ -362,6 +393,128 @@ struct VisaTab: View {
         workspace.send(action, settings: settings)
     }
 
+    private var canAutoInstallCLI: Bool {
+        guard let report = workspace.inspection, !report.ready, report.canInstall, online else {
+            return false
+        }
+        return [
+            .notInstalled,
+            .dependenciesDrifted,
+            .wrongVersion,
+            .entryMismatch,
+        ].contains(report.state)
+    }
+
+    private func externalLabel(_ title: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+            Image(systemName: "arrow.up.right").font(.caption2)
+        }
+    }
+
+    private var cliStepReady: Bool {
+        workspace.inspection?.ready == true
+    }
+
+    private var cliActionTitle: String {
+        guard let report = workspace.inspection else { return "Check again" }
+        guard report.canInstall && online else { return "Check again" }
+        switch report.state {
+        case .dependenciesDrifted: return "Sync Visa CLI"
+        case .wrongVersion: return "Update Visa CLI"
+        case .entryMismatch: return "Reinstall Visa CLI"
+        case .notInstalled: return "Install Visa CLI"
+        default: return "Check again"
+        }
+    }
+
+    private var cliStepSubtitle: String {
+        if workspace.busy == .install {
+            return "Installing verified Visa CLI 5.0.1 with scripts disabled…"
+        }
+        guard let report = workspace.inspection else {
+            return "Checking your local Visa CLI installation…"
+        }
+        switch report.state {
+        case .ready:
+            return "Version \(report.expectedVersion) verified on this Mac."
+        case .notInstalled:
+            return report.canInstall
+                ? "Not installed yet. Install the verified \(report.expectedVersion) package."
+                : "Not installed yet. Install Node.js and Visa CLI \(report.expectedVersion) below."
+        case .dependenciesDrifted:
+            return "Version \(report.expectedVersion) found — dependencies need to sync to the verified build."
+        case .wrongVersion:
+            let found = report.version ?? "unknown"
+            return "Version \(found) found — Cloak requires \(report.expectedVersion)."
+        case .entryMismatch:
+            return "Server files don’t match the verified \(report.expectedVersion) release."
+        case .nodeMissing:
+            return "Install Apple silicon Node.js 26.8.1 or Homebrew 25.8.0."
+        case .nodeUnverified:
+            return "Requires Apple silicon Node.js 26.8.1 or Homebrew 25.8.0."
+        case .unsupportedPlatform:
+            return "Live connection requires an Apple silicon Mac. Local drafts still work."
+        case .error:
+            return report.detail
+        }
+    }
+
+    private var disclosedAndEnabled: Bool {
+        workspace.data?.enabled == true && workspace.data?.disclosure == 1
+    }
+
+    private var heroHeadline: String {
+        guard let report = workspace.inspection else {
+            return "Checking your Visa setup…"
+        }
+        switch report.state {
+        case .notInstalled:
+            return online && report.canInstall
+                ? "Install Visa CLI to add & verify your card"
+                : "Install Visa CLI 5.0.1"
+        case .dependenciesDrifted:
+            return "Sync Visa CLI dependencies"
+        case .wrongVersion:
+            return "Update Visa CLI to \(report.expectedVersion)"
+        case .entryMismatch:
+            return "Reinstall Visa CLI \(report.expectedVersion)"
+        case .nodeMissing, .nodeUnverified:
+            return "Install a supported Node.js version"
+        case .unsupportedPlatform:
+            return "Visa connection needs Apple silicon"
+        case .error:
+            return "Check your Visa CLI installation"
+        case .ready:
+            if !online {
+                return "Go online to verify your Visa card"
+            }
+            if !settings.walletTermsAccepted {
+                return "Review wallet terms to continue"
+            }
+            if workspace.data?.settingUp == true && workspace.data?.account == nil {
+                return "Finish verifying your card in Visa"
+            }
+            return "Add & verify your Visa card"
+        }
+    }
+
+    private var heroSubtitle: String {
+        guard let report = workspace.inspection else {
+            return "Reading local Visa CLI files without running them."
+        }
+        if !report.ready {
+            return report.detail
+        }
+        if !online {
+            return "Switch to All modes with Strict Offline Session off to connect your Visa card."
+        }
+        if !settings.walletTermsAccepted {
+            return "Accept Cloak’s wallet terms before verifying your US personal Visa card."
+        }
+        return "Opens Visa in your browser to verify a US personal Visa card and approve Cloak. Your agent won’t charge the card."
+    }
+
     @ViewBuilder private var overview: some View {
         Section {
             AdaptiveSplitRow(alignment: .top, spacing: 10, verticalSpacing: 8, trailingWrap: .trailing) {
@@ -377,12 +530,16 @@ struct VisaTab: View {
                                 .strokeBorder(Color.primary.opacity(0.1), lineWidth: 1)
                         )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Visa CLI")
+                        Text("Visa")
                             .font(.title3.weight(.semibold))
-                        Text("Find screened Tempo tasks, save local drafts, and review free submissions. Purchases are off.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        Text(
+                            connected
+                                ? "Connected agent · Earnings settle in OUSD on Tempo."
+                                : "Verify with a US personal Visa card to earn in OUSD on Tempo."
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } trailing: {
@@ -399,18 +556,7 @@ struct VisaTab: View {
                 .buttonStyle(.plain)
                 .disabled(!online)
             }
-            if workspace.inspection?.ready != true {
-                Text(
-                    workspace.data?.account == nil
-                        ? "Check Visa CLI to connect a dedicated agent."
-                        : "Check Visa CLI to refresh the saved connection."
-                )
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            }
-            if let account = workspace.data?.account {
-                accountDetails(account)
-            }
+
             if !workspace.pendingProposals.isEmpty {
                 AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .trailing) {
                     Text(
@@ -426,76 +572,28 @@ struct VisaTab: View {
                         .controlSize(.small)
                 }
             }
-            Button(connected && workspace.data?.account != nil ? "Find work" : "Open tasks and drafts") {
-                workspace.selected = nil
-                workspace.mine = false
-                workspace.page = .tasks
+
+            if connected, let account = workspace.data?.account {
+                connectedHeroBody(account)
+            } else {
+                setupHeroBody
             }
-            .buttonStyle(.cloakProminent)
         }
 
-        Section("Connection") {
-            Text("Visa requires an eligible US owner and a supported US personal Visa card.")
-            Text("Visa CLI connects directly without Tor. Only enter card details and bank codes in Visa.")
-            Text("The card verifies you. Earnings go to Visa’s OUSD wallet on Tempo. No deposit is needed for free submissions.")
-                .foregroundStyle(.secondary)
-            if let report = workspace.inspection {
-                Text(
-                    verbatim: report.ready && workspace.data?.account != nil
-                        ? "Installation files match."
-                        : report.detail
-                )
-                .fixedSize(horizontal: false, vertical: true)
-                if let version = report.version {
-                    detail("Visa CLI", version)
-                }
-                if let digest = report.fingerprint {
-                    DisclosureHeader("Installation fingerprint", isExpanded: $showFingerprint, secondaryTitle: true)
-                    if showFingerprint {
-                        Text(verbatim: digest)
-                            .font(.caption.monospaced())
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            } else {
-                Text("Check Visa CLI 5.0.1 and Node.js on this Mac. The check reads files without running them.")
-                    .foregroundStyle(.secondary)
-            }
-            Button(workspace.inspection == nil ? "Check installation" : "Check again") {
-                send(.inspect)
-            }
-            .buttonStyle(.cloakPush)
-            .disabled(workspace.busy != nil)
+        if !connected {
+            setupChecklistSection
+        }
 
-            DisclosureHeader("Install Visa CLI on Apple silicon", isExpanded: $showInstallGuide)
-            if showInstallGuide {
-                installTerminalWell
+        if let account = workspace.data?.account {
+            Section(connected ? "Connected account" : "Saved account") {
+                accountDetails(account)
             }
+        }
 
-            if workspace.inspection?.ready == true && online {
-                if !settings.walletTermsAccepted {
-                    Button("Review wallet terms…") { terms = true }
-                        .buttonStyle(.cloakPush)
-                } else if workspace.data?.enabled != true || workspace.data?.disclosure != 1 {
-                    Text("Visa receives your agent details and search terms. Marketplace submissions can be public.")
-                    Text("OUSD transfers on Tempo are public. Local authentication and Visa signing are separate.")
-                        .foregroundStyle(.secondary)
-                    Toggle("I understand how Visa connects and handles my data.", isOn: $disclosure)
-                    Button("Enable Visa") { send(.enable) }
-                        .buttonStyle(.cloakProminent)
-                        .disabled(!disclosure || workspace.busy != nil)
-                } else if workspace.data?.account == nil {
-                    Text("Use the browser to approve Cloak. Never approve a payment to start working.")
-                    Button(
-                        workspace.data?.settingUp == true ? "Continue setup" : "Connect Visa"
-                    ) { send(.connect) }
-                        .buttonStyle(.cloakProminent)
-                        .disabled(workspace.busy != nil)
-                } else {
-                    Button("Refresh status") { send(.refresh) }
-                        .buttonStyle(.cloakPush)
-                        .disabled(workspace.busy != nil)
-                }
+        Section {
+            DisclosureHeader("Setup & technical details", isExpanded: $showSetupDetails, secondaryTitle: true)
+            if showSetupDetails {
+                setupTechnicalDetails
             }
         }
         .cloakAgentDetails(
@@ -520,7 +618,7 @@ struct VisaTab: View {
                         openAllowedExternal(Self.agentsURL, requiresEnabled: true)
                     } label: {
                         HStack(spacing: 4) {
-                            Text("Manage agents in Visa")
+                            Text("Manage card & agents in Visa")
                             Image(systemName: "arrow.up.right").font(.caption2)
                         }
                     }
@@ -541,6 +639,307 @@ struct VisaTab: View {
         }
     }
 
+    @ViewBuilder private func connectedHeroBody(_ account: VisaSnapshot.Account) -> some View {
+        if let report = workspace.inspection, !report.ready {
+            AdaptiveSplitRow(spacing: 8, verticalSpacing: 6, trailingWrap: .trailing) {
+                Text(verbatim: report.detail)
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } trailing: {
+                Button(canAutoInstallCLI ? cliActionTitle : "Check again") {
+                    send(canAutoInstallCLI ? .install : .inspect)
+                }
+                .buttonStyle(.cloakPush)
+                .controlSize(.small)
+                .disabled(workspace.busy != nil)
+            }
+        }
+        AdaptiveSplitRow(alignment: .center, spacing: 12, verticalSpacing: 8, trailingWrap: .trailing) {
+            HStack(alignment: .firstTextBaseline, spacing: 24) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("OUSD balance")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: amount(account.balance))
+                        .font(.title3.weight(.semibold).monospacedDigit())
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Agent allowance")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(verbatim: amount(account.allowance))
+                        .font(.title3.weight(.medium).monospacedDigit())
+                }
+            }
+        } trailing: {
+            Button("Refresh") { send(.refresh) }
+                .buttonStyle(.cloakPush)
+                .controlSize(.small)
+                .disabled(workspace.busy != nil)
+        }
+
+        TMFlowLayout(spacing: 8) {
+            Button("Find work") {
+                workspace.selected = nil
+                workspace.mine = false
+                workspace.page = .tasks
+            }
+            .buttonStyle(.cloakProminent)
+
+            Button {
+                openAllowedExternal(Self.walletURL, requiresEnabled: true)
+            } label: {
+                externalLabel("Add or withdraw OUSD")
+            }
+            .buttonStyle(.cloakPush)
+
+            Button {
+                openAllowedExternal(Self.agentsURL, requiresEnabled: true)
+            } label: {
+                externalLabel("Manage card & agents")
+            }
+            .buttonStyle(.cloakPush)
+
+            let draftCount = workspace.localTasks.count
+            Button(draftCount > 0 ? "My drafts (\(draftCount))" : "My drafts") {
+                workspace.selected = nil
+                workspace.mine = true
+                workspace.page = .tasks
+            }
+            .buttonStyle(.cloakPush)
+        }
+    }
+
+    @ViewBuilder private var setupHeroBody: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: heroHeadline)
+                .font(.headline)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: heroSubtitle)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        if cliStepReady && online && settings.walletTermsAccepted && !disclosedAndEnabled {
+            Toggle(
+                "Connect directly to Visa without Tor (submissions and OUSD transfers are public).",
+                isOn: $disclosure
+            )
+            .font(.callout)
+        }
+
+        TMFlowLayout(spacing: 8) {
+            setupPrimaryButton
+
+            if online {
+                Button {
+                    openAllowedExternal(Self.consoleURL, requiresEnabled: false)
+                } label: {
+                    externalLabel("Open Visa Console")
+                }
+                .buttonStyle(.cloakPush)
+            }
+
+            let draftCount = workspace.localTasks.count
+            Button(draftCount > 0 ? "Open drafts (\(draftCount))" : "Browse drafts") {
+                workspace.selected = nil
+                workspace.mine = draftCount > 0
+                workspace.page = .tasks
+            }
+            .buttonStyle(.cloakPush)
+        }
+    }
+
+    @ViewBuilder private var setupPrimaryButton: some View {
+        if let report = workspace.inspection, !report.ready {
+            Button(canAutoInstallCLI ? cliActionTitle : "Check again") {
+                send(canAutoInstallCLI ? .install : .inspect)
+            }
+            .buttonStyle(.cloakProminent)
+            .disabled(workspace.busy != nil)
+        } else if !cliStepReady {
+            Button("Check installation") { send(.inspect) }
+                .buttonStyle(.cloakProminent)
+                .disabled(workspace.busy != nil)
+        } else if !online {
+            Button("Check again") { send(.inspect) }
+                .buttonStyle(.cloakPush)
+                .disabled(workspace.busy != nil)
+        } else if !settings.walletTermsAccepted {
+            Button("Review wallet terms…") { terms = true }
+                .buttonStyle(.cloakProminent)
+        } else if !disclosedAndEnabled {
+            Button("Verify Visa card & connect") {
+                workspace.send(.enable, settings: settings, continueToConnect: true)
+            }
+            .buttonStyle(.cloakProminent)
+            .disabled(!disclosure || workspace.busy != nil)
+        } else {
+            Button(workspace.data?.settingUp == true ? "Continue setup" : "Add & verify Visa card") {
+                send(.connect)
+            }
+            .buttonStyle(.cloakProminent)
+            .disabled(workspace.busy != nil)
+        }
+    }
+
+    @ViewBuilder private var setupChecklistSection: some View {
+        Section("Get started") {
+            stepRow(
+                done: cliStepReady,
+                warning: workspace.inspection != nil && !cliStepReady,
+                active: !cliStepReady,
+                title: "1. Install Visa CLI",
+                subtitle: cliStepSubtitle
+            ) {
+                if let report = workspace.inspection, !report.ready {
+                    Button(canAutoInstallCLI ? cliActionTitle : "Check") {
+                        send(canAutoInstallCLI ? .install : .inspect)
+                    }
+                    .buttonStyle(.cloakPush)
+                    .controlSize(.small)
+                    .disabled(workspace.busy != nil)
+                } else if !cliStepReady {
+                    Button("Check") { send(.inspect) }
+                        .buttonStyle(.cloakPush)
+                        .controlSize(.small)
+                        .disabled(workspace.busy != nil)
+                }
+            }
+
+            let cardDone = workspace.data?.account != nil
+            stepRow(
+                done: cardDone,
+                warning: false,
+                active: cliStepReady && !cardDone,
+                title: "2. Add & verify your Visa card",
+                subtitle: "US personal Visa card verified in Visa’s browser flow — never entered in Cloak."
+            ) {
+                if !cardDone && online {
+                    if cliStepReady && settings.walletTermsAccepted && disclosedAndEnabled {
+                        Button(workspace.data?.settingUp == true ? "Continue" : "Verify…") {
+                            send(.connect)
+                        }
+                        .buttonStyle(.cloakPush)
+                        .controlSize(.small)
+                        .disabled(workspace.busy != nil)
+                    } else if cliStepReady && !settings.walletTermsAccepted {
+                        Button("Terms…") { terms = true }
+                            .buttonStyle(.cloakPush)
+                            .controlSize(.small)
+                    } else {
+                        Button {
+                            openAllowedExternal(Self.consoleURL, requiresEnabled: false)
+                        } label: {
+                            externalLabel("Console")
+                        }
+                        .buttonStyle(.cloakPush)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            stepRow(
+                done: connected && workspace.data?.account?.wallet.isEmpty == false,
+                warning: false,
+                active: false,
+                title: "3. Earn & manage OUSD",
+                subtitle: "Earnings settle to your Visa OUSD wallet on Tempo. Free submissions need no deposit."
+            ) {
+                EmptyView()
+            }
+        }
+    }
+
+    @ViewBuilder private func stepRow<Trailing: View>(
+        done: Bool,
+        warning: Bool,
+        active: Bool,
+        title: String,
+        subtitle: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        let trailingView = trailing()
+        AdaptiveSplitRow(alignment: .center, spacing: 10, verticalSpacing: 6, trailingWrap: .trailing) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(
+                    systemName: done
+                        ? "checkmark.circle.fill"
+                        : warning
+                            ? "exclamationmark.circle.fill"
+                            : active
+                                ? "circle.inset.filled"
+                                : "circle"
+                )
+                .foregroundStyle(
+                    done
+                        ? Color.green
+                        : warning
+                            ? Color.orange
+                            : active
+                                ? Color.accentColor
+                                : Color.secondary
+                )
+                .padding(.top, 2)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title)
+                        .font(.body.weight(.medium))
+                    Text(verbatim: subtitle)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        } trailing: {
+            trailingView
+        }
+    }
+
+    @ViewBuilder private var setupTechnicalDetails: some View {
+        if let report = workspace.inspection {
+            detail("Visa CLI", report.version ?? "Not installed")
+            detail("Node.js", report.nodeVerified ? "Verified" : "Needs 26.8.1 or 25.8.0")
+            detail("Server files", report.entryVerified ? "Verified" : "Not verified")
+            detail(
+                "Dependencies",
+                report.dependenciesVerified
+                    ? "Verified"
+                    : report.entryVerified ? "Needs sync" : "Not verified"
+            )
+            if let digest = report.fingerprint {
+                DisclosureHeader("Installation fingerprint", isExpanded: $showFingerprint, secondaryTitle: true)
+                if showFingerprint {
+                    Text(verbatim: digest)
+                        .font(.caption.monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            TMFlowLayout(spacing: 8) {
+                Button("Check installation") { send(.inspect) }
+                    .buttonStyle(.cloakPush)
+                    .disabled(workspace.busy != nil)
+                if report.canInstall && online {
+                    Button(report.ready ? "Reinstall verified 5.0.1" : cliActionTitle) {
+                        send(.install)
+                    }
+                    .buttonStyle(.cloakPush)
+                    .disabled(workspace.busy != nil)
+                }
+            }
+        } else {
+            Button("Check installation") { send(.inspect) }
+                .buttonStyle(.cloakPush)
+                .disabled(workspace.busy != nil)
+        }
+        installTerminalWell
+        Text("Visa connects directly without Tor. Purchases stay off in Cloak; enter card details and bank codes only in Visa.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var installTerminalWell: some View {
         let wellBg = colorScheme == .dark
             ? Color(red: 0.04, green: 0.043, blue: 0.063)
@@ -549,7 +948,7 @@ struct VisaTab: View {
             ? Color(red: 0.078, green: 0.082, blue: 0.125)
             : Color(red: 0.149, green: 0.133, blue: 0.239)
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Use Node.js 26.8.1 or Homebrew Node.js 25.8.0. Install Visa CLI without lifecycle scripts, then check it above.")
+            Text("Or install manually in Terminal using Node.js 26.8.1 or Homebrew Node.js 25.8.0 (scripts disabled), then check above.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

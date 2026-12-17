@@ -384,7 +384,7 @@ fn reserve(
     account: &Account,
     listing: &Listing,
     props: &serde_json::Map<String, Value>,
-    allowed: &dyn Fn() -> bool,
+    allowed: &(dyn Fn() -> bool + Send + Sync),
 ) -> io::Result<(Submission, Value)> {
     let dir = data_dir.join("taskmarket");
     let task = &listing.task;
@@ -546,7 +546,7 @@ pub(crate) async fn worker(
     client: &mut Client<'_>,
     request: &Request,
     account: &Account,
-    allowed: &dyn Fn() -> bool,
+    allowed: &(dyn Fn() -> bool + Send + Sync),
 ) -> io::Result<Response> {
     let project = key(request.project);
     let agent = &account.agent;
