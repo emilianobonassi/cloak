@@ -119,13 +119,14 @@ struct ShieldedPrivateSwapView: View {
         do {
             chains = try await dataSource.loadSupportedChains().chains
             normalizeSelection()
+        } catch is CancellationError {
         } catch { chainsError = ShieldedWallet.message(for: error) ?? error.localizedDescription }
     }
 
     @ViewBuilder private func content(nowUnix: Int64) -> some View {
         Form {
             if let networkHeader { networkHeader }
-            if !chains.isEmpty { Section("Source shielded pool") { ShieldedChainPickerStrip(chains: chains.filter(\.hasNativeRailgunPool), selectedChainId: $sourceChainId).disabled(isSubmitting) } }
+            else if !chains.isEmpty { Section("Source shielded pool") { ShieldedChainPickerStrip(chains: chains.filter(\.hasNativeRailgunPool), selectedChainId: $sourceChainId).disabled(isSubmitting) } }
             else if let chainsError {
                 Section("Source shielded pool") {
                     ShieldedWalletProblemText(message: chainsError)
@@ -313,7 +314,14 @@ struct ShieldedFundPrivateAIView: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: activeQuote == nil ? 60 : 1)) { content(nowUnix: Int64($0.date.timeIntervalSince1970)) }
-            .task(id: selectedTarget) { if let s = await suggestedDestination?(selectedTarget) { destinationDepositAddress = s } }
+            .task(id: selectedTarget) {
+                let targetAtStart = selectedTarget
+                if let s = await suggestedDestination?(targetAtStart),
+                   selectedTarget == targetAtStart,
+                   destinationDepositAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    destinationDepositAddress = s
+                }
+            }
     }
 
     @ViewBuilder private func content(nowUnix: Int64) -> some View {

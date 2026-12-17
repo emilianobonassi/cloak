@@ -90,7 +90,7 @@ export function ShieldedWalletActionModal({
   buckets: PoolBucketDto[]; recentActivity: ShieldedActivityEntryDto[]; notes: ShieldedNoteDto[]; initialAmount?: string; syncing?: boolean; onSyncNow?: () => void;
   onClose: () => void; onCompleted: (nextSnapshot: ShieldedSnapshotDto) => void; onAnnounce: (msg: string) => void;
 }) {
-  const id = useId(), amountRef = useRef<HTMLInputElement | null>(null), rcptRef = useRef<HTMLInputElement | null>(null), prevRef = useRef({ open: false, kind });
+  const id = useId(), amountRef = useRef<HTMLInputElement | null>(null), rcptRef = useRef<HTMLInputElement | null>(null), prevRef = useRef({ open: false, kind, network });
   const tokens = useMemo<TokenChoice[]>(() => !snapshot ? [] : kind === "deposit" ? snapshot.public.map((t) => ({ id: t.token ?? "ETH", address: t.token, symbol: t.symbol, decimals: t.decimals, balanceUnits: t.amount })) : snapshot.private.map((t) => ({ id: t.token, address: t.token, symbol: t.symbol, decimals: t.decimals, balanceUnits: t.available })), [kind, snapshot]);
   const [tokenId, setTokenId] = useState(""), [amount, setAmount] = useState(initialAmount ?? ""), [recipient, setRecipient] = useState(""), [broadcastMode, setBroadcastMode] = useState<ShieldedBroadcastMode>("self_eoa");
   const [broadcasterUrl, setBroadcasterUrl] = useState(""), [broadcasterAddr, setBroadcasterAddr] = useState(""), [broadcasterFee, setBroadcasterFee] = useState("0.20"), [broadcasterCap, setBroadcasterCap] = useState("0.25");
@@ -99,8 +99,17 @@ export function ShieldedWalletActionModal({
   const [review, setReview] = useState<{ handle: ShieldedQuoteHandleDto; token: TokenChoice } | null>(null), [sendStep, setSendStep] = useState<string | null>(null), [hashes, setHashes] = useState<string[]>([]);
 
   useEffect(() => {
-    const reset = (open && !prevRef.current.open) || (open && prevRef.current.kind !== kind); prevRef.current = { open, kind };
-    if (reset) { setTokenId(tokens[0]?.id ?? ""); setAmount(initialAmount ?? ""); setRecipient(""); setBroadcastMode(kind !== "deposit" && network !== "testChain" ? "public_broadcaster" : "self_eoa"); setRiskAck(false); setFieldError(null); setReview(null); setSendStep(null); setHashes([]); }
+    const reset = (open && !prevRef.current.open) || (open && (prevRef.current.kind !== kind || prevRef.current.network !== network));
+    prevRef.current = { open, kind, network };
+    if (reset) {
+      const first = tokens[0];
+      const isEth = first ? /^(ETH|WETH)$/i.test(first.symbol) : false;
+      setTokenId(first?.id ?? ""); setAmount(initialAmount ?? ""); setRecipient("");
+      setBroadcasterFee(isEth ? "0.0005" : "0.20"); setBroadcasterCap(isEth ? "0.001" : "0.25");
+      setBroadcastMode(kind !== "deposit" && network !== "testChain" ? "public_broadcaster" : "self_eoa");
+      setAdvBroadcastOpen(kind !== "deposit" && network !== "testChain" && (!broadcasterUrl.trim() || !broadcasterAddr.trim()));
+      setRiskAck(false); setFieldError(null); setReview(null); setSendStep(null); setHashes([]);
+    }
   }, [open, kind, initialAmount, network]);
   const [riskAck, setRiskAck] = useState(false), [advBroadcastOpen, setAdvBroadcastOpen] = useState(false);
   const allocAct = useAsyncAction(async () => setRecipient((await shieldedWalletIpc.allocateEphemeralRecipient("railgun_withdraw")).address), (message) => setFieldError({ field: "to", message }));
@@ -113,7 +122,7 @@ export function ShieldedWalletActionModal({
   const hints = useMemo(() => !selectedToken ? [] : evaluatePrivacyHints({ kind, symbol: selectedToken.symbol, decimals: selectedToken.decimals, amountUnits: parsedAmount?.ok ? parsedAmount.units ?? null : null, transportMode, buckets, recentActivity, notes, recipientAddress: kind === "withdraw" ? recipient : null, ownDepositAddress: opened.publicAddress, knownPersonas, availableBalanceUnits: kind === "withdraw" ? selectedToken.balanceUnits : null, usesRelayer: broadcastMode !== "self_eoa" }), [selectedToken, kind, parsedAmount, transportMode, buckets, recentActivity, notes, recipient, opened.publicAddress, knownPersonas, broadcastMode]);
   const needsRiskAck = hints.some((h) => h.requiresAck);
   const onlineAllowed = transportMode === "tor" || transportMode === "directDegraded", copy = ACTION_COPY[kind], ActionIcon = copy.Icon;
-  const isMainnetRailgunLocked = network === "ethereum" || network === "arbitrum" || network === "polygon";
+  const isMainnetRailgunLocked = network === "ethereum" || network === "arbitrum" || network === "polygon" || network === "base";
 
   const quoteAct = useAsyncAction(async (action: ShieldedAction, token: TokenChoice, broadcast?: ShieldedBroadcastOptionsDto) => { setReview({ handle: await shieldedWalletIpc.quote(action, broadcast), token }); }, (message) => setFieldError({ field: "general", message }));
   const sendAct = useAsyncAction(async () => {
@@ -164,14 +173,14 @@ export function ShieldedWalletActionModal({
   };
 
   const destAddr = review ? (kind === "deposit" ? opened.privateAddress : "to" in review.handle.quote.action ? review.handle.quote.action.to : "") : "";
-  const copySecret = (v: string, msg: string, sens: boolean) => void shieldedWalletIpc.copySecret(v, sens).then(() => onAnnounce(msg));
+  const copySecret = (v: string, msg: string, sens: boolean) => void shieldedWalletIpc.copySecret(v, sens).then((s) => onAnnounce(`${msg} (auto-clears in ${s}s)`), (e) => onAnnounce(errText(e)));
   const subtitle = network === "testChain" ? "Test chain · Test funds only" : network === "sepolia" ? "Sepolia testnet" : `${chainDisplayName(networkKeyToChainId(network))} mainnet`;
 
   return (
-    <ShieldedTxStepModal open={open} title={copy.title} subtitle={subtitle} busy={sendAct.busy || quoteAct.busy} onClose={onClose} step={hashes.length ? "done" : review ? "review" : "form"}
-      done={{ title: "Confirmed", body: <p className="text-sec">Your Cloak Private Funds snapshot has been updated.</p>, hashes, hashLabel: "Transaction hash", onCopyHash: (h) => copySecret(h, "Transaction hash copied (auto-clears in 30s)", true) }}
+    <ShieldedTxStepModal open={open} title={copy.title} subtitle={subtitle} busy={sendAct.busy || quoteAct.busy || allocAct.busy} onClose={onClose} step={hashes.length ? "done" : review ? "review" : "form"}
+      done={{ title: "Confirmed", body: <p className="text-sec">Your Cloak Private Funds snapshot has been updated.</p>, hashes, hashLabel: "Transaction hash", onCopyHash: (h) => copySecret(h, "Transaction hash copied", true) }}
       review={{
-        rows: review ? [{ label: "Amount", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.action.amount, review.token.decimals, review.token.symbol)}</span> }, { label: "Destination", value: destAddr, full: true, action: <CopyButton value={destAddr} label="Copy" size="xs" onCopy={() => { if (destAddr) copySecret(destAddr, "Destination address copied (auto-clears in 30s)", false); }} /> }, { label: "Protocol fee", value: formatShieldedUnits(review.handle.quote.protocolFee, review.token.decimals, review.token.symbol), show: review.handle.quote.protocolFee !== "0" }, { label: "Network fee", value: `Up to ${formatShieldedCeiling(review.handle.quote.networkFee, 18, "ETH")}` }, { label: "Arrives", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.arrives, review.token.decimals, review.token.symbol)}</span> }] : [],
+        rows: review ? [{ label: "Amount", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.action.amount, review.token.decimals, review.token.symbol)}</span> }, { label: "Destination", value: destAddr, full: true, action: <CopyButton value={destAddr} label="Copy" size="xs" onCopy={() => { if (destAddr) copySecret(destAddr, "Destination address copied", false); }} /> }, { label: "Protocol fee", value: formatShieldedUnits(review.handle.quote.protocolFee, review.token.decimals, review.token.symbol), show: review.handle.quote.protocolFee !== "0" }, { label: "Network fee", value: `Up to ${formatShieldedCeiling(review.handle.quote.networkFee, 18, "ETH")}` }, { label: "Arrives", value: <span className="font-semibold">{formatShieldedUnits(review.handle.quote.arrives, review.token.decimals, review.token.symbol)}</span> }] : [],
         extra: <><p className="text-[12px] leading-relaxed text-sec">{copy.visibility}</p><PrivacyHintsList hints={hints} title="Privacy hints (non-blocking)" /></>,
         error: fieldError?.message ?? null, status: (sendStep && STEP_LABELS[sendStep]) || "Working…", confirmLabel: isMainnetRailgunLocked ? "Paused on Mainnet" : copy.verb, busyLabel: "Sending…", icon: <ActionIcon aria-hidden="true" className="h-3.5 w-3.5" />, disabled: !onlineAllowed || isMainnetRailgunLocked, busy: sendAct.busy,
         onBack: () => { setReview(null); setFieldError(null); }, onConfirm: () => void sendAct.run(),
@@ -186,8 +195,8 @@ export function ShieldedWalletActionModal({
             </AlertBanner>
           )}
           <FormRow label="Token" htmlFor={`${id}-token`}>
-            {!tokens.length ? <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"><p className="text-[12.5px] text-sec">Sync first to load available balances on this network.</p>{onSyncNow && <RefreshButton busy={syncing} disabled={!onlineAllowed} label="Sync now" busyLabel="Syncing…" onClick={onSyncNow} />}</SubtlePanel>
-              : <select id={`${id}-token`} value={selectedToken?.id ?? ""} onChange={(e) => setTokenId(e.target.value)} className="cloak-input w-full">{tokens.map((t) => <option key={t.id} value={t.id}>{t.symbol} — Available {formatShieldedUnits(t.balanceUnits, t.decimals, t.symbol)}</option>)}</select>}
+            {!tokens.length ? <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 px-3 py-2"><p className="text-[12.5px] text-sec">{!snapshot ? "Sync first to load available balances on this network." : kind === "deposit" ? "No public tokens on your staging address yet. Fund your 0x address and sync." : "No spendable private balance on this network yet. Shield funds first."}</p>{onSyncNow && <RefreshButton busy={syncing} disabled={!onlineAllowed} label={snapshot ? "Refresh" : "Sync now"} busyLabel="Syncing…" onClick={onSyncNow} />}</SubtlePanel>
+              : <select id={`${id}-token`} value={selectedToken?.id ?? ""} onChange={(e) => { const next = tokens.find((t) => t.id === e.target.value); setTokenId(e.target.value); if (next) { const isEth = /^(ETH|WETH)$/i.test(next.symbol); setBroadcasterFee(isEth ? "0.0005" : "0.20"); setBroadcasterCap(isEth ? "0.001" : "0.25"); } }} className="cloak-input w-full">{tokens.map((t) => <option key={t.id} value={t.id}>{t.symbol} — Available {formatShieldedUnits(t.balanceUnits, t.decimals, t.symbol)}</option>)}</select>}
           </FormRow>
           <FormRow label="Amount" htmlFor={`${id}-amount`} error={fieldError?.field === "amount" ? fieldError.message : undefined} actions={selectedToken && <button type="button" className="text-[12px] font-medium underline underline-offset-2 cursor-pointer text-sec" onClick={() => setAmount(formatShieldedEntry(selectedToken.balanceUnits, selectedToken.decimals))}>Max ({formatShieldedUnits(selectedToken.balanceUnits, selectedToken.decimals, selectedToken.symbol)})</button>}>
             <input ref={amountRef} id={`${id}-amount`} name="amount" type="text" inputMode="decimal" autoComplete="off" data-autofocus="true" value={amount} onChange={(e) => { setAmount(e.target.value); if (fieldError?.field === "amount") setFieldError(null); }} aria-invalid={fieldError?.field === "amount" ? "true" : undefined} placeholder="0.00" className="cloak-input w-full tabular-nums" />

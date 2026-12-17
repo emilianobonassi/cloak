@@ -188,10 +188,10 @@ export const formatAiTargetLabel = (t: string) => AI_TARGETS[t.replace(/[\s_]+/g
 export const isValidEvmAddress = (raw: string): boolean => /^0x[0-9a-fA-F]{40}$/.test(raw.trim());
 export const isNonZeroEvmAddress = (raw: string): boolean => isValidEvmAddress(raw) && !/^0x0{40}$/i.test(raw.trim());
 export function classifySettlementStatus(status: string | null | undefined): { kind: "reverted" | "pending" | "confirmed"; tone: "red" | "amber" | "green" } {
-  const s = (status ?? "").toLowerCase();
-  return s.includes("revert") || s.includes("fail") ? { kind: "reverted", tone: "red" }
-    : s.includes("in_flight") || s.includes("pending") || s.includes("screening") ? { kind: "pending", tone: "amber" }
-    : { kind: "confirmed", tone: "green" };
+  const s = (status ?? "").trim().toLowerCase();
+  if (!s || s.includes("revert") || s.includes("fail") || s.includes("dropped") || s.includes("expired")) return { kind: "reverted", tone: "red" };
+  if (s.includes("in_flight") || s.includes("pending") || s.includes("screening") || s === "outcome_unknown") return { kind: "pending", tone: "amber" };
+  return { kind: "confirmed", tone: "green" };
 }
 export const formatVaultLiveBalances = (v: { liveUsdcDecimal: string; liveEthDecimal: string; liveWethDecimal?: string | null }): string =>
   [`${v.liveUsdcDecimal} USDC`, `${v.liveEthDecimal} ETH`, ...(v.liveWethDecimal && Number(v.liveWethDecimal) > 0 ? [`${v.liveWethDecimal} WETH`] : [])].join(" · ");
@@ -208,6 +208,7 @@ export type PrivacyAuditCheckStatus = "passed" | "pending" | "attention";
 export interface PrivacyAuditCheckItem { id: string; label: string; passed: boolean; status: PrivacyAuditCheckStatus; detail: string; }
 const auditRow = (id: string, label: string, passed: boolean, detail: string, status: PrivacyAuditCheckStatus = passed ? "passed" : "attention"): PrivacyAuditCheckItem => ({ id, label, passed, status, detail });
 export const evaluatePrivacyAuditChecks = (r: PrivacyAuditReportDto, onlineAllowed = true): PrivacyAuditCheckItem[] => {
+  const stateUnsaved = r.statePermissionsOctal === "unsaved";
   const stateOk = r.stateFileEncryptedV2 && r.opaqueStateFilename && (r.statePermissionsOctal === "0600" || r.statePermissionsOctal === "0400");
   const uncached = r.artifactsTotalPinned > 0 && r.artifactsVerifiedCount === 0 && r.tamperedArtifactPaths.length === 0;
   const artOk = r.artifactsTotalPinned > 0 && r.artifactsVerifiedCount === r.artifactsTotalPinned && r.tamperedArtifactPaths.length === 0;
@@ -223,7 +224,7 @@ export const evaluatePrivacyAuditChecks = (r: PrivacyAuditReportDto, onlineAllow
     ? `Live${r.ethUsdPrice ? ` · ETH $${r.ethUsdPrice}` : ""}${r.usdcUsdPrice ? ` · USDC $${r.usdcUsdPrice}` : ""}${r.oracleAgeSeconds !== null ? ` · ${formatCountdown(r.oracleAgeSeconds)} old` : ""}`
     : (!onlineAllowed ? "Offline — check when online" : "Oracle unavailable or stale");
   return [
-    auditRow("state-encryption", "Encrypted local state & opaque filename", stateOk, `v2 encryption: ${r.stateFileEncryptedV2 ? "yes" : "no"} · permissions: ${r.statePermissionsOctal} · opaque filename: ${r.opaqueStateFilename ? "yes" : "no"}`),
+    auditRow("state-encryption", "Encrypted local state & opaque filename", stateOk, stateUnsaved ? "Not saved yet — sync wallet once to initialize encrypted local state" : `v2 encryption: ${r.stateFileEncryptedV2 ? "yes" : "no"} · permissions: ${r.statePermissionsOctal} · opaque filename: ${r.opaqueStateFilename ? "yes" : "no"}`, stateOk ? "passed" : stateUnsaved ? "pending" : "attention"),
     auditRow("pinned-artifacts", "Pinned ZK prover artifacts", artOk, uncached ? `0/${r.artifactsTotalPinned} cached · pre-warm in Overview before proving` : `${r.artifactsVerifiedCount}/${r.artifactsTotalPinned} verified · ${r.tamperedArtifactPaths.length} tampered`, artOk ? "passed" : uncached ? "pending" : "attention"),
     auditRow("rpc-quorum", "Multi-provider RPC quorum", r.rpcQuorumAgreed && r.rpcQuorumCount > 0, `${formatCount(r.rpcQuorumCount, "provider", "providers")} · ${r.rpcQuorumAgreed ? "consensus agreed" : "consensus mismatch"}`, r.rpcQuorumAgreed && r.rpcQuorumCount > 0 ? "passed" : !onlineAllowed ? "pending" : "attention"),
     auditRow("chainlink-oracle", "Chainlink reference oracle", r.chainlinkLive, oracleDetail, oracleStatus),

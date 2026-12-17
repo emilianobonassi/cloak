@@ -30,7 +30,7 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
     if (audit) setAuditData(audit);
     if (errors.length) throw new Error(errors.join(" · "));
   });
-  useEffect(() => { void loadAct.run(); }, [loadAct.run]);
+  useEffect(() => { setLastSweep(null); void loadAct.run(); }, [loadAct.run, activeChainId, onlineAllowed]);
   const whirAct = useAsyncAction(async () => { setWhirResp(await shieldedWalletIpc.leanPcsProveWhir({ numVariables: whirVars, syntheticSeedTag: 42, witnessClassification: "synthetic_test_fixture" })); });
 
   const handleSweep = (v: EphemeralVaultStatusDto) => {
@@ -74,7 +74,7 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
                     <div className="space-y-0.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2"><span className="text-[13px] font-semibold">Vault #{v.addressIndex} · {formatAiTargetLabel(v.target)}</span><StatusPill tone={isSwept ? "green" : v.status === "activated" ? "neutral" : "amber"}>{humanizeSlug(v.status, undefined, "")}</StatusPill></div>
                       <p className="text-[12px] tabular-nums text-sec">{chainDisplayName((v.polledChainId ?? v.destinationChainId) as ShieldedChainId)} · Funded {v.fundedAmountDecimal} {v.tokenSymbol} · Live leftover <strong className={v.balanceReadFailed ? "text-warn" : "text-ink"}>{liveText}</strong></p>
-                      {!canSweep && !isSwept && v.sweepBlockedReason && <p className="text-[11.5px] text-warn">{v.sweepBlockedReason}</p>}
+                      {!canSweep && !isSwept && <p className="text-[11.5px] text-warn">{v.sweepBlockedReason || "No leftover balance to sweep on the active network."}</p>}
                     </div>
                     {!isSwept && canSend && ownPrivateAddress && (
                       <button type="button" className="cloak-btn-primary inline-flex items-center gap-1.5 shrink-0" disabled={!onlineAllowed || sweepAct.busy || !canSweep} title={v.sweepBlockedReason ?? undefined} onClick={() => handleSweep(v)}>
@@ -98,7 +98,7 @@ export function ShieldedVaultAuditPanel({ ownPrivateAddress, activeChainId, onli
 
       <SectionCard headingId={`${id}-audit`} title="Live Privacy Self-Audit" icon={<ShieldCheck aria-hidden="true" className="h-4 w-4 shrink-0" />} className="p-5 space-y-4"
         badge={report && (checks.length > 0 && checks.every((i) => i.status === "passed") ? <span className="text-[12px] text-sec">All checks passed</span> : checks.some((i) => i.status === "attention") ? <StatusPill tone="amber">Attention required</StatusPill> : <StatusPill tone="neutral">{checks.filter((i) => i.status === "pending").every((i) => i.id === "pinned-artifacts") ? "Artifacts not pre-warmed" : "Checks pending"}</StatusPill>)}
-        subtitle={report ? `Chain ${report.chainId} · Audited ${formatDateTime(report.auditedAtUnix)}` : "Cryptographic verification of local state encryption, pinned ZK artifacts, RPC quorum, Chainlink oracle, and ephemeral isolation."}>
+        subtitle={report ? `${chainDisplayName(report.chainId as ShieldedChainId)} · Audited ${formatDateTime(report.auditedAtUnix)}` : "Cryptographic verification of local state encryption, pinned ZK artifacts, RPC quorum, Chainlink oracle, and ephemeral isolation."}>
         {auditData?.status === "unavailable" || !report ? <SubtlePanel className="flex items-start gap-2 p-3.5 text-[12.5px] text-sec"><Info aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0" /><span>{auditData?.reason ?? "Live privacy self-audit is not available yet for the current session."}</span></SubtlePanel> : (
           <ul className="grid gap-2.5 sm:grid-cols-2" aria-label="Privacy self-audit checklist">
             {checks.map((c) => (

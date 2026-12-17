@@ -162,7 +162,11 @@ rl.on("line", (rawLine) => {
     if (!pending) return;
     pendingBrokerRequests.delete(msg.id);
     if (msg.ok) pending.resolve(msg.ok);
-    else pending.reject(new Error(scrubLog(msg.error?.message ?? "broker_http failed")));
+    else {
+      const err = new Error(scrubLog(msg.error?.message ?? "broker_http failed"));
+      if (msg.error?.code) err.code = String(msg.error.code);
+      pending.reject(err);
+    }
     return;
   }
 
@@ -175,7 +179,10 @@ rl.on("line", (rawLine) => {
         writeMessage({
           type: "reply",
           id: msg.id,
-          error: { code: "worker-error", message: scrubLog(err instanceof Error ? err.message : String(err)) },
+          error: {
+            code: err && typeof err.code === "string" ? err.code : "worker-error",
+            message: scrubLog(err instanceof Error ? err.message : String(err)),
+          },
         });
       }
     });

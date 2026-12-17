@@ -266,6 +266,7 @@ final class ShieldedWallet {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             if isBreakUIFixture { withMutation(keyPath: \.network) { fixtureNetwork = newValue }; return }
             #endif
+            guard newValue != network else { return }
             withMutation(keyPath: \.network) { UserDefaults.standard.set(newValue.rawValue, forKey: Self.networkKey) }; reopen()
         }
     }
@@ -393,7 +394,9 @@ final class ShieldedWallet {
     func close() {
         showing = false; startingTestChain = false; resetBusyFlags()
         idleSleepMonitor.cancelTimer()
-        ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine(); stopTor(); stopWatching()
+        ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine()
+        if !Launch.supervisor.runtimePacks.state(for: .privacyPoolsV2).isBusy { stopTor() }
+        stopWatching()
         if case .locked = phase { resetSnapshots(); artifactProgress = nil; visit += 1; return }
         phase = .closed; resetSnapshots(); artifactProgress = nil; visit += 1
     }
@@ -436,11 +439,18 @@ final class ShieldedWallet {
             do {
                 try await authenticateOwner(reason: "Unlock Cloak Private Funds Wallet")
                 if case .locked = phase { phase = .closed }
+                if settingsPaneOpen { showing = true }
                 touchActivity(); reopen()
             } catch {
                 lockError = Self.message(for: error) ?? "Unlock was canceled."
             }
         }
+    }
+    func reconnectTor() {
+        guard online else { return }
+        if case .locked = phase { return }
+        endSession(reopenIfOpening: false)
+        reopen()
     }
     private func resetBusyFlags(clearProgress: Bool = false) {
         sessionGeneration += 1; syncs = 0; faucets = 0; prewarming = false; ppBusyKind = nil; ppRefreshing = false
@@ -708,7 +718,7 @@ final class ShieldedWallet {
         if opened.canSend, showing, sessionGeneration == gen, let st = try? await engine().stealthAddress(), showing, sessionGeneration == gen { stealthAddressInfo = st }
         #endif
     }
-    func refreshPrivacyPoolsState() async {
+    func refreshPrivacyPoolsState(clearProblem: Bool = true) async {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if isBreakUIFixture { return }
         #endif
@@ -720,7 +730,7 @@ final class ShieldedWallet {
             guard showing, sessionGeneration == gen else { return }
             privacyPoolsState = pp
             if let stats = pp.poolStats { privacyPoolsPoolSnapshot = stats }
-            if problem?.place == .privacyPools { problem = nil }
+            if clearProblem && problem?.place == .privacyPools { problem = nil }
         } catch {
             if showing, sessionGeneration == gen { show(error, at: .privacyPools) }
         }
@@ -731,7 +741,7 @@ final class ShieldedWallet {
         if showing, sessionGeneration == gen { privacyPoolsPoolSnapshot = stats }
     }
     func prewarmPrivacyPools() async {
-        await runPrivacyPoolsTask(.prewarm, clearProgress: true, onError: { await self.refreshPrivacyPoolsState() }) { gen in
+        await runPrivacyPoolsTask(.prewarm, clearProgress: true, onError: { await self.refreshPrivacyPoolsState(clearProblem: false) }) { gen in
             try await engine().privacyPoolsPrewarm { if self.sessionGeneration == gen { self.ppProgress = $0 } }
         }
     }
@@ -991,7 +1001,7 @@ final class ShieldedWallet {
     }
 
     func forget() {
-        ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine(); problem = nil
+        ShieldedWalletClipboard.shared.clearNowIfOwned(); stopEngine(); stopTor(); problem = nil
         do { try ShieldedWalletVault.delete() } catch { show(error, at: .forget); return }
         Task { await phase3Ledger.reset() }
         do {
@@ -1001,7 +1011,7 @@ final class ShieldedWallet {
                     try FileManager.default.removeItem(at: f)
                 }
             }
-        } catch { show(ShieldedWalletProblem.cleanup, at: .forget); return }
+        } catch { reopen(); show(ShieldedWalletProblem.cleanup, at: .forget); return }
         reopen()
     }
 

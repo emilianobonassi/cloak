@@ -842,15 +842,15 @@ struct ShieldedActivityExportSheet: View {
     }
 
     private func presentSavePanel() {
-        saveError = nil; savedNotice = nil
+        guard !isWriting else { return }
+        saveError = nil; savedNotice = nil; isWriting = true
         let panel = NSSavePanel(); panel.canCreateDirectories = true
         panel.allowedContentTypes = format == .csv ? [.commaSeparatedText] : [.plainText]
         panel.nameFieldStringValue = "cloak-shielded-activity-\(redactionMode == .redacted ? "redacted" : "full").\(format.fileExtension)"
         let snapshotEntries = entries, fmt = format, mode = redactionMode, cid = chainId
         let nowUnix = Int64(Date().timeIntervalSince1970)
         panel.begin { res in
-            guard res == .OK, let dest = panel.url else { return }
-            isWriting = true
+            guard res == .OK, let dest = panel.url else { isWriting = false; return }
             Task {
                 defer { isWriting = false }
                 do {
@@ -918,7 +918,7 @@ struct ShieldedWalletPhase2Panel: View {
             notesSnapshot = nil
             activitySnapshot = nil
             loadingTabs = []
-            loadSeqByTab = [:]
+            for t in Tab.allCases { loadSeqByTab[t] = (loadSeqByTab[t] ?? 0) + 1 }
             errorByTab = [:]
         }
         .task(id: "\(chainId)-\(selectedTab.rawValue)") {
@@ -955,6 +955,7 @@ struct ShieldedWalletPhase2Panel: View {
                 guard chainId == targetChain, loadSeqByTab[tab] == seq else { return }
                 activitySnapshot = a
             }
+        } catch is CancellationError {
         } catch {
             guard chainId == targetChain, loadSeqByTab[tab] == seq else { return }
             errorByTab[tab] = ShieldedWallet.message(for: error) ?? error.localizedDescription

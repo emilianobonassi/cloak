@@ -526,9 +526,9 @@ final class BreakUIStore {
         let noteCount = empty ? 0 : (mode == .one ? 1 : (mode == .huge ? 1000 : (isW ? 5 : 2)))
         let notes: [PrivacyPoolsNoteView] = (0..<noteCount).map { i in
             let h = String(format: "0x%064llx", UInt64(0x1f8e7d6c5b4a0000) + UInt64(i))
-            let st = i == 1 ? "asp_screening_pending" : (i == 2 ? "in_flight" : "asp_approved_spendable")
+            let st = i == 1 ? "asp_screening_pending" : (i == 2 ? "in_flight" : (i == 3 ? "spent" : (i == 4 ? "ragequit_exited" : "asp_approved_spendable")))
             let ts: Int64 = (isW && i == 1) ? 1 : (now - Int64(i * 3600))
-            let amt = (isW && i == 0) ? "12345678.901234" : "\(i + 1).50"
+            let amt = (isW && i == 0) ? "12345678.901234" : ((isW && i == 1) ? "0.000000000000000001" : "\(i + 1).50")
             let d: [String: Any] = [
                 "commitmentPrefix": "\(h.prefix(6))…\(h.suffix(6))",
                 "commitment": h,
@@ -537,7 +537,7 @@ final class BreakUIStore {
                 "amountDecimal": amt,
                 "status": st,
                 "spendable": st == "asp_approved_spendable",
-                "ragequitEligible": st != "in_flight",
+                "ragequitEligible": st == "asp_approved_spendable" || st == "asp_screening_pending",
                 "depositTxHash": h,
                 "createdAtUnix": ts,
             ]
@@ -559,6 +559,10 @@ final class BreakUIStore {
         case .worst, .huge: "Worker failed against https://relayer-v2-prod-northwind-industries-holdings.example.com/v2/unbreakable-circuit-path (<script>alert(1)</script>) · نور الهدى عبد الرحمن · Benachrichtigungseinstellungen"
         default: "Ready"
         }
+        let routes: [PrivacyPoolsAssetRoute] = empty ? [] : [
+            .directPoolAsset(symbol: "ETH", poolAssetAddress: "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE", decimals: 18, vettingFeeBps: 100, minAmountRaw: "4000000000000000"),
+            .yieldShareWrapped(externalSymbol: isW ? "USDC-BENACHRICHTIGUNGSEINSTELLUNGEN" : "USDC", externalTokenAddress: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", externalDecimals: 6, shareSymbol: "ppUSDC", shareTokenAddress: "0x4a5B11c3898367664D94B43bE1DcEA163BB1D094", shareDecimals: 18, ppRouterAddress: "0x0000000000000000000000000000000000000001", zapAddress: "0x0000000000000000000000000000000000000002", nativeMode: false, minShareAmountRaw: "10000000000000000000"),
+        ]
         return PrivacyPoolsLiveState(
             supportedOnChain: true,
             chainId: 8453,
@@ -566,19 +570,24 @@ final class BreakUIStore {
             workerAvailable: !empty && !isW,
             workerHint: workerHint,
             artifactsReady: !empty && !isW,
-            cachedCircuits: empty ? [] : (mode == .one ? ["deposit"] : ["deposit", "withdraw"]),
-            missingCircuits: empty ? ["deposit", "withdraw", "ragequit"] : (isW ? ["withdraw_1x2_benachrichtigungseinstellungen"] : []),
+            cachedCircuits: empty ? [] : (mode == .one ? ["deposit"] : ["deposit", "ragequit", "transact_1x1", "transact_1x2"]),
+            missingCircuits: empty ? ["deposit", "ragequit", "transact_1x1", "transact_1x2"] : (isW ? ["transact_1x2_benachrichtigungseinstellungen"] : []),
             syncedBlock: empty ? 0 : (isW ? 999_999_999 : 21_480_999),
             lastVerifiedAspRoot: empty ? "" : "0x" + String(repeating: "a", count: 64),
             verifierCodehashVerified: !empty,
             relayerProcessorVerified: !empty,
             perTxTorIsolated: !isW,
-            routes: [],
+            routes: routes,
             notes: notes,
             inFlightOps: ops,
             spendableByAsset: empty ? [:] : (mode == .one ? ["USDC": "1"] : ["USDC": isW ? "12345678.901234" : "100", "ETH": isW ? "999999.123456789" : "0.25"]),
             pendingByAsset: isW ? ["USDC": "9876543.210000", "ETH": "0.000000000000000001"] : [:],
-            aspLeafCount: empty ? 0 : (mode == .one ? 1 : (isW ? 1_284_000 : 420))
+            aspLeafCount: empty ? 0 : (mode == .one ? 1 : (isW ? 1_284_000 : 420)),
+            keystoreRegistered: !isW && !empty,
+            viewingPublicKey: empty ? nil : "0x04" + String(repeating: "ab", count: 64),
+            treesLoadedInMemory: !isW && !empty,
+            maxSpendableNoteByAsset: empty ? [:] : (mode == .one ? ["USDC": "1"] : ["USDC": isW ? "12345678.901234" : "75"]),
+            nextAction: empty ? "install_runtime" : (isW ? "sync_asp" : "ready")
         )
     }
 
@@ -2936,10 +2945,26 @@ enum BreakUISnapshotRunner {
             snap("21_ppv2_worst_wallet_xxl_680", out, w: 680, h: 1420, ts: .accessibility3, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
             snap("21_ppv2_worst_wallet_rtl_680", out, w: 680, h: 1220, dir: .rightToLeft, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
             snap("21_ppv2_worst_wallet_light_680", out, w: 680, h: 1220, scheme: .light, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 2))
+            // Base Fund AI worst case (readiness gate + presets + planner)
+            snap("21_ppv2_worst_fundai_680", out, w: 680, h: 1080, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 1))
+            snap("21_ppv2_worst_fundai_320", out, w: 320, h: 1280, ShieldedWalletView.breakUIPrivacyPools(wallet: w, tab: 1))
             // Sepolia Fund AI guard screen
             let wSep = ShieldedWallet(breakUIFixture: true)
             wSep.applyBreakUIFixture(network: .sepolia, phase: w.phase, torPosture: .connected)
             snap("21_ppv2_sepolia_fundai_680", out, w: 680, h: 520, ShieldedWalletView.breakUIPrivacyPools(wallet: wSep, tab: 1))
+            // Locked & View-only & Failed states
+            let wLocked = ShieldedWallet(breakUIFixture: true)
+            wLocked.applyBreakUIFixture(network: .base, phase: .locked("Locked after sleep — bartholomew.fitzgerald@northwind-industries-holdings.example.com · نور الهدى عبد الرحمن"), torPosture: .offline)
+            snap("21_ppv2_locked_320", out, w: 320, h: 520, ShieldedWalletView.breakUIPrivacyPools(wallet: wLocked, tab: 0))
+            let wFailed = ShieldedWallet(breakUIFixture: true)
+            wFailed.applyBreakUIFixture(network: .base, phase: .failed("RPC failed at https://base-mainnet.northwind-industries-holdings.example.com/v2/unbreakable-endpoint (<script>alert(1)</script>) · Đặng Thị Ngọc Hân"), torPosture: .failed("Tor bootstrap failed"))
+            snap("21_ppv2_failed_320", out, w: 320, h: 520, ShieldedWalletView.breakUIPrivacyPools(wallet: wFailed, tab: 0))
+            if case .ready(let opened) = w.phase {
+                let vo = ShieldedWalletOpened(walletID: opened.walletID, privateAddress: opened.privateAddress, publicAddress: nil, canSend: false, snapshot: opened.snapshot, artifacts: opened.artifacts, poiPosture: opened.poiPosture, rpcQuorumCount: opened.rpcQuorumCount, syncedBlock: opened.syncedBlock, pendingRecoveryKeys: nil)
+                let wVO = ShieldedWallet(breakUIFixture: true)
+                wVO.applyBreakUIFixture(network: .base, phase: .ready(vo), torPosture: .connected, snapshot: w.snapshot, privacyPoolsState: s.privacyPoolsState)
+                snap("21_ppv2_viewonly_680", out, w: 680, h: 980, ShieldedWalletView.breakUIPrivacyPools(wallet: wVO, tab: 0))
+            }
         }
         let wEmptyPP = ShieldedWallet(breakUIFixture: true)
         wEmptyPP.applyBreakUIFixture(network: .base, phase: .noWallet, torPosture: .offline)
@@ -2971,6 +2996,19 @@ enum BreakUISnapshotRunner {
             snap("22_railgun_worst_overview_xxl_680", out, w: 680, h: 1580, ts: .accessibility3, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
             snap("22_railgun_worst_overview_rtl_680", out, w: 680, h: 1380, dir: .rightToLeft, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
             snap("22_railgun_worst_overview_light_680", out, w: 680, h: 1380, scheme: .light, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 0))
+            snap("22_railgun_worst_swap_680", out, w: 680, h: 1080, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 2))
+            snap("22_railgun_worst_swap_320", out, w: 320, h: 1280, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 2))
+            snap("22_railgun_worst_fundai_680", out, w: 680, h: 1080, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 3))
+            snap("22_railgun_worst_fundai_320", out, w: 320, h: 1280, ShieldedWalletView.breakUIRailgun(wallet: w, tab: 3))
+            if case .ready(let opened) = w.phase {
+                snap("22_railgun_worst_action_withdraw_560", out, w: 560, h: 680, AnyView(ShieldedWalletActionSheet(wallet: w, opened: opened, kind: .withdraw)))
+                snap("22_railgun_worst_action_withdraw_340", out, w: 340, h: 760, AnyView(ShieldedWalletActionSheet(wallet: w, opened: opened, kind: .withdraw)))
+                let zeroSnap = ShieldedWalletSnapshot(block: 21_480_999, privateTokens: [], publicTokens: [])
+                let wZero = ShieldedWallet(breakUIFixture: true)
+                wZero.applyBreakUIFixture(network: .ethereum, phase: .ready(opened), torPosture: .connected, snapshot: zeroSnap, syncedCheckpointBlock: 21_480_999)
+                snap("22_railgun_zero_synced_680", out, w: 680, h: 920, ShieldedWalletView.breakUIRailgun(wallet: wZero, tab: 0))
+                snap("22_railgun_zero_action_deposit_360", out, w: 360, h: 520, AnyView(ShieldedWalletActionSheet(wallet: wZero, opened: opened, kind: .deposit)))
+            }
         }
         let wEmptyRG = ShieldedWallet(breakUIFixture: true)
         wEmptyRG.applyBreakUIFixture(network: .ethereum, phase: .noWallet, torPosture: .offline)

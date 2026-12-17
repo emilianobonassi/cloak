@@ -1278,10 +1278,34 @@ async fn handle_context_posture(State(s): State<DoorState>, h: HeaderMap) -> Res
 
 async fn handle_private_pay_capabilities(State(state): State<DoorState>, headers: HeaderMap) -> Response {
     if let Err(e) = admit_request(&state, &headers, Side::Host) { return e.into_http_response(false); }
+    let cfg = state.config();
+    let (profile, offline) = (cfg.security_profile(), cfg.offline_session_enforced);
+    let ledger_path = state.taskmarket_data_dir().join("wallet").join("shielded-grants.json");
+    let (active_scopes, pending_proposals, ledger_corrupt) = cloak_core::ShieldedGrantLedger::read_only_counts(&ledger_path);
+    let blockers: Vec<&'static str> = [
+        offline.then_some("strict_offline_session"),
+        (profile == cloak_core::SecurityProfile::LocalOnly).then_some("local_only_profile"),
+        ledger_corrupt.then_some("shielded_grant_ledger_corrupt"),
+        (active_scopes == 0).then_some("no_shielded_grant_scope"),
+    ].into_iter().flatten().collect();
+    let next_action = match blockers.first().copied() {
+        Some("strict_offline_session") => "disable_strict_offline_session",
+        Some("local_only_profile") => "switch_security_profile_to_anon_or_private_cloud",
+        Some("shielded_grant_ledger_corrupt") => "recover_shielded_grant_ledger",
+        Some("no_shielded_grant_scope") => "owner_create_shielded_grant_scope",
+        _ => "propose_private_pay_for_human_approval",
+    };
     context_api::json_ok(json!({
         "supported": true, "mode": "propose_only_host_touch_id",
         "rails": ["privacy-pools-v2-base-usdc", "privacy-pools-v2-eth"],
-        "zeroSecretBoundary": true, "publicStreamForbidden": true
+        "railPosture": { "privacyPoolsV2": "live_tor_required", "railgunMainnet": "audit_locked_preview_only", "railgunSepolia": "testnet_live" },
+        "zeroSecretBoundary": true, "publicStreamForbidden": true,
+        "readiness": {
+            "canPropose": blockers.is_empty(), "securityProfile": format!("{profile:?}"),
+            "offlineEnforced": offline, "torEnforced": cfg.firewall_snapshot.token_tor || profile.enforces_tor_and_cover(),
+            "activeGrantScopes": active_scopes, "pendingOwnerProposals": pending_proposals,
+            "blockers": blockers, "nextAction": next_action
+        }
     }))
 }
 
@@ -1352,7 +1376,7 @@ async fn handle_private_pay_propose(State(state): State<DoorState>, headers: Hea
     }
     let cfg = state.config();
     let sym = p.asset_symbol.trim().to_ascii_uppercase();
-    let decimals = if matches!(sym.as_str(), "USDC" | "USDT" | "DAI") { 1e6 } else { 1e18 };
+    let decimals = if matches!(sym.as_str(), "USDC" | "USDT") { 1e6 } else { 1e18 };
     // Host-owned guardrail input (never trusted from caller) + file-locked atomic ledger update.
     let guard_input = cloak_core::GuardrailInput {
         action: cloak_core::GuardrailAction::FundAi,

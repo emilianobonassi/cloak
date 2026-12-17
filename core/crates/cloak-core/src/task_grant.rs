@@ -217,6 +217,25 @@ impl ShieldedGrantLedger {
     }
     pub fn scopes(&self) -> &[ShieldedAuthorityScope] { &self.data.scopes }
     pub fn reservations(&self) -> &[ShieldedReservation] { &self.data.reservations }
+    fn read_only_store(path: &std::path::Path) -> (ShieldedGrantStoreData, bool) {
+        match fs::read(path) {
+            Ok(raw) => serde_json::from_slice(&raw).map(|d| (d, false)).unwrap_or_else(|_| (Default::default(), true)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Default::default(), false),
+            Err(_) => (Default::default(), true),
+        }
+    }
+    /// Side-effect-free summary for agent capability/action-graph discovery (never mutates disk state).
+    pub fn read_only_counts(path: &std::path::Path) -> (usize, usize, bool) {
+        let (d, corrupt) = Self::read_only_store(path);
+        let now = Utc::now();
+        let active = d.scopes.iter().filter(|s| s.revoked_at.is_none() && s.expires_at.is_none_or(|e| now < e) && s.remaining_budget_atomic > 0).count();
+        let pending = d.reservations.iter().filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval).count();
+        (active, pending, corrupt)
+    }
+    /// Side-effect-free pending owner-approval rows for Personal Agent Home Proposals Inbox.
+    pub fn read_only_pending_proposals(path: &std::path::Path) -> Vec<ShieldedReservation> {
+        Self::read_only_store(path).0.reservations.into_iter().filter(|r| r.status == ShieldedReservationStatus::PendingOwnerApproval).collect()
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn propose_or_reserve(&mut self, grant_id: Uuid, caller_label: &str, req: &ShieldedSpendRequest, plan_sha256: String, guard_input: Option<&crate::privacy_guardrails::GuardrailInput>, allow_high_risk_ack: bool, now: DateTime<Utc>) -> Result<ShieldedReservationReceipt, GrantDecision> {
         let deny = |c: &str, r: &str| GrantDecision::Denied { code: c.into(), reason: r.into() };
@@ -350,5 +369,32 @@ mod tests {
         assert!(matches!(scope.evaluate_spend(&witness_req, now), GrantDecision::Denied { code, .. } if code == "note_secret_egress_forbidden"));
         let mut unapproved = valid.clone(); unapproved.host_owner_approved = false;
         assert!(matches!(scope.evaluate_spend(&unapproved, now), GrantDecision::Denied { code, .. } if code == "owner_approval_required"));
+    }
+
+    #[test]
+    fn shielded_grant_read_only_helpers_report_counts_and_proposals_without_mutating_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shielded-grants.json");
+        assert_eq!(ShieldedGrantLedger::read_only_counts(&path), (0, 0, false));
+        let grant_id = Uuid::new_v4();
+        let scope = ShieldedAuthorityScope {
+            grant_id, rail_id: "privacy-pools-v2".into(), asset_symbol: "USDC".into(),
+            max_single_spend_atomic: 50_000_000, remaining_budget_atomic: 100_000_000,
+            allowed_merchants: vec!["venice".into()], requires_host_owner_approval: true,
+            receipt_visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly, expires_at: None, revoked_at: None,
+        };
+        let req = ShieldedSpendRequest {
+            merchant_id: "venice".into(), asset_symbol: "USDC".into(), amount_atomic: 10_000_000,
+            host_owner_approved: false, requests_note_secret_or_witness: false,
+            requested_receipt_visibility: ReceiptVisibilityPolicy::PrivateLocalEncryptedOnly,
+        };
+        ShieldedGrantLedger::with_locked(path.clone(), |l| {
+            l.upsert_scope(scope).unwrap();
+            l.propose_or_reserve(grant_id, "codex", &req, "a".repeat(64), None, false, Utc::now()).unwrap();
+        }).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(ShieldedGrantLedger::read_only_counts(&path), (1, 1, false));
+        assert_eq!(ShieldedGrantLedger::read_only_pending_proposals(&path).len(), 1);
+        assert_eq!(fs::read(&path).unwrap(), before, "read-only queries must never mutate ledger file");
     }
 }

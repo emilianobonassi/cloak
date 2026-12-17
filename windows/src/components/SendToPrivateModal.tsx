@@ -61,7 +61,9 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
       && parsedMicros > active.stableMicroUsd,
   );
   const balanceUnchecked = Boolean(!isDarkbloom && active && !active.balanceChecked);
-  const submitDisabledReason = !gateOk
+  const submitDisabledReason = rail === "railgun"
+    ? "Mainnet RAILGUN shielding is paused pending security audit. Switch to Privacy Pools v2."
+    : !gateOk
     ? (gateBlockedReason ?? "Cloud allowed / All modes and Tor are required before depositing.")
     : !active
       ? "Select a source wallet first."
@@ -87,6 +89,7 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
   const loadSources = () => op.run("load", async () => {
     if (!visible.current) return;
     const [baseRes, shRes] = await Promise.all([cloakIpc.taskmarketAction<{ wallets: CloakBaseWalletDto[]; policyEpoch?: number }>("cloak_base_wallets", {}).catch(() => ({ wallets: [] as CloakBaseWalletDto[], policyEpoch: undefined })), shieldedWalletIpc.status().catch(() => null)]);
+    if (!visible.current) return;
     const list = baseRes.wallets ?? [];
     setWallets(list);
     if (typeof baseRes.policyEpoch === "number") setLiveEpoch(baseRes.policyEpoch);
@@ -127,16 +130,18 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
   };
   const submit = () => {
     const micros = parseUsdToMicro(amount);
-    const bad = !gateOk
-      ? (gateBlockedReason ?? "Cloud allowed / All modes and Tor are required before depositing into Private Funds.")
-      : !micros || micros <= 0
-        ? "Enter a positive Base USDC amount."
-        : active && active.balanceChecked && micros > active.stableMicroUsd
-          ? `Needs ${formatMicroUsd(micros)} USDC on Base Mainnet `
-            + `(balance: ${formatMicroUsd(active.stableMicroUsd)}).`
-          : !isValidEvmAddress(dest)
-            ? "Open & unlock Private Funds first (or enter a valid 0x staging address)."
-            : null;
+    const bad = rail === "railgun"
+      ? "Mainnet RAILGUN shielding is paused pending security audit. Switch Advanced: Privacy Rail to Privacy Pools v2 so funds are not stranded on Ethereum mainnet."
+      : !gateOk
+        ? (gateBlockedReason ?? "Cloud allowed / All modes and Tor are required before depositing into Private Funds.")
+        : !micros || micros <= 0
+          ? "Enter a positive Base USDC amount."
+          : active && active.balanceChecked && micros > active.stableMicroUsd
+            ? `Needs ${formatMicroUsd(micros)} USDC on Base Mainnet `
+              + `(balance: ${formatMicroUsd(active.stableMicroUsd)}).`
+            : !isValidEvmAddress(dest)
+              ? "Open & unlock Private Funds first (or enter a valid 0x staging address)."
+              : null;
     if (bad || !micros) return op.setError(bad!);
     return op.run("submit", async () => {
       const sourceKind = active?.kind ?? srcKind, to = dest.trim(), floor = formatMicroFloor(micros);
@@ -164,7 +169,8 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
   return (
     <Modal
       maxWidth="max-w-lg"
-      open={open} busy={modalBusy}
+      open={open}
+      busy={modalBusy}
       title="Deposit into Private Funds"
       subtitle={
         `2-step deposit over Tor: Step 1 prompts ${platform === "linux" ? "Linux Polkit" : "Windows Hello"} `
@@ -180,15 +186,17 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
             <button
               type="button"
               className="cloak-btn-primary"
-              disabled={modalBusy || !gateOk || !active || balanceInsufficient}
+              disabled={modalBusy || !gateOk || !active || balanceInsufficient || rail === "railgun"}
               title={submitDisabledReason}
               onClick={() => void submit()}
             >
               {busy
                 ? "Submitting Step 1 over Tor…"
-                : useRelay
-                  ? "Step 1: Bridge to Staging (Tor · $0 ETH)"
-                  : "Step 1: Transfer to Staging (Tor)"}
+                : rail === "railgun"
+                  ? "RAILGUN Paused on Mainnet"
+                  : useRelay
+                    ? "Step 1: Bridge to Ethereum PPv2 Staging (Tor · $0 ETH)"
+                    : "Step 1: Transfer to Base Staging (Tor)"}
             </button>
           )}
         </div>
@@ -272,7 +280,7 @@ export function SendToPrivateModal({ open, initialSourceKind = "taskmarket", ini
             {dbVaults.length > 0 && <div className="space-y-1.5 border-t border-hairline pt-2"><p className="text-[11px] font-medium text-sec">Darkbloom Staging Addresses (Step 2 Direct Shield)</p><PaginatedList items={dbVaults} step={4} resetKey={open} as="div" className="space-y-1.5" footerClassName="pt-1" renderItem={renderDbVault} /></div>}
           </div>
         ) : <>
-          {needsGasless && <label className="flex items-start gap-2 rounded-[7px] border border-hairline bg-subtle p-2.5 text-[12px] cursor-pointer"><input type="checkbox" className="mt-0.5" checked={useGaslessEth} onChange={(e) => setUseGaslessEth(e.target.checked)} /><span><strong>Gasless bridge over Tor ($0 Base ETH needed):</strong> Converts Base USDC to Ethereum ETH over Tor without linking your Work and Cloud wallets.</span></label>}
+          {needsGasless && <label className="flex items-start gap-2 rounded-[7px] border border-hairline bg-subtle p-2.5 text-[12px] cursor-pointer"><input type="checkbox" className="mt-0.5" checked={useGaslessEth} onChange={(e) => setUseGaslessEth(e.target.checked)} /><span><strong>Gasless bridge to Ethereum Privacy Pools v2 ($0 Base ETH needed):</strong> Converts Base USDC to Ethereum L1 ETH over Tor so you can shield into Ethereum Privacy Pools v2 (switches Step 2 to Ethereum).</span></label>}
           <label className="flex flex-col gap-1 text-[11.5px]"><span className="font-medium text-sec">Staging 0x address (Step 1 · public) {dest ? "(auto-filled)" : ""}</span><input maxLength={64} className="cloak-input w-full font-mono-cloak text-[12px]" placeholder="0x… (auto-fills when Private Funds is unlocked)" value={dest} onChange={(e) => setDest(e.target.value)} /></label>
           <div className="flex flex-wrap items-end gap-2">
             <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11.5px]"><span className="font-medium text-sec">Amount (Base USDC)</span><input maxLength={32} className="cloak-input w-full text-[12px]" placeholder="10.00" value={amount} onChange={(e) => setAmount(e.target.value)} /></label>

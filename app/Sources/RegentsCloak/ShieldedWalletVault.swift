@@ -131,7 +131,8 @@ enum ShieldedWalletVault {
             try? FileManager.default.removeItem(at: custodyMetadataURL)
             return
         }
-        guard KeychainStore.delete(matching: item) == errSecSuccess else { throw .keychain }
+        let st = KeychainStore.delete(matching: item)
+        guard st == errSecSuccess || st == errSecItemNotFound else { throw .keychain }
         ShieldedSecureEnclaveWrapper.deleteSecureEnclaveKey(tag: secureEnclaveKeyTag)
         try? FileManager.default.removeItem(at: custodyMetadataURL)
     }

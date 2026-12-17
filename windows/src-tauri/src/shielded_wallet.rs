@@ -702,9 +702,10 @@ impl ShieldedWalletManager {
     pub fn clear_lock(&self) { if let Ok(mut g) = self.locked_reason.lock() { *g = None; } self.touch_activity(); }
     pub async fn lock_session(&self, app: Option<&AppHandle>, reason: impl Into<String>) {
         let reason = reason.into();
-        let has_live = self.active_child_pid.load(Ordering::SeqCst) != 0
-            || self.session.try_lock().map_or(true, |g| g.is_some());
-        if !has_live { return; }
+        let has_wallet_or_live = self.active_child_pid.load(Ordering::SeqCst) != 0
+            || self.session.try_lock().map_or(true, |g| g.is_some())
+            || self.vault.exists().unwrap_or(false);
+        if !has_wallet_or_live { return; }
         if let Ok(mut g) = self.locked_reason.lock() { *g = Some(reason.clone()); }
         // Kill hung sidecar handles BEFORE awaiting session.lock() so sleep/idle lock never deadlocks.
         self.terminate_active_handles();
@@ -715,9 +716,9 @@ impl ShieldedWalletManager {
         spawn_sleep_idle_loop(move |now, jumped| {
             let (app, wallet) = (app.clone(), Arc::clone(&wallet));
             async move {
-                if wallet.active_child_pid.load(Ordering::Relaxed) == 0 { return; }
+                if wallet.lock_reason().is_some() || !wallet.vault.exists().unwrap_or(false) { return; }
                 if jumped { wallet.lock_session(Some(&app), "Locked when this device went to sleep").await; }
-                else if now.saturating_sub(wallet.last_activity_unix.load(Ordering::Relaxed)) >= 3_600 { wallet.lock_session(Some(&app), "Locked after 60 minutes of inactivity").await; }
+                else if wallet.active_child_pid.load(Ordering::Relaxed) != 0 && now.saturating_sub(wallet.last_activity_unix.load(Ordering::Relaxed)) >= 3_600 { wallet.lock_session(Some(&app), "Locked after 60 minutes of inactivity").await; }
             }
         });
     }
@@ -751,6 +752,7 @@ impl ShieldedWalletManager {
     pub async fn switch_network(&self, next: ShieldedWalletNetwork) {
         self.teardown_session(|| {
             if let Ok(mut g) = self.network.lock() { *g = next; }
+            if let Ok(mut h) = self.extra_allowed_hosts.lock() { h.clear(); }
             let _ = write_owner_only_atomically(&self.data_dir.join("Shielded Wallet").join("network.txt"), next.network_name().as_bytes());
         }).await;
     }
@@ -1080,7 +1082,8 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
                         s
                     };
                     w.vault.add_unique(&secret).map_err(vault_err)?;
-                    w.stop_session().await; let _ = w.ensure_open_session(rt, false).await;
+                    w.clear_lock();
+            w.stop_session().await; let _ = w.ensure_open_session(rt, false).await;
                 }
                 "open" => w.ensure_open_session(rt, false).await?,
                 "unlock" => {
@@ -1213,11 +1216,15 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             };
             let (mgr_wrap, phrase_z, meta_wrap) = (Arc::clone(&wallet), Zeroizing::new(reply.phrase.clone()), meta.clone());
             run_blocking("Vault write", move || wrap_hardware_derived_seed_in_vault(&mgr_wrap.vault, &mgr_wrap.data_dir, phrase_z, &meta_wrap)).await?.map_err(hw_err)?;
+            w.clear_lock();
             w.stop_session().await; let _ = w.ensure_open_session(rt, false).await;
             to_val(HardwareDeriveResultDto { wallet_id: reply.wallet_id.clone(), private_address: reply.private_address.clone(), public_address: reply.public_address.clone(), custody: meta })
         }
         "sweepEphemeral" => {
             let req: SweepEphemeralRequestDto = parse_payload(Some(p))?;
+            if w.current_network() != ShieldedChainId::Base {
+                ensure_railgun_execution_allowed(w.current_network())?;
+            }
             w.require_owner_stable(rt, &app, "Confirm it's you to sweep ephemeral funds back to your shielded 0zk address.", "Owner verification was canceled, so the ephemeral sweep was not sent.", "Network, security posture, or wallet session changed during verification. Review the ephemeral vault again.", true).await?;
             let (own_0zk, res_opt) = w.run_live_op(rt, "Sweep ephemeral", true, move |l| {
                 let own_0zk = l.opened.private_address.clone();
@@ -1235,7 +1242,7 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
             let (engine_op, with_prog, params) = match op.as_str() {
                 "prewarmArtifacts" => ("prewarm", true, json!({})),
                 "privacyPoolsPrewarm" => ("privacyPoolsPrewarm", true, p.get("circuits").and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()).map_or_else(|| json!({}), |c| json!({ "circuits": c }))),
-                "privacyPoolsSync" => ("privacyPoolsSync", false, json!({})),
+                "privacyPoolsSync" => ("privacyPoolsSync", false, p.get("rescanNotes").and_then(Value::as_bool).filter(|&b| b).map_or_else(|| json!({}), |_| json!({ "rescanNotes": true }))),
                 "privacyPoolsPrepare" => ("privacyPoolsPrepare", false, p),
                 "privacyPoolsExecute" => { let mut m = match p { Value::Object(m) => m, _ => serde_json::Map::new() }; m.insert("ownerAuthenticated".into(), Value::Bool(true)); ("privacyPoolsExecute", true, Value::Object(m)) }
                 "allocateEphemeralRecipient" => ("allocateEphemeralRecipient", false, p),
@@ -1244,7 +1251,13 @@ pub async fn shielded_wallet_call(op: String, payload: Option<Value>, app: AppHa
                 _ => ("privacyPoolsReconcile", false, p.get("opId").and_then(Value::as_str).map_or_else(|| json!({}), |id| json!({ "opId": id }))),
             };
             let need_online = !matches!(op.as_str(), "allocateEphemeralRecipient" | "privacyPoolsPhase2Plan");
-            w.run_live_op(rt, engine_op, need_online, move |l| { let s = progress_sink(app); Ok(l.client.call_op(engine_op, &params, with_prog.then_some(&s as &ProgressSink))?) }).await
+            let is_prewarm = op == "prewarmArtifacts";
+            w.run_live_op(rt, engine_op, need_online, move |l| {
+                let s = progress_sink(app);
+                let val = l.client.call_op(engine_op, &params, with_prog.then_some(&s as &ProgressSink))?;
+                if is_prewarm && let Ok(art) = serde_json::from_value(val.clone()) { l.opened.artifacts = Some(art); }
+                Ok(val)
+            }).await
         }
         "clearSignPreview" | "allowanceScan" | "allowanceRevokeBuild" | "allowanceRevokeBroadcast" | "eip1559SignAndBroadcast" | "safeTxPreview" | "safeState" | "safeTxExecute" | "hardwareSignTx" | "defiReadState" | "defiBuildPlan" => {
             if op == "hardwareSignTx" {

@@ -126,9 +126,11 @@ impl Session {
                 }))
             }
             Op::Open => {
-                // Drop any prior Wallet first so fixed loopback artifact ports are released before rebind.
+                let req = parse::<OpenRequest>(line)?;
+                // Drop any prior Wallet only after request parsing succeeds so malformed opens do not
+                // tear down an active session, while still releasing loopback artifact ports for rebind.
                 self.wallet = None;
-                let (wallet, opened) = Wallet::open(parse::<OpenRequest>(line)?).await?;
+                let (wallet, opened) = Wallet::open(req).await?;
                 self.wallet = Some(wallet);
                 Ok(Reply::Opened(opened))
             }
@@ -501,6 +503,9 @@ impl Wallet {
             rpc_quorum_count: rpc.endpoint_count(),
             synced_block: railgun.synced_block(),
             pending_recovery_keys: meta.recovery_rows.keys().cloned().collect(),
+            railgun_execution_allowed_on_chain: crate::real_rails::execution_allowed_on_chain(network.chain_id()),
+            has_native_railgun_pool: network.has_railgun_pool(),
+            recovery_complete: meta.recovery_complete,
         };
         let mut pp_secret = Zeroizing::new([0u8; 32]);
         pp_secret.copy_from_slice(&keys.viewing.as_bytes()[..32]);
@@ -954,7 +959,10 @@ impl Wallet {
                     Ok(hash) => hash,
                     Err(err) => {
                         self.railgun.discard(&proved.proved_operations).await;
-                        if matches!(err.code, Code::Rejected) && failover_attempts == 0 {
+                        if matches!(err.code, Code::Rejected)
+                            && failover_attempts == 0
+                            && matched_retry.as_deref() != Some(recovery_key.as_str())
+                        {
                             self.meta.recovery_rows.remove(&recovery_key);
                             let _ = self.persist_metadata_if_saved();
                         }
@@ -1427,6 +1435,9 @@ impl Wallet {
                     }
                     _ => {}
                 }
+            } else if row.nonce.is_none() && now.saturating_sub(row.created_at_unix) >= 3_600 {
+                // Pre-tx-hash submission timeout: nullifiers confirmed unspent after 1h with no nonce/hash.
+                prune_keys.push(key.clone());
             }
         }
         for key in prune_keys {
@@ -1469,7 +1480,9 @@ impl Wallet {
                 private: Vec::new(),
                 public: Vec::new(),
             };
-            self.save_state(&initial)?;
+            let mut saved = self.meta.to_saved(self.railgun.checkpoint(), initial);
+            saved.snapshot_stale = true;
+            self.state.save(&saved)?;
         }
         Ok(())
     }
@@ -2645,6 +2658,11 @@ impl Wallet {
             let (tx_hash, display_amt, pp_status) = pp.deposit_from_funding_signer(sym, amount_units, &main_signer, &ephemeral_signer, report).await?;
             (sym.to_owned(), display_amt, tx_hash, "privacy_pools_v2".to_owned(), pp_status, false)
         } else {
+            Failure::reject_if(
+                !crate::real_rails::execution_allowed_on_chain(self.network.chain_id()),
+                "Mainnet RAILGUN sweep execution is locked pending external audit sign-off. Switch to Privacy Pools v2 on Base/Ethereum or use Sepolia.",
+                "railgun mainnet lock",
+            )?;
             let (mut sponsored, gas_msg) = (false, "That ephemeral address holds ERC-20 tokens but needs ETH for gas to re-shield into 0zk. Cloak refuses to fund gas from your main wallet (that would link them).");
             let erc20_pick = (usdc_units > 0)
                 .then_some(("USDC", usdc, usdc_units, 6u8))

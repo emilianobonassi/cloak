@@ -79,7 +79,7 @@ struct ShieldedPrivacyAuditSheet: View {
                         Section("Cryptographic Posture") {
                             AuditCheckRow(title: "Account Authorization & Proof System", detail: "Auth: \(p.accountAuthorization) · Proof: \(p.applicationProofAndWrapper)", passed: true)
                             AuditCheckRow(title: "Privacy Rail & Recovery Authority", detail: "Spend: \(p.privacyRailSpendAuth) · Notes: \(p.noteEncryption) · Recovery: \(p.recoveryAndUpgradeAuthority)", passed: true)
-                            AuditCheckRow(title: adv.title, detail: "\(adv.summary) \(adv.migrationStatus)", passed: false)
+                            AuditCheckRow(title: adv.title, detail: "\(adv.summary) \(adv.migrationStatus)", status: .pending)
                             AuditCheckRow(title: "Execution & Sync Hardening", detail: "Sync-cache v2 (Ed25519 + ML-DSA-65 + quorum): \((r.syncCacheInstalled ?? false) ? "installed at block \((r.syncCacheFinalizedBlock ?? 0).formatted())" : "not installed") · EIP-7702 collision guard: \((r.eip7702CollisionGuardEnabled ?? true) ? "ON" : "OFF") · Raw tail-calls: \((r.rawTailCallsBlocked ?? true) ? "BLOCKED" : "ALLOWED")", passed: (r.eip7702CollisionGuardEnabled ?? true) && (r.rawTailCallsBlocked ?? true))
                             AuditCheckRow(title: "Wallet Rails", detail: "1) RAILGUN v2 Kohaku (Groth16 BN254 classical ZK) · 2) Privacy Pools v2 (Groth16 BN254 + bulk ASP + sandbox) · 3) LeanSPHINCS + EIP-8141/8250 Frames (Daisugi devnet-0 software PQ auth only) · 4) leanPCS WHIR (non-ZK lab prototype)", passed: true)
                         }
@@ -155,7 +155,7 @@ struct ShieldedPrivacyAuditSheet: View {
         Button(whirRunning ? "Proving…" : "Run WHIR Proof") { Task { await runWhir() } }
             .controlSize(.small).buttonStyle(.cloakProminent).disabled(whirRunning).fixedSize()
     }
-    private func runWhir() async { whirRunning = true; whirError = nil; defer { whirRunning = false }; do { whirResult = try await wallet.runLeanPcsWhirClaim(numVariables: whirNumVariables) } catch { whirError = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
+    private func runWhir() async { whirRunning = true; whirError = nil; defer { whirRunning = false }; do { whirResult = try await wallet.runLeanPcsWhirClaim(numVariables: whirNumVariables) } catch is CancellationError {} catch { whirError = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
     #endif
     private func rpcDetail(_ r: PrivacyAuditReport) -> String {
         if r.rpcQuorumCount == 0 { return "No RPCs configured" }
@@ -169,7 +169,7 @@ struct ShieldedPrivacyAuditSheet: View {
             return "TAMPERED: \(shown)\(extra)"
         }
         if r.artifactsVerifiedCount == 0 && r.artifactsTotalPinned > 0 {
-            return "0/\(r.artifactsTotalPinned.formatted()) cached — pre-warm in Overview before proving"
+            return "0/\(r.artifactsTotalPinned.formatted()) cached — pre-warm in RAILGUN Overview or Privacy & Nodes before proving"
         }
         return "\(r.artifactsVerifiedCount.formatted())/\(r.artifactsTotalPinned.formatted()) pinned .br files actively re-hashed with 0 mismatches"
     }
@@ -197,6 +197,7 @@ struct ShieldedPrivacyAuditSheet: View {
             #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
             leanPcsExperimentalEnabled = (try? await wallet.leanPcsStatus().experimentalEnabled) ?? false
             #endif
+        } catch is CancellationError {
         } catch {
             guard auditSeq == seq else { return }
             errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription
@@ -226,7 +227,7 @@ private struct AuditCheckRow: View {
 struct ShieldedEphemeralVaultsRecoveryView: View {
     let wallet: ShieldedWallet
     @Binding var isSweeping: Bool
-    @State private var isLoading = false; @State private var sweepingIndex: UInt32?
+    @State private var isLoading = false; @State private var sweepingIndex: UInt32?; @State private var reloadSeq = 0
     @State private var errorMessage: String?; @State private var sweptNotice: String?; @State private var visibleVaultCount = 50
     private static let pageSize = 50
 
@@ -262,7 +263,7 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(displayedVaults.prefix(visibleVaultCount).enumerated()), id: \.element.id) { idx, v in
                         if idx > 0 { Divider() }
-                        EphemeralVaultRow(vault: v, isBasePPv2: wallet.network == .base, isSweeping: sweepingIndex == v.addressIndex, canSweep: wallet.online && sweepingIndex == nil && v.hasRecoverableBalance && !v.isSwept) { sweep(v.addressIndex) }
+                        EphemeralVaultRow(vault: v, isBasePPv2: wallet.network == .base || (wallet.network == .ethereum && (wallet.privacyPoolsState?.syncedBlock ?? 0) > 0), isSweeping: sweepingIndex == v.addressIndex, canSweep: wallet.online && sweepingIndex == nil && v.hasRecoverableBalance && !v.isSwept) { sweep(v.addressIndex) }
                     }
                     PagedListFooter(total: displayedVaults.count, visible: $visibleVaultCount, step: Self.pageSize, verb: "Load").padding(.top, 8)
                 }
@@ -276,7 +277,7 @@ struct ShieldedEphemeralVaultsRecoveryView: View {
         .applyBreakUILayoutDirection()
     }
 
-    private func reload() async { isLoading = true; errorMessage = nil; defer { isLoading = false }; do { _ = try await wallet.loadEphemeralVaults() } catch { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } }
+    private func reload() async { reloadSeq += 1; let seq = reloadSeq; isLoading = true; errorMessage = nil; defer { if reloadSeq == seq { isLoading = false } }; do { _ = try await wallet.loadEphemeralVaults() } catch is CancellationError {} catch { if reloadSeq == seq { errorMessage = ShieldedWallet.message(for: error) ?? error.localizedDescription } } }
     private func sweep(_ index: UInt32) {
         errorMessage = nil; sweptNotice = nil; sweepingIndex = index
         Task {
