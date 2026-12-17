@@ -6254,39 +6254,66 @@ impl DesktopService {
     pub fn workspace_reconcile_uncertain_review(
         &self,
     ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
-        let (active_id, has_patch, intent_store, tracked_ops) = {
+        let active_id = self.lock_inner().workspace_agent.active_thread_id.clone();
+        self.reconcile_uncertain_review_impl(&active_id, None)
+    }
+
+    /// Re-checks unresolved commit intents on disk strictly read-only for an explicit `thread_id`
+    /// and the exact `reviewed_op_ids` shown to the user (never writing project files, never
+    /// targeting another thread, and never clearing unreviewed intents).
+    pub fn workspace_reconcile_uncertain_review_for_thread(
+        &self,
+        thread_id: &str,
+        reviewed_op_ids: &[String],
+    ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
+        let filter: BTreeSet<String> = reviewed_op_ids.iter().cloned().collect();
+        self.reconcile_uncertain_review_impl(thread_id, Some(&filter))
+    }
+
+    fn reconcile_uncertain_review_impl(
+        &self,
+        target_id: &str,
+        reviewed_filter: Option<&BTreeSet<String>>,
+    ) -> Result<WorkspaceAgentSnapshot, ServiceError> {
+        let (has_patch, intent_store, tracked_ops) = {
             let g = self.lock_inner();
-            let active_id = g.workspace_agent.active_thread_id.clone();
-            let has_patch = g
-                .workspace_agent
-                .thread_by_id(&active_id)
-                .is_some_and(|t| t.staged_patch.is_some());
+            let Some(thread) = g.workspace_agent.thread_by_id(target_id) else {
+                return Err(ServiceError::NotFound(target_id.to_owned()));
+            };
+            let has_patch = thread.staged_patch.is_some();
             let tracked_ops: BTreeSet<String> = g
                 .workspace_agent
                 .reconciled_intent_ops
-                .get(&active_id)
+                .get(target_id)
                 .cloned()
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
             (
-                active_id,
                 has_patch,
                 g.workspace_agent.commit_intents.clone(),
                 tracked_ops,
             )
         };
-        if has_patch {
+        if has_patch && reviewed_filter.is_none() {
             return self.workspace_review_again();
         }
         // Inspect live disk strictly OFF-LOCK before clearing any persisted intent!
         let unresolved = intent_store
             .list_unresolved_intents()
             .map_err(ServiceError::Runtime)?;
-        let matching: Vec<ProjectCommit> = unresolved
+        let thread_intents: Vec<ProjectCommit> = unresolved
             .into_iter()
-            .filter(|c| c.thread_id == active_id || tracked_ops.contains(&c.operation))
+            .filter(|c| c.thread_id == target_id || tracked_ops.contains(&c.operation))
             .collect();
+        let (matching, unreviewed): (Vec<ProjectCommit>, Vec<ProjectCommit>) =
+            if let Some(filter) = reviewed_filter {
+                thread_intents
+                    .into_iter()
+                    .partition(|c| filter.contains(&c.operation))
+            } else {
+                (thread_intents, Vec::new())
+            };
         let mut still_uncertain_rows = Vec::new();
         let mut resolved_ops = Vec::new();
         let mut clean_summaries = Vec::new();
@@ -6315,18 +6342,23 @@ impl DesktopService {
                 }
             }
         }
+        for intent in &unreviewed {
+            if let ReviewState::Uncertain(mut rows) = intent.reconcile_interrupted() {
+                still_uncertain_rows.append(&mut rows);
+            }
+        }
         for op in &resolved_ops {
             let _ = intent_store.clear_intent(op);
         }
 
         let mut g = self.lock_inner();
-        if let Some(ops) = g.workspace_agent.reconciled_intent_ops.get_mut(&active_id) {
+        if let Some(ops) = g.workspace_agent.reconciled_intent_ops.get_mut(target_id) {
             ops.retain(|op| !resolved_ops.contains(op));
             if ops.is_empty() {
-                g.workspace_agent.reconciled_intent_ops.remove(&active_id);
+                g.workspace_agent.reconciled_intent_ops.remove(target_id);
             }
         }
-        if let Some(t) = g.workspace_agent.thread_mut_by_id(&active_id) {
+        if let Some(t) = g.workspace_agent.thread_mut_by_id(target_id) {
             if !still_uncertain_rows.is_empty() {
                 let next_state = ReviewState::Uncertain(still_uncertain_rows);
                 if let Some(summary) = next_state.uncertain_summary() {
@@ -6341,7 +6373,7 @@ impl DesktopService {
                     "commit-recovery",
                     "Re-checked disk read-only: unresolved file differences remain.",
                 );
-            } else {
+            } else if unreviewed.is_empty() {
                 t.review_state = None;
                 if matches!(t.run_state, AgentRunState::NeedsReview { .. }) {
                     t.run_state = if clean_summaries.is_empty() {
@@ -6362,7 +6394,7 @@ impl DesktopService {
             }
             t.updated_at = short_now();
         }
-        Ok(finish_ws_update(&mut g, Some(active_id)))
+        Ok(finish_ws_update(&mut g, Some(target_id.to_owned())))
     }
 
     /// Explicitly acknowledges and dismisses an uncertain commit banner after manual disk review.

@@ -646,6 +646,10 @@ pub(crate) fn hydrate_saved_chat_sidecars(
     default_local: &LocalModelChoice,
 ) -> BTreeMap<String, SavedChatThreadMeta> {
     let mut map = BTreeMap::new();
+    let mut index_by_id = std::collections::HashMap::with_capacity(threads.len());
+    for (idx, t) in threads.iter().enumerate() {
+        index_by_id.entry(t.id.clone()).or_insert(idx);
+    }
     for safe_id in gate_store.list_sidecar_safe_ids(DRAFT_SIDECAR_SUFFIX) {
         let Ok(Some(mut meta)) =
             gate_store.load_sealed_sidecar::<SavedChatThreadMeta>(&safe_id, DRAFT_SIDECAR_SUFFIX)
@@ -662,8 +666,8 @@ pub(crate) fn hydrate_saved_chat_sidecars(
         meta.last_save_error = None;
         meta.active_run_id = None;
         meta.active_turn_id = None;
-        if let Some(arc_t) = threads.iter_mut().find(|t| t.id == meta.thread_id) {
-            let t = Arc::make_mut(arc_t);
+        if let Some(&idx) = index_by_id.get(&meta.thread_id) {
+            let t = Arc::make_mut(&mut threads[idx]);
             t.draft = meta.draft.clone();
             t.queued_followups = meta.waiting_items.iter().map(|w| w.text.clone()).collect();
             t.sync_queued_summary();
@@ -689,7 +693,9 @@ pub(crate) fn hydrate_saved_chat_sidecars(
             advance_hydrated_run_gen(&mut restored, &meta);
             restore_partial_turn_onto_thread(&mut restored, &mut meta.partial_turn);
             meta.active_run_gen = restored.active_run_generation;
+            let idx = threads.len();
             threads.push(Arc::new(restored));
+            index_by_id.insert(meta.thread_id.clone(), idx);
         } else {
             continue;
         }
@@ -3337,5 +3343,68 @@ mod saved_chat_rev1_1_tests {
             )
             .unwrap();
         assert_eq!(r3.thread.draft, "newer concurrent draft");
+    }
+
+    #[test]
+    fn scoped_reconcile_checks_only_target_thread_and_reviewed_ops_readonly() {
+        let (dir, svc, tid_a) = open_test_service();
+        let tid_b = svc
+            .workspace_start_new_chat_for_route("local", "", None)
+            .active_thread_id;
+        assert_ne!(tid_a, tid_b);
+        let proj_dir = dir.path().join("reconcile_proj");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(proj_dir.join("a.txt"), "before").unwrap();
+        let make_commit = |op: &str, tid: &str| ProjectCommit {
+            operation: op.into(),
+            thread_id: tid.into(),
+            patch_id: "p-1".into(),
+            project: ProjectRoot::open(proj_dir.clone()).expect("open root"),
+            changes: vec![FileChange {
+                path: "a.txt".into(),
+                destination: None,
+                before: Some(FileContent {
+                    text: "before".into(),
+                    mode: 0o644,
+                }),
+                after: Some(FileContent {
+                    text: "after".into(),
+                    mode: 0o644,
+                }),
+                selected: true,
+            }],
+            undo: false,
+        };
+        let store = svc.lock_inner().workspace_agent.commit_intents.clone();
+        store
+            .record_in_progress(&make_commit("op-a1", &tid_a))
+            .unwrap();
+        store
+            .record_in_progress(&make_commit("op-a2", &tid_a))
+            .unwrap();
+        store
+            .record_in_progress(&make_commit("op-b1", &tid_b))
+            .unwrap();
+
+        // Active thread is tid_b; checking tid_a with [op-a1, op-b1] must clear ONLY op-a1,
+        // leave op-a2 (unreviewed) & op-b1 (wrong thread) untouched, and write zero bytes.
+        let _ = svc
+            .workspace_reconcile_uncertain_review_for_thread(
+                &tid_a,
+                &["op-a1".into(), "op-b1".into()],
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(proj_dir.join("a.txt")).unwrap(),
+            "before"
+        );
+        let rem_a = svc.chat_get_thread(&tid_a).unwrap().unresolved_op_ids;
+        let rem_b = svc.chat_get_thread(&tid_b).unwrap().unresolved_op_ids;
+        assert_eq!(rem_a, vec!["op-a2".to_owned()]);
+        assert_eq!(rem_b, vec!["op-b1".to_owned()]);
+        assert!(
+            svc.workspace_reconcile_uncertain_review_for_thread("missing-tid", &[])
+                .is_err()
+        );
     }
 }
