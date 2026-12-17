@@ -28,8 +28,18 @@ const TARGET: &str = "https://auth.visacli.sh";
 static CANCEL: LazyLock<watch::Sender<u64>> = LazyLock::new(|| watch::channel(0).0);
 static SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-// macOS arm64, npm 11.19.0 global install, scripts disabled. Hash schemas with JCS.
-const PACKAGE: &str = "da346261879ab580640b0b79010299ebaba13f18540578b661ffdc058ac04baa";
+// macOS arm64, scripts disabled. Hash schemas with JCS.
+const PACKAGES: &[&str] = &[
+    // npm global layout (`@sentry/node` 10.75.x)
+    "da346261879ab580640b0b79010299ebaba13f18540578b661ffdc058ac04baa",
+    // npm global layout (`@sentry/node` 10.78.2)
+    "584cd28f4ff1e64c62823aa46f76029f6b0513002c9d1346e0bd956d525e00d7",
+];
+// Locked `npm ci --ignore-scripts --omit=dev` `node_modules` tree (excluding `.package-lock.json`).
+const LOCKED_NODE_MODULES: &str =
+    "1ebb7fdc617392a7c159bb126c1992af9da0e961cb3562ce62e19e932452fc2f";
+const LOCKED_PACKAGE_JSON: &str = include_str!("package.json");
+const LOCKED_PACKAGE_LOCK: &str = include_str!("package-lock.json");
 const NODES: &[&str] = &[
     "ebd2d552c7bebde593dd0390530963ad28de56bccde6ce387cdbe55fb0b6fb8e",
     "9bd9754f5300bd7910f280d8e413f13bb1460b30457243aa366d253677e893f3",
@@ -57,10 +67,31 @@ const SCHEMAS: &[(&str, &str)] = &[
     ),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RuntimeState {
+    Ready,
+    NotInstalled,
+    NodeMissing,
+    NodeUnverified,
+    WrongVersion,
+    EntryMismatch,
+    DependenciesDrifted,
+    UnsupportedPlatform,
+    Error,
+}
+
 #[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Inspection {
+    pub state: RuntimeState,
     pub version: Option<String>,
+    pub expected_version: String,
     pub fingerprint: Option<String>,
+    pub node_verified: bool,
+    pub entry_verified: bool,
+    pub dependencies_verified: bool,
+    pub can_install: bool,
     pub ready: bool,
     pub detail: String,
 }
@@ -90,6 +121,7 @@ struct Installation {
     entry: PathBuf,
     fingerprint: String,
     node_verified: bool,
+    dependencies_verified: bool,
 }
 
 pub fn epoch() -> u64 {
@@ -123,7 +155,13 @@ pub fn valid_handoff_url(raw: &str, agent_connected: bool) -> bool {
     ) || (!agent_connected && url.path() == "/protected-agent")
 }
 
-fn hash_tree(root: &Path, relative: &Path, hasher: &mut Sha256, left: &mut u64) -> io::Result<()> {
+fn hash_tree(
+    root: &Path,
+    relative: &Path,
+    hasher: &mut Sha256,
+    left: &mut u64,
+    skip_package_lock: bool,
+) -> io::Result<()> {
     let path = if relative.as_os_str().is_empty() {
         root.to_owned()
     } else {
@@ -136,10 +174,15 @@ fn hash_tree(root: &Path, relative: &Path, hasher: &mut Sha256, left: &mut u64) 
             .collect::<io::Result<Vec<_>>>()?;
         names.sort();
         for name in names {
-            if name == ".bin" || name == ".env" || name == ".env.local" || name == ".envrc" {
+            if name == ".bin"
+                || name == ".env"
+                || name == ".env.local"
+                || name == ".envrc"
+                || (skip_package_lock && name == ".package-lock.json")
+            {
                 continue;
             }
-            hash_tree(root, &relative.join(name), hasher, left)?;
+            hash_tree(root, &relative.join(name), hasher, left, skip_package_lock)?;
         }
     } else if meta.is_file() && meta.len() <= *left {
         *left -= meta.len();
@@ -188,27 +231,36 @@ fn candidate_prefixes() -> Vec<PathBuf> {
     prefixes
 }
 
-fn package_dir_for(prefix: &Path) -> Option<PathBuf> {
-    let unix_layout = prefix.join("lib/node_modules/@visa/cli");
-    if unix_layout.is_dir() {
-        return Some(unix_layout);
-    }
-    let flat_layout = prefix.join("node_modules/@visa/cli");
-    if flat_layout.is_dir() {
-        return Some(flat_layout);
-    }
-    None
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallLayout {
+    Locked,
+    Global,
 }
 
-fn resolve_node_binary(prefix: &Path) -> io::Result<PathBuf> {
+fn candidate_installs(prefix: &Path) -> Vec<(InstallLayout, PathBuf)> {
+    let mut found = Vec::new();
+    let flat_layout = prefix.join("node_modules/@visa/cli");
+    if flat_layout.is_dir() {
+        found.push((InstallLayout::Locked, flat_layout));
+    }
+    let unix_layout = prefix.join("lib/node_modules/@visa/cli");
+    if unix_layout.is_dir() {
+        found.push((InstallLayout::Global, unix_layout));
+    }
+    found
+}
+
+fn node_candidates_for(prefix: &Path) -> Vec<PathBuf> {
     #[cfg(windows)]
-    let candidates = [
-        prefix.join("node.exe"),
-        prefix.join("bin/node.exe"),
-        PathBuf::from("C:\\Program Files\\nodejs\\node.exe"),
-    ];
+    {
+        vec![
+            prefix.join("node.exe"),
+            prefix.join("bin/node.exe"),
+            PathBuf::from("C:\\Program Files\\nodejs\\node.exe"),
+        ]
+    }
     #[cfg(not(windows))]
-    let candidates = {
+    {
         let mut list = vec![prefix.join("bin/node")];
         if let Some(home) = crate::storage::user_home_dir()
             && prefix == home.join(".local/share/cloak/visa-cli")
@@ -219,95 +271,428 @@ fn resolve_node_binary(prefix: &Path) -> io::Result<PathBuf> {
             list.push(PathBuf::from("/usr/bin/node"));
         }
         list
+    }
+}
+
+fn is_verified_node(path: &Path) -> bool {
+    let limit = 512 * 1024 * 1024;
+    let Ok(meta) = path.metadata() else {
+        return false;
     };
-    for candidate in candidates {
+    if !meta.is_file() || meta.len() > limit {
+        return false;
+    }
+    fs::read(path).is_ok_and(|bytes| NODES.contains(&hex::encode(Sha256::digest(&bytes)).as_str()))
+}
+
+fn resolve_node_binary(prefix: &Path) -> Option<(PathBuf, bool)> {
+    let mut fallback = None;
+    for candidate in node_candidates_for(prefix) {
         if let Ok(canon) = candidate.canonicalize()
             && canon.is_file()
         {
-            return Ok(canon);
+            if is_verified_node(&canon) {
+                return Some((canon, true));
+            }
+            if fallback.is_none() {
+                fallback = Some((canon, false));
+            }
         }
     }
-    Err(invalid(
-        "Node.js 20.3 or later is required beside Visa CLI.",
-    ))
+    fallback
+}
+
+fn managed_prefix() -> io::Result<PathBuf> {
+    let home = crate::storage::user_home_dir()
+        .ok_or_else(|| invalid("Could not locate your home folder."))?;
+    Ok(home.join(".local/share/cloak/visa-cli"))
+}
+
+fn resolve_verified_node_and_npm() -> Option<(PathBuf, PathBuf)> {
+    let prefix = managed_prefix().ok()?;
+    let (node, verified) = resolve_node_binary(&prefix)?;
+    if !verified {
+        return None;
+    }
+    let bin_dir = node.parent()?;
+    let mut npm_candidates = vec![bin_dir.join("../lib/node_modules/npm/bin/npm-cli.js")];
+    #[cfg(target_os = "macos")]
+    {
+        if node.starts_with("/opt/homebrew/") {
+            npm_candidates.push(PathBuf::from(
+                "/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js",
+            ));
+        }
+        if node.starts_with("/usr/local/") {
+            npm_candidates.push(PathBuf::from(
+                "/usr/local/lib/node_modules/npm/bin/npm-cli.js",
+            ));
+        }
+    }
+    for candidate in npm_candidates {
+        if let Ok(canon) = candidate.canonicalize()
+            && canon.is_file()
+        {
+            return Some((node, canon));
+        }
+    }
+    None
+}
+
+fn verify_tree_hash(
+    layout: InstallLayout,
+    prefix: &Path,
+    pkg_root: &Path,
+) -> io::Result<(String, bool)> {
+    let mut digest = Sha256::new();
+    let mut left = 512 * 1024 * 1024;
+    let (hash_root, skip_lock) = match layout {
+        InstallLayout::Locked => (prefix.join("node_modules").canonicalize()?, true),
+        InstallLayout::Global => (pkg_root.to_owned(), false),
+    };
+    hash_tree(&hash_root, Path::new(""), &mut digest, &mut left, skip_lock)?;
+    let fp = format!("{:x}", digest.finalize());
+    let ok = match layout {
+        InstallLayout::Locked => fp == LOCKED_NODE_MODULES,
+        InstallLayout::Global => PACKAGES.contains(&fp.as_str()),
+    };
+    Ok((fp, ok))
+}
+
+fn make_inspection(
+    state: RuntimeState,
+    version: Option<String>,
+    fingerprint: Option<String>,
+    checks: (bool, bool, bool),
+    can_install: bool,
+    detail: impl Into<String>,
+) -> Inspection {
+    Inspection {
+        ready: state == RuntimeState::Ready,
+        state,
+        version,
+        expected_version: VERSION.into(),
+        fingerprint,
+        node_verified: checks.0,
+        entry_verified: checks.1,
+        dependencies_verified: checks.2,
+        can_install,
+        detail: detail.into(),
+    }
+}
+
+fn is_verified_entry(pkg_root: &Path) -> bool {
+    let entry = pkg_root.join(ENTRY);
+    entry
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 16 * 1024 * 1024)
+        && fs::read(&entry).is_ok_and(|bytes| format!("{:x}", Sha256::digest(&bytes)) == ENTRY_SHA)
+}
+
+fn evaluate_candidate(
+    prefix: &Path,
+    layout: InstallLayout,
+    pkg_dir: &Path,
+    can_install: bool,
+) -> (Option<Installation>, Inspection) {
+    let fail = |state, ver, checks, msg: &str| {
+        (
+            None,
+            make_inspection(state, ver, None, checks, can_install, msg),
+        )
+    };
+    let macos_arm64 = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let Ok(root) = pkg_dir.canonicalize() else {
+        return fail(
+            RuntimeState::Error,
+            None,
+            (false, false, false),
+            "Could not open the Visa CLI folder. Check its files and permissions.",
+        );
+    };
+    let Some((node, node_verified)) = resolve_node_binary(prefix) else {
+        return fail(
+            RuntimeState::NodeMissing,
+            None,
+            (false, false, false),
+            "Install Node.js 26.8.1 or Homebrew Node.js 25.8.0 beside Visa CLI, then check again.",
+        );
+    };
+    let manifest_path = root.join("package.json");
+    let manifest = manifest_path
+        .symlink_metadata()
+        .ok()
+        .filter(|m| m.is_file() && m.len() <= LIMIT as u64)
+        .and_then(|_| fs::File::open(&manifest_path).ok())
+        .and_then(|f| serde_json::from_reader::<_, Value>(f).ok());
+    let Some(manifest) = manifest else {
+        return fail(
+            RuntimeState::Error,
+            None,
+            (node_verified, false, false),
+            "Could not read or verify the Visa CLI package manifest.",
+        );
+    };
+    let found_version = manifest["version"].as_str().map(str::to_owned);
+    if manifest["name"] != "@visa/cli" || found_version.as_deref() != Some(VERSION) {
+        let msg = format!(
+            "Found Visa CLI {}. Cloak requires version {VERSION}.",
+            found_version.as_deref().unwrap_or("unknown")
+        );
+        return fail(
+            RuntimeState::WrongVersion,
+            found_version,
+            (node_verified, false, false),
+            &msg,
+        );
+    }
+    if !is_verified_entry(&root) {
+        return fail(
+            RuntimeState::EntryMismatch,
+            found_version,
+            (node_verified, false, false),
+            "Visa CLI server files do not match the verified 5.0.1 release. Reinstall to continue.",
+        );
+    }
+    let entry = root.join(ENTRY);
+    let Ok((fingerprint, deps_ok)) = verify_tree_hash(layout, prefix, &root) else {
+        return fail(
+            RuntimeState::Error,
+            found_version,
+            (node_verified, true, false),
+            "Could not verify the Visa CLI dependency folder. Reinstall or check permissions.",
+        );
+    };
+    let (state, detail) = if !macos_arm64 {
+        (
+            RuntimeState::UnsupportedPlatform,
+            "Visa CLI 5.0.1 is verified, and connecting currently requires an Apple silicon Mac. You can still draft and review here.",
+        )
+    } else if !node_verified {
+        (
+            RuntimeState::NodeUnverified,
+            "Visa CLI 5.0.1 is installed, and Cloak needs Node.js 26.8.1 or Homebrew Node.js 25.8.0.",
+        )
+    } else if !deps_ok {
+        (
+            RuntimeState::DependenciesDrifted,
+            "Visa CLI 5.0.1 is installed, and its dependencies differ from Cloak’s verified build. Sync Visa CLI to continue.",
+        )
+    } else {
+        (
+            RuntimeState::Ready,
+            "Visa CLI 5.0.1 is verified and ready to connect.",
+        )
+    };
+    let inspection = make_inspection(
+        state,
+        found_version,
+        Some(fingerprint.clone()),
+        (node_verified, true, deps_ok),
+        can_install,
+        detail,
+    );
+    let install = (state == RuntimeState::Ready).then_some(Installation {
+        node,
+        entry,
+        fingerprint,
+        node_verified,
+        dependencies_verified: deps_ok,
+    });
+    (install, inspection)
+}
+
+fn scan() -> (Option<Installation>, Inspection) {
+    let macos_arm64 = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let can_install = macos_arm64 && resolve_verified_node_and_npm().is_some();
+    let mut best: Option<Inspection> = None;
+    for prefix in candidate_prefixes() {
+        for (layout, pkg_dir) in candidate_installs(&prefix) {
+            let (install, report) = evaluate_candidate(&prefix, layout, &pkg_dir, can_install);
+            if install.is_some() {
+                return (install, report);
+            }
+            if best.is_none() {
+                best = Some(report);
+            }
+        }
+    }
+    if let Some(report) = best {
+        return (None, report);
+    }
+    let host_node = managed_prefix().ok().and_then(|p| resolve_node_binary(&p));
+    let node_verified = host_node.as_ref().is_some_and(|(_, ok)| *ok);
+    let (state, detail) = if !macos_arm64 {
+        (
+            RuntimeState::UnsupportedPlatform,
+            "Connecting requires an Apple silicon Mac. You can still draft and review tasks locally here.",
+        )
+    } else if can_install {
+        (
+            RuntimeState::NotInstalled,
+            "Install Visa CLI 5.0.1 to verify your Visa card and connect.",
+        )
+    } else if host_node.is_none() {
+        (
+            RuntimeState::NodeMissing,
+            "Install Node.js 26.8.1 or Homebrew Node.js 25.8.0, then check again to install Visa CLI.",
+        )
+    } else if !node_verified {
+        (
+            RuntimeState::NodeUnverified,
+            "Cloak needs Node.js 26.8.1 or Homebrew Node.js 25.8.0 before installing Visa CLI.",
+        )
+    } else {
+        (
+            RuntimeState::NotInstalled,
+            "Visa CLI was not found. Install Visa CLI 5.0.1 using the guide below, then check again.",
+        )
+    };
+    (
+        None,
+        make_inspection(
+            state,
+            None,
+            None,
+            (node_verified, false, false),
+            can_install,
+            detail,
+        ),
+    )
 }
 
 fn locate() -> io::Result<Installation> {
-    let (prefix, pkg_dir) = candidate_prefixes()
-        .into_iter()
-        .find_map(|p| package_dir_for(&p).map(|dir| (p, dir)))
-        .ok_or_else(|| {
-            invalid("Visa CLI was not found. Follow the installation guide, then check again.")
-        })?;
-    let root = pkg_dir.canonicalize()?;
-    let node = resolve_node_binary(&prefix)?;
-    let manifest = root.join("package.json");
-    let meta = manifest.symlink_metadata()?;
-    if !meta.is_file() || meta.len() > LIMIT as u64 || !node.is_file() {
-        return Err(invalid("Could not verify Node.js and the Visa package."));
-    }
-    let manifest: Value = serde_json::from_reader(fs::File::open(manifest)?)?;
-    if manifest["name"] != "@visa/cli" || manifest["version"] != VERSION {
-        return Err(invalid(
-            "This Visa CLI version has not been reviewed for Cloak.",
-        ));
-    }
-    let entry = root.join(ENTRY);
-    let meta = entry.symlink_metadata()?;
-    if !meta.is_file()
-        || meta.len() > 16 * 1024 * 1024
-        || format!("{:x}", Sha256::digest(fs::read(&entry)?)) != ENTRY_SHA
-    {
-        return Err(invalid(
-            "The Visa server does not match the published package.",
-        ));
-    }
-    let mut digest = Sha256::new();
-    let mut left = 512 * 1024 * 1024;
-    let node_verified = node.metadata()?.len() <= left
-        && NODES.contains(&hex::encode(Sha256::digest(fs::read(&node)?)).as_str());
-    hash_tree(&root, Path::new(""), &mut digest, &mut left)?;
-    Ok(Installation {
-        node,
-        entry,
-        fingerprint: format!("{:x}", digest.finalize()),
-        node_verified,
-    })
+    let (install, report) = scan();
+    install.ok_or_else(|| io::Error::other(report.detail))
 }
 
 pub fn inspect() -> Inspection {
-    match locate() {
-        Ok(install) => {
-            let macos_arm64 = cfg!(all(target_os = "macos", target_arch = "aarch64"));
-            let ready = macos_arm64 && install.node_verified && install.fingerprint == PACKAGE;
-            let detail = if ready {
-                "Installation files match. Connect to verify your agent."
-            } else if !macos_arm64 {
-                "Visa CLI 5.0.1 entry verified. Connecting requires an Apple silicon Mac. \
-                You can still draft, review and prepare proposals here."
-            } else if !install.node_verified {
-                "Use the reviewed Apple silicon Node.js 26.8.1 or Homebrew 25.8.0 installation."
-            } else {
-                "Visa CLI found. This Node and dependency combination has not been verified for Cloak."
-            };
-            Inspection {
-                version: Some(VERSION.into()),
-                fingerprint: Some(install.fingerprint),
-                ready,
-                detail: detail.into(),
+    scan().1
+}
+
+/// Installs the exact SHA-512-locked `@visa/cli@5.0.1` dependency tree with scripts disabled
+/// into `$HOME/.local/share/cloak/visa-cli` and verifies its SHA-256 before swapping it in.
+pub(crate) async fn install(
+    request: &Request,
+    allowed: &(dyn Fn() -> bool + Send + Sync),
+) -> io::Result<Inspection> {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Err(invalid(
+            "One-click Visa CLI install is currently available on Apple silicon Macs.",
+        ));
+    }
+    let current = || allowed() && request.epoch == Some(epoch());
+    if !current() {
+        return Err(invalid(
+            "Visa needs Cloud allowed with Strict Offline Session off to install.",
+        ));
+    }
+    let mut cancel = CANCEL.subscribe();
+    let _session = SESSION
+        .try_lock()
+        .map_err(|_| invalid("Another Visa request is still active."))?;
+    let (node, npm_cli) = resolve_verified_node_and_npm().ok_or_else(|| {
+        invalid("Install Node.js 26.8.1 or Homebrew Node.js 25.8.0 with npm, then try again.")
+    })?;
+    let target = managed_prefix()?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| invalid("Could not locate Cloak’s local share folder."))?;
+    reject_symlink_path(parent)?;
+    reject_symlink_path(&target)?;
+    crate::storage::make_owner_only_dir(parent)?;
+
+    let run_id = uuid::Uuid::new_v4();
+    let staging = parent.join(format!(".visa-cli-staging-{run_id}"));
+    let npm_home = parent.join(format!(".visa-cli-npm-home-{run_id}"));
+    crate::storage::make_owner_only_dir(&staging)?;
+    crate::storage::make_owner_only_dir(&npm_home)?;
+    fs::write(staging.join("package.json"), LOCKED_PACKAGE_JSON)?;
+    fs::write(staging.join("package-lock.json"), LOCKED_PACKAGE_LOCK)?;
+
+    let mut cmd = tokio::process::Command::new(&node);
+    cmd.arg(&npm_cli)
+        .args([
+            "ci",
+            "--ignore-scripts",
+            "--omit=dev",
+            "--no-audit",
+            "--no-fund",
+            "--silent",
+        ])
+        .current_dir(&staging)
+        .env_clear()
+        .env("HOME", &npm_home)
+        .env("npm_config_cache", npm_home.join(".npm"))
+        .env("npm_config_globalconfig", "/dev/null")
+        .env("npm_config_ignore_scripts", "true")
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .env("npm_config_update_notifier", "false")
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|_| {
+        let _ = fs::remove_dir_all(&staging);
+        let _ = fs::remove_dir_all(&npm_home);
+        invalid("Could not start npm to install Visa CLI.")
+    })?;
+    let wait_res = tokio::select! {
+        _ = cancel.changed() => {
+            let _ = child.kill().await;
+            Err(invalid("Visa CLI installation was stopped."))
+        }
+        done = timeout(Duration::from_secs(90), child.wait()) => {
+            match done {
+                Ok(Ok(status)) if status.success() => Ok(()),
+                Ok(Ok(_)) => Err(invalid("npm could not download Visa CLI 5.0.1. Check your internet connection and try again.")),
+                Ok(Err(_)) => Err(invalid("Could not finish installing Visa CLI.")),
+                Err(_) => {
+                    let _ = child.kill().await;
+                    Err(invalid("Installing Visa CLI timed out. Check your connection and try again."))
+                }
             }
         }
-        Err(error) => Inspection {
-            version: None,
-            fingerprint: None,
-            ready: false,
-            detail: if error.kind() == io::ErrorKind::Other {
-                error.to_string()
-            } else {
-                "Could not verify the local installation. Check its files and permissions.".into()
-            },
-        },
+    };
+    let _ = fs::remove_dir_all(&npm_home);
+    if let Err(err) = wait_res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
     }
+    let pkg_root = staging.join("node_modules/@visa/cli");
+    let tree_ok =
+        verify_tree_hash(InstallLayout::Locked, &staging, &pkg_root).is_ok_and(|(_, ok)| ok);
+    if !is_verified_entry(&pkg_root) || !tree_ok {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(invalid(
+            "Downloaded Visa CLI files did not match Cloak’s verified checksum. Nothing was changed.",
+        ));
+    }
+    if !current() || cancel.has_changed().unwrap_or(true) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(invalid(
+            "Connection settings changed. Visa CLI was not replaced.",
+        ));
+    }
+    let backup = parent.join(format!(".visa-cli-backup-{run_id}"));
+    let had_target = target.exists();
+    if had_target && fs::rename(&target, &backup).is_err() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(invalid("Could not replace the existing Visa CLI folder."));
+    }
+    if fs::rename(&staging, &target).is_err() {
+        if had_target {
+            let _ = fs::rename(&backup, &target);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(invalid("Could not finalize the Visa CLI installation."));
+    }
+    if had_target {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(inspect())
 }
 
 pub(crate) fn protocol_error() -> io::Error {
@@ -319,7 +704,7 @@ pub(crate) struct Client<'a> {
     output: BufReader<ChildStdout>,
     next: u64,
     tools: BTreeMap<String, String>,
-    allowed: &'a dyn Fn() -> bool,
+    allowed: &'a (dyn Fn() -> bool + Send + Sync),
 }
 
 impl Client<'_> {
@@ -540,7 +925,7 @@ pub(crate) async fn read(
     request: &Request,
     binding: Option<&Account>,
     query: &str,
-    allowed: &dyn Fn() -> bool,
+    allowed: &(dyn Fn() -> bool + Send + Sync),
 ) -> io::Result<Response> {
     let command = &request.command;
     let current = || allowed() && request.epoch == Some(epoch());
@@ -552,7 +937,8 @@ pub(crate) async fn read(
     let install = locate()?;
     if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
         || !install.node_verified
-        || install.fingerprint != PACKAGE
+        || !install.dependencies_verified
+        || install.fingerprint.is_empty()
     {
         return Err(invalid(
             "This Visa CLI installation has not been verified for live launch on this device.",
@@ -727,6 +1113,46 @@ mod tests {
             false
         ));
         assert!(!valid_handoff_url("https://app.visacli.sh/wallet", true));
+    }
+
+    #[test]
+    fn runtime_state_serializes_as_expected() {
+        assert_eq!(
+            serde_json::to_value(RuntimeState::DependenciesDrifted).unwrap(),
+            json!("dependenciesDrifted")
+        );
+        assert_eq!(
+            serde_json::to_value(RuntimeState::NotInstalled).unwrap(),
+            json!("notInstalled")
+        );
+        assert_eq!(
+            serde_json::to_value(RuntimeState::Ready).unwrap(),
+            json!("ready")
+        );
+        let report = make_inspection(
+            RuntimeState::DependenciesDrifted,
+            Some("5.0.1".into()),
+            Some("abc".into()),
+            (true, true, false),
+            true,
+            "Sync needed",
+        );
+        assert!(!report.ready);
+        assert!(report.can_install);
+        assert_eq!(report.expected_version, "5.0.1");
+    }
+
+    #[test]
+    fn locked_manifest_pins_exact_version() {
+        let pkg: Value = serde_json::from_str(LOCKED_PACKAGE_JSON).unwrap();
+        assert_eq!(pkg["dependencies"]["@visa/cli"], VERSION);
+        let lock: Value = serde_json::from_str(LOCKED_PACKAGE_LOCK).unwrap();
+        assert_eq!(lock["lockfileVersion"], 3);
+        assert!(
+            lock["packages"]["node_modules/@visa/cli"]["integrity"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("sha512-"))
+        );
     }
 
     #[test]

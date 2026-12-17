@@ -41,9 +41,27 @@ struct VisaSnapshot: Decodable, Sendable {
         let refreshed: Int64
     }
 
-    struct Inspection: Decodable, Sendable {
+    struct Inspection: Decodable, Equatable, Sendable {
+        enum RuntimeState: String, Decodable, Equatable, Sendable {
+            case ready
+            case notInstalled
+            case nodeMissing
+            case nodeUnverified
+            case wrongVersion
+            case entryMismatch
+            case dependenciesDrifted
+            case unsupportedPlatform
+            case error
+        }
+
+        let state: RuntimeState
         let version: String?
+        let expectedVersion: String
         let fingerprint: String?
+        let nodeVerified: Bool
+        let entryVerified: Bool
+        let dependenciesVerified: Bool
+        let canInstall: Bool
         let ready: Bool
         let detail: String
     }
@@ -161,6 +179,7 @@ final class VisaWorkspace {
     enum Action: String, Encodable, Sendable {
         case state
         case inspect
+        case install
         case enable
         case disable
         case disconnect
@@ -388,13 +407,12 @@ final class VisaWorkspace {
     func stop() {
         handoff = nil
         reviewClean = nil
-        if busy == .inspect {
-            inspection = nil
-        }
         generation &+= 1
         call?.cancel()
         call = nil
-        if let busy, [.connect, .refresh, .find, .includeAll, .submit, .check].contains(busy) {
+        if let busy,
+           [.install, .connect, .refresh, .find, .includeAll, .submit, .check].contains(busy)
+        {
             // Only signals cancellation. Do not let a late stop cancel the next selection.
             try? CloakFFI.invokeVoid("visa.stop", params: [String: String]())
         }
@@ -407,19 +425,18 @@ final class VisaWorkspace {
         operation: UUID? = nil,
         proposalID: String? = nil,
         urls: [URL] = [],
+        continueToConnect: Bool = false,
         compose: ((String) -> Void)? = nil
     ) {
         #if DEBUG || CLOAK_SHIELDED_WALLET_DEV
         if previewing { return }
         #endif
         stop()
-        if action == .inspect {
-            inspection = nil
-        }
         let current = generation
         let editing = [.save, .review, .compose, .stage, .clearFiles, .submit].contains(action)
         let change = selected.flatMap { changes[$0.id] }
-        let external = [.connect, .refresh, .find, .includeAll, .submit, .check].contains(action)
+        let external = [.install, .connect, .refresh, .find, .includeAll, .submit, .check]
+            .contains(action)
         let epoch: UInt64? = external ? try? CloakFFI.invoke("visa.epoch") : nil
         let resolvedProposalID = proposalID ?? (action == .submit ? activeProposalID : nil)
         let expectedPolicyEpoch = (action == .submit) ? data?.policyEpoch : nil
@@ -525,6 +542,15 @@ final class VisaWorkspace {
                     if let brief = result.message, request.task == selected, page == .tasks {
                         compose?(brief)
                     }
+                    return
+                }
+                if action == .enable,
+                   continueToConnect,
+                   result.enabled,
+                   result.disclosure == 1,
+                   result.account == nil
+                {
+                    send(.connect, settings: settings)
                     return
                 }
                 if [.stage, .clearFiles, .save].contains(action), let task = request.task {

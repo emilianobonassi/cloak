@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Check, Copy, FileText, FolderOpen, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Circle,
+  Copy,
+  FileText,
+  FolderOpen,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
 import { cloakIpc, pickVisaFiles } from "../lib/ipc";
 import { errText, formatBytes } from "../lib/format";
 import { useCopyText } from "../lib/hooks";
 import type { CloakPlatform } from "../lib/platform";
 import {
   VISA_AGENTS_URL,
+  VISA_CONSOLE_URL,
   visaPreview,
   VISA_DOCS_URL,
   VISA_WALLET_URL,
@@ -95,12 +107,14 @@ export function VisaView({
   const [confirmClearFiles, setConfirmClearFiles] = useState(false);
 
   const genRef = useRef(0);
+  const connectedRef = useRef(false);
   const { copy } = useCopyText(onAnnounce);
 
   const online = state.securityProfile === "privateCloud" && !state.offlineSessionEnforced;
   const termsAccepted = Boolean(state.walletTermsAccepted);
   const connected =
     online && termsAccepted && Boolean(data?.enabled) && data?.disclosure === 1 && Boolean(data?.account);
+  connectedRef.current = connected;
 
   const stopActive = useCallback(() => {
     genRef.current += 1;
@@ -166,8 +180,13 @@ export function VisaView({
       stopActive();
       return;
     }
-    void runAction("state");
+    void runAction("inspect");
+    const onFocus = () => {
+      if (!connectedRef.current) void runAction("inspect");
+    };
+    window.addEventListener("focus", onFocus);
     return () => {
+      window.removeEventListener("focus", onFocus);
       stopActive();
     };
   }, [isVisible, state.activeProjectId, online, termsAccepted]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -350,9 +369,13 @@ export function VisaView({
         <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
           <span className="inline-flex items-center gap-2 text-sec">
             <RefreshCw aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
-            {busy === "inspect" ? "Checking local Visa CLI installation…" : "Updating Visa…"}
+            {busy === "install"
+              ? "Installing verified Visa CLI 5.0.1…"
+              : busy === "inspect"
+                ? "Checking Visa CLI…"
+                : "Updating Visa…"}
           </span>
-          {["connect", "refresh", "find", "include_all", "submit", "check"].includes(busy) && (
+          {["install", "connect", "refresh", "find", "include_all", "submit", "check"].includes(busy) && (
             <button
               type="button"
               className="cloak-btn-secondary py-1 text-[11.5px]"
@@ -374,31 +397,15 @@ export function VisaView({
       {page === "overview" && (
         <div className="space-y-4">
           <SectionCard
-            title="Visa CLI"
+            title="Visa"
             icon={<IntegrationLogo id="visa" className="h-4 w-4 shrink-0" />}
-            subtitle="Find screened Tempo tasks, save local drafts, and supervise free submissions. Purchases are off."
+            subtitle={
+              connected
+                ? "Connected agent · Earnings settle in OUSD on Tempo."
+                : "Verify with a US personal Visa card to earn in OUSD on Tempo."
+            }
             actions={<OutsideLink href={VISA_DOCS_URL} label="Read the docs" variant="inline" />}
           >
-            {data?.account && (
-              <SubtlePanel className="space-y-1 text-[12px]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="font-medium">{connected ? "Connected agent" : "Saved account · Offline"}</span>
-                  <span className="text-[11px] text-sec tabular-nums">
-                    {formatUnixStamp(data.account.refreshed)}
-                  </span>
-                </div>
-                <p className="text-sec [overflow-wrap:anywhere]">
-                  {data.account.name} · <span className="font-mono-cloak text-[11px]">{data.account.agent}</span>
-                </p>
-                <p className="text-sec [overflow-wrap:anywhere]">
-                  Directory: {data.account.directory} · Tempo wallet:{" "}
-                  <span className="font-mono-cloak text-[11px]">
-                    {data.account.wallet || "Unverified"}
-                  </span>
-                </p>
-              </SubtlePanel>
-            )}
-
             {pendingProposals.length > 0 && (
               <SubtlePanel className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <span className="text-warn font-medium">
@@ -416,69 +423,304 @@ export function VisaView({
               </SubtlePanel>
             )}
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                className="cloak-btn-primary"
-                onClick={() => {
-                  setSelected(null);
-                  setMine(false);
-                  setPage("tasks");
-                }}
-              >
-                {connected ? "Find work" : "Open tasks and drafts"}
-              </button>
-              <button
-                type="button"
-                className="cloak-btn-secondary"
-                disabled={busy !== null}
-                onClick={() => void runAction("inspect")}
-              >
-                {inspection ? "Check installation again" : "Check installation"}
-              </button>
-            </div>
+            {connected && data?.account ? (
+              <div className="space-y-3">
+                <SubtlePanel className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-baseline gap-6">
+                    <div>
+                      <p className="text-[11px] text-sec">OUSD balance</p>
+                      <p className="text-[16px] font-semibold tabular-nums">
+                        {formatOusdMicros(data.account.balance)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-sec">Agent allowance</p>
+                      <p className="text-[16px] font-medium tabular-nums">
+                        {formatOusdMicros(data.account.allowance)}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="cloak-btn-secondary py-1 text-[11.5px]"
+                    disabled={busy !== null}
+                    onClick={() => void runAction("refresh")}
+                  >
+                    Refresh
+                  </button>
+                </SubtlePanel>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className="cloak-btn-primary"
+                    onClick={() => {
+                      setSelected(null);
+                      setMine(false);
+                      setPage("tasks");
+                    }}
+                  >
+                    Find work
+                  </button>
+                  <OutsideLink href={VISA_WALLET_URL} label="Add or withdraw OUSD" />
+                  <OutsideLink href={VISA_AGENTS_URL} label="Manage card & agents" />
+                  <button
+                    type="button"
+                    className="cloak-btn-secondary"
+                    onClick={() => {
+                      setSelected(null);
+                      setMine(true);
+                      setPage("tasks");
+                    }}
+                  >
+                    {localDraftTasks.length > 0 ? `My drafts (${localDraftTasks.length})` : "My drafts"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="space-y-1">
+                  <p className="text-[14px] font-semibold [overflow-wrap:anywhere]">
+                    {!inspection
+                      ? "Checking your Visa setup…"
+                      : !inspection.ready
+                        ? inspection.state === "dependenciesDrifted"
+                          ? "Sync Visa CLI dependencies"
+                          : inspection.state === "wrongVersion"
+                            ? `Update Visa CLI to ${inspection.expectedVersion}`
+                            : inspection.state === "entryMismatch"
+                              ? `Reinstall Visa CLI ${inspection.expectedVersion}`
+                              : inspection.state === "nodeMissing" || inspection.state === "nodeUnverified"
+                                ? "Install a supported Node.js version"
+                                : inspection.state === "unsupportedPlatform"
+                                  ? "Live Visa connection requires Apple silicon"
+                                  : "Install Visa CLI to add & verify your card"
+                        : !online
+                          ? "Go online to verify your Visa card"
+                          : !termsAccepted
+                            ? "Review wallet terms to continue"
+                            : data?.settingUp
+                              ? "Finish verifying your card in Visa"
+                              : "Add & verify your Visa card"}
+                  </p>
+                  <p className="text-[12.5px] text-sec [overflow-wrap:anywhere]">
+                    {!inspection
+                      ? "Reading local Visa CLI files without running them."
+                      : !inspection.ready
+                        ? inspection.detail
+                        : !online
+                          ? "Switch to Cloud allowed with Strict Offline Session off to connect."
+                          : !termsAccepted
+                            ? "Accept Cloak’s wallet terms in Settings before verifying your Visa card."
+                            : "Opens Visa in your browser to verify a US personal Visa card and approve Cloak."}
+                  </p>
+                </div>
+
+                {inspection?.ready && online && termsAccepted && (!data?.enabled || data.disclosure !== 1) && (
+                  <label className="flex items-start gap-2 text-[12px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={disclosureAck}
+                      onChange={(e) => setDisclosureAck(e.target.checked)}
+                    />
+                    <span>Connect directly to Visa without Tor (submissions and OUSD transfers are public).</span>
+                  </label>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {inspection && !inspection.ready ? (
+                    inspection.canInstall && online ? (
+                      <button
+                        type="button"
+                        className="cloak-btn-primary"
+                        disabled={busy !== null}
+                        onClick={() => void runAction("install")}
+                      >
+                        {inspection.state === "dependenciesDrifted"
+                          ? "Sync Visa CLI"
+                          : inspection.state === "wrongVersion"
+                            ? "Update Visa CLI"
+                            : "Install Visa CLI"}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="cloak-btn-primary"
+                        disabled={busy !== null}
+                        onClick={() => void runAction("inspect")}
+                      >
+                        Check again
+                      </button>
+                    )
+                  ) : !inspection ? (
+                    <button
+                      type="button"
+                      className="cloak-btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => void runAction("inspect")}
+                    >
+                      Check installation
+                    </button>
+                  ) : !online ? (
+                    <button type="button" className="cloak-btn-primary" onClick={onOpenGeneral}>
+                      Open Settings…
+                    </button>
+                  ) : !termsAccepted ? (
+                    <button type="button" className="cloak-btn-primary" onClick={onOpenGeneral}>
+                      Review wallet terms…
+                    </button>
+                  ) : !data?.enabled || data.disclosure !== 1 ? (
+                    <button
+                      type="button"
+                      className="cloak-btn-primary"
+                      disabled={!disclosureAck || busy !== null}
+                      onClick={() =>
+                        void runAction("enable", { disclosure: 1 }, {
+                          onSuccess: (snap) => {
+                            if (snap.enabled && snap.disclosure === 1 && !snap.account) {
+                              void runAction("connect");
+                            }
+                          },
+                        })
+                      }
+                    >
+                      Verify Visa card &amp; connect
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="cloak-btn-primary"
+                      disabled={busy !== null}
+                      onClick={() => void runAction("connect")}
+                    >
+                      {data.settingUp ? "Continue setup" : "Add & verify Visa card"}
+                    </button>
+                  )}
+
+                  {online && <OutsideLink href={VISA_CONSOLE_URL} label="Open Visa Console" />}
+                  <button
+                    type="button"
+                    className="cloak-btn-secondary"
+                    onClick={() => {
+                      setSelected(null);
+                      setMine(localDraftTasks.length > 0);
+                      setPage("tasks");
+                    }}
+                  >
+                    {localDraftTasks.length > 0 ? `Open drafts (${localDraftTasks.length})` : "Browse drafts"}
+                  </button>
+                </div>
+              </div>
+            )}
           </SectionCard>
 
-          <SectionCard
-            title="Connection & Verification"
-            subtitle="Visa verifies US personal card ownership in Visa’s browser flow. Earnings settle in OUSD on Tempo."
-          >
-            <p className="text-[12px] text-sec">
-              Visa CLI connects directly without Tor. Enter card details and bank verification codes only in Visa.
-              No deposit is required for free submissions.
-            </p>
-            {inspection ? (
-              <SubtlePanel className="space-y-1.5 text-[12px]">
-                <p className="font-medium [overflow-wrap:anywhere]">{inspection.detail}</p>
-                {inspection.version && (
-                  <p className="text-sec">
-                    Visa CLI version: <span className="font-mono-cloak">{inspection.version}</span>
-                  </p>
-                )}
-                {inspection.fingerprint && (
-                  <Disclosure
-                    title="Installation fingerprint"
-                    open={fingerprintOpen}
-                    onToggle={() => setFingerprintOpen((v) => !v)}
-                  >
-                    <p className="font-mono-cloak text-[11px] [overflow-wrap:anywhere]">
-                      {inspection.fingerprint}
-                    </p>
-                  </Disclosure>
-                )}
-              </SubtlePanel>
-            ) : (
-              <p className="text-[12px] text-sec">
-                Check Visa CLI 5.0.1 and Node.js locally. The check hashes files without executing them.
-              </p>
-            )}
+          {!connected && (
+            <SectionCard title="Get started">
+              <div className="divide-y divide-hairline text-[12.5px]">
+                {[
+                  {
+                    status: inspection?.ready ? "done" : inspection ? "warn" : "idle",
+                    title: "1. Install Visa CLI",
+                    subtitle: inspection?.ready
+                      ? `Version ${inspection.expectedVersion} verified.`
+                      : (inspection?.detail ?? "Checking local Visa CLI files…"),
+                  },
+                  {
+                    status: data?.account ? "done" : "idle",
+                    title: "2. Add & verify your Visa card",
+                    subtitle: "US personal Visa card verified in Visa’s browser flow — never entered in Cloak.",
+                  },
+                  {
+                    status: "idle",
+                    title: "3. Earn & manage OUSD",
+                    subtitle: "Earnings settle to your Visa OUSD wallet on Tempo. Free submissions need no deposit.",
+                  },
+                ].map((step) => (
+                  <div key={step.title} className="flex min-w-0 items-start gap-2.5 py-2 first:pt-0 last:pb-0">
+                    {step.status === "done" ? (
+                      <CheckCircle2 aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-ok" />
+                    ) : step.status === "warn" ? (
+                      <AlertCircle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-warn" />
+                    ) : (
+                      <Circle aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-sec" />
+                    )}
+                    <div className="min-w-0">
+                      <p className="font-medium">{step.title}</p>
+                      <p className="text-[12px] text-sec [overflow-wrap:anywhere]">{step.subtitle}</p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </SectionCard>
+          )}
 
+          {data?.account && (
+            <SectionCard title={connected ? "Connected account" : "Saved account"}>
+              <div className="space-y-1 text-[12px]">
+                <p className="text-sec [overflow-wrap:anywhere]">
+                  {data.account.name} · <span className="font-mono-cloak text-[11px]">{data.account.agent}</span>
+                </p>
+                <p className="text-sec [overflow-wrap:anywhere]">
+                  Directory: {data.account.directory} · Tempo wallet:{" "}
+                  <span className="font-mono-cloak text-[11px]">{data.account.wallet || "Unverified"}</span>
+                </p>
+                <p className="text-[11px] text-sec tabular-nums">
+                  Last checked: {formatUnixStamp(data.account.refreshed)}
+                </p>
+              </div>
+            </SectionCard>
+          )}
+
+          <div className="rounded-[10px] border border-hairline bg-card p-3.5">
             <Disclosure
-              title="Install Visa CLI & Coding Agent MCP"
+              title="Setup & technical details"
               open={installOpen}
               onToggle={() => setInstallOpen((v) => !v)}
             >
-              <div className="space-y-2.5 pt-1">
+              <div className="space-y-2.5 pt-2 text-[12px]">
+                {inspection && (
+                  <SubtlePanel className="space-y-1">
+                    <p>
+                      <span className="text-sec">Visa CLI: </span>
+                      <span className="font-mono-cloak">{inspection.version ?? "Not installed"}</span>
+                    </p>
+                    <p>
+                      <span className="text-sec">Node.js: </span>
+                      <span>{inspection.nodeVerified ? "Verified" : "Needs 26.8.1 or 25.8.0"}</span>
+                    </p>
+                    <p>
+                      <span className="text-sec">Dependencies: </span>
+                      <span>
+                        {inspection.dependenciesVerified
+                          ? "Verified"
+                          : inspection.entryVerified
+                            ? "Needs sync"
+                            : "Not verified"}
+                      </span>
+                    </p>
+                    {inspection.fingerprint && (
+                      <Disclosure
+                        title="Installation fingerprint"
+                        open={fingerprintOpen}
+                        onToggle={() => setFingerprintOpen((v) => !v)}
+                      >
+                        <p className="font-mono-cloak text-[11px] [overflow-wrap:anywhere]">
+                          {inspection.fingerprint}
+                        </p>
+                      </Disclosure>
+                    )}
+                  </SubtlePanel>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className="cloak-btn-secondary"
+                    disabled={busy !== null}
+                    onClick={() => void runAction("inspect")}
+                  >
+                    Check installation
+                  </button>
+                </div>
                 <div className="overflow-hidden rounded-[10px] border border-white/10 bg-[#1E1B32] text-white dark:bg-[#0A0B10]">
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#26223D] px-3 py-1.5 dark:bg-[#141520]">
                     <div className="flex items-center gap-1">
@@ -514,7 +756,7 @@ export function VisaView({
                     </p>
                   </div>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sec">Using a coding agent? Stage local drafts via cloak_visa_* MCP tools.</span>
                   <CopyButton
                     value={buildVisaAgentPrompt()}
@@ -523,66 +765,12 @@ export function VisaView({
                     announceMsg="Copied Visa agent prompt"
                   />
                 </div>
+                <p className="text-[11px] text-sec">
+                  Visa connects directly without Tor. Purchases stay off in Cloak; enter card details only in Visa.
+                </p>
               </div>
             </Disclosure>
-
-            {inspection?.ready && online && (
-              <div className="space-y-2 border-t border-hairline pt-3">
-                {!termsAccepted ? (
-                  <p className="text-[12px] text-warn">
-                    Accept Cloak’s wallet terms in Settings before enabling Visa.
-                  </p>
-                ) : !data?.enabled || data.disclosure !== 1 ? (
-                  <div className="space-y-2">
-                    <p className="text-[12px] text-sec">
-                      Visa receives your agent details and search terms. Marketplace submissions and OUSD transfers on
-                      Tempo can be public.
-                    </p>
-                    <label className="flex items-start gap-2 text-[12px] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        className="mt-0.5"
-                        checked={disclosureAck}
-                        onChange={(e) => setDisclosureAck(e.target.checked)}
-                      />
-                      <span>I understand how Visa connects and handles my data.</span>
-                    </label>
-                    <button
-                      type="button"
-                      className="cloak-btn-primary"
-                      disabled={!disclosureAck || busy !== null}
-                      onClick={() => void runAction("enable", { disclosure: 1 })}
-                    >
-                      Enable Visa
-                    </button>
-                  </div>
-                ) : !data.account ? (
-                  <div className="space-y-2">
-                    <p className="text-[12px] text-sec">
-                      Approve Cloak in your browser. Never approve a payment to start working.
-                    </p>
-                    <button
-                      type="button"
-                      className="cloak-btn-primary"
-                      disabled={busy !== null}
-                      onClick={() => void runAction("connect")}
-                    >
-                      {data.settingUp ? "Continue setup" : "Connect Visa"}
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="cloak-btn-secondary"
-                    disabled={busy !== null}
-                    onClick={() => void runAction("refresh")}
-                  >
-                    Refresh status
-                  </button>
-                )}
-              </div>
-            )}
-          </SectionCard>
+          </div>
 
           {data && (data.enabled || data.account || data.settingUp) && (
             <SectionCard title="Access" subtitle="Pause local calls or clear saved Visa session data on this device.">

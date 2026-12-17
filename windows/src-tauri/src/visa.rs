@@ -20,6 +20,7 @@ use crate::{AppError, CloakRuntime, agent_home_policy, taskmarket_auth};
 
 const MAX_STAGE_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const ALLOWED_STATIC_VISA_URLS: &[&str] = &[
+    "https://app.visacli.sh",
     "https://app.visacli.sh/docs/client-integrations",
     "https://app.visacli.sh/agents",
     "https://app.visacli.sh/wallet",
@@ -60,7 +61,7 @@ fn read_stage_selections(paths: &[String]) -> Result<Vec<Value>, AppError> {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             return Err(AppError::InvalidInput("Invalid file name.".into()));
         };
-        if !meta.is_file() || name.starts_with('.') || meta.len() as usize > remaining {
+        if !meta.is_file() || name.starts_with('.') || meta.len() > remaining as u64 {
             return Err(AppError::InvalidInput(
                 "Choose ordinary non-hidden files up to 8 MB in total.".into(),
             ));
@@ -87,6 +88,7 @@ fn parse_action_command(action: &str) -> Result<Command, AppError> {
     match action {
         "state" => Ok(Command::State),
         "inspect" => Ok(Command::Inspect),
+        "install" => Ok(Command::Install),
         "enable" => Ok(Command::Enable),
         "disable" => Ok(Command::Disable),
         "disconnect" => Ok(Command::Disconnect),
@@ -120,7 +122,8 @@ pub async fn visa_action(
     window: WebviewWindow,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<Value, AppError> {
-    let command = parse_action_command(action.trim())?;
+    let trimmed_action = action.trim();
+    let command = parse_action_command(trimmed_action)?;
     if !matches!(command, Command::State | Command::Inspect) && window.label() != "main" {
         return Err(AppError::InvalidInput(
             "Visa actions are only permitted from the main Cloak window.".into(),
@@ -141,7 +144,7 @@ pub async fn visa_action(
             ));
         }
     };
-    if action == "stage_paths" {
+    if trimmed_action == "stage_paths" {
         let paths: Vec<String> = obj
             .remove("paths")
             .and_then(|v| serde_json::from_value(v).ok())
@@ -155,7 +158,8 @@ pub async fn visa_action(
 
     let external = matches!(
         command,
-        Command::Connect
+        Command::Install
+            | Command::Connect
             | Command::Refresh
             | Command::Find
             | Command::IncludeAll
@@ -236,19 +240,23 @@ pub async fn open_visa_url(
     window: WebviewWindow,
     runtime: State<'_, Arc<CloakRuntime>>,
 ) -> Result<(), AppError> {
+    let trimmed_url = url.trim();
     let cfg = runtime.door_state.config();
     if window.label() != "main"
         || cfg.effective_security_profile() != SecurityProfile::PrivateCloud
         || cfg.offline_session_enforced
-        || !is_allowed_visa_external_url(&url, agent_connected)
+        || !is_allowed_visa_external_url(trimmed_url, agent_connected)
     {
         return Err(AppError::SecurityProfileBlocked(
             "This Visa link is unavailable under the current security settings.".into(),
         ));
     }
-    window.opener().open_url(url, None::<&str>).map_err(|_| {
-        AppError::Runtime("Could not open the browser. Check your default browser.".into())
-    })
+    window
+        .opener()
+        .open_url(trimmed_url, None::<&str>)
+        .map_err(|_| {
+            AppError::Runtime("Could not open the browser. Check your default browser.".into())
+        })
 }
 
 #[cfg(test)]

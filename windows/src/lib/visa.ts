@@ -66,9 +66,26 @@ export interface VisaAccountDto {
   refreshed: number;
 }
 
+export type VisaRuntimeState =
+  | "ready"
+  | "notInstalled"
+  | "nodeMissing"
+  | "nodeUnverified"
+  | "wrongVersion"
+  | "entryMismatch"
+  | "dependenciesDrifted"
+  | "unsupportedPlatform"
+  | "error";
+
 export interface VisaInspectionDto {
+  state: VisaRuntimeState;
   version: string | null;
+  expectedVersion: string;
   fingerprint: string | null;
+  nodeVerified: boolean;
+  entryVerified: boolean;
+  dependenciesVerified: boolean;
+  canInstall: boolean;
   ready: boolean;
   detail: string;
 }
@@ -131,6 +148,7 @@ export interface VisaSnapshotDto {
   message: string | null;
 }
 
+export const VISA_CONSOLE_URL = "https://app.visacli.sh";
 export const VISA_DOCS_URL = "https://app.visacli.sh/docs/client-integrations";
 export const VISA_AGENTS_URL = "https://app.visacli.sh/agents";
 export const VISA_WALLET_URL = "https://app.visacli.sh/wallet";

@@ -44,11 +44,12 @@ pub struct Request {
     pub disclosure: Option<u32>,
 }
 
-#[derive(Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
+#[derive(Serialize, Deserialize, PartialEq, Eq, Debug, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
 pub enum Command {
     State,
     Inspect,
+    Install,
     Enable,
     Disable,
     Disconnect,
@@ -243,7 +244,10 @@ pub fn stop() {
     runtime::stop();
 }
 
-pub async fn run(request: Request, policy: impl Fn() -> bool) -> io::Result<Snapshot> {
+pub async fn run(
+    request: Request,
+    policy: impl Fn() -> bool + Send + Sync,
+) -> io::Result<Snapshot> {
     let root = default_data_dir();
     run_in(&root, request, policy).await
 }
@@ -251,7 +255,7 @@ pub async fn run(request: Request, policy: impl Fn() -> bool) -> io::Result<Snap
 pub async fn run_in(
     data_dir: &Path,
     request: Request,
-    policy: impl Fn() -> bool,
+    policy: impl Fn() -> bool + Send + Sync,
 ) -> io::Result<Snapshot> {
     let project = key(request.project);
     let allowed = || {
@@ -274,6 +278,15 @@ pub async fn run_in(
     match request.command {
         State => {}
         Inspect => inspection = Some(runtime::inspect()),
+        Install => {
+            let report = runtime::install(&request, &allowed).await?;
+            change_in(data_dir, true, |j| {
+                j.record(&project, "Visa CLI 5.0.1 installed and verified");
+                Ok(())
+            })?;
+            inspection = Some(report);
+            message = Some("Visa CLI 5.0.1 is verified. Connect to verify your Visa card.".into());
+        }
         DismissProposal => {
             let pid = request
                 .proposal_id
