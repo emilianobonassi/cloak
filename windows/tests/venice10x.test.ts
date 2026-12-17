@@ -25,10 +25,14 @@ test("VeniceAccountCreditSection gates polling on isVisible and guards on-chain 
   assert.match(creditCardSrc, /holdingsGenRef/);
   assert.match(creditCardSrc, /if\s*\(!canReachCloud\)/);
   assert.match(creditCardSrc, /setHoldings\(null\)/);
+  assert.match(creditCardSrc, /clearHoldingsError\(\)/);
   assert.doesNotMatch(creditCardSrc, /fail[- ]?closed/i);
 });
 
 test("PrivateCloudView plumbs explicit isVisible lifecycle into both VeniceAccountCreditSection mount sites", () => {
-  assert.match(privateCloudSrc, /VeniceAccountCreditSection[\s\S]*?isVisible=\{activeTab === "wallets"\}/);
-  assert.match(privateCloudSrc, /VeniceAccountCreditSection[\s\S]*?isVisible=\{activeTab === "venice"\}/);
+  assert.match(privateCloudSrc, /VeniceAccountCreditSection[\s\S]*?canReachCloud=\{!offlineSession\}[\s\S]*?isVisible=\{activeTab === "wallets"\}/);
+  assert.match(
+    privateCloudSrc,
+    /VeniceAccountCreditSection[\s\S]*?canReachCloud=\{profile === "privateCloud" && !offlineSession\}[\s\S]*?isVisible=\{activeTab === "venice"\}/,
+  );
 });

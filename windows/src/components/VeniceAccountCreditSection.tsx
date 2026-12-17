@@ -47,19 +47,25 @@ export function VeniceAccountCreditSection({
   const [watchAddr, setWatchAddr] = useLocalStorageState(WATCH_KEY, "");
   const [holdings, setHoldings] = useState<VeniceOnChainHoldingsDto | null>(null);
   const holdingsGenRef = useRef(0);
-  useEffect(() => {
-    if (!canReachCloud) {
-      holdingsGenRef.current += 1;
-      setHoldings(null);
-    }
-  }, [canReachCloud]);
   const checkHoldings = useAsyncAction(async () => {
     const c = watchAddr.trim();
     if (!isValidEvmAddress(c)) throw new Error("Paste a valid 42-character Base 0x address to check read-only VVV / sVVV / DIEM balances.");
     const gen = ++holdingsGenRef.current;
-    const next = await cloakIpc.getVeniceOnchainHoldings(c);
-    if (holdingsGenRef.current === gen) setHoldings(next);
+    try {
+      const next = await cloakIpc.getVeniceOnchainHoldings(c);
+      if (holdingsGenRef.current === gen) setHoldings(next);
+    } catch (err) {
+      if (holdingsGenRef.current === gen) throw err;
+    }
   });
+  const clearHoldingsError = checkHoldings.clearError;
+  useEffect(() => {
+    if (!canReachCloud) {
+      holdingsGenRef.current += 1;
+      setHoldings(null);
+      clearHoldingsError();
+    }
+  }, [canReachCloud, clearHoldingsError]);
   usePolling(isVisible && hasVeniceKey, 60_000, () => setNowMs(Date.now()));
   const toggle = (k: string) => setOpenDisc((p) => ({ ...p, [k]: !p[k] }));
   const countdown = fmtEpoch(credit?.apiKeyNextEpochBegins, nowMs);

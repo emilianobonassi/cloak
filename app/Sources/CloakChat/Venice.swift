@@ -220,6 +220,17 @@ public struct VeniceStop: Error, Sendable, Equatable {
     public let kind: Kind, sent: Bool, text: String
     public init(_ kind: Kind, sent: Bool, _ text: String) { self.kind = kind; self.sent = sent; self.text = text }
 
+    public var isDefinitePreCharge: Bool {
+        if !sent { return true }
+        switch kind {
+        case .key, .signIn, .keychain, .signing, .noBalance, .spendLimit, .notUSDC, .belowLeast,
+             .paymentRefused, .refused, .torExitBlocked, .gone, .tierChanged, .rateLimit:
+            return true
+        case .otherModel, .tooLong, .busy, .unreachable, .failed, .cancelled:
+            return false
+        }
+    }
+
     static func answered(_ status: Int, _ body: Data, auth: VeniceAuth?) -> VeniceStop {
         let failure = VeniceFailure(body)
         let refusedAuth: Kind = switch auth { case .key?: .key; case .wallet?: .signIn; case nil: .failed }

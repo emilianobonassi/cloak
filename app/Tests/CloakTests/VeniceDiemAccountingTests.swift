@@ -309,6 +309,47 @@ struct VeniceDiemAccountingTests {
         #expect(chatSending.contains("spendLedger.authorize(quote, policy: spendPolicy)"))
         #expect(chatSending.contains("diemCreditsMicroUSD: usage.diemCreditsMicroUSD"))
         #expect(veniceMode.contains("topUpGeneration") && veniceMode.contains("stateRevision"))
+        let clearRange = try #require(veniceMode.range(of: "func clearSensitiveState()"))
+        let clearEnd = try #require(veniceMode.range(of: "private var exchange:", range: clearRange.upperBound..<veniceMode.endIndex))
+        #expect(veniceMode[clearRange.upperBound..<clearEnd.lowerBound].contains("adding = false"))
+        #expect(veniceMode.contains("matchesUncertainTopUp(topUpGuard)"))
+        let quickBar = try String(contentsOf: root.appending(path: "Sources/RegentsCloak/App/AppDelegate+QuickBar.swift"), encoding: .utf8)
+        #expect(quickBar.contains("Door.isDefinitePreChargeFailure") && quickBar.contains("error is Keychain.Failure"))
+        #expect(quickBar.contains(".isDefinitePreCharge") && chatSending.contains("stop.isDefinitePreCharge"))
+        let reconcileRange = try #require(chatSending.range(of: "let mayHaveCharged = !stop.isDefinitePreCharge"))
+        let guardRange = try #require(
+            chatSending.range(of: "guard let self else { return }", range: reconcileRange.upperBound..<chatSending.endIndex)
+        )
+        let releaseRange = try #require(
+            chatSending.range(of: "spendLedger.release(reservationID: activeResID", range: reconcileRange.upperBound..<guardRange.lowerBound)
+        )
+        #expect(releaseRange.upperBound <= guardRange.lowerBound)
         #expect(!creditCard.localizedCaseInsensitiveContains("fail-closed") && !creditCard.localizedCaseInsensitiveContains("fail closed"))
+    }
+
+    @Test("VeniceStop.isDefinitePreCharge and Door pre-charge failures match HTTP and mid-stream boundaries")
+    func veniceStopDefinitePreChargeClassification() {
+        let preCharge: Set<VeniceStop.Kind> = [
+            .key, .signIn, .keychain, .signing, .noBalance, .spendLimit, .notUSDC, .belowLeast,
+            .paymentRefused, .refused, .torExitBlocked, .gone, .tierChanged, .rateLimit
+        ]
+        for kind in VeniceStop.Kind.allCases {
+            #expect(VeniceStop(kind, sent: false, "pre").isDefinitePreCharge)
+            #expect(VeniceStop(kind, sent: true, "post").isDefinitePreCharge == preCharge.contains(kind))
+        }
+        let keyAuth = VeniceAuth.key("sk-test")
+        for status in [401, 402, 403, 404, 429] {
+            #expect(VeniceStop.answered(status, Data(), auth: keyAuth).isDefinitePreCharge)
+        }
+        let overloaded = Data(#"{"code":"MODEL_OVERLOADED"}"#.utf8)
+        #expect(!VeniceStop.answered(429, overloaded, auth: keyAuth).isDefinitePreCharge)
+        #expect(!VeniceStop.answered(503, Data(), auth: keyAuth).isDefinitePreCharge)
+        #expect(!VeniceStop.midway(.overloaded).isDefinitePreCharge)
+        #expect(!VeniceStop.midway(.tooManyTokens).isDefinitePreCharge)
+        #expect(!VeniceStop.midway(.contextLength).isDefinitePreCharge)
+        #expect(!VeniceStop.midway(nil).isDefinitePreCharge)
+        for (status, code) in [(403, "wallet_terms_required"), (403, "network_not_allowed"), (402, "venice_topup_pending"), (402, "no_wallet")] {
+            #expect(Door.isDefinitePreChargeFailure(CloakDoor.Failure(status, code, "pre")))
+        }
     }
 }

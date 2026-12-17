@@ -394,11 +394,12 @@ extension Chat {
         let identity = identity(of: id)
         let pays = wire.venice?.pays ?? settings.venicePays
         let modelID = wire.venice?.model
+        let cachedModel = modelID.flatMap { target in veniceMode.models?.first { $0.id == target } }
         let spendLedger = AppDelegate.current?.spendLedger
         let spendPolicy = AppSettings.spendPolicy(in: .standard)
         let estMaxMicroUSD: UInt64 = {
             let cap = spendPolicy.enabled ? min(spendPolicy.perCallLimitMicroUSD, 50_000) : 50_000
-            guard let modelID, let m = veniceMode.models?.first(where: { $0.id == modelID }) else { return cap }
+            guard let m = cachedModel else { return cap }
             let wireMsgs = CloudRequestInspector.wireMessages(from: wire, targetTurn: turn)
             let est = CloudCostEstimate.estimate(
                 wireMessages: wireMsgs, inputPerMillionUSD: m.input, outputPerMillionUSD: m.output,
@@ -406,7 +407,7 @@ extension Chat {
             )
             return max(1, est.estimatedReplyHighMicroUSD ?? cap)
         }()
-        runSendTask(turn) {
+        runSendTask(turn) { [weak self] in
             var reservationID: UUID?
             if let spendLedger {
                 let net: PaymentNetwork.ID? = pays == .key ? nil : .base
@@ -424,30 +425,29 @@ extension Chat {
                 switch await spendLedger.authorize(quote, policy: spendPolicy) {
                 case .approved(let resID): reservationID = resID
                 case .idempotentReplay:
-                    self.finish(turn, in: id, .failure(.venice(VeniceStop(.failed, sent: false, "Duplicate Venice authorization."))))
+                    self?.finish(turn, in: id, .failure(.venice(VeniceStop(.failed, sent: false, "Duplicate Venice authorization."))))
                     return
                 case .rejected(let reason):
                     await AppDelegate.current?.door.refreshSpendSnapshot()
-                    self.finish(turn, in: id, .failure(.venice(VeniceStop(.spendLimit, sent: false, reason.message))))
+                    self?.finish(turn, in: id, .failure(.venice(VeniceStop(.spendLimit, sent: false, reason.message))))
                     return
                 }
             }
-            if Task.isCancelled {
+            guard let owner = self, !Task.isCancelled else {
                 if let spendLedger, let resID = reservationID {
                     await spendLedger.release(reservationID: resID, failed: false)
                     await AppDelegate.current?.door.refreshSpendSnapshot()
                 }
-                self.sent(turn, in: id, answer: nil, tokens: nil)
+                self?.sent(turn, in: id, answer: nil, tokens: nil)
                 return
             }
             let activeResID = reservationID
             let mapArg = restoreMap.isEmpty ? nil : restoreMap
-            self.veniceMode.send(turn, in: wire, identity: identity, restoreMap: mapArg) { [weak self] result in
-                guard let self else { return }
+            owner.veniceMode.send(turn, in: wire, identity: identity, restoreMap: mapArg) { [weak self] result in
                 switch result {
                 case .success(let answer):
-                    let tokens = Self.makeTokens(prompt: answer.promptTokens, answer: answer.answerTokens)
-                    let matchedModel = modelID.flatMap { target in self.veniceMode.models?.first { $0.id == target } }
+                    let liveModel = modelID.flatMap { target in self?.veniceMode.models?.first { $0.id == target } }
+                    let matchedModel = liveModel ?? cachedModel
                     let usage = CloudUsageReceipt.forVeniceCompletion(
                         pays: pays, usageCost: answer.usageCost,
                         promptTokens: answer.promptTokens, answerTokens: answer.answerTokens,
@@ -469,11 +469,14 @@ extension Chat {
                             await AppDelegate.current?.door.refreshSpendSnapshot()
                         }
                     }
+                    guard let self else { return }
+                    let tokens = Self.makeTokens(prompt: answer.promptTokens, answer: answer.answerTokens)
                     self.completeTurn(turn, in: id, rawText: answer.text, restoreMap: restoreMap, tokens: tokens, usage: usage)
                 case .failure(let stop):
+                    let mayHaveCharged = !stop.isDefinitePreCharge
                     if let spendLedger, let activeResID {
                         Task {
-                            if stop.sent {
+                            if mayHaveCharged {
                                 await spendLedger.markAmbiguous(reservationID: activeResID)
                             } else {
                                 await spendLedger.release(reservationID: activeResID, failed: true)
@@ -481,7 +484,8 @@ extension Chat {
                             await AppDelegate.current?.door.refreshSpendSnapshot()
                         }
                     }
-                    if stop.sent { self.applyUsageReceipt(.unresolvedVenice(pays: pays, reason: stop.kind.title), for: turn) }
+                    guard let self else { return }
+                    if mayHaveCharged { self.applyUsageReceipt(.unresolvedVenice(pays: pays, reason: stop.kind.title), for: turn) }
                     self.finish(turn, in: id, .failure(.venice(stop)))
                 }
             }

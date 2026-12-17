@@ -357,7 +357,7 @@ export function PrivateCloudView({
                   {profile === "privateCloud" && state.venicePays === "key" && creds?.hasVeniceKey && (
                     <section className="cloak-card p-4">
                       <VeniceAccountCreditSection
-                        hasVeniceKey canReachCloud isVisible={activeTab === "wallets"}
+                        hasVeniceKey canReachCloud={!offlineSession} isVisible={activeTab === "wallets"}
                         credit={veniceCredit} refreshing={refreshBalAct.busy} onRefresh={() => void refreshBalances()}
                       />
                     </section>
@@ -497,7 +497,8 @@ export function PrivateCloudView({
               {torGate(profile === "privateCloud" && fw.tokenTor, "Tor routing is enabled for Venice, but Tor is currently stopped.")}
               <ProviderApiKeyForm id="venice-api-key-input" label="Venice API key" hasKey={Boolean(creds?.hasVeniceKey)} onSave={(k) => saveProviderKey("venice", k)} onClear={() => saveProviderKey("venice", null)} extra={<RefreshButton busy={veniceTestAct.busy} disabled={profile !== "privateCloud"} label="Test Key" busyLabel="Testing…" onClick={() => void veniceTestAct.run()} />} />
               <VeniceAccountCreditSection
-                hasVeniceKey={Boolean(creds?.hasVeniceKey)} canReachCloud={profile === "privateCloud"} isVisible={activeTab === "venice"}
+                hasVeniceKey={Boolean(creds?.hasVeniceKey)}
+                canReachCloud={profile === "privateCloud" && !offlineSession} isVisible={activeTab === "venice"}
                 credit={veniceCredit} refreshing={refreshBalAct.busy}
                 veniceWalletAddress={wallets.find((w) => w.kind === "venice")?.address ?? null} onRefresh={() => void refreshBalances()}
               />

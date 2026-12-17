@@ -73,6 +73,11 @@ final class VeniceMode: EVMWalletMode {
 
     private func setUncertainTopUp(_ value: VeniceTopUpGuard?) { uncertainTopUp = value; settings.veniceUncertainTopUp = value }
 
+    private func matchesUncertainTopUp(_ target: VeniceTopUpGuard) -> Bool {
+        guard let cur = uncertainTopUp else { return false }
+        return cur.address == target.address && cur.amount == target.amount && cur.expiresAt == target.expiresAt
+    }
+
     var running: Bool { settings.effectiveSecurityProfile.allowsTokenInference && (settings.venicePays == .key || settings.walletTermsAccepted) && (!settings.tokenTor || supervisor.phase == .running) }
     var working: Int { reading + (adding ? 1 : 0) + (presence == .creating ? 1 : 0) }
 
@@ -105,6 +110,7 @@ final class VeniceMode: EVMWalletMode {
         keyAccountGeneration &+= 1
         holdingsGeneration &+= 1
         topUpGeneration &+= 1
+        adding = false
         stateRevision &+= 1
         for byPress in tasks.values { for t in byPress.values { t.cancel() } }
         tasks.removeAll()
@@ -411,23 +417,25 @@ final class VeniceMode: EVMWalletMode {
             let result = try await liveVenice.topUp(amount, on: liveTerms, by: liveWalletSigner) { [weak self] in
                 await MainActor.run {
                     signed = true
-                    self?.setUncertainTopUp(topUpGuard)
+                    if let self, self.topUpGeneration == gen || self.uncertainTopUp == nil {
+                        self.setUncertainTopUp(topUpGuard)
+                    }
                 }
             }
             guard topUpGeneration == gen, !Task.isCancelled else {
-                setUncertainTopUp(nil)
+                if matchesUncertainTopUp(topUpGuard) { setUncertainTopUp(nil) }
                 return
             }
             added = result
-            setUncertainTopUp(nil)
+            if matchesUncertainTopUp(topUpGuard) { setUncertainTopUp(nil) }
             credit = VeniceAccount(usd: result.balance, diem: credit?.diem, canSpend: true, checkedAt: .now)
             accountStop = nil
             stateRevision &+= 1
             await refreshBalances()
         } catch {
             if !error.sent || error.kind == .paymentRefused {
-                if signed { setUncertainTopUp(nil) }
-            } else if !signed {
+                if signed, matchesUncertainTopUp(topUpGuard) { setUncertainTopUp(nil) }
+            } else if !signed, topUpGeneration == gen || uncertainTopUp == nil {
                 setUncertainTopUp(topUpGuard)
             }
             guard topUpGeneration == gen, !Task.isCancelled else { return }

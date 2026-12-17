@@ -138,7 +138,11 @@ extension AppDelegate {
                     do {
                         (responseData, usageReceipt) = try await self.completeQuickBarCloud(provider: provider, payload: payload, settings: settings, surplusMaxTurnCapMicroUSD: surplusCap, spendPolicy: spendPolicy)
                     } catch {
-                        let preCharge = (error as? NearStop).map { !$0.sent } ?? (error as? VeniceStop).map { !$0.sent } ?? (error as? SurplusStop).map { !$0.sent } ?? false
+                        let preCharge = (error as? NearStop).map { !$0.sent }
+                            ?? (error as? VeniceStop).map(\.isDefinitePreCharge)
+                            ?? (error as? SurplusStop).map { !$0.sent }
+                            ?? (error as? CloakDoor.Failure).map(Door.isDefinitePreChargeFailure)
+                            ?? (error is Keychain.Failure)
                         if preCharge { await spendLedger.release(reservationID: reservationID, failed: true) } else { await spendLedger.markAmbiguous(reservationID: reservationID) }
                         await self.door.refreshSpendSnapshot(); throw error
                     }
