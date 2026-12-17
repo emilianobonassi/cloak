@@ -757,6 +757,8 @@ impl WorkspaceWindow {
                             .settings_hidden_spheres(cx)
                             .contains(CloakSphere::Regents.id());
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
@@ -770,10 +772,9 @@ impl WorkspaceWindow {
                                             this.finish_onboarding(
                                                 true,
                                                 None,
-                                                Some(CloakDestination::Regents {
-                                                    sub: RegentsSubRoute::Companion,
-                                                    item_id: None,
-                                                }),
+                                                Some(CloakDestination::regents(
+                                                    RegentsSubRoute::Companion,
+                                                )),
                                                 window,
                                                 cx,
                                             );
@@ -994,6 +995,8 @@ impl WorkspaceWindow {
                     )
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .max_w_full()
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
@@ -1007,10 +1010,9 @@ impl WorkspaceWindow {
                                             this.finish_onboarding(
                                                 true,
                                                 None,
-                                                Some(CloakDestination::Regents {
-                                                    sub: RegentsSubRoute::Companion,
-                                                    item_id: None,
-                                                }),
+                                                Some(CloakDestination::regents(
+                                                    RegentsSubRoute::Companion,
+                                                )),
                                                 window,
                                                 cx,
                                             );

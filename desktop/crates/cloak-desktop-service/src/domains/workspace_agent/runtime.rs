@@ -770,12 +770,23 @@ struct ApprovedLocalEnginePref {
 /// `http://localhost:<port>`, or `http://[::1]:<port>`), stripping trailing `/` and an optional
 /// single trailing `/v1` suffix while rejecting any other path, credentials, query, or fragment.
 pub(super) fn normalize_strict_loopback_origin(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let normalized = match trimmed.strip_suffix("/v1") {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(char::is_control) || trimmed.contains('\\') {
+        return None;
+    }
+    let stripped = trimmed.trim_end_matches('/');
+    let normalized = match stripped.strip_suffix("/v1") {
         Some(base) if !base.ends_with('/') => base,
         Some(_) => return None,
-        None => trimmed,
+        None => stripped,
     };
+    let raw_authority = normalized
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .map(|_| &normalized[7..])?;
+    if raw_authority.is_empty() || raw_authority.contains(['/', '?', '#', '@']) {
+        return None;
+    }
     let canon = canonicalize_loopback_to_numeric(normalized)?;
     if !is_strict_loopback_endpoint(&canon) {
         return None;

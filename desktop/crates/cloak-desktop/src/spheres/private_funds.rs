@@ -784,17 +784,9 @@ fn native_unit_decimals(unit: &str) -> Option<u8> {
 }
 
 fn mentions_native_unit(display: &str) -> bool {
-    display.split_whitespace().any(|tok| {
-        let clean = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if native_unit_decimals(clean).is_some() {
-            return true;
-        }
-        let suffix_start = clean
-            .char_indices()
-            .rfind(|(_, c)| !c.is_ascii_alphabetic())
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        suffix_start > 0 && native_unit_decimals(&clean[suffix_start..]).is_some()
-    })
+    display
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| native_unit_decimals(word).is_some())
 }
 
 fn parse_native_wei_from_display(display: &str) -> Option<String> {

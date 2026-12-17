@@ -108,10 +108,6 @@ if [ -n "${CLOAK_HANDOFF_BIN:-}" ] && [ ! -f "$CLOAK_HANDOFF_BIN" ]; then
   echo "error: CLOAK_HANDOFF_BIN points to missing file '$CLOAK_HANDOFF_BIN'" >&2
   exit 1
 fi
-if [ -n "${CLOAK_WALLET_BIN:-}" ] && [ ! -f "$CLOAK_WALLET_BIN" ]; then
-  echo "error: CLOAK_WALLET_BIN points to missing file '$CLOAK_WALLET_BIN'" >&2
-  exit 1
-fi
 if [ -n "${CLOAK_WEB_TOOLS_DIR:-}" ]; then
   if [ ! -f "$CLOAK_WEB_TOOLS_DIR/cloak-web" ] || [ ! -f "$CLOAK_WEB_TOOLS_DIR/firecrawl-local" ]; then
     echo "error: CLOAK_WEB_TOOLS_DIR must contain both cloak-web and firecrawl-local ('$CLOAK_WEB_TOOLS_DIR')" >&2
@@ -123,6 +119,49 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/cloak-gpui-swarm-target}"
 WALLET_TARGET_DIR="${CLOAK_WALLET_TARGET_DIR:-/tmp/cloak-gpui-wallet-target}"
 BUILD_LOCK="${CLOAK_GPUI_BUILD_LOCK:-/tmp/cloak-gpui-build.lock}"
 TOOLCHAIN="${CLOAK_GPUI_TOOLCHAIN:-1.100.1}"
+
+BUNDLE_WALLET=0
+WALLET_REQUIRED=0
+WALLET_STATUS="pending"
+if [ "$WALLET_MODE" = "no" ]; then
+  WALLET_STATUS="skipped (--no-wallet)"
+elif [ "$WALLET_MODE" = "auto" ] && [ "$SKIP_WALLET" = "1" ]; then
+  WALLET_STATUS="skipped (CLOAK_SKIP_WALLET=1)"
+elif [ -n "${CLOAK_WALLET_BIN:-}" ]; then
+  BUNDLE_WALLET=1
+  WALLET_REQUIRED=1
+elif [ "$WALLET_MODE" = "with" ]; then
+  BUNDLE_WALLET=1
+  WALLET_REQUIRED=1
+elif [ "$BUNDLE_HELPERS" -eq 0 ]; then
+  WALLET_STATUS="skipped (--no-helpers)"
+elif [ "$BUILD_PROFILE" = "release" ]; then
+  BUNDLE_WALLET=1
+  WALLET_REQUIRED=0
+else
+  WALLET_STATUS="skipped (--debug; pass --with-wallet or set CLOAK_WALLET_BIN)"
+fi
+
+if [ "$BUNDLE_WALLET" -eq 1 ]; then
+  if [ -n "${CLOAK_WALLET_BIN:-}" ]; then
+    if [ ! -f "$CLOAK_WALLET_BIN" ]; then
+      echo "error: CLOAK_WALLET_BIN points to missing file '$CLOAK_WALLET_BIN'" >&2
+      exit 1
+    fi
+  else
+    WALLET_TARGET_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$WALLET_TARGET_DIR")"
+    CARGO_TARGET_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$CARGO_TARGET_DIR")"
+    DESKTOP_TARGET_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$ROOT/desktop/target")"
+    if [ "$WALLET_TARGET_REAL" = "$CARGO_TARGET_REAL" ]; then
+      echo "error: CLOAK_WALLET_TARGET_DIR must differ from CARGO_TARGET_DIR ('$CARGO_TARGET_DIR')" >&2
+      exit 1
+    fi
+    if [ "$WALLET_TARGET_REAL" = "$DESKTOP_TARGET_REAL" ]; then
+      echo "error: CLOAK_WALLET_TARGET_DIR must not point to '$ROOT/desktop/target'" >&2
+      exit 1
+    fi
+  fi
+fi
 
 if [ -z "${RUSTC_WRAPPER+x}" ] && command -v sccache >/dev/null 2>&1; then
   export RUSTC_WRAPPER=sccache
@@ -228,7 +267,6 @@ HANDOFF_STATUS="skipped (--no-helpers)"
 DICTATE_STATUS="skipped (--no-helpers)"
 CHECK_HOST_STATUS="skipped (--no-helpers)"
 WEB_TOOLS_STATUS="skipped (--no-helpers)"
-WALLET_STATUS="skipped (--no-helpers)"
 
 # Discover signing identity before staging optional helpers so web-tools/build.py
 # receives --codesign-identity when building with a Developer ID certificate.
@@ -425,27 +463,6 @@ fi
 # Build or stage custody wallet sidecar (`cloak-wallet`) into Contents/Helpers/cloak-wallet.
 # Uses its own target dir and `env -u RUSTUP_TOOLCHAIN` so wallet/rust-toolchain.toml (1.97.1)
 # never mixes artifacts into CARGO_TARGET_DIR (1.100.1).
-BUNDLE_WALLET=0
-WALLET_REQUIRED=0
-if [ "$WALLET_MODE" = "no" ]; then
-  WALLET_STATUS="skipped (--no-wallet)"
-elif [ "$WALLET_MODE" = "auto" ] && [ "$SKIP_WALLET" = "1" ]; then
-  WALLET_STATUS="skipped (CLOAK_SKIP_WALLET=1)"
-elif [ -n "${CLOAK_WALLET_BIN:-}" ]; then
-  BUNDLE_WALLET=1
-  WALLET_REQUIRED=1
-elif [ "$WALLET_MODE" = "with" ]; then
-  BUNDLE_WALLET=1
-  WALLET_REQUIRED=1
-elif [ "$BUNDLE_HELPERS" -eq 0 ]; then
-  WALLET_STATUS="skipped (--no-helpers)"
-elif [ "$BUILD_PROFILE" = "release" ]; then
-  BUNDLE_WALLET=1
-  WALLET_REQUIRED=0
-else
-  WALLET_STATUS="skipped (--debug; pass --with-wallet or set CLOAK_WALLET_BIN)"
-fi
-
 WALLET_CANDIDATE=""
 if [ "$BUNDLE_WALLET" -eq 1 ]; then
   if [ -n "${CLOAK_WALLET_BIN:-}" ]; then
@@ -459,10 +476,6 @@ if [ "$BUNDLE_WALLET" -eq 1 ]; then
     WALLET_STATUS="skipped (wallet/Cargo.toml not found)"
     echo "warning: $WALLET_STATUS" >&2
   else
-    if [ "$WALLET_TARGET_DIR" = "$CARGO_TARGET_DIR" ]; then
-      echo "error: CLOAK_WALLET_TARGET_DIR must differ from CARGO_TARGET_DIR ('$CARGO_TARGET_DIR')" >&2
-      exit 1
-    fi
     WALLET_TOOLCHAIN=""
     if [ -f "$ROOT/wallet/rust-toolchain.toml" ]; then
       WALLET_TOOLCHAIN="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
@@ -470,7 +483,8 @@ if [ "$BUNDLE_WALLET" -eq 1 ]; then
     fi
     WALLET_TOOLCHAIN="${WALLET_TOOLCHAIN:-1.97.1}"
     if ! command -v rustup >/dev/null 2>&1 ||
-       ! rustup toolchain list 2>/dev/null | grep -q "^${WALLET_TOOLCHAIN}"; then
+       ! rustup toolchain list 2>/dev/null | awk -v tc="$WALLET_TOOLCHAIN" \
+         '{t=$1} t==tc || index(t, tc "-")==1 {found=1} END{exit !found}'; then
       if [ "$WALLET_REQUIRED" -eq 1 ]; then
         echo "error: rustup toolchain '${WALLET_TOOLCHAIN}' is required for cloak-wallet (--with-wallet)" >&2
         exit 1

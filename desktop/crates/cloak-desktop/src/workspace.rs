@@ -720,7 +720,9 @@ impl WorkspaceWindow {
             TrayAction::OpenCloak => activate_window(window, cx),
             TrayAction::OpenChat => {
                 activate_window(window, cx);
-                self.execute_tray_action(TrayMenuAction::ShowChat, window, cx);
+                if !self.onboarding.modal_open {
+                    self.execute_tray_action(TrayMenuAction::ShowChat, window, cx);
+                }
             }
             TrayAction::ToggleDoor => {
                 if self.onboarding.modal_open {

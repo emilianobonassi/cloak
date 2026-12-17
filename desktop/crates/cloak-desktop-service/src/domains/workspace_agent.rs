@@ -1231,6 +1231,7 @@ fn apply_local_models_cache_locked(
     wa: &mut WorkspaceAgentState,
     expected_gen: u64,
     computed: &ComputedLocalModelsCache,
+    fill_active_thread: bool,
 ) -> bool {
     if wa.local_models_refresh_gen != expected_gen {
         return false;
@@ -1251,7 +1252,7 @@ fn apply_local_models_cache_locked(
     wa.cached_local_models = Arc::clone(&computed.picker);
     wa.cached_missing_local_model = computed.missing;
     wa.cached_missing_model_guidance = computed.guidance.clone();
-    let thread_filled = wa.fill_untouched_empty_local_thread();
+    let thread_filled = fill_active_thread && wa.fill_untouched_empty_local_thread();
     changed || thread_filled
 }
 
@@ -1267,7 +1268,8 @@ pub(crate) fn refresh_local_models_from_weak(inner: &Weak<Mutex<ServiceInner>>) 
     };
     let computed = compute_local_models_cache_off_lock(&inputs);
     let mut g = arc.lock().expect("service lock");
-    if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed) {
+    if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed, true)
+    {
         broadcast_workspace_update(&mut g, None);
     }
 }
@@ -2710,10 +2712,22 @@ impl DesktopService {
     /// cached `Arc<[LocalPickerModel]>` atomically if generation still matches, and notifies
     /// subscribers ONLY when the projection actually changed.
     pub(crate) fn refresh_local_models_off_lock(&self) -> Vec<ResolvedLocalModel> {
+        self.refresh_local_models_off_lock_inner(true)
+    }
+
+    fn refresh_local_models_off_lock_inner(
+        &self,
+        fill_active_thread: bool,
+    ) -> Vec<ResolvedLocalModel> {
         let inputs = capture_local_models_inputs(&self.lock_inner());
         let computed = compute_local_models_cache_off_lock(&inputs);
         let mut g = self.lock_inner();
-        if apply_local_models_cache_locked(&mut g.workspace_agent, inputs.refresh_gen, &computed) {
+        if apply_local_models_cache_locked(
+            &mut g.workspace_agent,
+            inputs.refresh_gen,
+            &computed,
+            fill_active_thread,
+        ) {
             broadcast_workspace_update(&mut g, None);
         }
         computed.resolved
@@ -3789,7 +3803,8 @@ impl DesktopService {
                 broadcast_workspace_update(&mut g, Some(tid.to_owned()));
             }
         }
-        let _ = self.refresh_local_models_off_lock();
+        // Refresh catalog projection without auto-filling an unrelated/deleted/locked active thread.
+        let _ = self.refresh_local_models_off_lock_inner(false);
         Ok(self.workspace_agent_snapshot())
     }
 
