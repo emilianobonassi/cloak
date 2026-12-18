@@ -902,7 +902,7 @@ pub struct SettingsTransient {
     pub(super) live_host_filter: Option<String>,
     pub recording_shortcut_id: Option<String>,
     pub shortcut_error: Option<String>,
-    pub last_notification_test: Option<String>,
+    pub last_notification_test: Option<(&'static str, String)>,
     pub test_notif_seq: u64,
     pub verified_bundle: Option<VerifiedBundleSummary>,
     pub door_port_error: Option<String>,
@@ -912,8 +912,7 @@ pub struct SettingsTransient {
     pub show_technical: bool,
     pub(super) verification: super::verification::Verification,
     pub(super) show_commands: bool,
-    #[cfg(target_os = "macos")]
-    pub(super) login_item: cloak_platform::macos::LoginItem,
+    pub(super) login_item: cloak_platform::LoginItem,
     pub pack_notice: Option<String>,
     pub expanded_packs: BTreeSet<RuntimePackGroup>,
     pub migration_sim_locked: bool,

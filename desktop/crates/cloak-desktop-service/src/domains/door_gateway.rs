@@ -679,12 +679,12 @@ pub(crate) fn discover_live_tor_proxy(
     None
 }
 
-fn parse_loopback_socks_addr(url: &str) -> Result<SocketAddr, String> {
+fn parse_loopback_socks_addr(url: &str, label: &str) -> Result<SocketAddr, String> {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("socks5h://")
         .or_else(|| trimmed.strip_prefix("socks5://"))
-        .ok_or_else(|| format!("Tor proxy endpoint '{trimmed}' must use socks5 or socks5h."))?;
+        .ok_or_else(|| format!("{label} proxy endpoint '{trimmed}' must use socks5 or socks5h."))?;
     let authority = rest.split('/').next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
     let addr = if let Ok(sa) = host_port.parse::<SocketAddr>() {
@@ -696,11 +696,13 @@ fn parse_loopback_socks_addr(url: &str) -> Result<SocketAddr, String> {
             .parse::<u16>()
             .ok()
             .filter(|&p| p > 0)
-            .ok_or_else(|| format!("Tor proxy endpoint '{host_port}' is missing a valid port."))?;
+            .ok_or_else(|| {
+                format!("{label} proxy endpoint '{host_port}' is missing a valid port.")
+            })?;
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
     } else {
         return Err(format!(
-            "Tor proxy endpoint '{host_port}' is not a valid loopback address."
+            "{label} proxy endpoint '{host_port}' is not a valid loopback address."
         ));
     };
     if !addr.ip().is_loopback() || addr.port() == 0 {
@@ -715,16 +717,19 @@ fn probe_tor_raw_reachable_sync(raw: &str) -> bool {
         let p = Path::new(sock_path);
         return is_non_symlink_unix_socket(p) && UnixStream::connect(p).is_ok();
     }
-    let Ok(addr) = parse_loopback_socks_addr(raw) else {
+    let Ok(addr) = parse_loopback_socks_addr(raw, "Tor") else {
         return false;
     };
     TcpStream::connect_timeout(&addr, TOR_CONNECT_TIMEOUT).is_ok()
 }
 
-fn resolve_tor_socket_addr(proxy: &str) -> Result<(TorSocksResolver, SocketAddr), String> {
+pub(super) fn resolve_tor_socket_addr(
+    proxy: &str,
+    label: &str,
+) -> Result<(TorSocksResolver, SocketAddr), String> {
     let resolver = TorSocksResolver::new(Some(proxy.to_owned()));
     let url = resolver.resolve_proxy_url("Managed Tor SOCKS5 proxy is not active.")?;
-    let addr = parse_loopback_socks_addr(&url)?;
+    let addr = parse_loopback_socks_addr(&url, label)?;
     Ok((resolver, addr))
 }
 
@@ -1228,6 +1233,8 @@ impl DoorGatewayRuntime {
         Some(was != reachable)
     }
 
+    /// Discovers a genuinely live managed Tor SOCKS5 proxy (TCP or Unix socket).
+    /// Unconditionally returns `None` when `tor_available == false` and NEVER hardcodes port `9050`.
     fn refresh_tor_probe_sync(&self) -> Option<(u64, String)> {
         let generation = self.live_tor_generation(&lock_unpoison(&self.state))?;
         let raw = self.discover_tor_proxy();
@@ -1303,7 +1310,7 @@ impl DoorGatewayRuntime {
         }
         // The bridge must be started on Tokio. Keep socket work outside the state lock.
         let _enter = self.runtime_handle.enter();
-        let result = resolve_tor_socket_addr(raw);
+        let result = resolve_tor_socket_addr(raw, "Tor");
         let st = lock_unpoison(&self.state);
         if self.live_tor_generation(&st) != Some(generation) {
             return None;
@@ -2118,6 +2125,11 @@ fn gateway_data_dir(g: &ServiceInner) -> &Path {
         .unwrap_or(&g.workspace_agent.workspace_root)
 }
 
+pub enum ConnectedActivity {
+    Request(ActivityEntryDto),
+    Permission(cloak_core::PermissionAuditEntry),
+}
+
 impl DesktopService {
     pub(crate) fn door_spend_sink(&self) -> Option<DoorState> {
         self.lock_inner()
@@ -2255,6 +2267,16 @@ impl DesktopService {
             .is_some_and(|ro| ro != gateway_data_dir(&g))
     }
 
+    pub fn unload_local_models(&self) -> bool {
+        let rt = self.door_rt();
+        let model = Arc::clone(&self.lock_inner().workspace_agent.managed_llama);
+        let loaded = model.status().running || rt.rewriter_worker.status().running;
+        rt.stop_rewriter_worker();
+        model.stop();
+        self.refresh_local_models_off_lock();
+        self.voice_unload_if_idle(Duration::ZERO) || loaded
+    }
+
     pub fn running_model_worker(&self) -> Option<String> {
         let worker = self.lock_inner().workspace_agent.managed_llama.status();
         worker
@@ -2303,6 +2325,43 @@ impl DesktopService {
         }
         let rt = g.door_gateway.get().expect("door gateway initialized");
         Ok(rt.door_state.list_recent_activity())
+    }
+
+    pub fn list_unified_activity(
+        &self,
+        expected_generation: u64,
+    ) -> Result<Vec<ConnectedActivity>, ServiceError> {
+        use cloak_core::app_platform::{DEFAULT_JOURNAL_MAX_BYTES, read_bounded_json};
+        use cloak_core::{PermissionAuditEntry, redact_diagnostic_text};
+        use std::cmp::Reverse;
+
+        let path = self.data_dir().join("permissions/audit.json");
+        let audit: Vec<PermissionAuditEntry> = read_bounded_json(&path, DEFAULT_JOURNAL_MAX_BYTES)
+            .map_err(|_| ServiceError::ExecutionBlocked("Cannot read activity.".into()))?
+            .unwrap_or_default();
+        let mut rows = Vec::new();
+        for mut event in self.door_recent_activity(expected_generation)? {
+            event.app_name = redact_diagnostic_text(&event.app_name);
+            event.model = None;
+            event.summary = format!("HTTP {} · {} ms", event.status_code, event.duration_ms);
+            rows.push(ConnectedActivity::Request(event));
+        }
+        for mut event in audit {
+            event.app_name = redact_diagnostic_text(&event.app_name);
+            event.detail = redact_diagnostic_text(&event.detail);
+            rows.push(ConnectedActivity::Permission(event));
+        }
+        rows.sort_by_key(|row| match row {
+            ConnectedActivity::Request(event) => Reverse(event.timestamp),
+            ConnectedActivity::Permission(event) => Reverse(event.timestamp),
+        });
+        let mut seen = std::collections::HashSet::new();
+        rows.retain(|row| match row {
+            ConnectedActivity::Request(event) => seen.insert(("door", event.id)),
+            ConnectedActivity::Permission(event) => seen.insert(("permission", event.id)),
+        });
+        rows.truncate(120);
+        Ok(rows)
     }
 
     /// Returns a cloned snapshot of the active `CloakDoor` spend policy.
@@ -2503,6 +2562,8 @@ impl DesktopService {
             let need_server_reconcile = cfg.restart
                 || paused_changed.is_some()
                 || cfg.enabled.is_some_and(|enabled| enabled != st.enabled)
+                || (st.bind_error.is_some()
+                    && (cfg.enabled == Some(true) || cfg.paused == Some(false)))
                 || cfg
                     .port
                     .is_some_and(|port| port != st.configured_port || !st.running);

@@ -252,13 +252,13 @@ pub(crate) struct RecipePreviewResult {
 
 // Keep nonstandard defaults beside their fields so a new field only needs one declaration.
 macro_rules! local_ui_state {
-    ($(pub $field:ident: $ty:ty $(= $initial:expr)?,)*) => {
+    ($name:ident, $($vis:vis $field:ident: $ty:ty $(= $initial:expr)?,)*) => {
         /// Per-window UI state entity for `CloakSphere::Local`.
-        pub(crate) struct LocalUiState {
-            $(pub $field: $ty,)*
+        pub(crate) struct $name {
+            $($vis $field: $ty,)*
         }
 
-        impl Default for LocalUiState {
+        impl Default for $name {
             fn default() -> Self {
                 Self {
                     $($field: local_ui_state!(@init $($initial)?),)*
@@ -269,8 +269,10 @@ macro_rules! local_ui_state {
     (@init $initial:expr) => { $initial };
     (@init) => { Default::default() };
 }
+pub(super) use local_ui_state;
 
 local_ui_state! {
+    LocalUiState,
     pub bound_window_id: Option<WindowId>,
     pub _window_close_sub: Option<Subscription>,
     pub _app_quit_sub: Option<Subscription>,
@@ -326,6 +328,9 @@ local_ui_state! {
     pub model_category: ModelCategoryTab = ModelCategoryTab::EverydayAgentic,
     pub studio_tab: StudioToolTab = StudioToolTab::StudioInspector,
     pub selected_model_id: Option<String>,
+    pub override_gen: u64,
+    pub override_notice: Option<String>,
+    pub fixture_revealer: Option<fn(&std::process::Command) -> bool>,
     pub blocked_download_label: Option<String>,
     pub active_download: Option<ActiveModelDownload>,
     pub local_models_dir_scanned: bool,
@@ -428,7 +433,10 @@ local_ui_state! {
     pub recipes_last_policy_epoch: u64,
 
     // Voice & Media
-    pub voice_translate_pair: &'static str = "English -> Spanish (offline)",
+    pub voice_translate_pair: (&'static str, &'static str) = ("English", "Spanish"),
+    pub translation_gen: u64,
+    pub translating: bool,
+    pub translation: Option<String>,
     pub media_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
 
     // Inbox, AI Profile (Onefold v0.2.3), Memory & Projects
@@ -615,8 +623,17 @@ impl LocalUiState {
         self.website_search_hits.clear();
     }
 
+    pub fn reset_translation(&mut self) {
+        self.translation_gen = self.translation_gen.saturating_add(1);
+        self.translating = false;
+        self.translation = None;
+    }
+
     pub fn on_session_locked(&mut self) {
         self.memory = None;
+        self.reset_translation();
+        self.override_notice = None;
+        self.override_gen = self.override_gen.saturating_add(1);
         self.cancel_workspace_jobs();
         self.recipes_load_gen = self.recipes_load_gen.saturating_add(1);
         self.recipes_mutate_gen = self.recipes_mutate_gen.saturating_add(1);
@@ -651,6 +668,7 @@ impl LocalUiState {
         offline_enforced: bool,
     ) -> Option<(CatalogModelSpec, PathBuf)> {
         if self.last_policy_epoch != policy_epoch {
+            self.reset_translation();
             self.invalidate_pqc_probe();
             self.recipes_cloud_preview = None;
             self.recipes_cloud_error = None;

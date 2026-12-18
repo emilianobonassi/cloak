@@ -229,26 +229,6 @@ pub(crate) const CROSS_SPHERE_SEARCH_TARGETS: &[CrossSphereSearchEntry] = &[
     },
 ];
 
-const GENERAL_TOGGLES: &[BoolPrefRow] = &[
-    #[cfg(not(target_os = "macos"))]
-    BoolPrefRow {
-        id: "settings-launch-login",
-        title: "Launch at login",
-        subtitle: "Starts Cloak ready in the tray without loading heavy local models.",
-        a11y: "Launch at login",
-        get: |p| p.launch_at_login,
-        set: |p, v| p.launch_at_login = v,
-    },
-    BoolPrefRow {
-        id: "settings-save-history",
-        title: "Save chat history",
-        subtitle: "Off keeps new chats strictly in memory until quit.",
-        a11y: "Save chat history",
-        get: |p| p.save_chat_history,
-        set: |p, v| p.save_chat_history = v,
-    },
-];
-
 const NOTIF_CATEGORIES: &[BoolPrefRow] = &[
     BoolPrefRow {
         id: "notif-cat-security",
@@ -560,7 +540,7 @@ impl WorkspaceWindow {
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
         let sections = st.d.sections.clone();
         let (prefs, inputs) = (prefs.clone(), st.inputs.clone());
-        #[cfg(target_os = "macos")]
+        use cloak_platform::LoginItem;
         let login = st.d.login_item;
         let eff = if sess.offline_session_enforced {
             SecurityProfile::LocalOnly
@@ -1189,7 +1169,6 @@ impl WorkspaceWindow {
         ));
         #[cfg(target_os = "macos")]
         {
-            use cloak_platform::macos::LoginItem;
             let icons = prefs.app_icon_visibility;
             let owner = cx.weak_entity();
             let attached = matches!(native_tray_status(cx), Some(TrayStatus::Attached { .. }));
@@ -1226,79 +1205,86 @@ impl WorkspaceWindow {
                 picker,
                 cx,
             ));
-            let login_switch = Switch::new("settings-launch-login")
-                .checked(login == LoginItem::On)
-                .disabled(disabled || matches!(login, LoginItem::Unavailable | LoginItem::NeedsApproval))
-                .accessibility_label("Launch at login")
-                .on_click(cx.listener(|this, enabled: &bool, _, cx| {
-                    if this.primary_settings_action_allowed(cx) {
-                        let actual = LoginItem::set(*enabled);
-                        this.update_settings_ui(cx, |ui| {
-                            ui.d.login_item = actual;
-                            if actual != LoginItem::NeedsApproval && (actual == LoginItem::On) != *enabled {
-                                ui.d.status_banner = Some("macOS couldn’t change Cloak’s login item. Check Login Items in System Settings.".into());
-                            }
-                        });
-                    }
-                }));
-            device_rows.push(info_row(
-                "settings-launch-login",
-                "Launch at login",
-                if login == LoginItem::Unavailable {
+        }
+        let login_switch = Switch::new("settings-launch-login")
+            .checked(login == LoginItem::On)
+            .disabled(
+                disabled || matches!(login, LoginItem::Unavailable | LoginItem::NeedsApproval),
+            )
+            .accessibility_label("Launch at login")
+            .on_click(cx.listener(|this, enabled: &bool, _, cx| {
+                if this.primary_settings_action_allowed(cx) {
+                    let actual = LoginItem::set(*enabled);
+                    this.update_settings_ui(cx, |ui| {
+                        ui.d.login_item = actual;
+                        if actual != LoginItem::NeedsApproval
+                            && (actual == LoginItem::On) != *enabled
+                        {
+                            ui.d.status_banner = Some(
+                                "Couldn’t change launch at login. Check your system settings."
+                                    .into(),
+                            );
+                        }
+                    });
+                }
+            }));
+        device_rows.push(info_row(
+            "settings-launch-login",
+            "Launch at login",
+            match login {
+                LoginItem::Unavailable if cfg!(target_os = "macos") => {
                     "Available in the installed macOS app."
-                } else {
-                    "Opens Cloak at login. Local models load on demand."
-                },
-                login_switch,
+                }
+                LoginItem::Unavailable => "Cloak couldn’t read its startup entry.",
+                LoginItem::NeedsApproval => {
+                    "Check your system settings to allow Cloak to open at login."
+                }
+                _ if cfg!(windows) => {
+                    "Registers Cloak for startup. Windows can disable it in Startup Apps."
+                }
+                _ => "Opens Cloak at login. Local models load on demand.",
+            },
+            login_switch,
+            cx,
+        ));
+        #[cfg(target_os = "macos")]
+        if login == LoginItem::NeedsApproval {
+            device_rows.push(responsive_row(
+                narrow,
+                narrow,
+                "Needs your approval in Login Items.",
+                None,
+                self.action_btn(
+                    "settings-open-login-items",
+                    "Open Login Items",
+                    BtnStyle::Ghost,
+                    disabled,
+                    |_, _, _| LoginItem::open_settings(),
+                    cx,
+                ),
                 cx,
             ));
-            if login == LoginItem::NeedsApproval {
-                device_rows.push(responsive_row(
-                    narrow,
-                    narrow,
-                    "Needs your approval in Login Items.",
-                    None,
-                    self.action_btn(
-                        "settings-open-login-items",
-                        "Open Login Items",
-                        BtnStyle::Ghost,
-                        disabled,
-                        |_, _, _| LoginItem::open_settings(),
-                        cx,
-                    ),
-                    cx,
-                ));
-            }
         }
-        for spec in GENERAL_TOGGLES {
-            if spec.id == "settings-save-history" && door.paranoid.enabled {
-                device_rows.push(row(
-                    narrow,
-                    spec.title,
-                    "Locked off while Paranoid Mode is on (new chats stay ephemeral).",
-                    Switch::new(spec.id)
-                        .checked(false)
-                        .disabled(true)
-                        .accessibility_label(spec.a11y),
-                    cx,
-                ));
+        let paranoid = door.paranoid.enabled;
+        let save_history = self.pref_switch(
+            "settings-save-history",
+            !paranoid && prefs.save_chat_history,
+            disabled || paranoid,
+            "Save chat history",
+            |p, v| p.save_chat_history = v,
+            cx,
+        );
+        device_rows.push(info_row(
+            "settings-save-history",
+            "Save chat history",
+            if paranoid {
+                "Locked off while Paranoid Mode is on (new chats stay ephemeral)."
             } else {
-                device_rows.push(info_row(
-                    spec.id,
-                    spec.title,
-                    spec.subtitle,
-                    self.pref_switch(
-                        spec.id,
-                        (spec.get)(&prefs),
-                        disabled,
-                        spec.a11y,
-                        spec.set,
-                        cx,
-                    ),
-                    cx,
-                ));
-            }
-        }
+                "Off keeps new chats strictly in memory until quit."
+            },
+            save_history,
+            cx,
+        ));
 
         let cross_sphere_rows: Vec<AnyElement> = CROSS_SPHERE_SEARCH_TARGETS
             .iter()
@@ -2557,97 +2543,104 @@ impl WorkspaceWindow {
             ],cx))
     }
 
+    pub(super) fn send_test_alert(&self, expiry: bool, cx: &mut Context<Self>) {
+        if !self.primary_settings_action_allowed(cx) || self.service.has_external_readonly_host() {
+            return;
+        }
+        let (id, category, title, body) = if expiry {
+            (
+                "sh.regents.cloak.expiry.test",
+                "security",
+                "Test expiry alert",
+                "This is a test. No proofs have changed.",
+            )
+        } else {
+            (
+                "sh.regents.cloak.test",
+                "general",
+                "Cloak",
+                "Notifications are active on this device.",
+            )
+        };
+        let allowed = self.settings_notification_allowed(category, !expiry, cx);
+        let task = self.spawn_redacted_os_notification(id, category, title, body, !expiry, cx);
+        let note = if expiry {
+            build_redacted_notification(id, category, title, body, task.is_none())
+        } else {
+            let (_, prefs) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+            let detail = format!("Alerts are configured on {}.", prefs.device_label);
+            build_redacted_notification(
+                id,
+                category,
+                "Cloak Notifications Active",
+                &detail,
+                task.is_none(),
+            )
+        };
+        self.host_readonly.update(cx, |h, cx| {
+            h.last_notification = Some(note);
+            cx.notify();
+        });
+        let mut seq = 0;
+        let message = if !allowed {
+            "Notifications are off for this category. Check notification settings."
+        } else if task.is_none() {
+            "This mode does not send system notifications."
+        } else {
+            "Sending test notification…"
+        };
+        self.update_settings_ui(cx, |s| {
+            s.d.test_notif_seq = s.d.test_notif_seq.saturating_add(1);
+            seq = s.d.test_notif_seq;
+            s.d.last_notification_test = Some((category, message.into()));
+        });
+        if let Some(task) = task {
+            cx.spawn(async move |weak, cx| {
+                let result = task.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if SettingsGlobal::test_notif_seq(&this.window_id, cx) == Some(seq)
+                        && this.service.snapshot().is_ok_and(|s| !s.locked)
+                    {
+                        let message = match result {
+                            Ok(()) => "Sent the test notification to the system.".into(),
+                            Err(_) => {
+                                "Couldn’t send the test. Check notification permissions.".into()
+                            }
+                        };
+                        this.update_settings_ui(cx, |s| {
+                            s.d.last_notification_test = Some((category, message))
+                        });
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     pub(super) fn render_tab_notifications(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let db_path = self.service.db_path();
         let (st, prefs) = SettingsGlobal::ensure(&self.window_id, &db_path, cx);
         let sections = st.d.sections.clone();
-        let (prefs, last_test) = (prefs.clone(), st.d.last_notification_test.clone());
+        let last_test =
+            st.d.last_notification_test
+                .clone()
+                .and_then(|(k, text)| (k == "general").then_some(text));
+        let prefs = prefs.clone();
         let enabled = prefs.allow_notifications;
 
         let disabled = self.is_any_break_ui_active(cx);
         let cat_rows = self.toggle_rows(NOTIF_CATEGORIES, &prefs, !enabled || disabled, cx);
         let test_button = self.action_btn(
-                "notif-send-test",
-                "Send Test Notification",
-                BtnStyle::Default,
-                !enabled || self.session.read(cx).locked || self.is_any_break_ui_active(cx) || self.service.has_external_readonly_host(),
-                |this, _, cx| {
-                    if !this.primary_settings_action_allowed(cx) || this.service.has_external_readonly_host() {
-                        return;
-                    }
-                    let db = this.service.db_path();
-                    let prefs = SettingsGlobal::ensure(&this.window_id, &db, cx).1;
-                    if !prefs.allow_notifications {
-                        return;
-                    }
-                    let label = &prefs.device_label;
-                    let note = build_redacted_notification(
-                        "sh.regents.cloak.test",
-                        "general",
-                        "Cloak Notifications Active",
-                        &format!("Alerts are configured on {label}."),
-                        false,
-                    );
-                    let task = this.spawn_redacted_os_notification(
-                        "sh.regents.cloak.test",
-                        "general",
-                        "Cloak",
-                        "Notifications are active on this device.",
-                        true,
-                        cx,
-                    );
-                    this.host_readonly.update(cx, |h, cx| {
-                        h.last_notification = Some(note);
-                        cx.notify();
-                    });
-                    if let Some(task) = task {
-                        let mut seq = 0u64;
-                        this.update_settings_ui(cx, |s| {
-                            s.d.test_notif_seq = s.d.test_notif_seq.saturating_add(1);
-                            seq = s.d.test_notif_seq;
-                            s.d.last_notification_test =
-                                Some("Sending redacted test notification to OS…".into());
-                        });
-                        cx.spawn(async move |weak, cx| {
-                            let res = task.await;
-                            let _ = weak.update(cx, |this, cx| {
-                                let cur_seq =
-                                    SettingsGlobal::test_notif_seq(&this.window_id, cx);
-                                if cur_seq != Some(seq)
-                                    || !this.service.snapshot().is_ok_and(|s| !s.locked)
-                                {
-                                    return;
-                                }
-                                let msg = match res {
-                                    Ok(()) => "Redacted test notification sent to OS and recorded."
-                                        .into(),
-                                    Err(err) => {
-                                        let safe = cloak_core::diagnostics::redact_diagnostic_text(
-                                            &err.to_string(),
-                                        );
-                                        format!(
-                                            "Redacted test banner recorded (OS delivery failed: {safe})."
-                                        )
-                                    }
-                                };
-                                this.update_settings_ui(cx, |s| {
-                                    s.d.last_notification_test = Some(msg);
-                                });
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    } else {
-                        this.update_settings_ui(cx, |s| {
-                            s.d.last_notification_test = Some(
-                                "Redacted test banner recorded (OS delivery suppressed in current mode)."
-                                    .into(),
-                            );
-                        });
-                    }
-                },
-                cx,
-            );
+            "notif-send-test",
+            "Send Test Notification",
+            BtnStyle::Default,
+            !enabled
+                || self.session.read(cx).locked
+                || disabled
+                || self.service.has_external_readonly_host(),
+            |this, _, cx| this.send_test_alert(false, cx),
+            cx,
+        );
         settings_pane("settings-pane-notifications")
             .child(sections.mark(
                 SettingsAnchor::Notifications,

@@ -1,6 +1,8 @@
 //! Local drafts stay in the Settings window. Only explicit actions can copy or export a report.
 use super::SettingsAnchor;
-use super::{BtnStyle, SettingsGlobal, group_rows, settings_pane, tabs_primary::settings_section};
+use super::{
+    BtnStyle, SettingsGlobal, group_rows, row, settings_pane, tabs_primary::settings_section,
+};
 use crate::workspace::WorkspaceWindow;
 use cloak_core::{diagnostics::redact_diagnostic_text, scrub_engine::ScrubEngine};
 use cloak_ui_kit::{BreakUiMode, LucideIcon, format_bytes, lucide_icon};
@@ -115,57 +117,96 @@ fn load_images(paths: Vec<PathBuf>, mut remaining: usize) -> Result<Vec<(String,
     Ok(images)
 }
 
-fn action_row(
-    narrow: bool,
-    title: &'static str,
-    description: &'static str,
-    actions: impl IntoElement,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .px(px(10.))
-        .py(px(10.))
-        .gap_2()
-        .when(narrow, |d| d.flex_col().items_start())
-        .when(!narrow, |d| d.items_center())
-        .child(
-            v_flex()
-                .min_w_0()
-                .gap(px(2.))
-                .when(!narrow, |d| d.flex_1())
-                .when(narrow, |d| d.w_full())
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(15.))
-                        .font_medium()
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(13.))
-                        .text_color(cx.theme().muted_foreground)
-                        .child(description),
-                ),
-        )
-        .child(actions)
-        .into_any_element()
+fn latest_crash(home: &Path) -> std::io::Result<String> {
+    use cloak_core::storage::{read_bounded_regular_file_if_present, reject_symlink_path};
+    use std::time::{Duration, SystemTime};
+
+    let dir = home.join("Library/Logs/DiagnosticReports");
+    reject_symlink_path(&dir)?;
+    let none = "No recent Cloak crash report in this profile.";
+    if !dir.try_exists()? {
+        return Ok(none.into());
+    }
+    let cutoff = SystemTime::now() - Duration::from_secs(7 * 86_400);
+    let mut latest = None;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if (name.starts_with("regentscloak") || name.starts_with("cloak-"))
+            && (name.ends_with(".ips") || name.ends_with(".crash"))
+        {
+            let time = entry.metadata()?.modified()?;
+            if time >= cutoff && latest.as_ref().is_none_or(|(last, _)| time > *last) {
+                latest = Some((time, entry.path()));
+            }
+        }
+    }
+    let Some((_, path)) = latest else {
+        return Ok(none.into());
+    };
+    let bytes = read_bounded_regular_file_if_present(&path, 1024 * 1024, "crash report")?
+        .filter(|data| !data.is_empty())
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    Ok(format!(
+        "Latest Cloak crash report · {} bytes. Contents hidden.",
+        bytes.len()
+    ))
+}
+
+async fn simulate_feedback(client: Arc<dyn http_client::HttpClient>, text: String) -> String {
+    use smol::io::AsyncReadExt;
+
+    // No host or scheme. The GPUI test supplies the in-memory transport.
+    let body = http_client::Json(serde_json::json!({ "message": text }));
+    let mut bytes = Vec::new();
+    if let Ok(response) = client.post_json("/api/feedback", body.into()).await
+        && response.status().is_success()
+        && response
+            .into_body()
+            .take(4096)
+            .read_to_end(&mut bytes)
+            .await
+            .is_ok()
+        && serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v["ok"] == true)
+    {
+        "Simulation succeeded. Nothing was sent.".into()
+    } else {
+        "Simulation failed. Try again.".into()
+    }
 }
 
 impl WorkspaceWindow {
+    fn feedback_draft<'a>(&self, cx: &'a mut App) -> &'a Draft {
+        let (state, _) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        &state.d.feedback
+    }
+
+    fn feedback_result(
+        &self,
+        result: impl Future<Output = String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_settings_ui(cx, |s| s.d.status_banner = None);
+        let task = cx.background_executor().spawn(result);
+        cx.spawn(async move |owner, cx| {
+            let message = task.await;
+            let _ = owner.update(cx, |ws, cx| {
+                if ws.primary_settings_action_allowed(cx) {
+                    ws.update_settings_ui(cx, |s| s.d.status_banner = Some(message));
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn render_tab_feedback(
         &self,
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let sections = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx)
-            .0
-            .d
-            .sections
-            .clone();
+        let (state, _) = SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx);
+        let sections = state.d.sections.clone();
+        let status = state.d.status_banner.clone();
         let preview = self.is_any_break_ui_active(cx);
         let version = crate::updater::current_bundle_identity(cx).short_version;
         let copy = |id: &'static str, label: &'static str, text: &'static str| {
@@ -181,7 +222,8 @@ impl WorkspaceWindow {
                 })
         };
         let agent = format!(
-            "Help me prepare feedback on Cloak {version} for {BOARD}. Ask what I was doing, what happened and what I expected. Leave out keys, passwords, wallet addresses and chat text. Show me the draft before posting."
+            "Help me prepare feedback on Cloak {version} for {BOARD}. Ask what I was doing, what happened and what I expected. \
+             Leave out keys, passwords, wallet addresses and chat text. Show me the draft before posting."
         );
         let board = h_flex()
             .min_w_0()
@@ -221,21 +263,48 @@ impl WorkspaceWindow {
                 |_, _, cx| cx.open_url("mailto:build@regents.sh?subject=Cloak%20Feedback"),
                 cx,
             ));
+        let crash = self.service.is_fixture_mode().then(|| {
+            self.action_btn(
+                "settings-check-crash",
+                "Check Crash Report",
+                BtnStyle::Default,
+                preview,
+                |this, _, cx| {
+                    let home = this.service.disposable_apps_home();
+                    this.feedback_result(
+                        async move {
+                            latest_crash(&home).unwrap_or_else(|_| {
+                                "Couldn’t read the crash report. Try again.".into()
+                            })
+                        },
+                        cx,
+                    );
+                },
+                cx,
+            )
+        });
         settings_pane("settings-pane-feedback")
             .child(sections.mark(SettingsAnchor::Feedback, group_rows("settings-group-feedback-form",[
-                action_row(narrow,"Feedback & Bug Report","Write feedback and attach images up to 25 MB. Review the scrubbed text before sharing.",
+                row(narrow,"Feedback & Bug Report",
+                    "Write feedback and attach images up to 25 MB. Review the scrubbed text before sharing.",
                     self.action_btn("settings-feedback-open","Open Form…",BtnStyle::Primary,false,
                         |this,w,cx|this.open_feedback_form(w,cx),cx).small(),cx)
             ],cx), cx))
             .child(settings_section("settings-group-reports","Diagnostics",None,[
-                action_row(narrow,"Diagnostic Report","Nothing is sent. Read and copy a redacted report before you share it.",
-                    self.action_btn("settings-gen-diagnostics","Create Report…",BtnStyle::Default,false,|this,w,cx|this.open_diagnostic_report(w,cx),cx).small(),cx)
+                row(narrow,"Diagnostic Report","Nothing is sent. Read and copy a redacted report before you share it.",
+                    h_flex().id("diagnostic-actions").gap_2().flex_wrap()
+                        .role(Role::Group).when_some(status, |row, text| row.aria_description(text)).test_support()
+                        .children(crash).child(self.action_btn(
+                        "settings-gen-diagnostics","Create Report…",BtnStyle::Default,false,
+                        |this,w,cx|this.open_diagnostic_report(w,cx),cx).small()),cx)
             ],cx))
             .child(settings_section("settings-group-feedback-links","Contact",None,[
-                action_row(narrow,"Post on regents.sh/patchbay board","regents.sh/patchbay/cloak",board,cx),
-                action_row(narrow,"Email",EMAIL,email,cx),
-                action_row(narrow,"X","x.com/regents_sh",self.settings_link("fb-link-x","Open…","https://x.com/regents_sh",BtnStyle::Default,cx),cx),
-                action_row(narrow,"GitHub","github.com/regents-ai/cloak",self.settings_link("fb-link-github","Open…","https://github.com/regents-ai/cloak",BtnStyle::Default,cx),cx),
+                row(narrow,"Post on regents.sh/patchbay board","regents.sh/patchbay/cloak",board,cx),
+                row(narrow,"Email",EMAIL,email,cx),
+                row(narrow,"X","x.com/regents_sh",
+                    self.settings_link("fb-link-x","Open…","https://x.com/regents_sh",BtnStyle::Default,cx),cx),
+                row(narrow,"GitHub","github.com/regents-ai/cloak",
+                    self.settings_link("fb-link-github","Open…","https://github.com/regents-ai/cloak",BtnStyle::Default,cx),cx),
             ],cx))
             .child(div().px(px(10.)).text_size(px(11.)).line_height(px(14.)).text_color(cx.theme().muted_foreground)
                 .child("Patchbay, X and GitHub are public. Leave out keys, recovery phrases, wallet addresses and chats."))
@@ -265,11 +334,7 @@ impl WorkspaceWindow {
             let Ok(Some((draft, version))) = owner.update(cx, |ws, cx| {
                 ws.primary_settings_action_allowed(cx).then(|| {
                     (
-                        SettingsGlobal::ensure(&ws.window_id, &ws.service.db_path(), cx)
-                            .0
-                            .d
-                            .feedback
-                            .clone(),
+                        ws.feedback_draft(cx).clone(),
                         crate::updater::current_bundle_identity(cx).short_version,
                     )
                 })
@@ -311,20 +376,12 @@ impl WorkspaceWindow {
 
     fn open_feedback_form(&self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.break_ui_mode(cx);
-        let example = match mode {
-            BreakUiMode::WorstCase | BreakUiMode::Huge => Some(WORST_CASE_FEEDBACK),
-            BreakUiMode::One => Some("Single-line feedback check."),
-            BreakUiMode::Empty => Some(""),
-            BreakUiMode::Normal => None,
+        let initial = match mode {
+            BreakUiMode::WorstCase | BreakUiMode::Huge => WORST_CASE_FEEDBACK.to_owned(),
+            BreakUiMode::One => "Single-line feedback check.".to_owned(),
+            BreakUiMode::Empty => String::new(),
+            BreakUiMode::Normal => self.feedback_draft(cx).text.clone(),
         };
-        let initial = example.map(str::to_owned).unwrap_or_else(|| {
-            SettingsGlobal::ensure(&self.window_id, &self.service.db_path(), cx)
-                .0
-                .d
-                .feedback
-                .text
-                .clone()
-        });
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .soft_wrap(true)
@@ -360,7 +417,9 @@ impl WorkspaceWindow {
                     let mut sample=Draft::default();
                     sample.edit(initial.clone());
                     sample
-                }else{ SettingsGlobal::ensure(&ws.window_id,&ws.service.db_path(),cx).0.d.feedback.clone() };
+                } else {
+                    ws.feedback_draft(cx).clone()
+                };
                 let empty=draft.preview.trim().is_empty();
                 let mut panel=v_flex().id("settings-report-scroll").min_w_0().w_full().gap_2()
                     .flex_shrink_0()
@@ -379,7 +438,8 @@ impl WorkspaceWindow {
                                     None=>s.d.feedback.notice=Some("Copy a screenshot first.".into()),
                                 });
                             },cx))
-                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("{} of 25 MB",format_bytes(draft.total() as u64)))));
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground)
+                            .child(format!("{} of 25 MB",format_bytes(draft.total() as u64)))));
                 for (ix,(name,image)) in draft.images.iter().enumerate(){
                     panel=panel.child(h_flex().w_full().min_w_0().gap_2().items_center()
                         .child(img(image.clone()).size(px(40.)).object_fit(ObjectFit::Contain))
@@ -387,23 +447,47 @@ impl WorkspaceWindow {
                         .child(ws.action_btn(("remove-report-image",ix),"Remove",BtnStyle::Ghost,preview,
                             move|this,_,cx|this.update_settings_ui(cx,|s|{s.d.feedback.images.remove(ix);s.d.feedback.notice=None;}),cx)));
                 }
-                let title=match draft.hits{0=>"Scrubbed preview".to_owned(),1=>"Scrubbed preview · 1 match removed".into(),n=>format!("Scrubbed preview · {n} matches removed")};
+                let title = match draft.hits {
+                    0 => "Scrubbed preview".to_owned(),
+                    1 => "Scrubbed preview · 1 match removed".into(),
+                    n => format!("Scrubbed preview · {n} matches removed"),
+                };
                 panel=panel
                     .when(!empty,|el|el.child(div().font_semibold().text_xs().child(title))
-                        .child(div().id("feedback-scrubbed-preview").w_full().min_w_0().flex_shrink_0().text_sm()
+                        .child(div().id("feedback-scrubbed-preview")
+                            .role(Role::Group).aria_description(draft.preview.clone()).test_support()
+                            .w_full().min_w_0().flex_shrink_0().text_sm()
                             .rounded(px(6.)).bg(cx.theme().secondary).p_2().child(draft.preview.clone())))
                     .child(div().w_full().text_xs().text_color(cx.theme().muted_foreground)
                         .child("Review the text before sharing. Images are saved as attached. Nothing is sent automatically."))
                     .when_some(draft.notice,|el,msg|el.child(div().text_xs().child(msg)));
+                let pilot = ws.service.is_fixture_mode();
+                let submit = pilot.then(|| {
+                    let message = draft.preview.clone();
+                    ws.action_btn(
+                        "settings-feedback-simulate",
+                        "Simulate Text Submission",
+                        BtnStyle::Default,
+                        empty || preview,
+                        move |this, window, cx| {
+                            window.close_dialog(cx);
+                            this.feedback_result(simulate_feedback(cx.http_client(), message.clone()), cx);
+                        },
+                        cx,
+                    )
+                });
                 let text=draft.preview;
                 let actions=h_flex().w_full().gap_2().flex_wrap().justify_end()
-                    .child(ws.action_btn("settings-feedback-copy-scrubbed","Copy Scrubbed",BtnStyle::Default,empty||preview,move |this,_,cx|{
+                    .child(ws.action_btn("settings-feedback-copy-scrubbed","Copy Scrubbed",BtnStyle::Default,
+                        empty||preview,move |this,_,cx|{
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                         this.update_settings_ui(cx,|s|s.d.feedback.notice=Some("Copied scrubbed feedback.".into()));
                     },cx))
                     .child(ws.action_btn("settings-feedback-export","Save Package…",BtnStyle::Default,
                         preview||(empty&&draft.images.is_empty()),|this,_,cx|this.pick_feedback_files(true,cx),cx))
-                    .child(Button::new("settings-feedback-done").small().primary().label("Done").on_click(|_,w,cx|w.close_dialog(cx)));
+                    .children(submit)
+                    .child(Button::new("settings-feedback-done").small().primary()
+                        .label(if pilot { "Cancel" } else { "Done" }).on_click(|_, w, cx| w.close_dialog(cx)));
                 dialog.entrance(DialogEntrance::None).title("Feedback & Bug Report").centered()
                     .w(px(532.)).child(panel).footer(actions)
             })

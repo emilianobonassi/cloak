@@ -624,10 +624,20 @@ impl WorkWorkbenchView {
         if let Some(err) = mkt.error {
             rows.push(kv_sub("Market Search Status", err, "Blocked", cx));
         } else if mkt.offers.is_empty() {
-            let a = "No cached offers matched the current filter/query.";
-            let b = "No cached offers yet. Select Refresh to load offers from Antscan.";
-            let message = pick(mkt.has_cache, a, b);
-            rows.push(kv_sub("Network Offers", message, "0 offers", cx));
+            let message = if !mkt.has_cache {
+                "Select Refresh to load offers from Antscan."
+            } else if nav.free_only || !qt.is_empty() {
+                "No offers match the current filters."
+            } else {
+                "Antscan returned no offers. Try refreshing later."
+            };
+            let count = quiet_value("0 offers", cx);
+            let row = cloak_ui_kit::adaptive_row("Network Offers", Some(message.into()), count, cx)
+                .id("antseed-market-empty")
+                .role(Role::Status)
+                .aria_label(message)
+                .test_support();
+            rows.push(row.into_any_element());
         } else {
             let selected = nav.selected_offer.as_ref().map(|o| &o.offer_id);
             for (ix, o) in mkt.offers.into_iter().enumerate() {
@@ -636,10 +646,11 @@ impl WorkWorkbenchView {
                 let det = format!("{} · {} · {}ms", o.provider_id, o.price_label, o.latency_ms);
                 let id = format!("antseed-offer-use-{ix}");
                 let ttl = format!("{} · {}", o.label, o.model_id);
-                let button = (id, label, button_style(active), false);
+                let name = format!("{label} · {ttl} · {}", o.provider_id);
                 let cb =
                     cx.listener(move |t, _, _, cx| t.select_antseed_offer_for_use(o.clone(), cx));
-                rows.push(action_row(ttl, det, button, cb, cx));
+                let button = act_btn(id, label, button_style(active), cb).accessibility_label(name);
+                rows.push(row_sub(ttl, det, button, cx));
             }
         }
         grouped_rows("antseed-network-group", rows, cx).into_any_element()

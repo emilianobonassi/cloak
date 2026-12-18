@@ -94,9 +94,8 @@ impl WorkspaceWindow {
         let dir = self.service.data_dir();
         let (display_id, bounds) = load_clamped_window_bounds(&dir, FRAME, cx);
         let parent = cx.weak_entity();
-        #[cfg(target_os = "macos")]
         self.update_settings_ui(cx, |s| {
-            s.d.login_item = cloak_platform::macos::LoginItem::current()
+            s.d.login_item = cloak_platform::LoginItem::current()
         });
         self.settings_presentation = Presentation::Opening;
         let task = gpui_kit::open_window(
@@ -118,11 +117,10 @@ impl WorkspaceWindow {
                     if let Some(workspace) = parent.upgrade() {
                         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
                     }
-                    #[cfg(target_os = "macos")]
                     cx.observe_window_activation(w, |panel, window, cx| {
                         if window.is_window_active() {
                             let _ = panel.parent.update(cx, |ws, cx| {
-                                let login = cloak_platform::macos::LoginItem::current();
+                                let login = cloak_platform::LoginItem::current();
                                 ws.update_settings_ui(cx, |s| s.d.login_item = login);
                             });
                         }

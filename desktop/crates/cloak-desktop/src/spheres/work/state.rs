@@ -4474,9 +4474,10 @@ impl WorkWorkbenchView {
         let s = self.session.read(cx);
         let via_tor = self.antseed_via_tor(s);
         let tor_proxy = self.live_tor_proxy_uri(via_tor && s.tor_available);
+        let fixture = self.service.is_fixture_mode().then(|| cx.http_client());
         let work = async move {
             let tor = cloak_core::TorSocksResolver::new(tor_proxy);
-            let feed = antseed_json(AntseedSource::Market(via_tor, tor)).await?;
+            let feed = antseed_json(AntseedSource::Market(via_tor, tor, fixture)).await?;
             let cache = normalize_antscan_market(&feed, chrono::Utc::now().timestamp_millis())
                 .ok_or("Antscan returned an invalid snapshot. Try refreshing later.")?;
             let bytes = cache.to_string().into_bytes();
@@ -4682,12 +4683,16 @@ fn refresh_pearl_readiness(
 
 enum AntseedSource {
     Buyer,
-    Market(bool, cloak_core::TorSocksResolver),
+    Market(
+        bool,
+        cloak_core::TorSocksResolver,
+        Option<Arc<dyn http_client::HttpClient>>,
+    ),
 }
 
 async fn antseed_json(source: AntseedSource) -> Result<Value, &'static str> {
     let (request, limit, error) = match &source {
-        AntseedSource::Market(via_tor, tor) => {
+        AntseedSource::Market(via_tor, tor, _) => {
             let start = "Start Tor in Settings.";
             let timeout = Duration::from_secs(20);
             let error = "Antscan unavailable. Try refreshing later.";
@@ -4705,7 +4710,24 @@ async fn antseed_json(source: AntseedSource) -> Result<Value, &'static str> {
             (client.get(url), 2 * 1024 * 1024, error)
         }
     };
-    let mut resp = request.send().await.map_err(|_| error)?;
+    let mut resp = if let AntseedSource::Market(_, _, Some(client)) = source {
+        use smol::io::AsyncReadExt as _;
+        let built = request.build().map_err(|_| error)?;
+        let request = http_client::Request::try_from(built).map_err(|_| error)?;
+        let reply = client
+            .send(request.map(|_| Default::default()))
+            .await
+            .map_err(|_| error)?;
+        let (parts, body) = reply.into_parts();
+        let mut bytes = Vec::new();
+        body.take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| error)?;
+        http_client::Response::from_parts(parts, bytes).into()
+    } else {
+        request.send().await.map_err(|_| error)?
+    };
     if !resp.status().is_success() || resp.content_length().is_some_and(|n| n > limit as u64) {
         return Err(error);
     }

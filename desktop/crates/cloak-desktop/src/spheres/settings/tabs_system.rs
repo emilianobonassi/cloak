@@ -497,6 +497,10 @@ impl WorkspaceWindow {
         let sections = st.d.sections.clone();
         let bundle = st.d.verified_bundle.clone();
         let show_proofs = st.d.show_proofs;
+        let alert_status = match &st.d.last_notification_test {
+            Some(("security", text)) => text.clone(),
+            _ => "Send a sample alert without changing your proofs or expiry dates.".to_owned(),
+        };
         let technical = st.d.show_technical;
         let door = self.service.door_gateway_snapshot();
         let port = door.bound_port.unwrap_or(door.configured_port);
@@ -559,6 +563,23 @@ impl WorkspaceWindow {
             ),
             cx,
         )];
+        bundle_rows.push(row(
+            narrow,
+            "Expiry notifications",
+            &alert_status,
+            self.action_btn(
+                "settings-expiry-test",
+                "Send Test Alert",
+                BtnStyle::Default,
+                sess.locked
+                    || break_mode != BreakUiMode::Normal
+                    || self.service.has_external_readonly_host(),
+                |this, _, cx| this.send_test_alert(true, cx),
+                cx,
+            )
+            .accessibility_label(format!("Send Test Alert. {alert_status}")),
+            cx,
+        ));
         if let Some(b) = bundle {
             bundle_rows.extend([
                 row(

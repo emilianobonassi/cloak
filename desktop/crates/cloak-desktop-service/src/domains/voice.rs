@@ -45,6 +45,9 @@ use uuid::Uuid;
 use crate::domains::workspace_agent::runtime::OffRuntimeServiceHandle;
 use crate::service::{DesktopService, ServiceInner, wire_to_profile};
 
+#[cfg(feature = "fixture-pilot")]
+pub use cloak_door::ManagedLlamaConfig;
+
 /// Hugging Face repository pinned for Supertonic 3 offline neural read-aloud.
 pub const SUPERTONIC_REPO: &str = "Supertone/supertonic-3";
 /// Exact immutable Git revision pinned for Supertonic 3.
@@ -738,6 +741,7 @@ struct VoiceDomainManager {
     dictation_stream_done: Arc<(Mutex<u64>, Condvar)>,
     download_gate: Arc<tokio::sync::Mutex<()>>,
     summary_gen: watch::Sender<u64>,
+    translation_cancel: watch::Sender<()>,
     notes_revision: AtomicU64,
 }
 
@@ -790,6 +794,7 @@ impl VoiceDomainManager {
             dictation_stream_done: Arc::new((Mutex::new(0), Condvar::new())),
             download_gate: Arc::new(tokio::sync::Mutex::new(())),
             summary_gen: watch::channel(0).0,
+            translation_cancel: watch::channel(()).0,
             notes_revision: AtomicU64::new(1),
         }
     }
@@ -1525,6 +1530,7 @@ impl DesktopService {
         let mgr = self.voice_manager();
         let was_summarizing = mgr.summary_gen.receiver_count() != 0;
         mgr.cancel_summary();
+        mgr.translation_cancel.send_replace(());
         if locked {
             let _ = self.voice_stop_dictation();
             let _ = self.voice_stop_playback();
@@ -2619,6 +2625,76 @@ impl DesktopService {
         })?;
         self.notify_voice_notes_changed();
         Ok(())
+    }
+
+    #[cfg(feature = "fixture-pilot")]
+    pub fn fixture_managed_model(&self) -> Arc<cloak_door::ManagedLlamaRuntime> {
+        assert!(self.is_fixture_mode());
+        Arc::clone(&self.lock_inner().workspace_agent.managed_llama)
+    }
+
+    pub fn translation_issue(&self, (from, to): (&str, &str), text: &str) -> Option<String> {
+        let languages = [
+            "English",
+            "French",
+            "Spanish",
+            "German",
+            "Italian",
+            "Portuguese",
+        ];
+        if from == to || !languages.contains(&from) || !languages.contains(&to) {
+            return Some(format!(
+                "{from} to {to} is unsupported offline. Choose another pair."
+            ));
+        }
+        if self.running_model_worker().is_none() {
+            return Some("Start a local model in Chat to translate.".into());
+        }
+        (text.trim().is_empty() || text.len() > 4096).then(|| "Enter up to 4 KB of text.".into())
+    }
+
+    pub fn translate_workspace_text(
+        &self,
+        text: String,
+        (from, to): (&'static str, &'static str),
+    ) -> impl Future<Output = Result<String, String>> + use<> {
+        let issue = self.translation_issue((from, to), &text);
+        let mut cancelled = self.voice_manager().translation_cancel.subscribe();
+        let inner = Arc::clone(&self.inner);
+        let g = self.lock_inner();
+        let status = g.workspace_agent.managed_llama.status();
+        let epoch = (g.meta.service_generation, g.meta.policy_epoch);
+        async move {
+            if let Some(reason) = issue {
+                return Err(reason);
+            }
+            let changed = "The model or workspace changed. Translate again.";
+            let failed = "The local model could not translate this text. Try again.";
+            let current = || {
+                let g = inner.lock().expect("service lock");
+                !g.meta.locked
+                    && epoch == (g.meta.service_generation, g.meta.policy_epoch)
+                    && status.running
+                    && g.workspace_agent.managed_llama.status() == status
+            };
+            let url = status
+                .base_url
+                .as_deref()
+                .filter(|_| current())
+                .ok_or(changed)?;
+            let client = cloak_door::LocalLoopbackClient::new(url).map_err(|_| failed)?;
+            let prompt = format!("Translate from {from} into {to}. Return only the translation.");
+            let body = json!({
+                "model": status.model_name, "temperature": 0, "max_tokens": 1536,
+                "messages": [{"role": "system", "content": prompt}, {"role": "user", "content": text}]
+            }).to_string();
+            let reply = tokio::select! {
+                biased;
+                _ = cancelled.changed() => return Err(changed.into()),
+                result = client.stream_chat_completions(body.as_bytes(), |_| {}) => result.map_err(|_| failed)?,
+            };
+            current().then_some(reply).ok_or_else(|| changed.into())
+        }
     }
 
     /// Summarizes a saved encrypted voice note strictly against a `127.0.0.1` loopback local

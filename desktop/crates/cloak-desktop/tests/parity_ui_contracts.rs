@@ -8,6 +8,33 @@
 
 extern crate gpui_kit as gpui;
 
+#[path = "parity/feedback.rs"]
+mod feedback;
+#[path = "parity/login.rs"]
+mod login;
+
+#[path = "parity/expiry.rs"]
+mod expiry;
+
+#[path = "parity/market.rs"]
+mod market;
+
+#[path = "parity/ledger.rs"]
+mod ledger;
+
+#[path = "parity/windows_media.rs"]
+mod windows_media;
+
+#[path = "parity/activity.rs"]
+mod activity;
+
+#[cfg(feature = "fixture-pilot")]
+#[path = "parity/translate.rs"]
+mod translate;
+
+#[path = "parity/shielded.rs"]
+mod shielded;
+
 #[path = "parity/offline_data.rs"]
 mod offline_data;
 

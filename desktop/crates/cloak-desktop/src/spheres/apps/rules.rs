@@ -49,6 +49,42 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
+pub fn ledger_backup_row(
+    service: DesktopService,
+    enabled: bool,
+    reveal: impl Fn(&App, &Path) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let available = service.quarantined_spend_ledger().is_some();
+    let detail = pick(
+        available,
+        "Cloak kept a copy of the unreadable ledger.",
+        "No backup is available.",
+    );
+    let is_mac = cfg!(target_os = "macos");
+    let label = pick(is_mac, "Show in Finder", "Show in folder");
+    let disabled = !enabled || !available;
+    settings_group("apps-ledger-backup", cx)
+        .role(Role::Group)
+        .aria_label("Spending ledger backup")
+        .aria_description(detail)
+        .test_support()
+        .child(action_row(
+            "Spending ledger backup",
+            detail,
+            ("apps-reveal-ledger-backup", label, Btn::Ghost, disabled),
+            move |_, window, cx| {
+                if let Some(path) = service.quarantined_spend_ledger() {
+                    reveal(cx, &path);
+                } else {
+                    window.refresh();
+                }
+            },
+            cx,
+        ))
+        .into_any_element()
+}
+
 async fn download_neural_pii(dir: &Path) -> Result<NeuralPiiDiskSnapshot, String> {
     let mgr = NeuralPiiManager::new(dir);
     let model_dir = mgr.model_directory();
@@ -1243,6 +1279,12 @@ impl WorkspaceWindow {
         };
         v_scroll("apps-rules-scroll")
             .child(hero)
+            .child(ledger_backup_row(
+                self.service.clone(),
+                can_mutate,
+                App::reveal_path,
+                cx,
+            ))
             .child(self.render_connected_apps_share_card(cx))
             .child(section_sub(
                 "Hermes Agent · Migration & Remote MCP",

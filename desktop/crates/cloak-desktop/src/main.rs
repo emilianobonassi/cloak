@@ -462,10 +462,19 @@ mod macos_automation {
                     "Running"
                 } else if door.paused {
                     "Paused"
+                } else if door.last_error.is_some() || door.policy_error.is_some() {
+                    "Needs attention"
+                } else if door.enabled && !door.suspended {
+                    "Starting"
                 } else {
                     "Stopped"
                 };
-                Ok(Reply::Text(status.into()))
+                let cover = if door.cover_traffic.effective_enabled {
+                    "on"
+                } else {
+                    "off"
+                };
+                Ok(Reply::Text(format!("{status}\nCover traffic {cover}.")))
             }
             _ if locked => Err(LOCKED),
             Action::StartCloak | Action::PauseCloak => {
@@ -473,14 +482,19 @@ mod macos_automation {
                 if !pause && door.offline_session_enforced {
                     return Err("Turn off Offline Session before starting Cloak.");
                 }
-                let _ = service.door_gateway_apply_config(DoorGatewayConfig {
+                let after = service.door_gateway_apply_config(DoorGatewayConfig {
                     enabled: (!pause).then_some(true),
                     paused: Some(pause),
                     ..Default::default()
                 });
-                let after = service.door_gateway_snapshot();
-                if after.paused != pause || (!pause && (!after.running || after.suspended)) {
+                if after.paused != pause || (!pause && (!after.enabled || after.suspended)) {
                     return Err("Check Connected Apps in Cloak and try again.");
+                }
+                if !pause && !after.running {
+                    if after.last_error.is_some() || after.policy_error.is_some() {
+                        return Err("Cloak needs attention. Check Connected Apps.");
+                    }
+                    return Ok(Reply::Text("Cloak is starting for connected apps.".into()));
                 }
                 Ok(Reply::Done)
             }
@@ -498,21 +512,24 @@ mod macos_automation {
                 {
                     return Err("Cloak could not change cover traffic.");
                 }
-                Ok(Reply::Text(after.cover_traffic.status_label))
+                let setting = if enabled { "on" } else { "off" };
+                let state = after.cover_traffic.status_label;
+                Ok(Reply::Text(format!(
+                    "Cover traffic set to {setting}. Current status is {state}."
+                )))
             }
             Action::UnloadLocalModels => {
-                let unloaded = service.voice_unload_if_idle(Duration::ZERO);
-                let models = service.workspace_agent_snapshot().local_models;
+                let unloaded = service.unload_local_models();
                 if service.voice_in_process_engine_resident()
-                    || door.rewrite.worker_running
-                    || models.iter().any(|m| m.running)
+                    || service.door_gateway_snapshot().rewrite.worker_running
+                    || service.running_model_worker().is_some()
                 {
                     return Err("A local model is still running. Stop it in Cloak and try again.");
                 }
                 let status = if unloaded {
-                    "Unloaded the idle voice model."
+                    "Local models unloaded."
                 } else {
-                    "No idle voice model to unload."
+                    "No local models were loaded."
                 };
                 Ok(Reply::Text(status.into()))
             }
@@ -583,13 +600,15 @@ mod macos_automation {
                 return Ok(Reply::Done);
             }
             Action::OpenQuickBar => {
-                return (view.is_quick_bar_open(cx)
-                    || view.dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx))
-                .then_some(Reply::Done)
-                .ok_or(UNAVAILABLE);
+                return view
+                    .dispatch_shell_command(ShellCommand::ToggleQuickBar, window, cx)
+                    .then_some(Reply::Done)
+                    .ok_or(UNAVAILABLE);
             }
             Action::OpenWelcomeTour => {
-                view.replay_onboarding_and_tour(window, cx);
+                if !view.is_onboarding_open() {
+                    view.replay_onboarding_and_tour(window, cx);
+                }
                 return view
                     .is_onboarding_open()
                     .then_some(Reply::Done)

@@ -13,6 +13,7 @@ mod rules;
 mod state;
 
 use self::agent_home::agent_home_snapshot;
+pub use self::rules::ledger_backup_row;
 use self::state::{
     AppsSphereGlobal, AppsSubTab, AppsUiState, effective_door_port, inspect_neural_pii_readonly,
     load_firewall_policy_readonly, load_permission_grants_readonly, load_remote_leases_readonly,

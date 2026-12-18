@@ -4,6 +4,11 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+- Settings now reads startup registration on Windows and Linux. The expiry test alert reports blocked notifications without changing receipts.
+- Apps shows requests and permission decisions together. Phone Companion asks before clearing a staged Guardian backup.
+- Translate a note with a running local model, keep the original, and open the model overrides file from Local.
+- On Mac, Quick Bar toggles on repeat. Unload Local Models now stops the active managed model and prompt rewriter.
+
 - The Rust desktop app can download, cancel, open and remove individual offline datasets, and export and remove redacted NEAR chat traces.
 - Saved chats now show agent activity on the correct thread. Local model pins survive a restart, and two chats starting the same model share one process.
 - Device links expire when cancelled or replaced. Browser actions respect offline mode, and Tor shows when it is still connecting.
@@ -719,6 +724,11 @@ Published as prereleases: [windows-0.11.0-beta.1](https://github.com/regents-ai/
 ---
 
 ## Unreleased
+
+- Settings now reads startup registration on Windows and Linux. The expiry test alert reports blocked notifications without changing receipts.
+- Apps shows requests and permission decisions together. Phone Companion asks before clearing a staged Guardian backup.
+- Translate a note with a running local model, keep the original, and open the model overrides file from Local.
+- On Mac, Quick Bar toggles on repeat. Unload Local Models now stops the active managed model and prompt rewriter.
 
 
 - **Local negotiated-crypto session log (zero telemetry)**: Capture actual negotiated TLS metadata (`tls_protocol`, `tls_cipher_suite`, `tls_key_exchange`) directly from `rustls::ClientConnection` in `guest/near` (`cloak-near`), emit on `ProofLine`, decode into `NearProof`, display hybrid PQ (`X25519MLKEM768`) vs. classical ECC transport live in NEAR Gateway Insights and chat proof tooltips, and support local-only inclusion in Redacted Diagnostic Reports.

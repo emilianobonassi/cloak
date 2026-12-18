@@ -8,17 +8,20 @@ fn update_stops_import_and_session_before_handoff(cx: &mut TestAppContext) {
     let service = DesktopService::open_fixture_pilot(dir.path()).unwrap();
     let (mut ui, view) = open_test_workspace(cx, service.clone());
     unlock_if_locked(&service, &mut ui, &view);
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let running = service.door_gateway_apply_config(DoorGatewayConfig {
-        enabled: Some(true),
-        paused: Some(false),
-        port: Some(port),
-        ..Default::default()
-    });
+    let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    let start = |port| {
+        service.door_gateway_apply_config(DoorGatewayConfig {
+            enabled: Some(true),
+            paused: Some(false),
+            port,
+            ..Default::default()
+        })
+    };
+    let failed = start(Some(port));
+    assert!(!failed.running && failed.last_error.is_some() && failed.bound_port.is_none());
+    drop(occupied);
+    let running = start(None);
     assert_eq!(running.bound_port, Some(port));
     assert!(running.running);
     let before = service.snapshot().unwrap();

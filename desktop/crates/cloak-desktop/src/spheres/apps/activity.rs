@@ -15,6 +15,7 @@ use cloak_core::permissions::{
     ContextPermissionScope, PermissionCenter, PermissionDuration, PermissionGrant,
 };
 use cloak_core::state::ActivityEntryDto;
+use cloak_desktop_service::domains::door_gateway::ConnectedActivity;
 use cloak_platform::chrome::{AppsSubRoute, CloakDestination};
 use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, act_btn, action_row, adaptive_row, banner, btn_pair,
@@ -71,6 +72,28 @@ fn matches_registry_domain(matrix_id: &str, reg: &DomainMcpDescriptor) -> bool {
         || (matrix_id == "regents_work" && reg.domain_id == "regents")
 }
 
+fn activity_row(event: ConnectedActivity) -> LiveActivityRow {
+    match event {
+        ConnectedActivity::Request(entry) => door_activity_row(&entry),
+        ConnectedActivity::Permission(entry) => LiveActivityRow {
+            request_id: None,
+            seq: 0,
+            category: "Permissions",
+            source: entry.app_name,
+            title: entry.scope.title().into(),
+            detail: entry.detail,
+            outcome: match entry.decision.as_str() {
+                "allowed" => "Allowed",
+                "denied" => "Denied",
+                "hard_blocked" => "Blocked",
+                "revoked" => "Revoked",
+                _ => "Logged",
+            },
+            timestamp_label: entry.timestamp.to_rfc3339(),
+        },
+    }
+}
+
 fn door_activity_row(entry: &ActivityEntryDto) -> LiveActivityRow {
     // Door only accepts POST on these routes. A generic "Local API" entry has no known method.
     let method = match entry.endpoint.as_str() {
@@ -87,10 +110,15 @@ fn door_activity_row(entry: &ActivityEntryDto) -> LiveActivityRow {
         request_id: Some(entry.id),
         seq: 0,
         category: "Firewall",
-        source: entry.app_name.clone(),
+        source: cloak_core::redact_diagnostic_text(&entry.app_name),
         title: format!("{method}{} · {}", entry.endpoint, entry.stage),
         detail: format!("HTTP {} · {} ms", entry.status_code, entry.duration_ms),
-        outcome: "Inspect",
+        outcome: match entry.stage.as_str() {
+            "answered" if entry.shielded_count > 0 => "Scrubbed",
+            "answered" => "Allowed",
+            "blocked" => "Blocked",
+            _ => "Failed",
+        },
         timestamp_label: entry.timestamp.to_rfc3339(),
     }
 }
@@ -136,17 +164,6 @@ fn render_activity_row(
         )
         .test_support()
         .into_any_element()
-}
-
-impl AppsUiState {
-    fn select_door_request(&mut self, id: Uuid, recent: &[ActivityEntryDto]) {
-        self.pending_inspect_request_id = Some(id);
-        let request = recent.iter().find(|r| r.id == id);
-        if self.inspected_request.as_ref().and_then(|r| r.request_id) != request.map(|r| r.id) {
-            self.inspected_request = request.map(door_activity_row);
-            self.selected_item_id = request.map(|_| id.to_string());
-        }
-    }
 }
 
 impl WorkspaceWindow {
@@ -313,8 +330,8 @@ impl WorkspaceWindow {
             window,
             cx,
         );
-        if let Some(recent) = self.current_door_activity(cx) {
-            self.update_apps_ui(cx, |st| st.select_door_request(id, &recent));
+        if self.current_door_activity(cx).is_some() {
+            self.update_apps_ui(cx, |st| st.pending_inspect_request_id = Some(id));
         }
     }
 
@@ -339,13 +356,12 @@ impl WorkspaceWindow {
             }
         }
         let recent = recent.unwrap_or_default();
-        let cursor_seq = self.session.read(cx).cursor_seq;
         if let Some(id) = ui.pending_inspect_request_id
             && break_mode == BreakUiMode::Normal
         {
-            let st = self.apps_ui_mut(cx);
-            st.select_door_request(id, &recent);
-            let detail = match st.inspected_request.clone() {
+            let request = recent.iter().find(|r| r.id == id);
+            self.apps_ui_mut(cx).selected_item_id = request.map(|_| id.to_string());
+            let detail = match request.map(door_activity_row) {
                 Some(r) => {
                     let summary = format!(
                         "{} · {} · {} · {}",
@@ -390,48 +406,46 @@ impl WorkspaceWindow {
                 ))
                 .into_any_element();
         }
+        let session = self.session.read(cx);
+        let audit_key = (
+            session.cursor_seq,
+            recent.first().map(|r| r.id),
+            cloak_core::file_stamp(&self.service.data_dir().join("permissions/audit.json")),
+        );
         let live_audit_rows = if break_mode != BreakUiMode::Normal {
             Vec::new()
-        } else if ui.cached_audit_seq == Some(cursor_seq) {
+        } else if ui.cached_audit_key == Some(audit_key) {
             ui.cached_audit_rows.clone()
         } else {
-            let fresh: Vec<LiveActivityRow> = self
-                .service
-                .snapshot()
-                .ok()
-                .filter(|snap| {
-                    !snap.locked
-                        && snap.service_generation == self.session.read(cx).service_generation
-                })
-                .map(|snap| {
-                    snap.recent_audit
-                        .into_iter()
-                        .rev()
-                        .map(|ev| LiveActivityRow {
-                            request_id: None,
-                            seq: ev.sequence,
-                            category: if ev.event_kind.contains("proposal")
-                                || ev.event_kind.contains("owner")
-                                || ev.event_kind.contains("attempt")
-                            {
-                                "Proposals"
-                            } else {
-                                "Lifecycle"
-                            },
-                            source: format!("SQLite Ledger · {}", ev.proposal_id),
-                            title: ev.event_kind,
-                            detail: ev.opaque_message,
-                            outcome: "Logged",
-                            timestamp_label: format!("seq #{}", ev.sequence),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let st = cx
-                .default_global::<AppsSphereGlobal>()
-                .0
-                .entry_mut(&self.window_id);
-            st.cached_audit_seq = Some(cursor_seq);
+            let generation = session.service_generation;
+            let snapshot = self.service.snapshot().ok();
+            let current = snapshot.filter(|s| !s.locked && s.service_generation == generation);
+            let activity = self.service.list_unified_activity(generation);
+            let (Some(snap), Ok(events)) = (current, activity) else {
+                return notice_banner(NoticeTone::Neutral, "Activity unavailable", None, cx)
+                    .into_any_element();
+            };
+            let mut fresh: Vec<_> = events.into_iter().map(activity_row).collect();
+            let ledger = snap.recent_audit.into_iter().rev();
+            fresh.extend(ledger.map(|ev| LiveActivityRow {
+                request_id: None,
+                seq: ev.sequence,
+                category: if ev.event_kind.contains("proposal")
+                    || ev.event_kind.contains("owner")
+                    || ev.event_kind.contains("attempt")
+                {
+                    "Proposals"
+                } else {
+                    "Lifecycle"
+                },
+                source: format!("SQLite Ledger · {}", ev.proposal_id),
+                title: ev.event_kind,
+                detail: ev.opaque_message,
+                outcome: "Logged",
+                timestamp_label: format!("seq #{}", ev.sequence),
+            }));
+            let st = self.apps_ui_mut(cx);
+            st.cached_audit_key = Some(audit_key);
             st.cached_audit_rows = fresh.clone();
             fresh
         };
@@ -443,10 +457,8 @@ impl WorkspaceWindow {
             .map(|inp| inp.read(cx).value().to_string())
             .unwrap_or_else(|| ui.activity_search_query.clone());
         let q = live_query.trim().to_ascii_lowercase();
-        let rows: Vec<_> = recent
-            .iter()
-            .map(door_activity_row)
-            .chain(live_audit_rows)
+        let rows: Vec<_> = live_audit_rows
+            .into_iter()
             .chain(build_extra_activity_rows(break_mode, max_seq))
             .filter(|r| {
                 (ui.activity_category_filter == "All" || r.category == ui.activity_category_filter)

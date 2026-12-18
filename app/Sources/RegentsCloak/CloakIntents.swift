@@ -127,8 +127,8 @@ struct StartCloakIntent: AppIntent {
     #endif
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
         #if CLOAK_GPUI_BRIDGE
-        try await dispatch()
-        let dialog = "Cloak is running for connected apps."
+        let state = try await dispatch()
+        let dialog = state.isEmpty ? "Cloak is running for connected apps." : state
         #else
         AppDelegate.current?.handleWidgetCommand(.start)
         let dialog = switch AppDelegate.current?.supervisor.phase {
@@ -278,8 +278,10 @@ struct GetCloakStatusIntent: AppIntent {
     #endif
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         #if CLOAK_GPUI_BRIDGE
-        let status = try await dispatch()
-        return .result(value: status, dialog: "Cloak is \(status).")
+        let reply = try await dispatch()
+        let status = String(reply.prefix { !$0.isNewline })
+        let cover = String(reply.dropFirst(status.count + 1))
+        return .result(value: status, dialog: "Cloak is \(status). \(cover)")
         #else
         let supervisor = AppDelegate.current?.supervisor, phase = supervisor?.phase
         let status = (phase?.state == .preparing) ? (supervisor?.startStep?.menuTitle ?? "Starting…") : (phase?.title ?? "Paused")

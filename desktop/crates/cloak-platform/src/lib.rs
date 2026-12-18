@@ -3,6 +3,12 @@
 
 pub mod chrome;
 pub mod linux;
+#[cfg(not(target_os = "macos"))]
+pub mod login_item;
+#[cfg(not(target_os = "macos"))]
+pub use login_item::LoginItem;
+#[cfg(target_os = "macos")]
+pub use macos::LoginItem;
 pub mod macos;
 pub mod macos_keychain;
 pub mod migration;

@@ -536,6 +536,33 @@ impl HandoffBridge {
         }
     }
 
+    pub(super) fn clear_guardian_copy(
+        self: &Arc<Self>,
+        epoch: u64,
+        policy_epoch: u64,
+    ) -> Result<(), String> {
+        const UNCONFIRMED: &str =
+            "Couldn’t confirm removal. Refresh Phone Companion to check the staged backup.";
+        self.exchange_at_epoch(epoch, &json!({ "command": "vault-guardian-clear" }), false)
+            .map_err(|_| UNCONFIRMED)?;
+        let status = self
+            .exchange_at_epoch(
+                epoch,
+                &json!({ "command": "status", "policyEpoch": policy_epoch }),
+                false,
+            )
+            .map_err(|_| UNCONFIRMED)?;
+        // The helper omits a false flag, but always sends outbox on status, unlike the empty ack.
+        match status.get("hasGuardianBundle") {
+            Some(Value::Bool(false)) => Ok(()),
+            None if status["outbox"].is_u64() => Ok(()),
+            Some(Value::Bool(true)) => {
+                Err("Phone Companion still reports a staged backup. Refresh and try again.".into())
+            }
+            _ => Err(UNCONFIRMED.into()),
+        }
+    }
+
     fn detach_child(&self) -> Option<ActiveChild> {
         // Never wait for a blocked exchange. Its stale check will drop its own pipes.
         let io = self.io.try_lock().ok();

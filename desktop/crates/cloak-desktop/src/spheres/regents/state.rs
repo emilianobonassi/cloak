@@ -213,6 +213,14 @@ pub struct RegentsAsyncToken {
     pub revision: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardianStatus {
+    Unknown,
+    Empty,
+    Staged,
+    ConfirmClear,
+}
+
 pub(crate) struct CompanionUiState {
     pub bridge: Arc<HandoffBridge>,
     pub gen_id: u64,
@@ -222,6 +230,7 @@ pub(crate) struct CompanionUiState {
     pub devices: Vec<CompanionPairedDevice>,
     pub inbox: Vec<CompanionItem>,
     pub approvals: Vec<CompanionItem>,
+    pub guardian: GuardianStatus,
     revoked: BTreeSet<String>,
     cancelled: BTreeSet<String>,
     pub pending_device: Option<String>,
@@ -278,6 +287,7 @@ impl CompanionUiState {
             devices: Vec::new(),
             inbox: Vec::new(),
             approvals: Vec::new(),
+            guardian: GuardianStatus::Unknown,
             revoked: BTreeSet::new(),
             cancelled: BTreeSet::new(),
             pending_device: None,
@@ -303,7 +313,14 @@ impl CompanionUiState {
             || self.bridge.is_running()
     }
 
+    pub(super) fn cancel_guardian_clear(&mut self) {
+        if self.guardian == GuardianStatus::ConfirmClear {
+            self.guardian = GuardianStatus::Staged;
+        }
+    }
+
     fn pause(&mut self) {
+        self.cancel_guardian_clear();
         advance_generation(&mut self.gen_id);
         self.task = None;
         self.poll_task = None;
@@ -315,13 +332,14 @@ impl CompanionUiState {
         self.invite = None;
         self.invite_deadline = None;
         self.apply_wire(HandoffWireStatus::default());
+        self.guardian = GuardianStatus::Unknown;
         self.lan_origin = None;
         self.fingerprint = None;
         self.tailscale_origin = None;
         self.bridge.shutdown_async();
     }
 
-    fn apply_wire(&mut self, mut wire: HandoffWireStatus) -> bool {
+    fn apply_wire(&mut self, mut wire: HandoffWireStatus) {
         // A delayed snapshot can still contain a device or request the helper already removed.
         let id = wire.request_id.as_deref().unwrap_or_default();
         let legacy = wire
@@ -343,7 +361,11 @@ impl CompanionUiState {
         if let Some(ts) = wire.tailscale_origin.filter(|s| !s.trim().is_empty()) {
             self.tailscale_origin = Some(ts);
         }
-        wire.has_guardian_bundle
+        if !wire.has_guardian_bundle {
+            self.guardian = GuardianStatus::Empty;
+        } else if self.guardian != GuardianStatus::ConfirmClear {
+            self.guardian = GuardianStatus::Staged;
+        }
     }
 }
 
@@ -385,8 +407,6 @@ pub struct RegentsWorkbenchView {
     pub(crate) siwa_agents: Vec<SiwaAgentIdentity>,
     pub(crate) selected_siwa_id: Option<String>,
     pub(crate) companion: CompanionUiState,
-    pub(crate) guardian_vault_staged: bool,
-    pub(crate) guardian_modal_open: bool,
     pub(crate) mesh_peers: Vec<MeshPeerItem>,
     pub(crate) aztec_handoffs: Vec<AztecZkTlsHandoffSession>,
     pub(crate) expanded_aztec_qr: Option<(String, Arc<QrMatrix>)>,
@@ -414,7 +434,6 @@ pub struct RegentsWorkbenchView {
     pub(crate) draft_body_input: Option<Entity<InputState>>,
     pub(crate) siwa_name_input: Option<Entity<InputState>>,
     pub(crate) siwa_code_input: Option<Entity<InputState>>,
-    pub(crate) guardian_pass_input: Option<Entity<InputState>>,
     pub(crate) mounted_window_id: Option<WindowId>,
     pub(crate) _subscriptions: Vec<Subscription>,
 }
@@ -560,8 +579,6 @@ impl RegentsWorkbenchView {
             siwa_agents: live_agents,
             selected_siwa_id,
             companion,
-            guardian_vault_staged: false,
-            guardian_modal_open: false,
             mesh_peers: Self::preview_mesh_peers(init_mode),
             aztec_handoffs,
             expanded_aztec_qr: None,
@@ -592,7 +609,6 @@ impl RegentsWorkbenchView {
             draft_body_input: None,
             siwa_name_input: None,
             siwa_code_input: None,
-            guardian_pass_input: None,
             mounted_window_id: None,
             _subscriptions: vec![sess_sub, ws_sub],
         }
@@ -665,6 +681,7 @@ impl RegentsWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let op_gen = advance_generation(&mut self.companion.gen_id);
+        self.companion.cancel_guardian_clear();
         self.status_notice = None;
         self.companion.busy = Some(busy_label);
         self.companion.task_requires_online = require_online;
@@ -755,7 +772,7 @@ impl RegentsWorkbenchView {
                     this.companion.fingerprint = out.fingerprint;
                 }
                 let inviting = out.wire.inviting;
-                this.guardian_vault_staged = this.companion.apply_wire(out.wire);
+                this.companion.apply_wire(out.wire);
                 if this.companion.pending_device.is_some() || !inviting {
                     this.companion.invite = None;
                     this.companion.poll_task = None;
@@ -934,7 +951,7 @@ impl RegentsWorkbenchView {
                             }
                         };
                         let inviting = wire.inviting;
-                        this.guardian_vault_staged = this.companion.apply_wire(wire);
+                        this.companion.apply_wire(wire);
                         let pending = this.companion.pending_device.is_some();
                         if pending {
                             this.companion.invite = None;
@@ -1059,6 +1076,33 @@ impl RegentsWorkbenchView {
         );
     }
 
+    pub(super) fn clear_guardian_copy(&mut self, cx: &mut Context<Self>) {
+        if self.companion.guardian != GuardianStatus::ConfirmClear || self.companion.busy.is_some()
+        {
+            return;
+        }
+        self.companion.guardian = GuardianStatus::Unknown;
+        let Some(snap) = self.live_snapshot(cx) else {
+            return cx.notify();
+        };
+        if !request_allowed(&snap, true) {
+            return self.fail("Unlock Cloak and reconnect Phone Companion.", cx);
+        }
+        self.spawn_companion_op(
+            "Clearing the staged Guardian backup…",
+            true,
+            move |bridge, epoch| bridge.clear_guardian_copy(epoch, snap.policy_epoch),
+            |this, op_gen, (), cx| {
+                this.companion.guardian = GuardianStatus::Empty;
+                if this.companion.invite.is_some() {
+                    this.start_companion_invite_ticker(op_gen, cx);
+                }
+                this.ok_note("Cleared the staged Guardian backup.", cx);
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn unpair_companion_device(
         &mut self,
         device_id: Option<String>,
@@ -1080,7 +1124,6 @@ impl RegentsWorkbenchView {
                 );
             }
             self.companion.teardown();
-            self.guardian_vault_staged = false;
             self.status_notice = None;
             self.error_notice = None;
             let service = self.service.clone();
@@ -1158,8 +1201,6 @@ impl RegentsWorkbenchView {
             );
             self.siwa_name_input = Some(input("New local agent name...", 128, false));
             let pairing_code = input("One-time pairing code from Regents Web", 128, true);
-            self.guardian_pass_input =
-                Some(input("Recovery passphrase (12+ characters)", 256, true));
             let mut subscribe = |field: &Entity<InputState>, update: fn(&mut Self, String)| {
                 cx.subscribe_in(
                     field,
@@ -1217,7 +1258,6 @@ impl RegentsWorkbenchView {
     pub(crate) fn clear_secret_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_clear_secrets = false;
         Self::set_input(&self.siwa_code_input, String::new(), window, cx);
-        Self::set_input(&self.guardian_pass_input, String::new(), window, cx);
     }
 
     pub(crate) fn close_agents_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1255,6 +1295,7 @@ impl RegentsWorkbenchView {
     }
 
     pub(crate) fn invalidate_in_flight(&mut self) -> RegentsAsyncToken {
+        self.companion.cancel_guardian_clear();
         advance_generation(&mut self.token.generation);
         self.token.revision = self.token.revision.saturating_add(1);
         advance_generation(&mut self.defend_picker_gen);
@@ -1423,11 +1464,7 @@ impl RegentsWorkbenchView {
             || self.siwa_busy
             || pkce_pending;
         let needs_close = (!online && active_online)
-            || (sess.locked
-                && (active_online
-                    || self.guardian_modal_open
-                    || self.agents_modal_open
-                    || self.editing_draft));
+            || (sess.locked && (active_online || self.agents_modal_open || self.editing_draft));
         if !changed && !needs_close {
             return false;
         }
@@ -1439,7 +1476,6 @@ impl RegentsWorkbenchView {
             self.clear_pending_link();
             self.companion.teardown();
             if sess.locked {
-                self.guardian_modal_open = false;
                 self.agents_modal_open = false;
                 self.editing_draft = false;
                 self.account_loaded = false;
@@ -2819,31 +2855,6 @@ impl RegentsWorkbenchView {
         entry.revision = entry.revision.saturating_add(1);
         entry.updated_at = now_rfc3339(now);
         self.ok_note(note, cx);
-    }
-
-    pub(crate) fn stage_guardian_vault_backup(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.session.read(cx).locked {
-            self.clear_secret_inputs(window, cx);
-            return self.fail("Unlock Cloak to check the passphrase length.", cx);
-        }
-        if Self::read_input(&self.guardian_pass_input, cx)
-            .trim()
-            .chars()
-            .count()
-            < 12
-        {
-            return self.fail("Use a recovery passphrase of at least 12 characters.", cx);
-        }
-        Self::set_input(&self.guardian_pass_input, String::new(), window, cx);
-        self.guardian_modal_open = false;
-        self.ok_note(
-            "Passphrase length checked. The field was cleared. No backup was created.",
-            cx,
-        );
     }
 
     pub(crate) fn open_sphere(

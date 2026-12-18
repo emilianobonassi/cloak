@@ -27805,12 +27805,30 @@
           }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::local_media_developer_contract",
+              "parity_ui_contracts::local_media_public_unavailable_contract"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::local_media_developer_contract",
+              "parity_ui_contracts::local_media_public_unavailable_contract"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -28200,8 +28218,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "macos.installed.1921.pause"
+            ],
+            "kind": "installed-journey",
+            "commit": "463a27a2a9a2cc277c17befa11f618a977ae5299",
+            "timestamp": "2026-12-18T07:45:49Z",
+            "artifact": "Cloak-Section-F-Mac-1921/SHA256SUMS (sha256 4f5d1fe3b0c6c4d1d202fba54f1a5d49782384e5febb4713c1ffe9aa2210260f)"
+          }
         },
         "windows": {
           "status": "inapplicable",
@@ -28274,8 +28300,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "macos.installed.1921.show_chat"
+            ],
+            "kind": "installed-journey",
+            "commit": "463a27a2a9a2cc277c17befa11f618a977ae5299",
+            "timestamp": "2026-12-18T07:45:49Z",
+            "artifact": "Cloak-Section-F-Mac-1921/SHA256SUMS (sha256 4f5d1fe3b0c6c4d1d202fba54f1a5d49782384e5febb4713c1ffe9aa2210260f)"
+          }
         },
         "windows": {
           "status": "inapplicable",
@@ -28311,8 +28345,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "macos.installed.1921.show_darkbloom"
+            ],
+            "kind": "installed-journey",
+            "commit": "463a27a2a9a2cc277c17befa11f618a977ae5299",
+            "timestamp": "2026-12-18T07:45:49Z",
+            "artifact": "Cloak-Section-F-Mac-1921/SHA256SUMS (sha256 4f5d1fe3b0c6c4d1d202fba54f1a5d49782384e5febb4713c1ffe9aa2210260f)"
+          }
         },
         "windows": {
           "status": "inapplicable",
@@ -28348,8 +28390,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "macos.installed.1921.show_details"
+            ],
+            "kind": "installed-journey",
+            "commit": "463a27a2a9a2cc277c17befa11f618a977ae5299",
+            "timestamp": "2026-12-18T07:45:49Z",
+            "artifact": "Cloak-Section-F-Mac-1921/SHA256SUMS (sha256 4f5d1fe3b0c6c4d1d202fba54f1a5d49782384e5febb4713c1ffe9aa2210260f)"
+          }
         },
         "windows": {
           "status": "inapplicable",
@@ -28422,8 +28472,16 @@
       "destinationOwner": "desktop/crates/cloak-desktop/src/router.rs + WP-1A/WP-1B",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "macos.installed.1921.start"
+            ],
+            "kind": "installed-journey",
+            "commit": "463a27a2a9a2cc277c17befa11f618a977ae5299",
+            "timestamp": "2026-12-18T07:45:49Z",
+            "artifact": "Cloak-Section-F-Mac-1921/SHA256SUMS (sha256 4f5d1fe3b0c6c4d1d202fba54f1a5d49782384e5febb4713c1ffe9aa2210260f)"
+          }
         },
         "windows": {
           "status": "inapplicable",
@@ -35086,16 +35144,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_ran_agent_chats"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_ran_agent_chats"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_ran_agent_chats"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -40827,16 +40909,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -40850,16 +40956,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -40896,16 +41026,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::traces::saved_chat_exports"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -41013,16 +41167,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::cancel_one_download"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::cancel_one_download"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::cancel_one_download"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -41130,16 +41308,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::open_current_folder"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::open_current_folder"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::open_current_folder"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -41153,16 +41355,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::remove_and_reopen"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::remove_and_reopen"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::offline_data::remove_and_reopen"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -41411,16 +41637,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::regents_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::regents_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::regents_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -41457,16 +41707,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::yukon_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::yukon_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::yukon_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -43242,16 +43516,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::acknowledge_received_chat"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::acknowledge_received_chat"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::acknowledge_received_chat"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -43265,16 +43563,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::pairing_binds_to_the_displayed_request"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::pairing_binds_to_the_displayed_request"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::pairing_binds_to_the_displayed_request"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -43288,16 +43610,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::cancel_pending_approval"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::cancel_pending_approval"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::cancel_pending_approval"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -43334,16 +43680,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::disposable_invite"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::disposable_invite"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::disposable_invite"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -43357,16 +43727,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::companion_status"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::companion_status"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::phone::companion_status"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -43638,16 +44032,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::exit::update_stops_import_and_session_before_handoff"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::exit::update_stops_import_and_session_before_handoff"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::exit::update_stops_import_and_session_before_handoff"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -44013,16 +44431,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_recipe_send_reviewed_brief"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_recipe_send_reviewed_brief"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_recipe_send_reviewed_brief"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -44365,16 +44807,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::device_link_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::device_link_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_ui_contracts::links::device_link_browser"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -47019,16 +47485,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::start_managed_llama"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::start_managed_llama"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::start_managed_llama"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -47230,16 +47720,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::start_tor_daemon"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::start_tor_daemon"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::start_tor_daemon"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -47384,16 +47898,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::stop_managed_llama"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::stop_managed_llama"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::stop_managed_llama"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -47454,16 +47992,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::stop_tor_daemon_denies_direct_fallback"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::stop_tor_daemon_denies_direct_fallback"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::managed::stop_tor_daemon_denies_direct_fallback"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []
@@ -48031,16 +48593,40 @@
       "destinationOwner": "desktop/crates/cloak-desktop-service + cloak-host-runtime (WP-0C/Wave 1-2)",
       "platforms": {
         "macos": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_toggle_pin_local_model"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "windows": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_toggle_pin_local_model"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         },
         "linux": {
-          "status": "unverified",
-          "evidence": null
+          "status": "pass",
+          "evidence": {
+            "testIds": [
+              "parity_contracts::tauri_offline_toggle_pin_local_model"
+            ],
+            "kind": "contract-test",
+            "commit": "926230b2eb18eca26c32f02413bc82c7b0ff596b",
+            "timestamp": "2026-12-18T07:42:23Z",
+            "artifact": "https://github.com/regents-ai/cloak/actions/runs/50247965250"
+          }
         }
       },
       "notes": []

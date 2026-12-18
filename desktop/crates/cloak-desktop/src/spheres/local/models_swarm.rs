@@ -31,8 +31,8 @@ use cloak_core::local_models_studio::{
     normalize_hf_repo_id, search_hf_gguf_repos, search_hf_mlx_repos,
 };
 use cloak_core::models::{
-    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, default_models_dir, detect_system_memory_gib,
-    inspect_model_on_disk,
+    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, ModelDownloadProgress, default_models_dir,
+    detect_system_memory_gib, inspect_model_on_disk,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::default_data_dir;
@@ -55,6 +55,7 @@ use cloak_ui_kit::{
     metrics_rows, middle_truncate, page_header, pick, progress_bar, quiet_value, row_sub, row_wrap,
     section_card, section_heading_sm, section_sub, selectable_mono, wrap_bar,
 };
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::{
     ActiveTheme as _,
     button::Button,
@@ -65,7 +66,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -349,7 +352,56 @@ fn bind_swarm_window_lifecycle(
     });
 }
 
+fn reveal_overrides(svc: &DesktopService, fixture: Option<fn(&Command) -> bool>) -> String {
+    use cloak_core::storage::{
+        create_new_owner_only_file, make_owner_only_dir, reject_symlink_path,
+    };
+    let path = if svc.is_fixture_mode() {
+        svc.disposable_apps_home()
+            .join(".config/regents-cloak/models.user.toml")
+    } else {
+        cloak_core::default_user_overrides_path()
+    };
+    let prepare = || -> std::io::Result<()> {
+        reject_symlink_path(&path)?;
+        if !path.try_exists()? {
+            make_owner_only_dir(path.parent().unwrap())?;
+            let template = b"# [models.my-model]\n# gguf_path = \"/path/to/model.gguf\"\n";
+            create_new_owner_only_file(&path)?.write_all(template)?;
+        }
+        Ok(())
+    };
+    if !path.is_absolute() || prepare().is_err() || !path.is_file() {
+        return format!("Check file permissions and try again. {}", path.display());
+    }
+    let run = |command: &mut Command| {
+        if svc.is_fixture_mode() {
+            return fixture.is_some_and(|reveal| reveal(command));
+        }
+        command.status().is_ok_and(|s| s.success())
+    };
+    #[cfg(target_os = "macos")]
+    let opened = run(Command::new("/usr/bin/open").arg("-R").arg(&path));
+    #[cfg(windows)]
+    let opened = run(Command::new("explorer.exe").arg("/select,").arg(&path));
+    #[cfg(target_os = "linux")]
+    let opened = run(Command::new("xdg-open").arg(path.parent().unwrap()));
+    if opened {
+        path.display().to_string()
+    } else {
+        format!(
+            "Couldn’t show the file. Open this path or try again. {}",
+            path.display()
+        )
+    }
+}
+
 impl WorkspaceWindow {
+    #[cfg(feature = "fixture-pilot")]
+    pub fn set_fixture_model_revealer(&self, f: fn(&Command) -> bool, cx: &mut Context<Self>) {
+        self.update_local_ui(cx, |s| s.fixture_revealer = Some(f));
+    }
+
     /// Opens `Local -> Models` while preserving a cross-sphere return deep link (e.g. `cloak://work/antseed`).
     pub(crate) fn open_local_models_with_return(
         &mut self,
@@ -389,6 +441,8 @@ impl WorkspaceWindow {
         let observed_models = ui.observed_model_statuses.clone();
         let selected_model = ui.selected_model_id.clone();
         let models_scroll = ui.models_scroll.clone();
+        let fixture = ui.fixture_revealer;
+        let location = ui.override_notice.clone();
 
         let hw = detect_host_hardware();
         let best_abliterated_id = best_fit_orcarouter_mlx_id(&hw);
@@ -452,6 +506,26 @@ impl WorkspaceWindow {
                 ),
                 cx,
             ))
+            .child(btn(
+                "models-reveal-overrides",
+                "Show Model Overrides",
+                Btn::Ghost,
+                sess.locked || break_mode != BreakUiMode::Normal,
+                cx.listener(move |this, _, _, cx| {
+                    this.spawn_model_job(
+                        |s| &mut s.override_gen,
+                        |s| s.override_notice = None,
+                        move |svc| reveal_overrides(svc, fixture),
+                        |s, text| s.override_notice = Some(text),
+                        cx,
+                    );
+                }),
+            ))
+            .when_some(location, |el, text| {
+                el.child(div().id("models-override-location").child(
+                    selectable_mono("models-override-path", text.clone(), cx).test_text(text),
+                ))
+            })
             .when_some(return_link, |el, (ret_label, ret_url)| {
                 el.child(render_models_return_bar(ret_label, ret_url, cx))
             })
@@ -642,11 +716,7 @@ impl WorkspaceWindow {
                         toggle(
                             "studio-lora-unfiltered-toggle",
                             pick(lora_unfiltered, "Disable LoRA Pref", "Enable LoRA Pref"),
-                            if lora_unfiltered {
-                                Btn::Primary
-                            } else {
-                                Btn::Ghost
-                            },
+                            active_button_style(lora_unfiltered),
                             !lora_unfiltered,
                             |p, next| p.lora_unfiltered_enabled = next,
                             pick(
@@ -1476,7 +1546,6 @@ impl WorkspaceWindow {
                 }
                 if !s.inference_policy_loaded {
                     apply_inference_policy_to_ui(s, &inf_policy);
-                    s.inference_policy_loaded = true;
                 }
                 if Some(s.studio_import_gen) == import_gen {
                     s.studio_imported_models = imported_models;
@@ -1501,6 +1570,11 @@ impl WorkspaceWindow {
             .detach();
     }
 
+    fn model_service_generation(&self) -> Option<u64> {
+        let session = self.service.snapshot().ok()?;
+        (!session.locked).then_some(session.service_generation)
+    }
+
     /// Each deletion finishes independently. Only the following disk scans supersede each other.
     pub(crate) fn delete_installed_local_model(
         &mut self,
@@ -1508,13 +1582,12 @@ impl WorkspaceWindow {
         display_name: &str,
         cx: &mut Context<Self>,
     ) {
-        let Ok(session) = self.service.snapshot() else {
+        let Some(service_gen) = self.model_service_generation() else {
             return;
         };
-        if self.is_any_break_ui_active(cx) || session.locked {
+        if self.is_any_break_ui_active(cx) {
             return;
         }
-        let service_gen = session.service_generation;
         let ent = local_ui_entity(&self.window_id, cx);
         let pinned_id = resolve_downloadable_model_spec(model_id).map(|s| s.id);
         let target_id = pinned_id.clone().unwrap_or_else(|| model_id.to_owned());
@@ -1545,11 +1618,7 @@ impl WorkspaceWindow {
                 let Some(ent) = weak_ent.upgrade() else {
                     return;
                 };
-                if !this
-                    .service
-                    .snapshot()
-                    .is_ok_and(|s| !s.locked && s.service_generation == service_gen)
-                {
+                if this.model_service_generation() != Some(service_gen) {
                     return;
                 }
                 ent.update(cx, |s, cx| {
@@ -3110,12 +3179,23 @@ async fn finish_aborted_download_inspect(
     }
 }
 
+pub(super) fn active_button_style(active: bool) -> Btn {
+    if active { Btn::Primary } else { Btn::Ghost }
+}
+
 fn percent_u64(done: u64, total: u64) -> u64 {
     if total > 0 {
         (((done as u128) * 100) / (total as u128)).min(100) as u64
     } else {
         0
     }
+}
+
+pub(super) fn download_progress(done: u64, total: u64) -> (u64, String) {
+    (
+        percent_u64(done, total),
+        format!("{} / {}", format_bytes(done), format_bytes(total)),
+    )
 }
 
 fn render_models_return_bar(
@@ -3191,13 +3271,7 @@ fn render_recommended_model_card(
                 ),
                 cx,
             ))
-            .child(model_download_button(
-                "models-top-download-btn",
-                rec,
-                rec_active,
-                true,
-                cx,
-            )),
+            .child(model_download_button(rec, rec_active, true, cx)),
     )
     .children(model_download_details(rec, rec_active, cx))
     .child(render_wrapped_url_row(
@@ -3906,23 +3980,22 @@ fn render_committed_install_row(
     )
 }
 
-fn format_download_progress_notice(
-    name: &str,
-    prog: &cloak_core::models::ModelDownloadProgress,
-) -> String {
+fn model_progress(prog: &ModelDownloadProgress) -> (u64, String, String, bool) {
     let total = prog.overall_total_bytes.max(prog.overall_bytes_downloaded);
-    let pct = percent_u64(prog.overall_bytes_downloaded, total);
+    let (pct, bytes) = download_progress(prog.overall_bytes_downloaded, total);
+    let index = prog.file_index.saturating_add(1);
+    let file = format!("file {index}/{}", prog.total_files.max(1));
+    let verifying = total > 0 && prog.overall_bytes_downloaded >= total;
+    (pct, bytes, file, verifying)
+}
+
+fn format_download_progress_notice(name: &str, prog: &ModelDownloadProgress) -> String {
+    let (pct, bytes, file, verifying) = model_progress(prog);
     let reused_tag = pick(prog.reused, " (reused from local cache)", "");
-    let (done, tot, fi, tf) = (
-        format_bytes(prog.overall_bytes_downloaded),
-        format_bytes(total),
-        prog.file_index.saturating_add(1),
-        prog.total_files.max(1),
-    );
-    if total > 0 && prog.overall_bytes_downloaded >= total {
-        format!("Verifying SHA-256 for {name} ({done} / {tot} · file {fi}/{tf}){reused_tag}…")
+    if verifying {
+        format!("Verifying SHA-256 for {name} ({bytes} · {file}){reused_tag}…")
     } else {
-        format!("Downloading {name}: {done} / {tot} ({pct}%) · file {fi}/{tf}{reused_tag}")
+        format!("Downloading {name}: {bytes} ({pct}%) · {file}{reused_tag}")
     }
 }
 
@@ -3938,22 +4011,16 @@ fn stopped_download_notice(
     status: &cloak_core::models::InstalledModelStatus,
     unexpected: bool,
 ) -> String {
-    if status.installed {
-        let bytes = format_bytes(status.installed_bytes);
-        let action = pick(
-            unexpected,
-            "Download stopped unexpectedly",
-            "Cancellation requested",
-        );
-        return format!("{action} for {name}. Files are present on disk ({bytes}).");
-    }
+    let action = match (unexpected, status.installed) {
+        (true, _) => "Download stopped unexpectedly",
+        (false, true) => "Cancellation requested",
+        (false, false) => "Cancelled download",
+    };
     let saved = status.installed_bytes.saturating_add(status.partial_bytes);
-    let action = pick(
-        unexpected,
-        "Download stopped unexpectedly",
-        "Cancelled download",
-    );
-    let detail = if saved > 0 {
+    let detail = if status.installed {
+        let bytes = format_bytes(status.installed_bytes);
+        format!("Files are present on disk ({bytes}).")
+    } else if saved > 0 {
         format!("Saved {} on disk for resume.", format_bytes(saved))
     } else {
         pick(
@@ -3967,33 +4034,28 @@ fn stopped_download_notice(
 }
 
 fn render_active_download_progress(dl: &ActiveDownloadView, cx: &App) -> Div {
-    let pct = dl.progress_percent().unwrap_or(0);
-    let status_line = if let Some(prog) = &dl.last_progress {
-        let total = prog.overall_total_bytes.max(prog.overall_bytes_downloaded);
+    let (pct, status_line) = if let Some(prog) = &dl.last_progress {
+        let (pct, bytes, file, verifying) = model_progress(prog);
         let action = if dl.cancelling {
             "Cancelling"
-        } else if total > 0 && prog.overall_bytes_downloaded >= total {
+        } else if verifying {
             "Verifying SHA-256"
         } else {
             "Downloading"
         };
         let reused_note = pick(prog.reused, " · reused from local cache", "");
-        format!(
-            "{action} {} / {} ({pct}%) · file {}/{}: {}{reused_note}",
-            format_bytes(prog.overall_bytes_downloaded),
-            format_bytes(total),
-            prog.file_index.saturating_add(1),
-            prog.total_files.max(1),
-            middle_truncate(&prog.file_path, 36),
-        )
+        let path = middle_truncate(&prog.file_path, 36);
+        let status = format!("{action} {bytes} ({pct}%) · {file}: {path}{reused_note}");
+        (pct, status)
     } else if dl.cancelling {
-        "Cancelling active download…".to_owned()
+        (0, "Cancelling active download…".to_owned())
     } else {
-        format!(
+        let connecting = format!(
             "Connecting to download ({} across {})…",
             format_bytes(dl.total_bytes),
             human_plural(dl.total_files, "file", "files")
-        )
+        );
+        (0, connecting)
     };
     col()
         .gap_1()
@@ -4002,25 +4064,28 @@ fn render_active_download_progress(dl: &ActiveDownloadView, cx: &App) -> Div {
 }
 
 fn model_download_button(
-    id: impl Into<ElementId>,
     m: &LocalModelEntry,
     active: Option<&ActiveDownloadView>,
-    long_labels: bool,
+    recommended: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Button {
     let (model_id, display_name) = (m.id.clone(), m.display_name.clone());
-    let is_downloading = active.is_some();
+    let id = if recommended {
+        ElementId::from("models-top-download-btn")
+    } else {
+        ElementId::from(format!("model-dl-{}", m.id))
+    };
     let is_cancelling = active.is_some_and(|a| a.cancelling);
     let label = if m.installed {
         pick(m.is_external_decision, "Staged on disk", "Installed")
     } else if is_cancelling {
         "Cancelling…"
-    } else if is_downloading {
-        pick(long_labels, "Cancel download", "Cancel")
+    } else if active.is_some() {
+        pick(recommended, "Cancel download", "Cancel")
     } else if m.pinned_catalog_id.is_none() {
         "Manual import"
     } else if m.has_partials {
-        pick(long_labels, "Resume download", "Resume")
+        pick(recommended, "Resume download", "Resume")
     } else {
         "Download"
     };
@@ -4159,13 +4224,7 @@ fn render_model_row_card(
                 }),
             ))
         })
-        .child(model_download_button(
-            format!("model-dl-{}", m.id),
-            m,
-            row_active,
-            false,
-            cx,
-        ));
+        .child(model_download_button(m, row_active, false, cx));
 
     card_box(format!("model-card-{}", m.id), cx)
         .gap_1p5()
@@ -4274,6 +4333,7 @@ fn policy_choices<T: Copy + Send + 'static>(
 }
 
 fn apply_inference_policy_to_ui(s: &mut LocalUiState, policy: &LocalInferencePolicy) {
+    s.inference_policy_loaded = true;
     s.thinking_budget_tokens = policy.thinking_budget_tokens;
     s.repetition_guard_enabled = policy.repetition_guard_enabled;
     s.speculative_mode = policy.speculative_mode.label();
@@ -4451,7 +4511,7 @@ impl HfLookup {
 }
 
 impl WorkspaceWindow {
-    fn spawn_model_job<T: Send + 'static>(
+    pub(super) fn spawn_model_job<T: Send + 'static>(
         &self,
         generation: fn(&mut LocalUiState) -> &mut u64,
         prepare: impl FnOnce(&mut LocalUiState),
@@ -4521,7 +4581,6 @@ impl WorkspaceWindow {
             move |s, res| match res {
                 Ok(saved) => {
                     apply_inference_policy_to_ui(s, &saved);
-                    s.inference_policy_loaded = true;
                     s.status_notice = Some(notice);
                 }
                 Err(err) => {
@@ -4624,6 +4683,32 @@ impl WorkspaceWindow {
         );
     }
 
+    pub(super) fn prompt_local_path(
+        title: &'static str,
+        directory: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+        picked: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let handle = window.window_handle();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !directory,
+            directories: directory,
+            multiple: false,
+            prompt: Some(title.into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let paths = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let Some(path) = paths.and_then(|mut paths| paths.pop()) else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| picked(this, path, window, cx));
+            });
+        })
+        .detach();
+    }
+
     fn prompt_and_inspect_local_model(
         &mut self,
         is_mlx: bool,
@@ -4633,13 +4718,7 @@ impl WorkspaceWindow {
         if self.session.read(cx).locked || self.is_any_break_ui_active(cx) {
             return;
         }
-        let Some(svc_gen) = self
-            .service
-            .snapshot()
-            .ok()
-            .filter(|s| !s.locked)
-            .map(|s| s.service_generation)
-        else {
+        let Some(svc_gen) = self.model_service_generation() else {
             return;
         };
         let prompt_title = pick(
@@ -4652,43 +4731,27 @@ impl WorkspaceWindow {
             st.studio_inspect_gen = st.studio_inspect_gen.saturating_add(1);
             (st.studio_local_path_input.clone(), st.studio_inspect_gen)
         });
-        let win_handle = window.window_handle();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: !is_mlx,
-            directories: is_mlx,
-            multiple: false,
-            prompt: Some(prompt_title.into()),
-        });
-        cx.spawn(async move |weak, cx| {
-            let picked = rx.await.ok().and_then(|r| r.ok()).flatten();
-            let Some(path) = picked.and_then(|mut v| v.pop()) else {
-                return;
-            };
-            let display_path = path.to_string_lossy().into_owned();
-            let _ = win_handle.update(cx, |_, window, cx| {
-                let allowed = weak
-                    .update(cx, |this, cx| {
-                        let st = local_ui_entity(&this.window_id, cx).read(cx);
-                        this.service
-                            .snapshot()
-                            .is_ok_and(|s| !s.locked && s.service_generation == svc_gen)
-                            && st.studio_inspect_gen == inspect_gen
-                            && st.studio_format_mlx == is_mlx
-                            && !this.is_any_break_ui_active(cx)
-                    })
-                    .unwrap_or(false);
+        Self::prompt_local_path(
+            prompt_title,
+            is_mlx,
+            window,
+            cx,
+            move |this, path, window, cx| {
+                let st = local_ui_entity(&this.window_id, cx).read(cx);
+                let allowed = this.model_service_generation() == Some(svc_gen)
+                    && st.studio_inspect_gen == inspect_gen
+                    && st.studio_format_mlx == is_mlx
+                    && !this.is_any_break_ui_active(cx);
                 if !allowed {
                     return;
                 }
-                if let Some(inp) = path_input.as_ref() {
-                    inp.update(cx, |st, cx| st.set_value(display_path, window, cx));
+                if let Some(inp) = path_input {
+                    let display = path.to_string_lossy().into_owned();
+                    inp.update(cx, |st, cx| st.set_value(display, window, cx));
                 }
-                let _ = weak.update(cx, |this, cx| {
-                    this.trigger_studio_inspect_local_path(path, is_mlx, cx);
-                });
-            });
-        })
-        .detach();
+                this.trigger_studio_inspect_local_path(path, is_mlx, cx);
+            },
+        );
     }
 
     fn trigger_studio_inspect_local_path(
@@ -4762,13 +4825,10 @@ impl WorkspaceWindow {
                 s.studio_importing = false;
                 s.studio_imported_models = imported;
                 s.studio_pinned_store = pinned;
-                match result {
-                    Ok(notice) => s.status_notice = Some(notice),
-                    Err(err) => {
-                        s.studio_error = Some(err.clone());
-                        s.status_notice = Some(err);
-                    }
-                }
+                s.status_notice = Some(result.unwrap_or_else(|err| {
+                    s.studio_error = Some(err.clone());
+                    err
+                }));
             },
             cx,
         );
@@ -5245,7 +5305,7 @@ impl StudioCards<'_> {
                 btn(
                     format!("studio-hf-cand-{ix}"),
                     format!("{}{size}", cand.quant_label),
-                    if selected { Btn::Primary } else { Btn::Ghost },
+                    active_button_style(selected),
                     self.inspect_disabled,
                     cx.listener(move |this, _, _, cx| {
                         this.trigger_studio_hf_inspect(repo.clone(), Some(cid.clone()), false, cx)

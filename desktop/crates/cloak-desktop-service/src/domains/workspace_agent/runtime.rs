@@ -12,7 +12,9 @@
 //! - Level-triggered `watch` cancellation (`ActiveRunCancel`) eliminates lost wakeups across
 //!   pre-connect, discovery, sidecar startup, streaming, and worker teardown.
 
-use crate::domains::door_gateway::load_readonly_cloak_config as load_readonly_config;
+use crate::domains::door_gateway::{
+    load_readonly_cloak_config as load_readonly_config, resolve_tor_socket_addr,
+};
 use cloak_agent_client::{
     AgentService, AgentServiceConfig, AgentSessionSnapshot, DoorHttpTransport, HostModelTransport,
     SessionPhase, SourceExcerpt, StagedProposal, locate_agent_worker_binary,
@@ -58,7 +60,6 @@ use cloak_door::{
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -915,44 +916,6 @@ fn load_provider_wallet_readonly(
     )
 }
 
-/// Discovers a genuinely live managed Tor SOCKS5 proxy (TCP or Unix socket).
-/// Unconditionally returns `None` when `tor_available == false` and NEVER hardcodes port `9050`.
-fn resolve_tor_socket_addr(proxy: &str) -> Result<(TorSocksResolver, SocketAddr), String> {
-    let resolver = TorSocksResolver::new(Some(proxy.to_owned()));
-    let url = resolver.resolve_proxy_url("Managed Tor SOCKS5 proxy is not active.")?;
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("socks5h://")
-        .or_else(|| trimmed.strip_prefix("socks5://"))
-        .ok_or_else(|| {
-            format!("Managed Tor proxy endpoint '{trimmed}' must use socks5 or socks5h.")
-        })?;
-    let authority = rest.split('/').next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    let addr = if let Ok(sa) = host_port.parse::<SocketAddr>() {
-        sa
-    } else if let Some((host, port_str)) = host_port.rsplit_once(':')
-        && host.eq_ignore_ascii_case("localhost")
-    {
-        let port = port_str
-            .parse::<u16>()
-            .ok()
-            .filter(|&p| p > 0)
-            .ok_or_else(|| {
-                format!("Managed Tor proxy endpoint '{host_port}' is missing a valid port.")
-            })?;
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
-    } else {
-        return Err(format!(
-            "Managed Tor proxy endpoint '{host_port}' is not a valid loopback address."
-        ));
-    };
-    if !addr.ip().is_loopback() || addr.port() == 0 {
-        return Err("Refused non-loopback Tor SOCKS5 proxy address.".into());
-    }
-    Ok((resolver, addr))
-}
-
 fn blocked_by_posture(name: &str) -> String {
     format!("{name} is blocked under the current privacy posture. Your draft was preserved.")
 }
@@ -1077,6 +1040,24 @@ pub(crate) enum LocalEndpointPlan {
     },
 }
 
+impl LocalEndpointPlan {
+    fn into_dispatch(
+        self,
+        wire_model: String,
+    ) -> (Option<String>, Option<AutoStartGguf>, String, bool) {
+        match self {
+            Self::Running {
+                url,
+                observed_model,
+            } => (Some(url), None, observed_model, false),
+            #[cfg(any(debug_assertions, test))]
+            Self::EnvLoopback { url, model_id } => (Some(url), None, model_id, true),
+            Self::ApprovedExternal { url, model_id } => (Some(url), None, model_id, true),
+            Self::AutoStart(auto) => (None, Some(auto), wire_model, false),
+        }
+    }
+}
+
 pub(crate) fn resolve_builtin_local_endpoint(
     selected_model_id: Option<&str>,
     selected_model: &str,
@@ -1130,16 +1111,19 @@ pub(crate) fn resolve_builtin_local_endpoint(
         .into());
     }
 
-    let matches_picker = |entry: &ResolvedLocalModel| {
-        let p = &entry.picker;
+    let matches_model = |id: &str, manifest: &str, display: &str| {
         local_model_matches(
             req_id_clean,
             req_disp_clean,
             wire_model,
-            &p.model_id,
-            &p.manifest_name,
-            &p.display_name,
+            id,
+            manifest,
+            display,
         )
+    };
+    let matches_picker = |entry: &ResolvedLocalModel| {
+        let p = &entry.picker;
+        matches_model(&p.model_id, &p.manifest_name, &p.display_name)
     };
     let st = managed_llama.status();
     if st.running
@@ -1149,20 +1133,10 @@ pub(crate) fn resolve_builtin_local_endpoint(
         let running_name = st.model_name.as_deref().unwrap_or(running_id);
         let running_entry = live_models.iter().find(|e| e.picker.running);
         let matches = running_entry.is_some_and(matches_picker)
-            || local_model_matches(
-                req_id_clean,
-                req_disp_clean,
-                wire_model,
-                running_id,
-                running_id,
-                running_name,
-            );
+            || matches_model(running_id, running_id, running_name);
+        let display_name = (!running_name.is_empty()).then_some(running_name);
         if !matches {
-            let shown_running = if running_name.is_empty() {
-                "another local model"
-            } else {
-                running_name
-            };
+            let shown_running = display_name.unwrap_or("another local model");
             return Err(format!(
                 concat!(
                     "Built-in local engine is running '{}', not '{}'. ",
@@ -1173,11 +1147,7 @@ pub(crate) fn resolve_builtin_local_endpoint(
         }
         return Ok(LocalEndpointPlan::Running {
             url,
-            observed_model: if running_name.is_empty() {
-                wire_model.to_owned()
-            } else {
-                running_name.to_owned()
-            },
+            observed_model: display_name.unwrap_or(wire_model).to_owned(),
         });
     }
 
@@ -1471,16 +1441,8 @@ pub(crate) fn prepare_ask_dispatch(
             input.live_local_models,
             input.managed_llama,
         )?;
-        let (base_url, auto_start_model, resolved_model, is_external) = match plan {
-            LocalEndpointPlan::Running {
-                url,
-                observed_model,
-            } => (Some(url), None, observed_model, false),
-            #[cfg(any(debug_assertions, test))]
-            LocalEndpointPlan::EnvLoopback { url, model_id: m } => (Some(url), None, m, true),
-            LocalEndpointPlan::ApprovedExternal { url, model_id: m } => (Some(url), None, m, true),
-            LocalEndpointPlan::AutoStart(g) => (None, Some(g), model_id, false),
-        };
+        let (base_url, auto_start_model, resolved_model, is_external) =
+            plan.into_dispatch(model_id);
         return Ok(local_dispatch(
             base_url,
             auto_start_model,
@@ -2353,7 +2315,8 @@ fn attestation_route(
     let Some(proxy) = proxy else {
         return Ok((None, NearRoute::Direct, ""));
     };
-    let (resolver, addr) = resolve_tor_socket_addr(&proxy).map_err(AskFailure::preserved)?;
+    let (resolver, addr) =
+        resolve_tor_socket_addr(&proxy, "Managed Tor").map_err(AskFailure::preserved)?;
     Ok((Some(resolver), NearRoute::Tor(addr), " via Tor"))
 }
 
@@ -2492,29 +2455,24 @@ async fn execute_ask_async(
             base_url,
             auto_start_model,
             external_discover,
-            mut model_id,
+            model_id,
             requested_display,
             messages,
             is_external,
         } => {
-            let resolved_url = if let Some(url) = base_url {
-                url
+            let (resolved_url, model_id) = if let Some(url) = base_url {
+                (url, model_id)
             } else if let Some(auto) = auto_start_model {
                 set_thread_activity(target, format!("Starting {}...", auto.display_name), 1);
-                let (url, exact_model) = cancel
+                cancel
                     .until_stopped(start_local_model(service, managed_llama, auto))
                     .await?
-                    .map_err(AskFailure::NotSent)?;
-                model_id = exact_model;
-                url
+                    .map_err(AskFailure::NotSent)?
             } else if external_discover {
                 set_thread_activity(target, "Checking 127.0.0.1 local servers...", 1);
-                let (url, exact_model) =
-                    discover_matching_external_loopback(&requested_display, &model_id, cancel)
-                        .await
-                        .map_err(AskFailure::NotSent)?;
-                model_id = exact_model;
-                url
+                discover_matching_external_loopback(&requested_display, &model_id, cancel)
+                    .await
+                    .map_err(AskFailure::NotSent)?
             } else {
                 return Err(AskFailure::NotSent(
                     "No local model endpoint is available. Your draft was preserved.".into(),
@@ -3378,20 +3336,8 @@ pub(crate) fn prepare_agent_dispatch(
         live_local_models,
         managed_llama,
     )?;
-    let is_external = !matches!(
-        &plan,
-        LocalEndpointPlan::Running { .. } | LocalEndpointPlan::AutoStart(_)
-    );
-    let (upstream_url, auto_start_model, pinned_model) = match plan {
-        LocalEndpointPlan::Running {
-            url,
-            observed_model,
-        } => (Some(url), None, observed_model),
-        #[cfg(any(debug_assertions, test))]
-        LocalEndpointPlan::EnvLoopback { url, model_id } => (Some(url), None, model_id),
-        LocalEndpointPlan::ApprovedExternal { url, model_id } => (Some(url), None, model_id),
-        LocalEndpointPlan::AutoStart(g) => (None, Some(g), wire_model),
-    };
+    let (upstream_url, auto_start_model, pinned_model, is_external) =
+        plan.into_dispatch(wire_model);
     Ok(PreparedAgentDispatch {
         worker_bin,
         upstream_url,
@@ -3451,9 +3397,8 @@ async fn execute_agent_inner(
     if task.cancel.is_cancelled() {
         return AgentExecOutcome::Stopped(Ok("Confined agent turn stopped before launch."));
     }
-    let mut pinned_model = task.prepared.pinned_model.clone();
-    let upstream_url = if let Some(url) = task.prepared.upstream_url.clone() {
-        url
+    let (upstream_url, pinned_model) = if let Some(url) = task.prepared.upstream_url.clone() {
+        (url, task.prepared.pinned_model.clone())
     } else if let Some(auto) = task.prepared.auto_start_model.clone() {
         set_thread_activity(target, format!("Starting {}...", auto.display_name), 1);
         match tokio::select! {
@@ -3463,25 +3408,19 @@ async fn execute_agent_inner(
             }
             result = start_local_model(service.get(), &task.managed_llama, auto) => result,
         } {
-            Ok((url, model)) => {
-                pinned_model = model;
-                url
-            }
+            Ok(endpoint) => endpoint,
             Err(e) => return AgentExecOutcome::Failed(e),
         }
     } else if task.prepared.external_discover {
         set_thread_activity(target, "Checking 127.0.0.1 local servers...", 1);
         match discover_matching_external_loopback(
             &task.prepared.model_label,
-            &pinned_model,
+            &task.prepared.pinned_model,
             &task.cancel,
         )
         .await
         {
-            Ok((url, exact_model)) => {
-                pinned_model = exact_model;
-                url
-            }
+            Ok(endpoint) => endpoint,
             Err(_) if task.cancel.is_cancelled() => {
                 return AgentExecOutcome::Stopped(Ok("Stopped during local server discovery."));
             }

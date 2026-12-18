@@ -344,6 +344,12 @@ impl DesktopService {
         self.lock_inner().disposable_apps_home.clone()
     }
 
+    pub fn quarantined_spend_ledger(&self) -> Option<PathBuf> {
+        self.door_spend_sink()?
+            .quarantined_spend_ledger()
+            .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()))
+    }
+
     pub fn cloak_onefold_data_dir(&self) -> PathBuf {
         self.lock_inner().cloak_onefold_data_dir.clone()
     }

@@ -7,6 +7,9 @@
 
 use chrono::Utc;
 
+#[path = "parity/zkapi.rs"]
+mod zkapi;
+
 #[path = "parity/managed.rs"]
 mod managed;
 use cloak_core::agent_home::{PolicyDimensions, PolicySnapshot};

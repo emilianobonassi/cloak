@@ -370,6 +370,8 @@ fn unscanned_tools() -> Vec<CodingToolUiRow> {
         .collect()
 }
 
+type ActivityKey = (u64, Option<Uuid>, Option<(std::time::SystemTime, u64)>);
+
 // Like LocalUiState, declare custom defaults beside their fields. Each generation
 // counter also names the method that advances it, keeping the two in sync.
 macro_rules! apps_ui_state {
@@ -460,8 +462,7 @@ apps_ui_state! {
     pub activity_search_query: String,
     pub activity_search_input: Option<Entity<InputState>>,
     pub pending_inspect_request_id: Option<Uuid>,
-    pub inspected_request: Option<LiveActivityRow>,
-    pub cached_audit_seq: Option<u64>,
+    pub cached_audit_key: Option<ActivityKey>,
     pub cached_audit_rows: Vec<LiveActivityRow>,
     pub perm_grants: Vec<PermissionGrantUiRow>,
     pub perm_grants_error: Option<String>,
@@ -536,7 +537,7 @@ impl AppsUiState {
         self.hermes_cloud_audit = None;
         self.draft_preview = None;
         self.clear_request_inspection();
-        self.cached_audit_seq = None;
+        self.cached_audit_key = None;
         self.cached_audit_rows.clear();
         self.activity_search_input = None;
         self.activity_search_query.clear();
@@ -564,7 +565,6 @@ impl AppsUiState {
         if self.pending_inspect_request_id.take().is_some() {
             self.selected_item_id = None;
         }
-        self.inspected_request = None;
     }
 
     pub fn apply_sub_route(&mut self, sub: Option<&str>, item_id: Option<&str>) {

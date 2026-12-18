@@ -7,7 +7,7 @@ use super::schema::{
     CLOAK_HANDOFF_BONJOUR_SERVICE, CLOAK_HANDOFF_CAPABILITIES, CLOAK_HANDOFF_DEFAULT_PORT,
     PkceDeviceLinkState, regents_online_allowed,
 };
-use super::state::RegentsWorkbenchView;
+use super::state::{GuardianStatus, RegentsWorkbenchView};
 use crate::state::{AppSession, CloakSphere};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
@@ -310,32 +310,36 @@ impl RegentsWorkbenchView {
         };
         let unpair_disabled = sess.locked || comp.busy.is_some();
         let can_pair = !local_only && !unpair_disabled;
-
-        let title = if let Some(busy) = comp.busy {
-            busy.to_owned()
-        } else if local_only && persisted {
-            "Phone Companion data saved on this computer".to_owned()
-        } else if !has_bin {
-            "Phone Companion unavailable".to_owned()
-        } else if let Some(pending) = &comp.pending_device {
-            format!("Pairing request waiting: {pending}")
-        } else if !comp.devices.is_empty() {
-            format!(
-                "Paired ({})",
-                human_plural(comp.devices.len(), "device", "devices")
-            )
-        } else if let Some(device) = &comp.paired_device {
-            format!("Paired: {device}")
-        } else if comp
+        let invite = comp
             .invite
             .as_ref()
-            .is_some_and(|inv| inv.expires_at_unix > now)
-        {
-            "Waiting for your phone to scan the QR code".to_owned()
-        } else if persisted {
-            "Saved phone pairing on disk (click Refresh to connect)".to_owned()
-        } else {
-            "Ready to pair (no phone paired yet)".to_owned()
+            .map(|inv| (inv, inv.expires_at_unix - now));
+        let invite_button = |id, label, kind, cx: &mut Context<Self>| {
+            let start = Self::start_companion_pairing_invite;
+            v_btn(id, label, kind, !can_pair, start, cx)
+        };
+        let cancel_button = |id, run: fn(&mut Self, &mut Context<Self>), cx: &mut Context<Self>| {
+            v_ghost(id, "Cancel", run, cx)
+        };
+        let labeled = |row: Div, id: &'static str, role, label: String| {
+            row.id(id).role(role).aria_label(label).test_support()
+        };
+
+        let title = match (comp.busy, &comp.pending_device, &comp.paired_device) {
+            (Some(busy), ..) => busy.to_owned(),
+            _ if local_only && persisted => "Phone Companion data saved on this computer".into(),
+            _ if !has_bin => "Phone Companion unavailable".into(),
+            (_, Some(pending), _) => format!("Pairing request waiting: {pending}"),
+            _ if !comp.devices.is_empty() => {
+                let count = human_plural(comp.devices.len(), "device", "devices");
+                format!("Paired ({count})")
+            }
+            (_, _, Some(device)) => format!("Paired: {device}"),
+            _ if invite.is_some_and(|(_, rem)| rem > 0) => {
+                "Waiting for your phone to scan the QR code".into()
+            }
+            _ if persisted => "Saved phone pairing on disk (click Refresh to connect)".into(),
+            _ => "Ready to pair (no phone paired yet)".into(),
         };
         let sub = if !has_bin {
             "Install a signed copy of Cloak that includes Phone Companion.".to_owned()
@@ -359,55 +363,33 @@ impl RegentsWorkbenchView {
             |this, cx| this.refresh_companion_status(false, cx),
             cx,
         );
-        let create = v_primary(
-            "phone-create-qr",
-            pick(comp.invite.is_some(), "Regenerate QR", "Prepare 5m QR"),
-            !can_pair,
-            Self::start_companion_pairing_invite,
-            cx,
-        );
+        let label = pick(invite.is_some(), "Regenerate QR", "Prepare 5m QR");
+        let create = invite_button("phone-create-qr", label, Btn::Primary, cx);
         let actions = btn_pair(refresh, create).gap_1();
-        let status = adaptive_row(title.clone(), Some(sub.clone().into()), actions, cx)
-            .id("phone-status")
-            .role(Role::Status)
-            .aria_label(title)
-            .aria_description(sub)
-            .test_support();
-        let mut rows = vec![status.into_any_element()];
+        let row = adaptive_row(title.clone(), Some(sub.clone().into()), actions, cx);
+        let status = labeled(row, "phone-status", Role::Status, title);
+        let mut rows = vec![status.aria_description(sub).into_any_element()];
 
         if let Some(err) = &comp.error {
-            rows.push(
-                banner(
-                    NoticeTone::ErrorRed,
-                    "Phone Companion Error",
-                    err.clone(),
-                    cx,
-                )
-                .id("phone-error")
-                .role(Role::Status)
-                .aria_label(err.clone())
-                .test_support()
-                .into_any_element(),
+            let error = banner(
+                NoticeTone::ErrorRed,
+                "Phone Companion Error",
+                err.clone(),
+                cx,
             );
+            let status = labeled(error, "phone-error", Role::Status, err.clone());
+            rows.push(status.into_any_element());
         }
 
-        if let Some(inv) = &comp.invite {
-            let rem = inv.expires_at_unix - now;
+        if let Some((inv, rem)) = invite {
             let expired = rem <= 0;
-            let regenerate = v_btn(
-                pick(expired, "phone-regen-expired-qr", "phone-regen-qr"),
-                "Regenerate",
-                if expired { Btn::Primary } else { Btn::Ghost },
-                !can_pair,
-                Self::start_companion_pairing_invite,
-                cx,
-            );
-            let cancel = v_ghost(
-                "phone-clear-qr",
-                "Cancel",
-                Self::cancel_companion_invite,
-                cx,
-            );
+            let (id, kind) = if expired {
+                ("phone-regen-expired-qr", Btn::Primary)
+            } else {
+                ("phone-regen-qr", Btn::Ghost)
+            };
+            let regenerate = invite_button(id, "Regenerate", kind, cx);
+            let cancel = cancel_button("phone-clear-qr", Self::cancel_companion_invite, cx);
             if expired {
                 rows.push(row_sub(
                     "Pairing QR Expired",
@@ -441,44 +423,29 @@ impl RegentsWorkbenchView {
                     btn_pair(copy, regenerate).gap_1().child(cancel),
                     cx,
                 );
-                rows.push(
-                    panel
-                        .id("phone-companion-qr-panel")
-                        .py_2p5()
-                        .role(Role::Group)
-                        .aria_label(heading)
-                        .test_support()
-                        .into_any_element(),
-                );
+                let group = labeled(panel, "phone-companion-qr-panel", Role::Group, heading);
+                rows.push(group.py_2p5().into_any_element());
             }
         }
 
         if let Some(pending) = &comp.pending_device {
-            let req = comp
-                .pending_request_id
-                .as_deref()
-                .map(|id| middle_truncate(id, 18))
-                .unwrap_or_else(|| "pending".into());
-            let decisions = [
-                ("phone-approve-pending", "Allow", Btn::Primary, true),
-                ("phone-deny-pending", "Deny", Btn::Ghost, false),
-            ];
-            let actions = decisions.map(|(id, label, kind, allow)| {
-                v_btn(
-                    id,
-                    label,
-                    kind,
-                    !can_pair || comp.pending_request_id.is_none(),
-                    move |this, cx| this.resolve_pending_companion_device(allow, cx),
-                    cx,
-                )
-            });
+            let request = comp.pending_request_id.as_deref();
+            let req = middle_truncate(request.unwrap_or("pending"), 18);
+            let disabled = !can_pair || request.is_none();
+            let mut decision = |id, label, kind, allow| {
+                let resolve = move |this: &mut Self, cx: &mut Context<Self>| {
+                    this.resolve_pending_companion_device(allow, cx)
+                };
+                v_btn(id, label, kind, disabled, resolve, cx)
+            };
+            let allow = decision("phone-approve-pending", "Allow", Btn::Primary, true);
+            let deny = decision("phone-deny-pending", "Deny", Btn::Ghost, false);
             rows.push(row_sub(
                 format!("Pending Phone Request: {pending}"),
                 format!(
                     "Request ID {req} · Verify device name matches your phone before allowing."
                 ),
-                row_wrap().children(actions),
+                btn_pair(allow, deny),
                 cx,
             ));
         }
@@ -551,42 +518,65 @@ impl RegentsWorkbenchView {
             rows.push(row_sub("Unpair All", scope, unpair.tooltip(scope), cx));
         }
 
-        let backup_status = pick(
-            self.guardian_vault_staged,
-            "Phone Companion reported an existing backup. This desktop build can’t create a new one.",
-            "This desktop build can’t create Guardian Vault backups.",
-        );
-        rows.push(row_sub(
-            "Guardian Vault",
-            backup_status,
-            btn(
+        let backup_status = match comp.guardian {
+            GuardianStatus::Unknown if can_pair => {
+                "Refresh to check for a staged backup. This build can’t create a new one."
+            }
+            GuardianStatus::Unknown => "This desktop build can’t create Guardian Vault backups.",
+            GuardianStatus::Empty => "No backup is staged. This build can’t create a new one.",
+            GuardianStatus::Staged => {
+                "A backup is staged in Phone Companion. This build can’t create a new one."
+            }
+            GuardianStatus::ConfirmClear => {
+                "Clear the staged backup from Phone Companion? Your local vault and pairings stay intact."
+            }
+        };
+        let actions = if comp.guardian == GuardianStatus::ConfirmClear {
+            let cancel_clear = |this: &mut Self, cx: &mut Context<Self>| {
+                this.companion.cancel_guardian_clear();
+                cx.notify();
+            };
+            let cancel = cancel_button("phone-guardian-clear-cancel", cancel_clear, cx);
+            let confirm = v_btn(
+                "phone-guardian-clear-confirm",
+                "Clear Staged Backup",
+                Btn::Danger,
+                !can_pair,
+                Self::clear_guardian_copy,
+                cx,
+            );
+            btn_pair(confirm, cancel)
+        } else {
+            let stage = btn(
                 "phone-guardian-open",
                 "Stage Backup…",
                 Btn::Ghost,
                 true,
                 |_, _, _| {},
             )
-            .tooltip(backup_status),
-            cx,
-        ));
-        if self.guardian_modal_open {
-            rows.push(
-                input_bar(
-                    "guardian-pass-input",
-                    self.guardian_pass_input.as_ref(),
-                    btn(
-                        "guardian-stage-confirm",
-                        "Validate Passphrase",
-                        Btn::Primary,
-                        sess.locked,
-                        cx.listener(|this, _, w, cx| this.stage_guardian_vault_backup(w, cx)),
-                    ),
-                )
-                .px_3()
-                .py_2()
-                .into_any_element(),
-            );
-        }
+            .tooltip(backup_status);
+            row_wrap()
+                .child(stage)
+                .when(comp.guardian == GuardianStatus::Staged, |row| {
+                    row.child(v_btn(
+                        "phone-guardian-clear",
+                        "Clear Staged Backup…",
+                        Btn::Ghost,
+                        !can_pair,
+                        |this, cx| {
+                            if this.companion.guardian == GuardianStatus::Staged {
+                                this.companion.guardian = GuardianStatus::ConfirmClear;
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    ))
+                })
+        };
+        let title = "Guardian Vault";
+        let row = adaptive_row(title, Some(backup_status.into()), actions, cx);
+        let status = labeled(row, "phone-guardian-status", Role::Status, title.into());
+        rows.push(status.aria_description(backup_status).into_any_element());
 
         rows.push(kv_sub(
             "Cloak Mesh Peers (Pinned TLS SPKI + Ed25519)",
