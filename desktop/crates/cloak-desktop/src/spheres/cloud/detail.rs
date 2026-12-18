@@ -575,7 +575,9 @@ async fn probe_provider_health_live(ctx: ProviderProbeContext) -> ProviderProbeO
                 bridge.detail
             )),
         );
-        out.blackthorn_rekor_index = bundle.rekor_log_index;
+        if bundle.transparency_logged {
+            out.blackthorn_rekor_index = bundle.rekor_log_index;
+        }
         return out;
     }
 
@@ -1001,6 +1003,7 @@ impl CloudUiState {
         self.provider_health.clear();
         self.near_proof_verified_stamp = None;
         self.blackthorn_policy_verified_stamp = None;
+        self.blackthorn_rekor_index = -1;
         self.pearl_residency_verified_stamp = None;
         self.pearl_residency_verified_host = None;
         self.venice_live = None;
@@ -1631,6 +1634,8 @@ impl WorkspaceWindow {
                     if out.report.ok {
                         st.blackthorn_rekor_index = out.blackthorn_rekor_index.unwrap_or(-1);
                         st.blackthorn_verify_details_open = true;
+                    } else {
+                        st.blackthorn_rekor_index = -1;
                     }
                 }
                 st.set_notice(out.report.summary.clone(), live);
@@ -3728,6 +3733,7 @@ impl WorkspaceWindow {
                 |st, v| {
                     st.blackthorn_via_tor = v;
                     st.blackthorn_policy_verified_stamp = None;
+                    st.blackthorn_rekor_index = -1;
                 },
                 cx,
             ),
