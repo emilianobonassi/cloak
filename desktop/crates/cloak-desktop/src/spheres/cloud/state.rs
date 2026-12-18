@@ -331,7 +331,7 @@ cloud_ui_state! {
     pub blackthorn_via_tor: bool,
     pub blackthorn_policy_verified_stamp: Option<CloudPostureStamp>,
     pub blackthorn_verify_details_open: bool,
-    pub blackthorn_rekor_index: i64 = 4_123_639_605,
+    pub blackthorn_rekor_index: i64 = -1,
     pub gray_routing_mode: GrayRoutingMode = GrayRoutingMode::Standard,
     pub gray_trusted_hosts: bool = true,
     pub gray_exclude_relay_changes: bool,
