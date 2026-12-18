@@ -1008,7 +1008,7 @@ impl Render for PopOutChatWindow {
         self.scroller.sync(&thread.messages, msg_count, None, cx);
         let (posture_label, posture_tone) = self.posture_badge(&thread);
         let paranoid_now = self.service.workspace_agent_snapshot().paranoid_mode;
-        let saved_now = thread.saved;
+        let saving_enabled = thread.saved;
         let dock_hotkey = crate::spheres::settings::shortcut_display_for(
             &self.parent_window_id,
             &self.service.db_path(),
@@ -1145,23 +1145,28 @@ impl Render for PopOutChatWindow {
                             .gap_1p5()
                             .items_center()
                             .flex_wrap()
-                            .child({
-                                let save = Button::new("popout-chat-save-toggle")
+                            .child(
+                                Button::new("popout-chat-save-toggle")
                                     .xsmall()
+                                    .ghost()
                                     .disabled(paranoid_now)
-                                    .label(if saved_now { "Saved" } else { "Unsaved (RAM)" })
+                                    .label(if saving_enabled {
+                                        "Turn off saving"
+                                    } else {
+                                        "Save"
+                                    })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.editor.update(cx, |e, cx| {
-                                            e.set_saved(&this.thread_id, !saved_now, window, cx);
+                                            e.set_saved(
+                                                &this.thread_id,
+                                                !saving_enabled,
+                                                window,
+                                                cx,
+                                            );
                                         });
                                         cx.notify();
-                                    }));
-                                if saved_now {
-                                    save.primary()
-                                } else {
-                                    save.ghost()
-                                }
-                            })
+                                    })),
+                            )
                             .child(
                                 dock_button("popout-chat-dock-btn")
                                     .ghost()

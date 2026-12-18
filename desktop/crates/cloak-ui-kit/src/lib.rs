@@ -367,16 +367,16 @@ impl RenderOnce for GalleryGrid {
                 card.max_w(px(max))
                     .when(count == 0, |tile| tile.w(px(min)).flex_grow(1.))
             }));
-        let owner = window.current_view();
         div()
             .w_full()
             .min_w_0()
-            .on_children_prepainted(move |bounds, _, cx| {
+            .on_children_prepainted(move |bounds, window, cx| {
                 let width = f32::from(bounds[0].size.width);
                 let next = ((width + gap) / (min + gap)).max(1.) as u16;
                 if count != next {
                     columns.update(cx, |value, _| *value = next);
-                    cx.notify(owner);
+                    // GPUI ignores redraw requests made during prepaint.
+                    window.on_next_frame(|window, _| window.refresh());
                 }
             })
             .child(grid)
