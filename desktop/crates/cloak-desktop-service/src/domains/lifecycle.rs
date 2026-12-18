@@ -619,9 +619,9 @@ impl DesktopService {
             }
             if locked || cur_profile != SecurityProfile::PrivateCloud || cur_offline {
                 let _ = self.voice_enforce_policy_teardown();
-                self.model_share_enforce_policy_teardown_async(cur_profile, cur_offline);
                 cloak_core::visa::stop();
             }
+            self.model_share_enforce_policy_teardown_async(cur_profile, cur_offline);
             if let Some(action) = door_action {
                 self.door_gateway_handle_lifecycle(action);
             }

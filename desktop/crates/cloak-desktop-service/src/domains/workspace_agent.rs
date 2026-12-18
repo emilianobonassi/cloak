@@ -1435,7 +1435,9 @@ fn merge_pinned_adopted_local_models(
             live_pins.entry(entry.model_id).or_insert(entry.file_path);
         }
     }
-    merged.retain(|k, p| !p.starts_with(&views_root) || live_pins.contains_key(k));
+    merged.retain(|k, p| {
+        !p.starts_with(&views_root) || live_pins.get(k).is_some_and(|cur| cur == &*p)
+    });
     for (k, p) in live_pins {
         merged.entry(k).or_insert(p);
     }
@@ -1478,8 +1480,13 @@ fn apply_local_models_cache_locked(
         return false;
     }
     let views_root = wa.workspace_root.join("model-share/runtime-views");
-    wa.imported_local_models
-        .retain(|k, p| !p.starts_with(&views_root) || computed.effective_imported.contains_key(k));
+    wa.imported_local_models.retain(|k, p| {
+        !p.starts_with(&views_root)
+            || computed
+                .effective_imported
+                .get(k)
+                .is_some_and(|cur| cur == &*p)
+    });
     for (k, p) in &computed.effective_imported {
         if p.starts_with(&views_root) {
             wa.imported_local_models

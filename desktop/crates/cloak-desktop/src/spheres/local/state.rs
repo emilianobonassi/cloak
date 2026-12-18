@@ -667,7 +667,8 @@ impl LocalUiState {
             self.website_import_phase,
             WebsiteImportPhase::InProgress { .. }
         );
-        let has_swarm = self.swarm_seeding_enabled || self.swarm_pending_p2p_repo.is_some();
+        let had_seeding = self.swarm_seeding_enabled;
+        let had_pending_p2p = self.swarm_pending_p2p_repo.is_some();
         let has_online = self.active_download.is_some()
             || has_bench_submit
             || has_website
@@ -675,7 +676,8 @@ impl LocalUiState {
             || self.studio_inspecting
             || self.studio_inspect_abort.is_some()
             || self.studio_search_abort.is_some()
-            || has_swarm
+            || had_seeding
+            || had_pending_p2p
             || self.engines.has_active_online_lora()
             // Anonymous cloud blocks direct downloads but permits a probe over Tor.
             || self.pqc_probe_running && probes_blocked;
@@ -684,10 +686,11 @@ impl LocalUiState {
             self.blocked_download_label = None;
         } else if self.last_online_allowed || self.last_policy_epoch != policy_epoch || has_online {
             aborted_model = self.cancel_online_jobs(false);
-            let notice = match (aborted_model.is_some(), has_swarm) {
-                (true, true) => Some("cancelled model download and stopped P2P seeding."),
+            let notice = match (aborted_model.is_some(), had_seeding) {
+                (true, true) => Some("cancelled model download and disabled P2P seeding."),
                 (true, false) => Some("cancelled active model download."),
-                (false, true) => Some("stopped P2P seeding and cleared pending P2P request."),
+                (false, true) => Some("disabled P2P seeding."),
+                _ if had_pending_p2p => Some("cleared pending P2P request."),
                 _ if has_bench_submit => Some("cancelled opt-in benchmark submission immediately."),
                 _ if has_website => Some("cancelled active website capture."),
                 _ => None,
