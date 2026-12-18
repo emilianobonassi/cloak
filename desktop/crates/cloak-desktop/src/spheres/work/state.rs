@@ -63,6 +63,7 @@ use cloak_core::science::{
     ScienceOperation, ScienceRuntimeConfig,
 };
 use cloak_core::security_profile::SecurityProfile;
+use cloak_core::storage::write_owner_only_atomically;
 use cloak_core::taskmarket::{
     RichTaskSummary, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError,
     dispatch_taskmarket_action, parse_rich_task_detail_with_context, task_link_target,
@@ -137,6 +138,8 @@ pub struct AntseedOfferSelection {
     pub price_micro_usd: u64,
     pub latency_ms: u32,
     pub is_free: bool,
+    pub route: Option<String>,
+    pub spare_capacity: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -151,6 +154,10 @@ pub struct AntseedProjectNav {
 #[derive(Debug, Clone, Default)]
 pub struct AntseedHealthReadout {
     pub health: AntseedOperationalHealthSnapshot,
+    pub colony_status: Option<String>,
+    pub colony_step: Option<String>,
+    pub seller_step: Option<String>,
+    pub colony_attestation: Option<String>,
     pub pending_proposals: usize,
     pub buyer_loopback_url: String,
     pub error: Option<String>,
@@ -160,7 +167,12 @@ pub struct AntseedHealthReadout {
 pub struct AntseedMarketReadout {
     pub offers: Vec<AntseedOfferSelection>,
     pub has_cache: bool,
+    pub updated_at: Option<String>,
     pub error: Option<String>,
+}
+
+pub(crate) struct AntseedBuyerProbe {
+    pub model_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +401,9 @@ pub(crate) struct TaskmarketUiState {
 }
 
 pub(crate) struct LocalPanelsState {
+    pub antseed_via_tor: bool,
+    pub antseed_market_note: Option<(bool, String)>,
+    pub antseed_buyer_probe: LiveLoadState<AntseedBuyerProbe>,
     pub bio: LiveLoadState<BioLocalReadout>,
     pub bio_preview: Option<BioTemplatePreview>,
     pub bio_viewer: BioViewerState,
@@ -406,6 +421,9 @@ pub(crate) struct LocalPanelsState {
 impl Default for LocalPanelsState {
     fn default() -> Self {
         Self {
+            antseed_via_tor: false,
+            antseed_market_note: None,
+            antseed_buyer_probe: LiveLoadState::NotLoaded,
             bio: LiveLoadState::NotLoaded,
             bio_preview: None,
             bio_viewer: BioViewerState::default(),
@@ -472,7 +490,12 @@ impl WorkLiveDots {
 fn antseed_health(dir: &Path, ctx: &DomainMcpCallContext) -> Result<AntseedHealthReadout, String> {
     let value = dispatch_antseed_mcp_tool(dir, "cloak_antseed_health", &json!({}), ctx)
         .map_err(|(_, _, message)| message)?;
+    let graph = &value["actionGraph"];
     Ok(AntseedHealthReadout {
+        colony_status: vs(&graph["serveColony"], &["status"]),
+        colony_step: vs(&graph["serveColony"], &["ownerStep"]),
+        seller_step: vs(&graph["serveP2pSeller"], &["ownerStep"]),
+        colony_attestation: vs(&value["disclosures"], &["colonyAttestation"]),
         health: value
             .get("health")
             .and_then(|health| serde::Deserialize::deserialize(health).ok())
@@ -486,13 +509,14 @@ fn antseed_health(dir: &Path, ctx: &DomainMcpCallContext) -> Result<AntseedHealt
 
 const ANTSEED_LOOPBACK: &str = "http://127.0.0.1:8377/v1";
 
-fn antseed_is_running(h: &AntseedOperationalHealthSnapshot) -> bool {
+pub(crate) fn antseed_activity(h: &AntseedOperationalHealthSnapshot) -> (bool, bool, bool) {
     let on = |v: &str| matches!(v, "on" | "outside" | "running" | "starting");
     let colony_active = matches!(
         h.colony_phase.as_str(),
         "sharing" | "starting" | "connecting" | "waiting" | "retrying"
     );
-    on(&h.buyer_state) || on(&h.seller_state) || h.external_colony_running || colony_active
+    let colony = h.external_colony_running || colony_active;
+    (on(&h.buyer_state), on(&h.seller_state), colony)
 }
 
 fn is_verified_malibu_owner_socket() -> bool {
@@ -1322,7 +1346,10 @@ impl WorkWorkbenchView {
                 self.live_dots.checked_at = None;
             }
             self.sync_tab_rows(WorkTabId::Darkbloom, cx);
+            self.local.antseed_market_note = None;
             if down {
+                self.live_dots.antseed_running = false;
+                self.local.antseed_buyer_probe = LiveLoadState::NotLoaded;
                 self.arkhai.orderbook = LiveLoadState::NotLoaded;
                 clear_live_orderbook_cache();
                 self.arkhai.confirming_clear_deals = false;
@@ -2044,6 +2071,7 @@ impl WorkWorkbenchView {
         let data_dir = self.data_dir();
         let home_dir = data_dir.as_deref().map(|d| self.user_home_dir(d));
         let ant_ctx = self.antseed_mcp_ctx(s);
+        let check_antseed = self.is_network_allowed(s);
         let db_ctx = self.darkbloom_mcp_ctx(s);
         let check_darkbloom = local_host
             && self.active_tab != WorkTabId::Darkbloom
@@ -2058,8 +2086,9 @@ impl WorkWorkbenchView {
             }
             let antseed = data_dir
                 .as_deref()
+                .filter(|_| check_antseed)
                 .and_then(|dir| antseed_health(dir, &ant_ctx).ok())
-                .is_some_and(|result| antseed_is_running(&result.health));
+                .is_some_and(|r| antseed_activity(&r.health) != (false, false, false));
             if cancelled() {
                 return None;
             }
@@ -3641,6 +3670,14 @@ impl WorkWorkbenchView {
         }
     }
 
+    pub(crate) fn open_private_funds_from_antseed(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| {
+                ws.select_sphere(CloakSphere::PrivateFunds, w, cx)
+            });
+        }
+    }
+
     fn domain_mcp_ctx(&self, s: &AppSession, caller: &str) -> DomainMcpCallContext {
         let (tp, tu) = if s.tor_available {
             self.live_managed_tor_endpoint()
@@ -3660,8 +3697,101 @@ impl WorkWorkbenchView {
         }
     }
     fn antseed_mcp_ctx(&self, s: &AppSession) -> DomainMcpCallContext {
-        self.domain_mcp_ctx(s, "cloak-desktop-work-antseed")
+        let mut ctx = self.domain_mcp_ctx(s, "cloak-desktop-work-antseed");
+        ctx.require_tor = Some(self.antseed_via_tor(s));
+        ctx
     }
+
+    pub(crate) fn antseed_via_tor(&self, s: &AppSession) -> bool {
+        s.security_profile == SecurityProfile::AnonCloud || self.local.antseed_via_tor
+    }
+
+    pub(crate) fn antseed_market_allowed(&self, s: &AppSession) -> bool {
+        !s.locked
+            && !s.offline_session_enforced
+            && s.security_profile != SecurityProfile::LocalOnly
+            && (!self.antseed_via_tor(s) || s.tor_available)
+    }
+
+    pub(crate) fn refresh_antseed_market(&mut self, cx: &mut Cx) {
+        let Some(dir) = self.data_dir() else {
+            return self.fail("Profile data directory unavailable.", cx);
+        };
+        let s = self.session.read(cx);
+        let via_tor = self.antseed_via_tor(s);
+        let tor_proxy = self.live_tor_proxy_uri(via_tor && s.tor_available);
+        let work = async move {
+            let tor = cloak_core::TorSocksResolver::new(tor_proxy);
+            let feed = antseed_json(AntseedSource::Market(via_tor, tor)).await?;
+            let cache = normalize_antscan_market(&feed, chrono::Utc::now().timestamp_millis())
+                .ok_or("Antscan returned an invalid snapshot. Try refreshing later.")?;
+            let bytes = cache.to_string().into_bytes();
+            if bytes.len() as u64 > cloak_core::app_platform::DEFAULT_JOURNAL_MAX_BYTES {
+                return Err("Antscan offers exceed the cache limit. Try refreshing later.");
+            }
+            Ok(bytes)
+        };
+        self.invalidate_in_flight();
+        self.local.antseed_market_note = None;
+        self.refresh_busy = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&self.in_flight_abort, None),
+            |view, cx| {
+                let s = view.session.read(cx);
+                let token =
+                    view.work_guard(view.fetch_token.generation, view.antseed_via_tor(s), cx)?;
+                view.antseed_market_allowed(s).then_some(token)
+            },
+            work,
+            move |view, result, cx| {
+                let path = dir.join("antseed/market-cache.json");
+                let saved = result.and_then(|bytes| {
+                    reject_symlink_path(&path)
+                        .and_then(|_| write_owner_only_atomically(&path, &bytes))
+                        .map_err(|_| "Could not save Antscan offers. Check available disk space.")
+                });
+                let route = pick(via_tor, "Tor", "Direct HTTPS");
+                view.local.antseed_market_note = Some(match saved {
+                    Ok(()) => (true, format!("Antscan offers refreshed via {route}.")),
+                    Err(reason) => (false, reason.into()),
+                });
+                view.refresh_busy = false;
+                cx.notify();
+            },
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn probe_antseed_buyer(&mut self, cx: &mut Cx) {
+        let Some(snap) = self.unlocked_visible_snap("Unlock to check the buyer.", cx) else {
+            return;
+        };
+        let work = async {
+            let body = antseed_json(AntseedSource::Buyer).await?;
+            let models = [&body["data"], &body["models"], &body]
+                .into_iter()
+                .find_map(Value::as_array);
+            let model_count = models
+                .ok_or("No buyer model list. Check the buyer and retry.")?
+                .len();
+            Ok::<_, &'static str>(AntseedBuyerProbe { model_count })
+        };
+        self.local.antseed_buyer_probe = LiveLoadState::NotLoaded;
+        let spec = FetchSpec::new(&snap, "Loading buyer models…");
+        let finish = |view: &mut Self, result, _: &mut Cx| {
+            view.status_notice = None;
+            view.local.antseed_buyer_probe = match result {
+                Ok(probe) => LiveLoadState::Loaded(probe),
+                Err(error) => LiveLoadState::Error {
+                    reason: String::from(error),
+                },
+            };
+        };
+        self.spawn_private_cloud_fetch(spec, work, finish, cx);
+    }
+
     pub(crate) fn darkbloom_mcp_ctx(&self, s: &AppSession) -> DomainMcpCallContext {
         self.domain_mcp_ctx(s, "cloak-desktop-work-darkbloom")
     }
@@ -3694,6 +3824,7 @@ impl WorkWorkbenchView {
             match dispatch_antseed_mcp_tool(&dir, "cloak_antseed_market_search", &args, &ctx) {
                 Ok(value) => {
                     out.has_cache = vb(&value, &["cached", "hasMarketCache"]).unwrap_or(false);
+                    out.updated_at = vs(&value, &["updatedAt"]);
                     if let Some(offers) = value.get("offers").and_then(Value::as_array) {
                         out.offers = offers.iter().enumerate().map(parse_antseed_offer).collect();
                     }
@@ -3705,13 +3836,16 @@ impl WorkWorkbenchView {
         out
     }
 
-    pub(crate) fn stage_antseed_owner_proposal(
-        &mut self,
-        act: &'static str,
-        title: &'static str,
-        summary: String,
-        cx: &mut Cx,
-    ) {
+    pub(crate) fn stage_antseed_owner_proposal(&mut self, act: &str, title: &str, cx: &mut Cx) {
+        let summary = if act == "buyer_start" {
+            let detail = self.antseed_nav().selected_offer.map_or_else(
+                || "Default buyer loopback session".into(),
+                |o| format!("Selected offer {} ({})", o.offer_id, o.model_id),
+            );
+            format!("cloak_antseed_propose_action (buyer_start) · {detail}")
+        } else {
+            format!("Request owner approval via cloak_antseed_propose_action ({act}).")
+        };
         let id = format!("cloak_antseed_propose_action:{act}");
         let row = WorkItemRow {
             id: format!("antseed-proposal-{act}"),
@@ -3775,12 +3909,79 @@ fn refresh_pearl_readiness(
         .map_or(0, Vec::len);
 }
 
+enum AntseedSource {
+    Buyer,
+    Market(bool, cloak_core::TorSocksResolver),
+}
+
+async fn antseed_json(source: AntseedSource) -> Result<Value, &'static str> {
+    let (request, limit, error) = match &source {
+        AntseedSource::Market(via_tor, tor) => {
+            let start = "Start Tor in Settings.";
+            let timeout = Duration::from_secs(20);
+            let error = "Antscan unavailable. Try refreshing later.";
+            let client =
+                tor.build_http_client(*via_tor, timeout, None, start, |_| start, |_| error)?;
+            let url = "https://antscan.co/api/marketplace?limit=5000";
+            (client.get(url), 8 * 1024 * 1024, error)
+        }
+        AntseedSource::Buyer => {
+            let error = "Buyer unreachable. Start the local buyer and try again.";
+            let connect = Some(Duration::from_secs(2));
+            let client = cloak_core::build_strict_loopback_client(connect, Duration::from_secs(5))
+                .map_err(|_| error)?;
+            let url = format!("{ANTSEED_LOOPBACK}/models");
+            (client.get(url), 2 * 1024 * 1024, error)
+        }
+    };
+    let mut resp = request.send().await.map_err(|_| error)?;
+    if !resp.status().is_success() || resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(error);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| error)? {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err("Response too large. Try again later.");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Unreadable response. Try again later.")
+}
+
+fn normalize_antscan_market(feed: &Value, now_ms: i64) -> Option<Value> {
+    let updated = feed["updatedAt"].as_i64()?;
+    if feed["status"] != "live" || !(1..=now_ms.saturating_add(300_000)).contains(&updated) {
+        return None;
+    }
+    let offerings = feed["offerings"].as_array()?;
+    let sellers = feed["sellers"].as_array().into_iter().flatten();
+    let flagged: BTreeSet<_> = sellers
+        .filter(|s| s["trust"]["washFlagged"] == true)
+        .filter_map(|s| vs(s, &["address"]).map(|a| a.to_ascii_lowercase()))
+        .collect();
+    let mut offers = Vec::new();
+    for v in offerings.iter().filter(|v| v.is_object()).take(250) {
+        let o = parse_antseed_offer((offers.len(), v));
+        let wash =
+            vs(v, &["sellerAddress"]).is_some_and(|a| flagged.contains(&a.to_ascii_lowercase()));
+        let spare = vu(v, &["currentLoad"])
+            .zip(vu(v, &["maxConcurrency"]))
+            .map(|(load, max)| load < max);
+        offers.push(json!({
+            "id": o.offer_id, "service": o.model_id, "displayName": o.label,
+            "sellerName": o.provider_id, "provider": v["provider"], "route": o.route,
+            "inputUsdPerMillion": v["inputUsdPerMillion"], "outputUsdPerMillion": v["outputUsdPerMillion"],
+            "isFree": o.is_free && v["cachedInputUsdPerMillion"].as_f64().unwrap_or(0.0) == 0.0,
+            "hasPricedUnits": v["hasPricedUnits"], "spareCapacity": spare.or(o.spare_capacity),
+            "categories": v["categories"], "protocols": v["protocols"], "washFlagged": wash,
+            "lastSeenAtMs": v["lastSeenAtMs"], "reputationScore": v["sellerOnChainReputationScore"],
+        }));
+    }
+    Some(json!({"updatedAt": updated, "status": "live", "offers": offers}))
+}
+
 fn usd_per_million_to_micros(val: &Value, key: &str) -> Option<u64> {
-    let f = val
-        .get(key)?
-        .as_f64()
-        .filter(|f| f.is_finite() && *f >= 0.0)?;
-    let scaled = (f * 1_000_000.0).round();
+    let scaled = (val.get(key)?.as_f64()? * 1_000_000.0).round();
     if !scaled.is_finite() || scaled < 0.0 {
         return None;
     }
@@ -3794,33 +3995,25 @@ fn parse_antseed_offer((ix, val): (usize, &Value)) -> AntseedOfferSelection {
     let in_u = usd_per_million_to_micros(val, "inputUsdPerMillion");
     let out_u = usd_per_million_to_micros(val, "outputUsdPerMillion");
     let f_free = vb(val, &["isFree"]);
-    let (price_micro_usd, is_free, price_label) = if in_u.is_some() || out_u.is_some() {
+    let (price_micro_usd, is_free, price_label) = if vb(val, &["hasPricedUnits"]) == Some(true) {
+        (u64::MAX, false, "Unit pricing".into())
+    } else if in_u.is_some() || out_u.is_some() {
         let (im, om) = (in_u.unwrap_or(0), out_u.unwrap_or(0));
-        let (tot, free, priced) = (
-            im.saturating_add(om),
-            f_free.unwrap_or(im == 0 && om == 0),
-            vb(val, &["hasPricedUnits"]).unwrap_or(true),
-        );
-        let lbl = if free {
-            "Free ($0.00)".into()
-        } else if !priced {
-            "Unpriced".into()
+        if im == 0 && om == 0 && f_free != Some(false) {
+            (0, true, "Free ($0.00)".into())
         } else {
-            format!(
-                "{} / {} per 1M",
-                format_usd_micros(im),
-                format_usd_micros(om)
-            )
-        };
-        (tot, free, lbl)
-    } else if let Some(price) = vu(val, &["priceMicroUsd", "inputPriceMicroUsd"])
-        .or_else(|| f_free.map(|free| pick(free, 0, 100_000)))
-    {
-        let free = f_free.unwrap_or(price == 0);
-        let label = pick(free, "Free ($0.00)".into(), format_usd_micros(price));
-        (price, free, label)
+            let usd = |price| {
+                let mut label = format_usd_micros(price);
+                if (100..10_000).contains(&price) && label.ends_with('0') {
+                    label.pop();
+                }
+                label
+            };
+            let label = format!("{} / {} per 1M", usd(im), usd(om));
+            (im.saturating_add(om), false, label)
+        }
     } else {
-        (0, false, "Price unavailable".into())
+        (u64::MAX, false, "Price unavailable".into())
     };
     let pks = &[
         "sellerName",
@@ -3840,6 +4033,11 @@ fn parse_antseed_offer((ix, val): (usize, &Value)) -> AntseedOfferSelection {
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);
     AntseedOfferSelection {
+        route: vs(val, &["route"]).or_else(|| {
+            let peer = vs(val, &["peerId"])?;
+            Some(format!("{peer}@{}", vs(val, &["service"])?))
+        }),
+        spare_capacity: vb(val, &["spareCapacity"]),
         offer_id,
         provider_id,
         model_id,
@@ -3870,6 +4068,8 @@ fn antseed_preview_offers(mode: BreakUiMode) -> Vec<AntseedOfferSelection> {
         "nemotron-ultra-253b-fp8|Oversized Preview Offer Label For Narrow Viewport Wrapping|$1.25|1250000|210|0"
     )];
     let mk = |p: &[&str]| AntseedOfferSelection {
+        route: None,
+        spare_capacity: None,
         offer_id: p[0].into(),
         provider_id: p[1].into(),
         model_id: p[2].into(),
@@ -3892,16 +4092,116 @@ fn filter_and_sort_antseed_offers(
 ) {
     let q = nav.network_query.trim().to_ascii_lowercase();
     offers.retain(|o| {
-        let fields = [o.offer_id.as_str(), &o.provider_id, &o.model_id, &o.label];
+        let fields = [&o.offer_id, &o.provider_id, &o.model_id, &o.label];
+        let mut terms = fields.into_iter().chain(&o.route);
         (!nav.free_only || o.is_free)
-            && (q.is_empty() || fields.iter().any(|f| f.to_ascii_lowercase().contains(&q)))
+            && (q.is_empty() || terms.any(|f| f.to_ascii_lowercase().contains(&q)))
     });
     offers.sort_by(|left, right| {
         match nav.sort {
-            AntseedOfferSort::Price => left.price_micro_usd.cmp(&right.price_micro_usd),
+            AntseedOfferSort::Price => {
+                (!left.is_free, left.price_micro_usd).cmp(&(!right.is_free, right.price_micro_usd))
+            }
             AntseedOfferSort::Latency => left.latency_ms.cmp(&right.latency_ms),
             AntseedOfferSort::Name => left.label.cmp(&right.label),
         }
         .then_with(|| left.offer_id.cmp(&right.offer_id))
     });
+}
+
+#[cfg(test)]
+mod antseed_tests {
+    use super::{
+        AntseedOfferSelection, AntseedProjectNav, filter_and_sort_antseed_offers,
+        normalize_antscan_market, parse_antseed_offer,
+    };
+    use serde_json::json;
+
+    fn offers() -> Vec<AntseedOfferSelection> {
+        [
+            json!({"inputUsdPerMillion": 0, "outputUsdPerMillion": 0, "hasPricedUnits": true}),
+            json!({"inputUsdPerMillion": 0.001, "outputUsdPerMillion": 0, "hasPricedUnits": false}),
+            json!({"inputUsdPerMillion": 0, "outputUsdPerMillion": 0, "hasPricedUnits": false}),
+            json!({}),
+        ]
+        .iter()
+        .enumerate()
+        .map(parse_antseed_offer)
+        .collect()
+    }
+
+    #[test]
+    fn token_prices_distinguish_free_from_unit_and_missing_prices() {
+        let expected = [
+            ("Unit pricing", false, u64::MAX),
+            ("$0.001 / $0.00 per 1M", false, 1000),
+            ("Free ($0.00)", true, 0),
+            ("Price unavailable", false, u64::MAX),
+        ];
+        for (o, price) in offers().iter().zip(expected) {
+            assert_eq!(
+                (o.price_label.as_str(), o.is_free, o.price_micro_usd),
+                price
+            );
+        }
+        let paid = json!({"inputUsdPerMillion": 0, "isFree": false});
+        assert!(!parse_antseed_offer((0, &paid)).is_free);
+        let neg = json!({"inputUsdPerMillion": -1.0});
+        assert_eq!(parse_antseed_offer((0, &neg)).price_micro_usd, u64::MAX);
+    }
+
+    #[test]
+    fn free_offers_come_first_and_filter_excludes_unknown_prices() {
+        let mut rows = offers();
+        let mut nav = AntseedProjectNav::default();
+        filter_and_sort_antseed_offers(&mut rows, &nav);
+        let prices: Vec<_> = rows.iter().map(|o| o.price_micro_usd).collect();
+        assert_eq!(prices, [0, 1000, u64::MAX, u64::MAX]);
+        nav.free_only = true;
+        filter_and_sort_antseed_offers(&mut rows, &nav);
+        assert_eq!(rows, [offers()[2].clone()]);
+    }
+
+    #[test]
+    fn live_market_normalizes_routes_capacity_and_tolerates_bad_sellers() {
+        let offer = json!({
+            "peerId": "p", "service": "m", "sellerAddress": "ABC",
+            "currentLoad": 1, "maxConcurrency": 2, "inputUsdPerMillion": 0, "outputUsdPerMillion": 0,
+            "lastSeenAtMs": 42, "sellerOnChainReputationScore": 9.5
+        });
+        let mut feed = json!({"status": "live", "updatedAt": 1, "offerings": vec![offer; 251]});
+        for sellers in [
+            json!({}),
+            json!([null, {"address": 4, "trust": {"washFlagged": true}}]),
+        ] {
+            feed["sellers"] = sellers;
+            let cache = normalize_antscan_market(&feed, 1).unwrap();
+            assert_eq!(cache["offers"].as_array().unwrap().len(), 250);
+            assert_eq!(cache["offers"][0]["lastSeenAtMs"], 42);
+            assert_eq!(cache["offers"][0]["reputationScore"], 9.5);
+            let row = parse_antseed_offer((0, &cache["offers"][0]));
+            assert_eq!(row.route.as_deref(), Some("p@m"));
+            assert_eq!(row.spare_capacity, Some(true));
+            assert!(row.is_free);
+        }
+        feed["sellers"] = json!([{"address": "abc", "trust": {"washFlagged": true}}]);
+        assert_eq!(
+            normalize_antscan_market(&feed, 1).unwrap()["offers"][0]["washFlagged"],
+            true
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_market_snapshots() {
+        for (key, value) in [
+            ("status", json!("stale")),
+            ("updatedAt", json!(0)),
+            ("updatedAt", json!(300_002)),
+            ("offerings", json!({})),
+        ] {
+            let mut feed = json!({"status": "live", "updatedAt": 1, "offerings": []});
+            feed[key] = value;
+            assert!(normalize_antscan_market(&feed, 1).is_none());
+        }
+    }
 }

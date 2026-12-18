@@ -3,15 +3,16 @@
 
 use super::darkbloom::is_apple_silicon_host;
 use super::schema::{
-    ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, VisaDraft,
-    WORK_TAB_SPECS, WorkTabId, arkhai_evidence_label, arkhai_stage_label, is_arkhai_deal_in_flight,
-    parse_canonical_arkhai_quote_line, visa_local_action,
+    ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS,
+    WorkTabId, arkhai_evidence_label, arkhai_stage_label, is_arkhai_deal_in_flight,
+    parse_canonical_arkhai_quote_line,
 };
 use super::state::{
     AntseedOfferSort, AntseedProjectNav, AntseedSubTab, ArkhaiDealStageParams, Cx,
-    TaskDetailIntent, WorkWorkbenchView,
+    TaskDetailIntent, WorkWorkbenchView, antseed_activity,
 };
-use crate::state::{AbortSlot, AppSession, GuardToken, gallery, spawn_guarded};
+use crate::spheres::settings::SettingsAnchor;
+use crate::state::{AppSession, gallery};
 use cloak_core::antseed_mcp::{ANTSEED_MCP_PROPOSE_TOOLS, ANTSEED_MCP_READ_TOOLS};
 use cloak_core::arkhai::{
     AlkahestStage, ArkhaiGpu, ArkhaiNetwork, ArkhaiProposalStatus, ArkhaiSnapshot,
@@ -28,18 +29,15 @@ use cloak_core::poidh::{PoidhPinningProvider, evaluate_poidh_egress};
 use cloak_core::science::{
     COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
 };
+use cloak_core::security_profile::SecurityProfile;
 use cloak_core::taskmarket::TASKMARKET_NETWORKS;
-use cloak_core::visa::Command;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, card_box,
-    choice_strip, col, end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group,
-    kv_sub, metrics_rows, notice_banner, pick, quiet_value, row_sub, row_wrap, section_sub, v_btn,
-    v_ghost, v_primary, v_row_btn, v_toggle, wrap_bar,
+    Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, card_box, choice_strip, col,
+    end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows,
+    notice_banner, pick, quiet_value, row_sub, row_wrap, section_sub, v_btn, v_ghost, v_primary,
+    v_row_btn, v_toggle, wrap_bar,
 };
-use gpui_kit::component::{
-    h_flex,
-    input::{InputEvent, Textarea, TextareaState},
-};
+use gpui_kit::component::{Disableable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -160,15 +158,18 @@ impl WorkWorkbenchView {
 
     fn antseed_proposal_row(
         &self,
-        [title, detail, id, label, act, proposal]: [&'static str; 6],
+        (id, label, act, title): (&'static str, &str, &'static str, &str),
+        step: Option<String>,
         dis: bool,
         cx: &mut Cx,
     ) -> AnyElement {
-        let cb = cx.listener(move |this, _, _, cx| {
-            let ps = format!("Request owner approval via cloak_antseed_propose_action ({act}).");
-            this.stage_antseed_owner_proposal(act, proposal, ps, cx);
-        });
-        action_row(title, detail, (id, label, Btn::Primary, dis), cb, cx)
+        let button = (id, label.to_owned(), Btn::Primary, dis);
+        let detail = step.unwrap_or_else(|| "Requires owner approval.".into());
+        let proposal = title.to_owned();
+        let request = move |this: &mut Self, cx: &mut Cx| {
+            this.stage_antseed_owner_proposal(act, &proposal, cx);
+        };
+        v_row_btn(title.to_owned(), detail, button, request, cx)
     }
 
     pub(crate) fn render_domain_panel(&self, s: &AppSession, cx: &mut Cx) -> AnyElement {
@@ -332,33 +333,12 @@ impl WorkWorkbenchView {
     fn render_antseed_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
         let (nav, hro) = (self.antseed_nav(), self.read_only_antseed_health(s));
         let h = &hro.health;
-        let host = &self.host_readonly.read(cx).host;
-        let inst: Vec<_> = host
-            .local_models
-            .iter()
-            .filter(|m| m.installed)
-            .map(|m| m.display_name.as_str())
-            .collect();
-        let reuse = if inst.is_empty() {
-            "0 local models installed — open Local → Models to download reusable weights.".into()
-        } else {
-            let nm = inst[..inst.len().min(2)].join(", ");
-            let pl = human_plural(inst.len(), "local model", "local models");
-            format!("{pl} ready for reuse: {nm}")
-        };
-        let on = |v: &str| matches!(v, "on" | "outside" | "running" | "starting");
-        let (bon, son) = (on(&h.buyer_state), on(&h.seller_state));
-        let c_act = matches!(
-            h.colony_phase.as_str(),
-            "sharing" | "starting" | "connecting" | "waiting" | "retrying"
-        );
-        let con = h.external_colony_running || c_act;
         let fail =
             h.buyer_state == "failed" || h.seller_state == "failed" || h.colony_phase == "failed";
         let off = h.buyer_state == "off"
             && h.seller_state == "off"
             && matches!(h.colony_phase.as_str(), "idle" | "stopped");
-        let applied = match (bon, son, con) {
+        let applied = match antseed_activity(h) {
             (true, true, _) => "Buyer + Seller active",
             (true, false, true) => "Buyer + Colony active",
             (true, false, false) => "Buyer (Use) active",
@@ -374,76 +354,117 @@ impl WorkWorkbenchView {
             h.buyer_state, h.seller_state, h.colony_phase, h.serving_yield_state
         );
         let dis = !self.is_network_allowed(s) || s.locked;
-        let open_local = |t: &'static str, cx: &mut Cx| {
+        let open_local = |cx: &mut Cx| {
+            let models = &self.host_readonly.read(cx).host.local_models;
+            let names: Vec<_> = models
+                .iter()
+                .filter(|m| m.installed)
+                .take(2)
+                .map(|m| m.display_name.as_str())
+                .collect();
+            let reuse = if names.is_empty() {
+                "Manage model downloads in Local.".into()
+            } else {
+                format!("Ready for reuse · {}", names.join(", "))
+            };
             let cb = cx.listener(|this, _, w, cx| this.open_local_models_from_antseed(w, cx));
             let b = ghost_row_action("antseed-open-local-models", "Open Local → Models", false);
-            action_row(t, reuse.clone(), b, cb, cx)
+            action_row("Local Models", reuse, b, cb, cx)
         };
-        let proposal = |spec, cx: &mut Cx| self.antseed_proposal_row(spec, dis, cx);
-        let sub_body = match nav.active_sub_tab {
-            AntseedSubTab::Colony => {
-                let c_lbl = pick(h.native_colony_ready, "Colony ready", "Idle");
-                let pr = [
-                    "Colony Worker Lifecycle",
-                    "Starting paid Colony serving requires owner approval.",
-                    "antseed-propose-colony",
-                    "Propose Colony Start…",
-                    "colony_start_paid",
-                    "Start Antseed Colony Serving",
-                ];
-                let r0 = kv_sub(
-                    "Applied Service Mode",
-                    "Changes only via owner approval.",
-                    applied,
-                    cx,
+        use AntseedSubTab as Tab;
+        let active = nav.active_sub_tab;
+        let sub_body = match active {
+            Tab::Colony => {
+                let is_macos = self.service.platform_capabilities().os == "macos";
+                let status = if is_macos {
+                    hro.colony_status
+                        .as_deref()
+                        .unwrap_or("Unknown")
+                        .replace('_', " ")
+                } else {
+                    "Gated pending sandbox confinement & drain-stop".into()
+                };
+                let power = pick(h.host_on_battery, "On battery", "Plugged in");
+                let heat = pick(h.host_high_thermal, "Running hot", "Normal temperature");
+                let plan = pick(h.colony_plan_ready, "Plan ready", "Plan incomplete");
+                let memory = h
+                    .colony_memory_lease_bytes
+                    .map(cloak_ui_kit::format_bytes)
+                    .unwrap_or_else(|| "Unknown".into());
+                let suffix = hro
+                    .colony_step
+                    .filter(|_| is_macos)
+                    .map(|step| format!(" {step}"))
+                    .unwrap_or_default();
+                let host = format!(
+                    "{power} · {heat} · Memory {memory} · {plan} · {} local · {} downloaded.{suffix}",
+                    h.local_model_count, h.downloaded_cloak_model_count
                 );
-                let r1 = kv_sub("Actual Running State (Plane-A)", run_s.clone(), c_lbl, cx);
-                let r2 = open_local("Downloaded-Model Reuse (Local → Models)", cx);
-                let rows = [r0, r1, r2, proposal(pr, cx)];
+                let mut rows = vec![kv_sub("Host Readiness & Next Step", host, status, cx)];
+                let warn = |text| banner(NoticeTone::SecurityOrange, "Colony", text, cx);
+                if h.external_colony_running {
+                    let quit = "Quit the standalone Antseed Colony app before starting Cloak’s built-in worker.";
+                    rows.push(warn(quit).into_any_element());
+                }
+                if h.colony_free_limit_needed {
+                    let limit = "Set Free requests/hr above 0 for the Free pool.";
+                    rows.push(warn(limit).into_any_element());
+                }
+                rows.push(open_local(cx));
+                if is_macos && h.local_model_count == 0 && h.downloaded_cloak_model_count > 0 {
+                    let model = (
+                        "antseed-start-downloaded",
+                        "Start Downloaded Cloak Model…",
+                        "start_downloaded_model",
+                        "Start Downloaded Cloak Model",
+                    );
+                    let step = Some("No extra download.".into());
+                    rows.push(self.antseed_proposal_row(model, step, dis, cx));
+                }
+                let (verb, act) = match h.colony_phase.as_str() {
+                    "sharing" => ("Pause", "colony_pause"),
+                    "paused" => ("Resume", "colony_resume"),
+                    _ => ("Start", "colony_start_paid"),
+                };
+                let unsafe_start = !is_macos || h.external_colony_running || h.host_high_thermal;
+                let blocked = dis || (act != "colony_pause" && unsafe_start);
+                let label = format!("Propose Colony {verb}…");
+                let title = format!("{verb} Antseed Colony Serving");
+                let action = (
+                    "antseed-propose-colony",
+                    label.as_str(),
+                    act,
+                    title.as_str(),
+                );
+                let detail = hro.colony_attestation.filter(|_| is_macos);
+                rows.push(self.antseed_proposal_row(action, detail, blocked, cx));
                 grouped_rows("antseed-colony-group", rows, cx).into_any_element()
             }
-            AntseedSubTab::Network => self.render_antseed_network_tab(s, &nav, cx),
-            AntseedSubTab::Use => self.render_antseed_use_tab(
-                &nav,
-                &hro.buyer_loopback_url,
-                &h.buyer_state,
-                applied,
-                dis,
-                cx,
-            ),
-            AntseedSubTab::Serve => {
-                let pr = [
-                    "P2P Seller Registration",
-                    "Requires explicit owner approval via cloak_antseed_propose_action.",
+            Tab::Network => self.render_antseed_network_tab(s, &nav, cx),
+            Tab::Use => self.render_antseed_use_tab(&nav, hro.buyer_loopback_url, dis, cx),
+            Tab::Serve => {
+                let pr = (
                     "antseed-propose-seller",
                     "Propose Seller Start…",
                     "seller_start",
                     "Start Antseed P2P Seller",
-                ];
-                let r0 = kv_sub(
-                    "Actual Seller & Yield State",
-                    run_s.clone(),
-                    h.seller_state.clone(),
-                    cx,
                 );
-                let r1 = open_local("Manage Local Weights (Local → Models)", cx);
-                let rows = [r0, r1, proposal(pr, cx)];
+                let start = self.antseed_proposal_row(pr, hro.seller_step, dis, cx);
+                let rows = [open_local(cx), start];
                 grouped_rows("antseed-serve-group", rows, cx).into_any_element()
             }
-            AntseedSubTab::Ants => {
+            Tab::Ants => {
                 let sub =
                     "Balances stay isolated from Plane-A reads; staking requires confirmation.";
-                let pr = [
-                    "Stake ANTS (Owner Approval)",
-                    "Stages ApprovalBindingV3 confirmation via cloak_antseed_propose_action.",
+                let pr = (
                     "antseed-propose-stake",
                     "Propose ANTS Stake…",
                     "stake",
                     "Stake ANTS on Base",
-                ];
+                );
                 let pending = format!("{} pending", hro.pending_proposals);
                 let r0 = kv_sub("ANTS Staking & Rewards", sub, pending, cx);
-                let rows = [r0, proposal(pr, cx)];
+                let rows = [r0, self.antseed_proposal_row(pr, None, dis, cx)];
                 grouped_rows("antseed-ants-group", rows, cx).into_any_element()
             }
         };
@@ -454,42 +475,49 @@ impl WorkWorkbenchView {
         let on_tab = move |tab, w: &mut Window, cx: &mut App| {
             _ = wt.update(cx, |this, cx| this.set_antseed_sub_tab(tab, w, cx))
         };
-        let tabs = choice_strip(
-            "antseed-tab",
-            AntseedSubTab::ITEMS,
-            nav.active_sub_tab,
-            on_tab,
-        );
+        let tabs = choice_strip("antseed-tab", Tab::ITEMS, active, on_tab);
         let ht = "Antseed · Colony, Network Offers, Buyer Use, Serve & ANTS";
         let il = pick(h.tool_installed, "Installed", "Not installed");
         let hr = [("Plane-A Operational Health (Read-Only)", run_s, il)];
+        let show_funds = matches!(active, Tab::Colony | Tab::Ants);
         panel_header(ht, hdr_s, cx)
             .when_some(hro.error, |el, e| {
                 el.child(banner(NoticeTone::Neutral, "Antseed health readout", e, cx))
             })
             .child(tabs)
             .child(sub_body)
+            .when(show_funds, |el| {
+                let cb = cx.listener(|t, _, w, cx| t.open_private_funds_from_antseed(w, cx));
+                el.child(act_btn("antseed-funds", "Private Funds…", Btn::Ghost, cb))
+            })
             .child(kv_group("antseed-health-group", hr, cx))
     }
 
     fn render_antseed_use_tab(
         &self,
         nav: &AntseedProjectNav,
-        url: &str,
-        bs: &str,
-        app: &'static str,
+        url: String,
         dis: bool,
         cx: &mut Cx,
     ) -> AnyElement {
-        let ep_s = format!("{url} · Actual buyer state: {bs}");
-        let mut rows = vec![kv_sub("Buyer Loopback Endpoint", ep_s, app, cx)];
+        let result = match &self.local.antseed_buyer_probe {
+            LiveLoadState::Loaded(p) => human_plural(p.model_count, "model found", "models found"),
+            LiveLoadState::Error { reason } => reason.clone(),
+            LiveLoadState::NotLoaded => "Local buyer".into(),
+        };
+        let disabled = dis || self.refresh_busy;
+        let check = ghost_row_action("antseed-check-buyer", "Check Buyer", disabled);
+        let mut rows = vec![v_row_btn(url, result, check, Self::probe_antseed_buyer, cx)];
         if let Some(sel) = &nav.selected_offer {
-            let sd = format!(
-                "Offer {} · {} · {} · {}",
-                sel.offer_id, sel.provider_id, sel.model_id, sel.price_label
+            let mut sd = format!(
+                "Offer {} · {} · {}",
+                sel.offer_id, sel.provider_id, sel.model_id
             );
+            if let Some(route) = &sel.route {
+                sd.push_str(&format!(" · {route}"));
+            }
             let t = format!("Selected Offer · {}", sel.label);
-            rows.push(kv_sub(t, sd, pick(sel.is_free, "Free", "Paid"), cx));
+            rows.push(kv_sub(t, sd, sel.price_label.clone(), cx));
         } else {
             let cb = cx.listener(|t, _, w, cx| t.browse_free_antseed_offers(w, cx));
             let b = (
@@ -501,34 +529,20 @@ impl WorkWorkbenchView {
             let d = "Filter offers in Network or browse free peer offers.";
             rows.push(action_row("No Offer Selected Yet", d, b, cb, cx));
         }
-        let on_back =
-            cx.listener(|t, _, w, cx| t.set_antseed_sub_tab(AntseedSubTab::Network, w, cx));
-        let back = act_btn(
-            "antseed-back-to-network",
-            "← Back to Network",
-            Btn::Ghost,
-            on_back,
-        );
-        let on_prop = cx.listener(|t, _, _, cx| {
-            let d = t.antseed_nav().selected_offer.map_or_else(
-                || "Default buyer loopback session".into(),
-                |o| format!("Selected offer {} ({})", o.offer_id, o.model_id),
-            );
-            let sum = format!("cloak_antseed_propose_action (buyer_start) · {d}");
-            t.stage_antseed_owner_proposal("buyer_start", "Start Antseed P2P Buyer", sum, cx);
-        });
-        let prop = btn(
+        let buyer = (
             "antseed-propose-buyer",
             "Propose Buyer Start…",
-            Btn::Primary,
-            dis,
-            on_prop,
+            "buyer_start",
+            "Start Antseed P2P Buyer",
         );
-        let nd = "Returning to Network preserves your filter, sort, and query.";
-        rows.push(row_sub(
-            "Buyer Navigation & Owner Approval",
-            nd,
-            btn_pair(back, prop),
+        rows.push(self.antseed_proposal_row(buyer, None, dis, cx));
+        let back = cx.listener(|t, _, w, cx| t.set_antseed_sub_tab(AntseedSubTab::Network, w, cx));
+        let b = ghost_row_action("antseed-back-to-network", "← Back to Network", false);
+        rows.push(action_row(
+            "Network",
+            "Keep these filters and sort order.",
+            b,
+            back,
             cx,
         ));
         grouped_rows("antseed-use-group", rows, cx).into_any_element()
@@ -541,6 +555,50 @@ impl WorkWorkbenchView {
         cx: &mut Cx,
     ) -> AnyElement {
         let mkt = self.read_only_antseed_offers(s, nav, cx);
+        let via_tor = self.antseed_via_tor(s);
+        let required = s.security_profile == SecurityProfile::AnonCloud;
+        let route = pick(via_tor, "Feed: Tor", "Feed: Direct HTTPS");
+        let toggle = |view: &mut Self, cx: &mut Cx| {
+            view.invalidate_in_flight();
+            view.local.antseed_via_tor = !view.local.antseed_via_tor;
+            view.local.antseed_market_note = None;
+            cx.notify();
+        };
+        let feed = v_toggle("antseed-feed-tor", route, via_tor, toggle, cx).disabled(required);
+        let dis = !self.antseed_market_allowed(s) || self.refresh_busy;
+        let label = pick(self.refresh_busy, "Loading…", "Refresh");
+        let refresh = v_primary(
+            "antseed-refresh",
+            label,
+            dis,
+            Self::refresh_antseed_market,
+            cx,
+        );
+        let updated = mkt
+            .updated_at
+            .as_deref()
+            .and_then(|t| t.parse().ok())
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|t| format!("Updated {}", t.format("%Y-%m-%d %H:%M UTC")))
+            .unwrap_or_else(|| "Refresh to load the latest offers.".into());
+        let mut rows = vec![row_sub("Antscan", updated, btn_pair(feed, refresh), cx)];
+        let net_profile =
+            !s.offline_session_enforced && s.security_profile != SecurityProfile::LocalOnly;
+        if net_profile && via_tor && !s.tor_available {
+            let text = pick(
+                required,
+                "Anonymous cloud requires Tor. Start Tor in Settings.",
+                "Feed: Tor is on. Switch to Direct HTTPS or start Tor in Settings.",
+            );
+            let open =
+                cx.listener(|t, _, w, cx| t.open_global_settings(SettingsAnchor::Tor, w, cx));
+            let settings = act_btn("antseed-tor-settings", "Open Settings…", Btn::Ghost, open);
+            let warning = banner(NoticeTone::SecurityOrange, "Tor is off", text, cx);
+            rows.push(warning.child(settings).into_any_element());
+        }
+        if let Some(note) = preflight_banner(self.local.antseed_market_note.as_ref(), cx) {
+            rows.push(note.into_any_element());
+        }
         let qt = nav.network_query.trim();
         let q = pick(qt.is_empty(), "(none)", qt);
         let fo = &[(false, "All offers"), (true, "Browse free offers")];
@@ -558,36 +616,26 @@ impl WorkWorkbenchView {
         let fl = pick(nav.free_only, "Free offers only", "All offers");
         let n = human_plural(mkt.offers.len(), "offer", "offers");
         let sub = format!("Filter: {fl} · Query: {q} · Showing {n}");
-        let mut rows = vec![row_sub(
-            "Offer Filter & Sort",
-            sub,
-            row_wrap().child(flt).child(srt),
-            cx,
-        )];
+        rows.push(row_sub("Offer Filter & Sort", sub, btn_pair(flt, srt), cx));
         if let Some(err) = mkt.error {
             rows.push(kv_sub("Market Search Status", err, "Blocked", cx));
         } else if mkt.offers.is_empty() {
             let a = "No cached offers matched the current filter/query.";
-            let b = "No cached Antseed offers yet — sync when Cloud is allowed.";
+            let b = "No cached offers yet. Select Refresh to load offers from Antscan.";
             let message = pick(mkt.has_cache, a, b);
             rows.push(kv_sub("Network Offers", message, "0 offers", cx));
         } else {
-            for (ix, o) in mkt.offers.iter().enumerate() {
-                let p = nav
-                    .selected_offer
-                    .as_ref()
-                    .is_some_and(|x| x.offer_id == o.offer_id);
-                let (oc, st, l) = (
-                    o.clone(),
-                    button_style(p),
-                    pick(p, "Selected · Use", "Use offer"),
-                );
+            let selected = nav.selected_offer.as_ref().map(|o| &o.offer_id);
+            for (ix, o) in mkt.offers.into_iter().enumerate() {
+                let active = selected == Some(&o.offer_id);
+                let label = pick(active, "Selected · Use", "Use offer");
                 let det = format!("{} · {} · {}ms", o.provider_id, o.price_label, o.latency_ms);
-                let cb =
-                    cx.listener(move |t, _, _, cx| t.select_antseed_offer_for_use(oc.clone(), cx));
                 let id = format!("antseed-offer-use-{ix}");
                 let ttl = format!("{} · {}", o.label, o.model_id);
-                rows.push(action_row(ttl, det, (id, l, st, false), cb, cx));
+                let button = (id, label, button_style(active), false);
+                let cb =
+                    cx.listener(move |t, _, _, cx| t.select_antseed_offer_for_use(o.clone(), cx));
+                rows.push(action_row(ttl, det, button, cb, cx));
             }
         }
         grouped_rows("antseed-network-group", rows, cx).into_any_element()
@@ -1799,183 +1847,5 @@ impl WorkWorkbenchView {
             .child(bar)
             .children(preflight_banner(self.local.imd_note.as_ref(), cx))
             .child(kv_group("imd-group", kvs, cx))
-    }
-
-    fn render_visa_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let scope = "Drafts stay on this device. Submissions and purchases are unavailable.";
-        let panel = panel_header("Visa drafts", scope, cx);
-        if s.locked || self.break_ui_mode(cx) != BreakUiMode::Normal {
-            let reason = pick(s.locked, "Unlock to see drafts.", "Exit preview to edit.");
-            return panel.child(notice_banner(NoticeTone::Neutral, reason, None, cx));
-        }
-        panel.child(VisaDraftRows(cx.entity()))
-    }
-
-    fn run_visa_local(&mut self, editor: &Entity<VisaEditor>, command: Command, cx: &mut Cx) {
-        if self.refresh_busy {
-            return;
-        }
-        let (text, draft, slot) = editor.update(cx, |e, cx| {
-            e.note = None;
-            let text = e.input.read(cx).value().to_string();
-            (text, e.saved.clone(), e.slot.clone())
-        });
-        let editor = editor.downgrade();
-        let service = self.service.clone();
-        let generation = self.session.read(cx).service_generation;
-        let started = spawn_guarded(
-            self,
-            cx,
-            &self.service,
-            (&slot, None),
-            |this, cx| {
-                if !this.is_visible
-                    || this.active_tab != WorkTabId::Visa
-                    || this.break_ui_mode(cx) != BreakUiMode::Normal
-                {
-                    return None;
-                }
-                let generation = this.fetch_token.generation;
-                GuardToken::from_session(this.session.read(cx), generation, Some("visa"), false)
-            },
-            async move { visa_local_action(&service, generation, command, draft, text).await },
-            move |this, result, cx| {
-                this.refresh_busy = false;
-                let mut result = match result {
-                    Ok(result) => result,
-                    Err(e) => return this.fail(e, cx),
-                };
-                this.visa_active_tempo_tasks = result.active;
-                let _ = editor.update(cx, |e, cx| {
-                    if command == Command::State {
-                        e.choices = result.drafts.into_values().collect();
-                    } else {
-                        e.saved = result.drafts.pop_first().map(|(_, d)| d);
-                        e.choices.clear();
-                    }
-                    e.note = Some(result.message);
-                    cx.notify();
-                });
-                cx.notify();
-            },
-        );
-        self.refresh_busy = started;
-        self.error_notice = None;
-        cx.notify();
-    }
-}
-
-struct VisaEditor {
-    input: Entity<TextareaState>,
-    saved: Option<VisaDraft>,
-    choices: Vec<VisaDraft>,
-    note: Option<String>,
-    slot: AbortSlot,
-}
-
-// Window-owned inputs disappear with the panel on lock, preview, or navigation.
-#[derive(IntoElement)]
-struct VisaDraftRows(Entity<WorkWorkbenchView>);
-
-impl RenderOnce for VisaDraftRows {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let work = self.0.read(cx);
-        let busy = work.refresh_busy;
-        let key = format!("visa-draft-{}", work.session.read(cx).service_generation);
-        let count = work.visa_active_tempo_tasks.len();
-        let read_only = work.service.has_external_readonly_host();
-        let editor = window.use_keyed_state(key, cx, |w, cx: &mut Context<VisaEditor>| {
-            let input = cx.new(|cx| {
-                TextareaState::new(w, cx)
-                    .rows(4)
-                    .soft_wrap(true)
-                    .placeholder("Write a local draft…")
-            });
-            cx.subscribe(&input, |e, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    e.note = None;
-                    cx.notify();
-                }
-            })
-            .detach();
-            VisaEditor {
-                input,
-                saved: None,
-                choices: vec![],
-                note: None,
-                slot: AbortSlot::default(),
-            }
-        });
-        let e = editor.read(cx);
-        let text = e.input.read(cx).value();
-        let saved = e.saved.as_ref();
-        let dirty = saved.map_or(!text.is_empty(), |d| d.text.as_str() != &*text);
-        let files = saved.map_or(&[][..], |d| d.files.as_slice());
-        let mut rows = Vec::new();
-        if count > 0 {
-            let tempo = human_plural(count, "reserved task", "reserved tasks");
-            rows.push(kv_sub("Tempo", "Existing Visa submissions", tempo, cx));
-        }
-        if files.is_empty() {
-            rows.push(
-                Textarea::new(&e.input)
-                    .h(px(112.))
-                    .disabled(busy || read_only)
-                    .into_any_element(),
-            );
-        }
-        for file in files {
-            let name = file["name"].as_str().unwrap_or("Saved file").to_owned();
-            rows.push(kv_sub(name, "Saved attachment", "Read only", cx));
-        }
-        let no_save = read_only || !dirty || text.trim().is_empty() || !files.is_empty();
-        let no_review = dirty || saved.is_none();
-        let actions = [
-            ("visa-save", "Save draft", Command::Save, no_save),
-            ("visa-review", "Review", Command::Review, no_review),
-            ("visa-reopen", "Saved drafts", Command::State, dirty),
-        ];
-        let buttons = row_wrap().children(actions.map(|(id, label, command, disabled)| {
-            let (work, editor) = (self.0.clone(), editor.clone());
-            let style = button_style(command == Command::Save);
-            btn(id, label, style, busy || disabled, move |_, _, cx| {
-                work.update(cx, |w, cx| w.run_visa_local(&editor, command, cx))
-            })
-        }));
-        let name = saved.map_or("New draft".to_owned(), |d| {
-            format!("{} · Version {}", d.task.title, d.revision)
-        });
-        let idle = pick(read_only, "Read-only workspace", "Nothing is sent to Visa.");
-        let note = e.note.as_deref().unwrap_or(pick(busy, "Checking…", idle));
-        let open = |draft: Option<VisaDraft>| {
-            let editor = editor.clone();
-            move |_: &ClickEvent, w: &mut Window, cx: &mut App| {
-                editor.update(cx, |e, cx| {
-                    if !dirty {
-                        let text = draft.as_ref().map(|d| d.text.clone()).unwrap_or_default();
-                        e.input.update(cx, |input, cx| input.set_value(text, w, cx));
-                    }
-                    e.saved = draft.clone();
-                    e.choices.clear();
-                    e.note = None;
-                    cx.notify();
-                })
-            }
-        };
-        let buttons = buttons.when(saved.is_some() && !read_only, |buttons| {
-            let label = pick(dirty, "Edit as copy", "New draft");
-            buttons.child(btn("visa-new", label, Btn::Ghost, busy, open(None)))
-        });
-        rows.push(row_sub(name, note.to_owned(), buttons, cx));
-        for (i, draft) in e.choices.iter().enumerate() {
-            rows.push(action_row(
-                end_truncate(&draft.task.title, 60),
-                format!("Version {}", draft.revision),
-                (("visa-open", i), "Reopen", Btn::Ghost, busy || dirty),
-                open(Some(draft.clone())),
-                cx,
-            ));
-        }
-        grouped_rows("visa-runtime-group", rows, cx)
     }
 }

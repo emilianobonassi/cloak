@@ -11,6 +11,7 @@ mod panels;
 mod schema;
 mod shell;
 mod state;
+mod visa;
 mod yukon;
 
 use crate::state::CloakSphere;
