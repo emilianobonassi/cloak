@@ -63,7 +63,7 @@ use crate::domains::types::{PresenceEvidence, ServiceError};
 use crate::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, PrivateClearSignPlan, PrivateFundsRailId,
 };
-use crate::ledger::{AttemptRecord, ProposalRecord};
+use crate::ledger::{ActivityOutcome, AttemptRecord, ProposalRecord};
 use crate::service::{DesktopService, build_policy_snapshot, wire_to_profile};
 
 /// Maximum single stdio JSON response line accepted from a custody sidecar (4 MiB).
@@ -76,6 +76,14 @@ const MAX_CONNECT_HEADER_BYTES: usize = 4096;
 const MAX_CONNECT_CONNS: usize = 64;
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const BROADCAST_RPC_TIMEOUT: Duration = Duration::from_secs(60);
+pub const USB_SCAN_UNAVAILABLE: Option<&str> =
+    if cfg!(any(test, debug_assertions, feature = "fixture-pilot")) {
+        None
+    } else {
+        Some("USB hardware wallet scanning is unavailable in this release.")
+    };
+// Mirrors cloak-wallet's default_allowance_targets. The reply lists only nonzero approvals.
+pub const DEFAULT_USDC_SPENDERS: usize = 4;
 const TOR_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const BLACKHOLE_SOCKS5_PROXY: &str = "socks5h://127.0.0.1:9";
@@ -717,6 +725,16 @@ pub struct LiveClearSignDispatchOutcome {
     pub routed_via_tor: bool,
     pub hardware_packets_hex: Vec<String>,
     pub summary: String,
+}
+
+impl LiveClearSignDispatchOutcome {
+    pub fn activity_outcome(&self) -> ActivityOutcome {
+        if self.stage == "asp_screening_pending" {
+            ActivityOutcome::Submitted
+        } else {
+            ActivityOutcome::from_stage(&self.stage, self.receipt_verified)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2709,7 +2727,9 @@ impl DesktopService {
                     .map(str::to_owned)
                     .unwrap_or_else(|| hardware_derivation_path(account_index));
                 let status_message = if devices.is_empty() {
-                    "No Ledger/Trezor detected over USB.".into()
+                    USB_SCAN_UNAVAILABLE
+                        .unwrap_or("No USB test devices found.")
+                        .into()
                 } else {
                     let allowed_cnt = devices.iter().filter(|d| d.version_allowed).count();
                     format!(
@@ -3001,13 +3021,14 @@ impl DesktopService {
         })
     }
 
-    /// Scans live ERC-20 token approvals via `cloak-wallet`'s `allowanceScan` over Private Funds Tor.
+    /// Checks the wallet's default USDC spenders over Private Funds Tor.
     pub fn scan_token_allowances(
         &self,
         owner: Option<&str>,
     ) -> Result<Vec<LiveAllowanceEntry>, ServiceError> {
         let mut fields = Map::new();
-        if let Some(addr) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+        let owner = owner.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(addr) = owner {
             let checked = parse_eip55_or_hex_address(addr)
                 .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
             fields.insert("owner".into(), json!(eip55_checksum(&checked)));
@@ -3035,13 +3056,26 @@ impl DesktopService {
                     .into(),
             ));
         }
+        // The wallet omits zero allowances and returns the same empty array for unsupported chains.
+        if !matches!(chain_id, 1 | 137 | 8_453 | 42_161 | 11_155_111) {
+            return Err(ServiceError::ExecutionBlocked(format!(
+                "USDC scans are unavailable on chain {chain_id}. Checked 0 spenders."
+            )));
+        }
+        let wallet = val.get("owner").and_then(Value::as_str).unwrap_or_default();
+        if !is_valid_evm_address(wallet) || owner.is_some_and(|a| !wallet.eq_ignore_ascii_case(a)) {
+            return Err(ServiceError::Worker(
+                "Allowance scan returned an unexpected wallet.".into(),
+            ));
+        }
         let raw_list = val
             .get("allowances")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                ServiceError::Worker("Allowance scan returned no results list.".into())
+            })?;
         let mut out = Vec::with_capacity(raw_list.len());
-        for (idx, item) in raw_list.into_iter().enumerate() {
+        for item in raw_list {
             let token_address = item
                 .get("token")
                 .and_then(Value::as_str)
@@ -3053,7 +3087,9 @@ impl DesktopService {
                 .unwrap_or("")
                 .to_owned();
             if !is_valid_evm_address(&token_address) || !is_valid_evm_address(&spender_address) {
-                continue;
+                return Err(ServiceError::Worker(
+                    "Invalid address in allowance scan.".into(),
+                ));
             }
             let token_symbol = item
                 .get("tokenSymbol")
@@ -3096,7 +3132,8 @@ impl DesktopService {
                 AllowanceBadgeState::BoundedActive
             };
             out.push(LiveAllowanceEntry {
-                id: format!("live-allow-{chain_id}-{idx}-{token_symbol}"),
+                id: format!("{chain_id}:{wallet}:{token_address}:{spender_address}")
+                    .to_ascii_lowercase(),
                 chain_id,
                 token_symbol,
                 token_decimals,
@@ -3356,8 +3393,8 @@ impl DesktopService {
                 wallet_id: wallet_id.clone(),
                 unified_address: unified_address.clone(),
                 spendable_zatoshis: 0,
-                synced_height: bday,
-                tip_height: bday,
+                synced_height: 0,
+                tip_height: 0,
                 pending_txids: pending_txids.clone(),
             });
         }
@@ -3718,7 +3755,9 @@ impl DesktopService {
             wallet_opened.is_some() && wallet_st.running,
             wallet_st.staged,
         );
-        let zcash_conn = sidecar_conn(zcash_opened.is_some() && zcash_st.running, zcash_st.staged);
+        let zcash_synced = zcash_opened
+            .as_ref()
+            .filter(|z| zcash_st.running && z.tip_height > 0 && z.synced_height == z.tip_height);
 
         let wallet_bal = wallet_opened.as_ref().map(|w| match &w.balance_summary {
             Some(bal) => format!("Chain {} · Block {} · {bal}", w.chain_id, w.synced_block),
@@ -3755,7 +3794,7 @@ impl DesktopService {
         } else {
             "Sidecar / daemon not connected (gnosis_vpn binaries not staged)."
         };
-        let zcash_bal = zcash_opened.as_ref().map(|z| {
+        let zcash_bal = zcash_synced.map(|z| {
             format!(
                 "{} zats · height {}/{}",
                 z.spendable_zatoshis, z.synced_height, z.tip_height
@@ -3776,8 +3815,12 @@ impl DesktopService {
             ),
             rail_row(
                 PrivateFundsRailId::Zcash,
-                zcash_conn,
-                zcash_st.detail.clone(),
+                sidecar_conn(zcash_synced.is_some(), zcash_st.staged),
+                if zcash_opened.is_some() && zcash_synced.is_none() {
+                    "Wallet open. Sync incomplete. Spendable balance unknown.".into()
+                } else {
+                    zcash_st.detail.clone()
+                },
                 zcash_bal,
             ),
             rail_row(
@@ -3899,14 +3942,18 @@ impl DesktopService {
                 }
             })
             .unwrap_or_else(|| "pending-hash".into());
-        let typed =
-            crate::ledger::ActivityOutcome::from_stage(&outcome.stage, outcome.receipt_verified);
+        let typed = outcome.activity_outcome();
+        let label = match outcome.stage.as_str() {
+            "asp_screening_pending" => "Deposit screening pending",
+            "failed" => "Failed before broadcast",
+            _ => typed.label(),
+        };
         let rec = crate::ledger::ClearSignActivityRecord {
             attempt_id: outcome.attempt_id.clone(),
             proposal_id: outcome.proposal_id.clone(),
             rail_key: format!("{:?}", plan.rail),
             headline: plan.headline.clone(),
-            detail: format!("{tx_tag} · Chain {} · {}", plan.chain_id, typed.label()),
+            detail: format!("{tx_tag} · Chain {} · {label}", plan.chain_id),
             amount_display: plan.amount_display.clone(),
             outcome: typed,
             tx_hash: outcome.tx_hash.clone(),
@@ -3915,9 +3962,7 @@ impl DesktopService {
         self.record_clear_sign_outcome(&rec)
     }
 
-    /// Single durable broadcast funnel: inserts `attemptId`, records a pre-dispatch ledger entry
-    /// (aborting on DB error before any sidecar broadcast), calls the RPC, and records
-    /// `"outcome_unknown"` on transport/RPC error so timeouts never disappear from activity.
+    /// Record the attempt before sending. Once sent, retain the wallet's outcome even if the dialog closed.
     fn broadcast_wallet_op_durable(
         &self,
         plan: &PrivateClearSignPlan,
@@ -3925,32 +3970,61 @@ impl DesktopService {
         rpc_op: &str,
         mut fields: Map<String, Value>,
         pre_tx_ref: Option<&str>,
-    ) -> Result<Value, ServiceError> {
+        hardware_packets_hex: Vec<String>,
+    ) -> Result<LiveClearSignDispatchOutcome, ServiceError> {
         let (proposal_id, attempt_id) = ids;
         fields.insert("attemptId".into(), json!(attempt_id));
-        let mut pending = LiveClearSignDispatchOutcome {
+        let revoke = rpc_op == "allowanceRevokeBroadcast";
+        let mut outcome = LiveClearSignDispatchOutcome {
             proposal_id: proposal_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
             stage: "submitted".into(),
             tx_hash: pre_tx_ref.map(str::to_owned),
             receipt_verified: false,
-            routed_via_tor: true,
-            hardware_packets_hex: Vec::new(),
-            summary: format!("Dispatching {rpc_op} to custody sidecar…"),
+            routed_via_tor: false,
+            hardware_packets_hex,
+            summary: String::new(),
         };
-        self.persist_clear_sign_dispatch_outcome(plan, &pending)?;
-        match self.call_wallet_op(rpc_op, fields, true, BROADCAST_RPC_TIMEOUT) {
-            Ok(val) => Ok(val),
-            Err(err) => {
-                let svc_err = err.into_service_error();
-                pending.stage = "outcome_unknown".into();
-                pending.summary = format!(
-                    "Broadcast outcome unknown after {rpc_op} error (check chain before retrying): {svc_err}"
-                );
-                let _ = self.persist_clear_sign_dispatch_outcome(plan, &pending);
-                Err(svc_err)
+        self.persist_clear_sign_dispatch_outcome(plan, &outcome)?;
+        let result = self
+            .call_wallet_op(rpc_op, fields, true, BROADCAST_RPC_TIMEOUT)
+            .and_then(|resp| Self::apply_broadcast_reply(&mut outcome, plan, &resp));
+        if let Err(err) = result {
+            if !revoke {
+                outcome.stage = "outcome_unknown".into();
+                let _ = self.persist_clear_sign_dispatch_outcome(plan, &outcome);
+                return Err(err.into_service_error());
             }
+            // After a revoke dispatch, return its actual disposition even for a lost reply.
+            let refused = match &err {
+                CustodyBridgeError::NotStaged { .. }
+                | CustodyBridgeError::IntegrityFailed(_)
+                | CustodyBridgeError::TorRequired(_)
+                | CustodyBridgeError::PostureBlocked(_) => true,
+                CustodyBridgeError::SidecarRejected { code, message } => {
+                    is_definitive_pre_broadcast_code(code, message)
+                }
+                _ => false,
+            };
+            outcome.stage = if refused { "failed" } else { "outcome_unknown" }.into();
+            outcome.summary = match err {
+                CustodyBridgeError::SidecarRejected { code, message } if code == "network" => {
+                    outcome.tx_hash = extract_tx_hash_from_text(&message);
+                    format!("{UNCERTAIN_DISPATCH_MESSAGE} {message}")
+                }
+                err if refused => err.to_string(),
+                _ => UNCERTAIN_DISPATCH_MESSAGE.to_owned(),
+            };
         }
+        if let Err(err) = self.persist_clear_sign_dispatch_outcome(plan, &outcome) {
+            if !revoke {
+                return Err(err);
+            }
+            outcome
+                .summary
+                .push_str(&format!(" Could not update Activity. {err}"));
+        }
+        Ok(outcome)
     }
 
     fn sign_and_broadcast_built_tx(
@@ -3961,7 +4035,7 @@ impl DesktopService {
         sec_profile: String,
         hw: (Option<&LiveHardwareDevice>, Option<&str>),
         payload: (Value, Value),
-    ) -> Result<Result<(Value, Vec<String>), LiveClearSignDispatchOutcome>, ServiceError> {
+    ) -> Result<LiveClearSignDispatchOutcome, ServiceError> {
         let (tx_val, binding_val) = payload;
         let mut fields = Map::new();
         let hw_packets = match self.maybe_sign_with_hardware(
@@ -3982,19 +4056,19 @@ impl DesktopService {
                 fields.insert("hardwareSignerAddress".into(), json!(signer_address));
                 packets_hex
             }
-            HardwareSignStep::AwaitingSignature(outcome) => return Ok(Err(outcome)),
+            HardwareSignStep::AwaitingSignature(outcome) => return Ok(outcome),
         };
         fields.insert("tx".into(), tx_val);
         fields.insert("binding".into(), binding_val);
         fields.insert("allowMainnet".into(), json!(plan.is_mainnet));
         fields.insert("riskAcknowledged".into(), json!(true));
         fields.insert("securityProfile".into(), json!(sec_profile));
-        let val = self.broadcast_wallet_op_durable(plan, ids, rpc_op, fields, None)?;
-        Ok(Ok((val, hw_packets)))
+        self.broadcast_wallet_op_durable(plan, ids, rpc_op, fields, None, hw_packets)
     }
 
     /// Executes a staged `PrivateClearSignPlan` via the verified custody sidecar after fresh OS
     /// Owner Presence verification and `ApprovalBindingV3` revalidation (NEVER fabricates success!).
+    /// For revokes, `Err` means nothing was sent. An uncertain broadcast returns `outcome_unknown`.
     pub fn dispatch_live_clear_sign_plan(
         &self,
         plan: &PrivateClearSignPlan,
@@ -4073,10 +4147,9 @@ impl DesktopService {
         )
         .map_err(|e| ServiceError::ApprovalRevalidation(e.to_string()))?;
 
-        let mut hw_packets = Vec::new();
         let op = plan.operation_kind.as_str();
-        let is_ppv2 = op.starts_with("ppv2.");
-        let resp = if op == "evm.allowance.revoke" {
+        let ids = (proposal_id.as_str(), attempt_id.as_str());
+        if op == "evm.allowance.revoke" {
             let decoded = plan.decoded_call.as_ref().ok_or_else(|| {
                 ServiceError::ExecutionBlocked("Missing decoded ERC-20 revoke intent.".into())
             })?;
@@ -4112,20 +4185,14 @@ impl DesktopService {
                     ServiceError::Worker("Sidecar revoke build missing review binding.".into())
                 })?;
 
-            match self.sign_and_broadcast_built_tx(
+            self.sign_and_broadcast_built_tx(
                 plan,
-                (&proposal_id, &attempt_id),
+                ids,
                 "allowanceRevokeBroadcast",
                 sec_profile,
                 (hardware_device, hardware_signature_hex),
                 (tx_val, binding_val),
-            )? {
-                Ok((val, pkts)) => {
-                    hw_packets = pkts;
-                    val
-                }
-                Err(outcome) => return Ok(outcome),
-            }
+            )
         } else if op == "safe.v141.execTransaction" {
             let safe_tx = plan.safe_tx.as_ref().ok_or_else(|| {
                 ServiceError::ExecutionBlocked(
@@ -4156,9 +4223,10 @@ impl DesktopService {
             let binding_val = preview.get("binding").cloned().ok_or_else(|| {
                 ServiceError::Worker("Sidecar safeTxPreview missing review binding.".into())
             })?;
+            let mut hw_packets = Vec::new();
             let signatures = match self.maybe_sign_with_hardware(
                 plan,
-                (&proposal_id, &attempt_id),
+                ids,
                 hardware_device,
                 hardware_signature_hex,
                 &binding_val,
@@ -4188,12 +4256,13 @@ impl DesktopService {
             safe_fields.insert("securityProfile".into(), json!(sec_profile));
             self.broadcast_wallet_op_durable(
                 plan,
-                (&proposal_id, &attempt_id),
+                ids,
                 "safeTxExecute",
                 safe_fields,
                 None,
-            )?
-        } else if is_ppv2 {
+                hw_packets,
+            )
+        } else if op.starts_with("ppv2.") {
             let pp_kind = match op {
                 "ppv2.deposit" => "deposit",
                 "ppv2.relayed_withdraw" => "relayed_withdraw",
@@ -4266,7 +4335,6 @@ impl DesktopService {
                 })?
                 .to_owned();
             let mut pp_fields = Map::new();
-            let op_id_ref = op_id.clone();
             pp_fields.insert("opId".into(), json!(op_id));
             pp_fields.insert("planSha256".into(), json!(plan_sha));
             pp_fields.insert("ownerAuthenticated".into(), json!(true));
@@ -4276,11 +4344,12 @@ impl DesktopService {
             );
             self.broadcast_wallet_op_durable(
                 plan,
-                (&proposal_id, &attempt_id),
+                ids,
                 "privacyPoolsExecute",
                 pp_fields,
-                Some(&op_id_ref),
-            )?
+                Some(&op_id),
+                Vec::new(),
+            )
         } else {
             let target_bytes = parse_eip55_or_hex_address(&plan.target_display)
                 .map_err(|e| ServiceError::ExecutionBlocked(e.to_string()))?;
@@ -4326,46 +4395,48 @@ impl DesktopService {
             let binding_val = preview.get("binding").cloned().ok_or_else(|| {
                 ServiceError::Worker("Sidecar clearSignPreview missing review binding.".into())
             })?;
-            match self.sign_and_broadcast_built_tx(
+            self.sign_and_broadcast_built_tx(
                 plan,
-                (&proposal_id, &attempt_id),
+                ids,
                 "eip1559SignAndBroadcast",
                 sec_profile,
                 (hardware_device, hardware_signature_hex),
                 (tx_val, binding_val),
-            )? {
-                Ok((val, pkts)) => {
-                    hw_packets = pkts;
-                    val
-                }
-                Err(outcome) => return Ok(outcome),
-            }
-        };
+            )
+        }
+    }
 
+    fn apply_broadcast_reply(
+        outcome: &mut LiveClearSignDispatchOutcome,
+        plan: &PrivateClearSignPlan,
+        resp: &Value,
+    ) -> Result<(), CustodyBridgeError> {
         let raw_status = resp
             .get("status")
             .and_then(Value::as_str)
-            .unwrap_or("submitted")
+            .unwrap_or_default()
             .to_ascii_lowercase();
-        let tx_hash = resp
+        outcome.tx_hash = resp
             .get("txHash")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
             .map(str::to_owned);
-        let routed_via_tor = if is_ppv2 {
+        outcome.routed_via_tor = if plan.operation_kind.starts_with("ppv2.") {
             let state_isolated = resp
                 .get("state")
                 .and_then(|s| s.get("perTxTorIsolated"))
                 .and_then(Value::as_bool);
             let explicit = resp.get("routedViaTor").and_then(Value::as_bool);
             if state_isolated == Some(false) || explicit == Some(false) {
-                return Err(ServiceError::Worker(
+                return Err(CustodyBridgeError::Protocol(
                     "Refused Privacy Pools response reporting non-Tor routing.".into(),
                 ));
             }
             state_isolated.or(explicit).unwrap_or(true)
         } else if plan.chain_id != 31_337 {
             if resp.get("routedViaTor").and_then(Value::as_bool) != Some(true) {
-                return Err(ServiceError::Worker(
+                return Err(CustodyBridgeError::Protocol(
                     "Refused custody broadcast response missing verified Tor routing confirmation."
                         .into(),
                 ));
@@ -4376,41 +4447,41 @@ impl DesktopService {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         };
-        let receipt_verified = matches!(raw_status.as_str(), "confirmed" | "mined" | "verified")
-            && tx_hash.as_deref().is_some_and(|h| !h.is_empty());
-        let stage = if receipt_verified {
-            "confirmed"
-        } else if matches!(raw_status.as_str(), "expired") {
-            "expired"
-        } else if matches!(raw_status.as_str(), "reverted" | "reverted_with_fees") {
-            "reverted_with_fees"
-        } else if matches!(raw_status.as_str(), "failed" | "rejected") {
-            "failed"
-        } else if matches!(
-            raw_status.as_str(),
-            "submitted" | "broadcast" | "pending" | "awaiting_confirmation"
-        ) {
+        let stage = match raw_status.as_str() {
+            "confirmed" | "confirmed_on_chain" | "ragequit_confirmed"
+                if outcome.tx_hash.is_some() =>
+            {
+                "confirmed"
+            }
+            "asp_screening_pending" | "deposit_asp_screening_pending" => "asp_screening_pending",
             "submitted"
-        } else {
-            "outcome_unknown"
+            | "broadcast"
+            | "pending"
+            | "awaiting_confirmation"
+            | "in_flight"
+            | "in_flight_submitted"
+            | "ragequit_in_flight"
+            | "ragequit_submitted"
+            | "ragequit_public_exit_submitted" => "submitted",
+            "reverted" | "reverted_with_fees" | "deposit_reverted" | "reverted_on_chain"
+            | "ragequit_reverted" => "reverted_with_fees",
+            "expired" | "expired_not_spent" | "deposit_dropped" | "dropped_on_chain" => "expired",
+            "failed" | "rejected" => "failed",
+            _ => "outcome_unknown",
         };
-        let summary = resp
-            .get("actionSummary")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("Custody sidecar returned stage '{stage}'."));
-        let outcome = LiveClearSignDispatchOutcome {
-            proposal_id,
-            attempt_id,
-            stage: stage.to_owned(),
-            tx_hash,
-            receipt_verified,
-            routed_via_tor,
-            hardware_packets_hex: hw_packets,
-            summary,
-        };
-        self.persist_clear_sign_dispatch_outcome(plan, &outcome)?;
-        Ok(outcome)
+        outcome.stage = stage.to_owned();
+        outcome.receipt_verified = stage == "confirmed";
+        outcome.summary = match stage {
+            "asp_screening_pending" => "Wait for screening before spending this deposit.",
+            "outcome_unknown" => UNCERTAIN_DISPATCH_MESSAGE,
+            "failed" => "The wallet rejected the transaction.",
+            _ => resp
+                .get("actionSummary")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| outcome.activity_outcome().label()),
+        }
+        .to_owned();
+        Ok(())
     }
 
     fn maybe_sign_with_hardware(

@@ -211,7 +211,6 @@ pub enum StagedConfirmEffect {
     },
     AllowanceRevoke {
         allowance_id: String,
-        prior_state: AllowanceBadgeState,
     },
 }
 
@@ -487,6 +486,7 @@ pub struct PrivateFundsUiState {
     pub hw_derivation_path: Option<String>,
     pub allowance_scan_gen: Option<u64>,
     pub allowance_scan_status: Option<String>,
+    pub pending_revokes: BTreeMap<String, (u64, AllowanceBadgeState)>,
     pub ens_resolve_gen: Option<u64>,
     pub ens_last_result: Option<EnsResolutionResult>,
     pub seed_busy_gen: Option<u64>,
@@ -626,6 +626,7 @@ impl Default for PrivateFundsUiState {
             hw_derivation_path: None,
             allowance_scan_gen: None,
             allowance_scan_status: None,
+            pending_revokes: BTreeMap::new(),
             ens_resolve_gen: None,
             ens_last_result: None,
             seed_busy_gen: None,
@@ -858,6 +859,7 @@ impl PrivateFundsUiState {
             || self.wallet_chain_id != status.wallet_chain_id
         {
             self.clear_overview_data();
+            self.clear_allowances();
         }
         self.zcash_spendable_zatoshis = status.zcash_spendable_zatoshis;
         self.zcash_synced_height = status.zcash_synced_height;
@@ -1217,6 +1219,14 @@ impl PrivateFundsUiState {
         self.clear_activity();
     }
 
+    pub(super) fn clear_allowances(&mut self) {
+        self.allowance_scan_gen = None;
+        self.allowance_scan_status = None;
+        self.allowances.clear();
+        self.allowance_chain_ids.clear();
+        self.pending_revokes.clear();
+    }
+
     fn clear_activity(&mut self) {
         self.activity = ActivityView::default();
         #[cfg(any(test, feature = "fixture-pilot"))]
@@ -1274,6 +1284,7 @@ impl PrivateFundsUiState {
 
     pub fn force_volatile_teardown(&mut self, notice: Option<&str>, hard_disconnect: bool) {
         self.revoke_network_previews();
+        self.clear_allowances();
         self.clear_activity();
         self.clear_sensitive_operations();
         self.railgun_self_link_warning = None;
@@ -1290,8 +1301,6 @@ impl PrivateFundsUiState {
             self.hw_derivation_path = None;
             self.hw_live_devices.clear();
             self.hw_scan_status = None;
-            self.allowance_scan_status = None;
-            self.allowances.clear();
             self.seed_status_note = None;
             self.vault_last_backup = None;
             self.pqai_dry_run_note = None;
@@ -1304,7 +1313,6 @@ impl PrivateFundsUiState {
             self.wallet_public_address = None;
             self.wallet_private_address = None;
             self.wallet_chain_id = None;
-            self.allowance_chain_ids.clear();
             self.rails_status_loaded = false;
             self.rails_runtime = AllRailsRuntimeStatus::default();
             self.zcash_unified_address = None;

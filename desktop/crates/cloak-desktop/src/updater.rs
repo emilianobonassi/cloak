@@ -219,6 +219,7 @@ pub struct UpdaterSnapshot {
 
 struct UpdaterGlobal {
     channel: UpdateChannel,
+    verified_channel: Option<UpdateChannel>,
     state: UpdaterState,
     op_gen: u64,
     active_cancel: Option<Arc<AtomicBool>>,
@@ -236,6 +237,7 @@ impl UpdaterGlobal {
             let ident = current_bundle_identity(cx);
             cx.set_global(Self {
                 channel: UpdateChannel::default_for(&ident),
+                verified_channel: None,
                 state: UpdaterState::Idle,
                 op_gen: 1,
                 active_cancel: None,
@@ -248,6 +250,7 @@ impl UpdaterGlobal {
     }
 
     fn set_error(&mut self, message: String) {
+        self.verified_channel = None;
         self.state = UpdaterState::Error(message.clone());
         self.status_notice = Some(message);
     }
@@ -280,6 +283,7 @@ impl UpdaterGlobal {
             UpdaterState::Verified {
                 release, sha256, ..
             } => {
+                self.verified_channel = Some(self.channel);
                 let prefix: String = sha256.chars().take(12).collect();
                 Some(format!(
                     "Signature verified for {} (sha256:{prefix}…).",
@@ -347,11 +351,19 @@ pub fn set_updater_channel(channel: UpdateChannel, cx: &mut App) {
     cx.update_global::<UpdaterGlobal, _>(|g, _| {
         if g.channel != channel {
             g.cancel_active_locked(None);
+            let notice = if matches!(g.state, UpdaterState::Verified { .. }) {
+                format!(
+                    "Switched to {}. Cleared the {} installer from Updates.",
+                    channel.label(),
+                    g.channel.label()
+                )
+            } else {
+                format!("Update channel set to {}.", channel.label())
+            };
             g.channel = channel;
-            if !matches!(g.state, UpdaterState::Verified { .. }) {
-                g.state = UpdaterState::Idle;
-            }
-            g.status_notice = Some(format!("Update channel set to {}.", channel.label()));
+            g.state = UpdaterState::Idle;
+            g.verified_channel = None;
+            g.status_notice = Some(notice);
         }
     });
 }
@@ -470,7 +482,13 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let channel = cx.global::<UpdaterGlobal>().channel;
+        let g = cx.global::<UpdaterGlobal>();
+        if let Some(requested) = &release
+            && !matches!(&g.state, UpdaterState::UpdateAvailable(current) if current == requested)
+        {
+            return;
+        }
+        let channel = g.channel;
         let checking = release.is_none();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
@@ -499,6 +517,7 @@ impl WorkspaceWindow {
         };
         let g = cx.global_mut::<UpdaterGlobal>();
         g.cancel_active_locked(None);
+        g.verified_channel = None;
         if let Some(release) = release {
             g.status_notice = Some(format!(
                 "Downloading release {}…",
@@ -622,12 +641,15 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let verified = match &cx.global::<UpdaterGlobal>().state {
+        let g = cx.global::<UpdaterGlobal>();
+        let verified = match &g.state {
             UpdaterState::Verified {
                 release,
                 path,
                 sha256,
-            } => (release.clone(), path.clone(), sha256.clone()),
+            } if g.verified_channel == Some(g.channel) => {
+                (release.clone(), path.clone(), sha256.clone())
+            }
             _ => return,
         };
         let (release, path, expected_sha) = verified;
@@ -680,6 +702,9 @@ impl WorkspaceWindow {
                 } else {
                     let g = cx.global_mut::<UpdaterGlobal>();
                     g.install_pending = false;
+                    if g.verified_channel != Some(g.channel) {
+                        return;
+                    }
                     match check {
                         Err(err) => g.set_error(err),
                         Ok((path, identity, _)) if identity.is_dev => {

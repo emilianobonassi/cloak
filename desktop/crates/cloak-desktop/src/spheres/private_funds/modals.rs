@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use super::state::FixtureSweep;
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
-    LiveAllowanceEntry, LiveClearSignDispatchOutcome, ZeroizingText,
+    DEFAULT_USDC_SPENDERS, LiveAllowanceEntry, LiveClearSignDispatchOutcome, USB_SCAN_UNAVAILABLE,
+    ZeroizingText,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, HARDWARE_SIGNER_BOUNDARY_NOTICE, PrivateClearSignPlan,
@@ -74,44 +75,17 @@ fn all_acknowledged(st: &PrivateFundsUiState, plan: &PrivateClearSignPlan) -> bo
         .all(|(id, _)| st.clear_sign_acks.contains(id))
 }
 
-fn staged_allowance<'a>(
-    s: &'a mut PrivateFundsUiState,
-    effect: Option<&StagedConfirmEffect>,
-) -> Option<(&'a mut AllowanceItem, AllowanceBadgeState)> {
-    let StagedConfirmEffect::AllowanceRevoke {
-        allowance_id,
-        prior_state,
-    } = effect?
-    else {
-        return None;
-    };
-    let item = s.allowances.iter_mut().find(|a| a.id == *allowance_id)?;
-    Some((item, *prior_state))
-}
-
 fn apply_allowance_scan(s: &mut PrivateFundsUiState, entries: Vec<LiveAllowanceEntry>) {
     use AllowanceBadgeState::{RevokePending, RevokedVerified};
-    let pair = |chain, token: &str, spender: &str| {
-        (
-            chain,
-            token.to_ascii_lowercase(),
-            spender.to_ascii_lowercase(),
-        )
-    };
-    let mut pending = std::collections::BTreeSet::new();
-    for item in &s.allowances {
-        if item.state == RevokePending {
-            let chain = s.allowance_chain_ids.get(&item.id).copied();
-            pending.insert(pair(chain, &item.token_address, &item.spender_address));
-        }
-    }
     let count = entries.len();
     s.allowance_chain_ids.clear();
     s.allowances.clear();
     for mut e in entries {
         s.allowance_chain_ids.insert(e.id.clone(), e.chain_id);
-        let key = pair(Some(e.chain_id), &e.token_address, &e.spender_address);
-        if e.state != RevokedVerified && pending.contains(&key) {
+        if e.state != RevokedVerified
+            && let Some((_, prior)) = s.pending_revokes.get_mut(&e.id)
+        {
+            *prior = e.state;
             e.state = RevokePending;
         }
         s.allowances.push(AllowanceItem {
@@ -125,18 +99,22 @@ fn apply_allowance_scan(s: &mut PrivateFundsUiState, entries: Vec<LiveAllowanceE
             state: e.state,
         });
     }
+    // The wallet omits zero allowances. A complete scan retires those pending revokes.
+    s.pending_revokes.retain(|id, _| {
+        s.allowances
+            .iter()
+            .any(|item| item.id == *id && item.state == RevokePending)
+    });
     s.allowance_scan_status = Some(format!(
-        "Scanned over Tor: {count} active ERC-20 spending approval(s)."
+        "Checked {DEFAULT_USDC_SPENDERS} spenders for canonical USDC over Tor. Found {}.",
+        human_plural(count, "active approval", "active approvals")
     ));
 }
 
 fn clear_wallet_reviews(s: &mut PrivateFundsUiState) {
     s.clear_overview_data();
     s.dry_run_records.clear();
-    s.allowance_scan_gen = None;
-    s.allowance_scan_status = None;
-    s.allowances.clear();
-    s.allowance_chain_ids.clear();
+    s.clear_allowances();
     s.clear_sign_plan = None;
     s.clear_sign_acks.clear();
     s.clear_sign_mutated_banner = None;
@@ -186,27 +164,56 @@ fn eval_clear_sign_guard(
     }
 }
 
-fn is_definitive_pre_broadcast_error(err: &ServiceError) -> bool {
-    match err {
-        ServiceError::ExecutionBlocked(_)
-        | ServiceError::PresenceFailed(_)
-        | ServiceError::Locked(_)
-        | ServiceError::StaleRevisionOrGeneration { .. }
-        | ServiceError::ApprovalRevalidation(_) => true,
-        ServiceError::Worker(msg) => {
-            let low = msg.to_ascii_lowercase();
-            low.contains("not staged")
-                || low.contains("tor socks5 required")
-                || low.contains("tor circuit is unavailable")
-                || low.contains("invalid-request")
-                || low.contains("invalid-address")
-                || low.contains("invalid-amount")
-                || low.contains("insufficient-funds")
-                || low.contains("wrong-chain")
-                || low.contains("view-only")
-                || low.contains("rejected")
+fn finish_revoke(
+    s: &mut PrivateFundsUiState,
+    id: &str,
+    seq: u64,
+    receipt: Option<&LiveClearSignDispatchOutcome>,
+    revision: u64,
+) {
+    use AllowanceBadgeState::{RevokePending, RevokedVerified};
+    let Some(&(_, prior)) = s
+        .pending_revokes
+        .get(id)
+        .filter(|(request, _)| *request == seq)
+    else {
+        return;
+    };
+    let Some(item) = s
+        .allowances
+        .iter_mut()
+        .find(|a| a.id == id && a.state == RevokePending)
+    else {
+        return;
+    };
+    // Revoke errors before dispatch are safe to retry. Lost replies have a recorded unknown outcome.
+    let status = match receipt.map(LiveClearSignDispatchOutcome::activity_outcome) {
+        Some(ActivityOutcome::Confirmed) => {
+            item.state = RevokedVerified;
+            item.amount_display = format!("0 {}", item.token_symbol);
+            // A scan begun before the receipt may still contain the old approval.
+            s.allowance_scan_gen = None;
+            "Revoke confirmed."
         }
-        _ => false,
+        Some(ActivityOutcome::Submitted) => "Revoke submitted. Waiting for confirmation.",
+        Some(ActivityOutcome::OutcomeUnknown) => {
+            "Revoke outcome unknown. Check Activity before retrying."
+        }
+        _ => {
+            item.state = prior;
+            "Revoke did not complete. The approval is still active."
+        }
+    };
+    if item.state != RevokePending {
+        s.pending_revokes.remove(id);
+    }
+    s.allowance_scan_status = Some(format!("{} · {status}", item.spender_label));
+    if s.clear_sign_plan
+        .as_ref()
+        .is_some_and(|p| p.revision == revision)
+        && s.clear_sign_mutated_banner.is_none()
+    {
+        s.clear_sign_live_receipt = receipt.cloned();
     }
 }
 
@@ -235,7 +242,7 @@ fn plan_outcome<'a>(
     let pid = cloak_desktop_service::clear_sign_proposal_id(plan.revision, &plan.plan_jcs_sha256);
     let receipt = receipt.filter(|r| r.proposal_id == pid);
     let outcome = receipt
-        .map(|r| ActivityOutcome::from_stage(&r.stage, r.receipt_verified))
+        .map(LiveClearSignDispatchOutcome::activity_outcome)
         .or_else(|| {
             service
                 .list_clear_sign_outcomes()
@@ -279,7 +286,7 @@ impl WorkspaceWindow {
             Modal::AllowanceManager => (
                 "private-allowance-modal",
                 "Allowance Manager & Clear-Signed Revoke",
-                "Virtualized over Tor — revokes encode exact approve(spender, 0) calldata.",
+                "Check USDC approvals over Tor and review each revoke before signing.",
                 self.render_allowance_manager_modal(st, tor_available, offline_or_local, cx),
             ),
             Modal::PrivacyAudit => (
@@ -501,7 +508,11 @@ impl WorkspaceWindow {
         }
         let (effective_live_outcome, receipt) =
             plan_outcome(&self.service, plan, st.clear_sign_live_receipt.as_ref());
+        let pending_revoke = matches!(&st.staged_effect,
+            Some((_, StagedConfirmEffect::AllowanceRevoke { allowance_id }))
+                if st.pending_revokes.contains_key(allowance_id));
         let blocked = dispatching
+            || pending_revoke
             || offline_or_local
             || blocks_resubmit(effective_live_outcome)
             || g.stale
@@ -509,8 +520,15 @@ impl WorkspaceWindow {
             || st.clear_sign_dry_run_confirmed;
         let confirm_lbl = if dispatching {
             "Authorizing & Broadcasting…"
+        } else if pending_revoke {
+            "Revoke pending"
         } else if let Some(outcome) = effective_live_outcome {
-            outcome.label()
+            match outcome {
+                ActivityOutcome::RevertedWithFees | ActivityOutcome::Expired => {
+                    pick(live_custody_path, "Retry Transaction", "Retry Dry-Run")
+                }
+                _ => outcome.label(),
+            }
         } else if st.clear_sign_dry_run_confirmed {
             "Dry-Run Recorded"
         } else if live_custody_path {
@@ -611,6 +629,9 @@ impl WorkspaceWindow {
             .when_some(outcome, |el, outcome| {
                 let (label, tone) = activity_outcome_badge(outcome);
                 let (title, detail) = match receipt {
+                    Some(r) if r.stage == "asp_screening_pending" => {
+                        ("Deposit screening pending", r.summary.clone())
+                    }
                     Some(r) if r.stage == "failed" => {
                         ("Rejected before broadcast", r.summary.clone())
                     }
@@ -792,6 +813,19 @@ impl WorkspaceWindow {
                 s.set_status("Clear-Sign dry-run recorded (not broadcast).");
                 return None;
             }
+            let revoke = if p.operation_kind == "evm.allowance.revoke" {
+                let (rev, StagedConfirmEffect::AllowanceRevoke { allowance_id }) =
+                    s.staged_effect.as_ref()?
+                else {
+                    return None;
+                };
+                if *rev != p.revision || s.pending_revokes.contains_key(allowance_id) {
+                    return None;
+                }
+                Some((allowance_id.clone(), s.wallet_public_address.clone()?))
+            } else {
+                None
+            };
             let seq = s.next_async_seq();
             s.clear_sign_dispatch_gen = Some(seq);
             let hw = if p.operation_kind.starts_with("ppv2.") {
@@ -799,19 +833,15 @@ impl WorkspaceWindow {
             } else {
                 s.selected_hardware_device()
             };
-            let eff = s
-                .staged_effect
-                .as_ref()
-                .filter(|(rev, _)| *rev == p.revision)
-                .map(|(_, e)| e.clone());
             s.set_status("Requested identity verification to sign and broadcast over Tor.");
-            Some((s.ui_generation, seq, p, hw, eff))
+            Some((s.ui_generation, seq, p, hw, revoke))
         });
         cx.notify();
-        let Some((ui_gen, seq, plan, selected_hw, staged_eff)) = live_prep else {
+        let Some((ui_gen, seq, plan, selected_hw, revoke)) = live_prep else {
             return;
         };
 
+        let revision = plan.revision;
         let sgen = snap.service_generation;
         let epoch = snap.policy_epoch;
         let prompt = format!("Confirm it is you to authorize {}", plan.headline);
@@ -878,9 +908,28 @@ impl WorkspaceWindow {
                             finish_request(&mut s.clear_sign_dispatch_gen, seq);
                             return false;
                         }
-                        if let Some((item, _)) = staged_allowance(s, staged_eff.as_ref()) {
-                            item.state = AllowanceBadgeState::RevokePending;
+                        if let Some((id, owner)) = &revoke {
+                            use AllowanceBadgeState::{
+                                BoundedActive, RevokePending, UnlimitedRisk,
+                            };
+                            let active = s.allowances.iter_mut().find(|a| {
+                                a.id == *id && matches!(a.state, BoundedActive | UnlimitedRisk)
+                            });
+                            if let Some(item) = active
+                                && s.wallet_public_address.as_ref() == Some(owner)
+                                && s.allowance_chain_ids.get(id) == Some(&plan.chain_id)
+                            {
+                                s.pending_revokes.insert(id.clone(), (seq, item.state));
+                                item.state = RevokePending;
+                            } else {
+                                finish_request(&mut s.clear_sign_dispatch_gen, seq);
+                                s.set_error(
+                                    "Wallet or approval changed. Scan USDC approvals again.",
+                                );
+                                return false;
+                            }
                         }
+                        s.clear_sign_live_receipt = None;
                         s.set_status(
                             "Identity verified. Check Activity for the transaction status.",
                         );
@@ -910,10 +959,19 @@ impl WorkspaceWindow {
             let _ = weak.update(cx, |this, cx| {
                 let restricted = this.pf_posture_stale(sgen, epoch);
                 this.pf_update(cx, |s| {
-                    if !finish_request(&mut s.clear_sign_dispatch_gen, seq)
-                        || s.ui_generation != ui_gen
-                        || restricted
-                    {
+                    let current = finish_request(&mut s.clear_sign_dispatch_gen, seq)
+                        && s.ui_generation == ui_gen
+                        && s.clear_sign_revision == revision;
+                    if restricted {
+                        return;
+                    }
+                    if let Some((id, owner)) = &revoke {
+                        if s.wallet_public_address.as_ref() != Some(owner) {
+                            return;
+                        }
+                        finish_revoke(s, id, seq, outcome.as_ref().ok(), revision);
+                    }
+                    if !current {
                         return;
                     }
                     match outcome {
@@ -925,17 +983,6 @@ impl WorkspaceWindow {
                                     rec.stage.as_str(),
                                     "awaiting_hardware_signature" | "expired"
                                 );
-                            if let Some((item, prior_state)) =
-                                staged_allowance(s, staged_eff.as_ref())
-                            {
-                                item.state = if rec.stage == "confirmed" && rec.receipt_verified {
-                                    AllowanceBadgeState::RevokedVerified
-                                } else if keep_staged {
-                                    prior_state
-                                } else {
-                                    AllowanceBadgeState::RevokePending
-                                };
-                            }
                             if !keep_staged {
                                 // Live outcomes are persisted as typed `ClearSignActivityRecord`
                                 // rows in `DesktopService` before returning — never inserted into
@@ -949,15 +996,7 @@ impl WorkspaceWindow {
                             }
                             s.clear_sign_live_receipt = Some(rec);
                         }
-                        Err(err) => {
-                            if is_definitive_pre_broadcast_error(&err)
-                                && let Some((item, prior_state)) =
-                                    staged_allowance(s, staged_eff.as_ref())
-                            {
-                                item.state = prior_state;
-                            }
-                            s.set_error(err.to_string());
-                        }
+                        Err(err) => s.set_error(err.to_string()),
                     }
                 });
                 if !restricted {
@@ -970,7 +1009,7 @@ impl WorkspaceWindow {
 
     /// Scans USB HID hardware signers off the UI thread via `cloak-wallet`'s `hardwareDevices` RPC.
     pub(super) fn scan_hardware_devices_live(&self, cx: &mut Context<Self>) {
-        if self.is_any_break_ui_active(cx) {
+        if USB_SCAN_UNAVAILABLE.is_some() || self.is_any_break_ui_active(cx) {
             return;
         }
         let Ok(live) = self.service.snapshot() else {
@@ -1047,6 +1086,16 @@ impl WorkspaceWindow {
         let break_mode = self.break_ui_mode(cx);
         let scanning = st.hw_scan_gen.is_some();
         let is_preview = PrivateFundsUiState::is_synthetic_preview_mode(break_mode);
+        if let Some(reason) = USB_SCAN_UNAVAILABLE
+            && !is_preview
+        {
+            return col().child(banner(
+                NoticeTone::Neutral,
+                "USB scan unavailable",
+                reason,
+                cx,
+            ));
+        }
         let device_row = |id: String, row: AnyElement| div().id(id).child(row).into_any_element();
         let (device_count, dev_rows): (usize, Vec<AnyElement>) = if is_preview {
             let devices = hardware_devices_for_mode(break_mode);
@@ -1076,8 +1125,8 @@ impl WorkspaceWindow {
                 )
             } else if st.hw_scanned_once {
                 (
-                    "No Ledger/Trezor detected over USB",
-                    status.unwrap_or("Connect a supported Ledger or Trezor over USB cable and unlock the device."),
+                    "No USB test devices loaded",
+                    status.unwrap_or("USB scans in this build use test devices."),
                     "0 devices",
                 )
             } else {
@@ -1215,8 +1264,7 @@ impl WorkspaceWindow {
         let (ui_gen, seq, owner) = with_window_state(cx, &self.window_id, |s| {
             let seq = s.next_async_seq();
             s.allowance_scan_gen = Some(seq);
-            s.allowance_scan_status =
-                Some("Scanning live ERC-20 spending approvals over Tor…".into());
+            s.allowance_scan_status = Some("Checking USDC approvals over Tor…".into());
             (s.ui_generation, seq, s.wallet_public_address.clone())
         });
         cx.notify();
@@ -1263,6 +1311,8 @@ impl WorkspaceWindow {
         let items = allowances_for_mode(&st.allowances, break_mode);
         let total = items.len();
         let is_preview = PrivateFundsUiState::is_synthetic_preview_mode(break_mode);
+        let needs_wallet =
+            !is_preview && !self.service.is_fixture_mode() && st.wallet_public_address.is_none();
         let weak_self = cx.weak_entity();
         let scanning = st.allowance_scan_gen.is_some();
         let scan_btn = btn(
@@ -1283,6 +1333,7 @@ impl WorkspaceWindow {
                 RevokedVerified => NoticeTone::LiveGreen,
             };
             let can_rev = !offline_or_local
+                && !needs_wallet
                 && (tor_available || is_preview)
                 && !matches!(item.state, RevokedVerified | RevokePending);
             let (target, weak) = (item.clone(), weak_self.clone());
@@ -1313,8 +1364,8 @@ impl WorkspaceWindow {
         };
         let list_el = list_or_notice(
             total == 0,
-            "No ERC-20 spending approvals loaded",
-            "Click Scan Allowances (Tor) with a staged cloak-wallet sidecar to inspect live token approvals.",
+            "No USDC approvals loaded",
+            "Scan Allowances checks only the wallet’s default USDC spenders.",
             cx,
             |cx| {
                 let scroll = st.modal_allowance_scroll.0.borrow().base_handle.clone();
@@ -1344,10 +1395,14 @@ impl WorkspaceWindow {
 
         col()
             .child(header_bar(
-                format!("Token Allowances ({})", human_plural(total, "approval", "approvals")),
+                "Token Allowances",
                 Some(
-                    "Honest 4-state: Unlimited, Active · Bounded, Revoke pending, Revoked · Verified 0."
-                        .into(),
+                    pick(
+                        needs_wallet && total > 0,
+                        "Open the wallet and scan again before revoking an approval.",
+                        "Only the wallet’s default USDC spenders are checked.",
+                    )
+                    .into(),
                 ),
                 Some(scan_btn),
                 cx,
@@ -1638,8 +1693,8 @@ impl WorkspaceWindow {
                     s.zcash_unified_address = (!ua.is_empty()).then_some(ua);
                     s.zcash_spendable_zatoshis = 0;
                     s.zcash_unknown_outcome_txs.clear();
-                    s.zcash_synced_height = created.birthday_height;
-                    s.zcash_tip_height = created.birthday_height;
+                    s.zcash_synced_height = 0;
+                    s.zcash_tip_height = 0;
                     format!(
                         "Created 24-word Zcash Orchard seed (birthday {}). Record offline, then wipe.",
                         created.birthday_height
@@ -1683,12 +1738,12 @@ impl WorkspaceWindow {
                 |s, restored| {
                     s.zcash_unified_address =
                         (!restored.unified_address.is_empty()).then_some(restored.unified_address);
-                    s.zcash_synced_height = restored.birthday_height;
-                    s.zcash_tip_height = restored.birthday_height;
+                    s.zcash_synced_height = 0;
+                    s.zcash_tip_height = 0;
                     s.zcash_spendable_zatoshis = 0;
                     s.zcash_unknown_outcome_txs = restored.pending_txids;
                     format!(
-                        "Restored Zcash Orchard wallet ({}, birthday {}).",
+                        "Restored Zcash Orchard wallet ({}, birthday {}). Balance unknown until synced.",
                         restored.network, restored.birthday_height
                     )
                 },
@@ -2157,7 +2212,6 @@ impl WorkspaceWindow {
             spec,
             Some(StagedConfirmEffect::AllowanceRevoke {
                 allowance_id: item.id.clone(),
-                prior_state: item.state,
             }),
             cx,
         );
