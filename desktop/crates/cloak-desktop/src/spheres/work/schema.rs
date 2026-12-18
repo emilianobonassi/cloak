@@ -322,10 +322,10 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
     ),
     tab(
         (WorkTabId::Bio, "bio", "Bio & Molecule"),
-        "3-OS local-first evidence, IP X-Ray airlock, Molecule, BioEmu2.",
+        "Local 3D molecule viewer, science network gate, workspace overview, and marimo templates.",
         (Sci, AllOs, 0),
-        "cloak_bio_preview_research, cloak_mol_list_files, cloak_mol_stage_upload, cloak_notebooks_create_bioemu2",
-        "claim, lab file, or notebook",
+        "cloak_bio_search_research, cloak_mol_list_files, cloak_mol_stage_upload, cloak_notebook_create",
+        "notebook, operation, or lab ID",
         ("science record", "science records"),
         "All|IP X-Ray|Evidence|Molecule Lab|BioEmu2",
     ),

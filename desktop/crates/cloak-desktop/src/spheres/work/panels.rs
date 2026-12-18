@@ -30,7 +30,8 @@ use cloak_core::pearl::{
 };
 use cloak_core::poidh::{PoidhPinningProvider, evaluate_poidh_egress};
 use cloak_core::science::{
-    COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
+    COMPILED_SCIENCE_CONTRACTS, EvidenceState, LEGAL_OWNERSHIP_WARNING,
+    MOLECULE_PRIVATE_ENCRYPTED_LABEL, RIGHTS_INTERPRETATION_NOT_COMPUTED,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
@@ -1452,17 +1453,13 @@ impl WorkWorkbenchView {
     }
 
     fn render_bio_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let gate = self.evaluate_bio_gate(s);
-        let sci_s = gate.reason.unwrap_or_else(|| {
-            let n = COMPILED_SCIENCE_CONTRACTS.len();
-            format!("{n} compiled read-only contracts verified in cloak-core.")
-        });
-        let badge = if gate.allowed {
-            pick(gate.via_tor, "Allowed (Tor)", "Research Allowed")
-        } else {
-            "Local Only"
-        };
-        let warn = format!("{LEGAL_OWNERSHIP_WARNING} Unscanned files stay Local Confidential.");
+        let preview = self.break_ui_mode(cx) != cloak_ui_kit::BreakUiMode::Normal;
+        let busy = self.local.bio_task.is_some();
+        let disabled = s.locked || preview || busy;
+        let warn = format!(
+            "{LEGAL_OWNERSHIP_WARNING} {MOLECULE_PRIVATE_ENCRYPTED_LABEL} (not zero-knowledge). \
+             Unscanned files stay Local Confidential."
+        );
         let top = col()
             .child(banner(
                 NoticeTone::SecurityOrange,
@@ -1471,12 +1468,32 @@ impl WorkWorkbenchView {
                 cx,
             ))
             .child(self.render_bio_molecule_viewer(s, cx));
+        if s.locked || preview || (busy && self.local.bio.loaded().is_none()) {
+            let label = match (s.locked, preview) {
+                (true, _) => "Unlock to load",
+                (_, true) => "Load unavailable in preview",
+                _ => "Loading workspace…",
+            };
+            let load = v_primary("bio-load-btn", label, true, Self::load_bio_state, cx);
+            return top.child(load);
+        }
+        let gate = self.evaluate_bio_gate(s);
+        let sci_s = gate.reason.unwrap_or_else(|| {
+            let n = COMPILED_SCIENCE_CONTRACTS.len();
+            let live = COMPILED_SCIENCE_CONTRACTS.iter()
+                .filter(|c| c.evidence_state == EvidenceState::LiveVerified)
+                .count();
+            format!("{live} of {n} compiled read-only contracts verified live. The rest are documented or observed in source.")
+        });
         let Some(ro) = self.local.bio.loaded() else {
+            let badge = if gate.allowed {
+                pick(gate.via_tor, "Allowed (Tor)", "Research Allowed")
+            } else {
+                "Local Only"
+            };
             let pre_kv = kv_sub("Science Network Gate", sci_s, badge, cx);
             let n = notebook_template_catalog().len();
-            let nl = format!(
-                "Inspect local notebooks, identities, ops, and {n} templates (zero writes)."
-            );
+            let nl = format!("Inspect local notebooks, identities, operations, and {n} templates.");
             return snapshot_prompt(
                 top,
                 &self.local.bio,
@@ -1493,20 +1510,14 @@ impl WorkWorkbenchView {
             .filter(|i| i.configured)
             .map(|i| i.label.as_str())
             .collect();
-        let (lc, dc, cc) = (
-            ro.local_labs_count,
-            ro.openlabs_drafts_count,
-            ro.cached_research_count,
-        );
-        let ws_s = format!(
-            "{sci_s} · {}, {}, {cc} cached research.",
-            human_plural(lc, "local lab", "local labs"),
-            human_plural(dc, "draft", "drafts"),
-        );
+        let labs = human_plural(ro.local_labs_count, "local lab", "local labs");
+        let drafts = human_plural(ro.openlabs_drafts_count, "draft", "drafts");
+        let cached = ro.cached_research_count;
+        let ws_s = format!("{sci_s} · {labs}, {drafts}, {cached} cached research.");
         let hub = pick(ro.hub_config.configured, "Yes", "No (offline local-first)");
         let nb_s =
             format!("marimo {PINNED_MARIMO_VERSION} (Python {PINNED_PYTHON_VERSION}) · Hub: {hub}");
-        let rb = ghost_row_action("bio-refresh-local", "Refresh Local", false);
+        let rb = ghost_row_action("bio-refresh-local", "Refresh Local", disabled);
         let r0 = v_row_btn(
             "Science Network Gate & Local Workspace",
             ws_s,
@@ -1544,7 +1555,7 @@ impl WorkWorkbenchView {
                 let preview = format!("bio-preview-tpl-{}", tpl.id);
                 let stage = format!("bio-stage-tpl-{}", tpl.id);
                 let b1 = act_btn(preview, "Preview", Btn::Ghost, on_p);
-                let b2 = btn(stage, "Stage Notebook", Btn::Primary, s.locked, on_s);
+                let b2 = btn(stage, "Stage Notebook", Btn::Primary, disabled, on_s);
                 let sub = end_truncate(&tpl.subtitle, 80);
                 rows.push(row_sub(tpl.title.clone(), sub, btn_pair(b1, b2), cx));
             }

@@ -515,6 +515,7 @@ pub(crate) struct LocalPanelsState {
     pub antseed_market_note: Option<(bool, String)>,
     pub antseed_buyer_probe: LiveLoadState<AntseedBuyerProbe>,
     pub bio: LiveLoadState<BioLocalReadout>,
+    pub bio_task: Option<Task<()>>,
     pub bio_preview: Option<BioTemplatePreview>,
     pub bio_viewer: BioViewerState,
     pub pearl: LiveLoadState<PearlLocalReadout>,
@@ -535,6 +536,7 @@ impl Default for LocalPanelsState {
             antseed_market_note: None,
             antseed_buyer_probe: LiveLoadState::NotLoaded,
             bio: LiveLoadState::NotLoaded,
+            bio_task: None,
             bio_preview: None,
             bio_viewer: BioViewerState::default(),
             pearl: LiveLoadState::NotLoaded,
@@ -1622,8 +1624,11 @@ impl WorkWorkbenchView {
             self.invalidate_in_flight();
             self.tm.cancel_aux();
             self.darkbloom.on_posture_change(s, down, drift);
+            if s.locked || s.service_generation != lp.service_generation {
+                self.clear_bio_workspace(cx);
+                self.local.bio_viewer.on_lock();
+            }
             if s.service_generation != lp.service_generation {
-                self.local.bio_viewer.cancel_in_flight();
                 self.local.poidh = LiveLoadState::NotLoaded;
                 self.local.poidh_feed = LiveLoadState::NotLoaded;
                 self.local.poidh_note = None;
@@ -1661,8 +1666,6 @@ impl WorkWorkbenchView {
                     self.local.poidh = LiveLoadState::NotLoaded;
                     self.local.poidh_note = None;
                     self.proposal_drawer = None;
-                    self.local.bio_preview = None;
-                    self.local.bio_viewer.on_lock();
                 }
             } else if p_chg {
                 self.arkhai.route = None;
@@ -1769,6 +1772,7 @@ impl WorkWorkbenchView {
         self.darkbloom.clear_pending_confirmations();
         super::yukon::on_yukon_break_ui_changed(&self.window_id, mode, cx);
         let locked = self.session.read(cx).locked;
+        self.clear_bio_workspace(cx);
         if locked {
             self.local.bio_viewer.on_lock();
         } else {
@@ -3715,8 +3719,51 @@ impl WorkWorkbenchView {
         self.mutate_arkhai_journal(lk, "Could not reject proposal", f, ok, cx);
     }
 
+    fn clear_bio_workspace(&mut self, cx: &App) {
+        self.local.bio_task = None;
+        self.local.bio = LiveLoadState::NotLoaded;
+        self.local.bio_preview = None;
+        self.sync_tab_rows(WorkTabId::Bio, cx);
+        if self.active_tab == WorkTabId::Bio {
+            self.selected_item_id = None;
+            self.status_notice = None;
+            self.error_notice = None;
+        }
+    }
+
+    fn run_bio_task<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Self, Result<T, String>, &mut Cx) + 'static,
+        cx: &mut Cx,
+    ) {
+        let current = |v: &Self, cx: &App| {
+            let s = v.session.read(cx);
+            (!s.locked && v.break_ui_mode(cx) == BreakUiMode::Normal && v.local.bio_task.is_none())
+                .then_some(s.service_generation)
+        };
+        let Some(generation) = current(self, cx) else {
+            return;
+        };
+        let dir = self.data_dir();
+        let job = async move {
+            let dir = dir.ok_or("Profile data directory is unavailable.")?;
+            work(&dir)
+        };
+        self.local.bio_task = Some(cx.spawn(async move |weak, cx| {
+            let result = cx.background_spawn(job).await;
+            let _ = weak.update(cx, |view, cx| {
+                view.local.bio_task = None;
+                if view.active_tab == WorkTabId::Bio && current(view, cx) == Some(generation) {
+                    apply(view, result, cx);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     pub(crate) fn load_bio_state(&mut self, cx: &mut Cx) {
-        let build = |dir: &Path, _: &Path| {
+        let build = |dir: &Path| {
             let notebooks = NotebookService::open_live(dir)
                 .map_err(|e| e.to_string())?
                 .list()
@@ -3745,18 +3792,15 @@ impl WorkWorkbenchView {
                 cached_research_count: cached.len(),
                 runtime_config,
             };
-            Ok((
-                ro,
-                format!("Loaded Bio & Molecule local state ({nb_n}, {op_n})."),
-            ))
+            Ok((ro, format!("Loaded {nb_n} and {op_n}.")))
         };
-        self.run_local_load(
-            WorkTabId::Bio,
-            "Bio & Molecule load failed",
-            build,
-            |t, s| t.local.bio = s,
-            cx,
-        );
+        let apply = |v: &mut Self, result, cx: &mut Cx| {
+            let finish =
+                Self::load_completion("Bio load failed", |v, s| v.local.bio = s, |_, _| {});
+            finish(v, result, cx);
+            v.sync_tab_rows(WorkTabId::Bio, cx);
+        };
+        self.run_bio_task(build, apply, cx);
     }
 
     pub(crate) fn evaluate_bio_gate(&self, s: &AppSession) -> ScienceNetworkGate {
@@ -3808,22 +3852,21 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn stage_bio_template_notebook(&mut self, kind: NotebookTemplateKind, cx: &mut Cx) {
-        let Some(dir) = self.unlocked_data_dir("Unlock Cloak before staging a local notebook.", cx)
-        else {
-            return;
-        };
-        match NotebookService::open_live(&dir).and_then(|mut s| s.create_from_template(kind, None))
-        {
-            Ok(doc) => {
-                self.load_bio_state(cx);
-                let m = format!(
-                    "Staged local marimo notebook '{}' ({}) with Network: Off.",
-                    doc.title, doc.document_id
-                );
-                self.succeed(m, cx);
-            }
-            Err(e) => self.fail(format!("Could not stage notebook: {e}"), cx),
-        }
+        self.run_bio_task(
+            move |dir| {
+                NotebookService::open_live(dir)
+                    .and_then(|mut s| s.create_from_template(kind, None))
+                    .map_err(|e| e.to_string())
+            },
+            |view, result, cx| match result {
+                Ok(doc) => {
+                    view.succeed(format!("Staged '{}' with networking off.", doc.title), cx);
+                    view.load_bio_state(cx);
+                }
+                Err(e) => view.fail(format!("Could not stage notebook: {e}"), cx),
+            },
+            cx,
+        );
     }
 
     pub(crate) fn load_pearl_state(&mut self, cx: &mut Cx) {
