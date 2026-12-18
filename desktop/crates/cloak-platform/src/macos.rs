@@ -2440,7 +2440,8 @@ mod macos_native_shell {
                 unsafe { change_login_item(service, sel(action), ptr::null_mut()) };
             }
             match unsafe { msg_isize(service, sel(c"status")) } {
-                0 => Self::Off,
+                // A fresh install may have no login item yet (notFound).
+                0 | 3 => Self::Off,
                 1 => Self::On,
                 2 => Self::NeedsApproval,
                 _ => Self::Unavailable,

@@ -853,21 +853,36 @@ fn local_media_developer_contract(cx: &mut TestAppContext) {
     let folder = TempDir::new().unwrap();
     let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
     let (mut vcx, row) = open_media_fixture(cx, &svc, folder.path());
-    let attach = format!("media-attach-{row}");
+    // Windows puts Open first, so Attach lives in the row's More menu.
+    let click_action = |vcx: &mut VisualTestContext, action: &str| {
+        let id = format!("media-{action}-{row}");
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            if window.try_find(id.clone()).is_none() {
+                window.within(format!("media-row-{row}")).click("more", cx);
+            }
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            assert!(window.find(id.clone()).visible());
+            window.click(id, cx);
+        });
+        vcx.run_until_parked();
+    };
     vcx.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.find("local-page-voice").visible());
         assert_eq!(window.find("local-page-media").selected(), Some(true));
         assert!(window.find("media-rescan-folders-btn").visible());
-        assert!(window.find(attach.clone()).visible());
+        let primary = if cfg!(windows) { "open" } else { "attach" };
+        assert!(window.find(format!("media-{primary}-{row}")).visible());
     });
 
     // The bytes changed after indexing. Attach must refuse until the user rescans.
     let replacement = repo_root().join("windows/scripts/fixtures/workspace-media/asset-b.png");
     let bytes = fs::read(replacement).unwrap();
     fs::write(folder.path().join("chart.png"), &bytes).unwrap();
-    vcx.update(|window, cx| window.click(attach.clone(), cx));
-    vcx.run_until_parked();
+    click_action(&mut vcx, "attach");
     let thread = svc.workspace_agent_snapshot().active_thread.unwrap();
     assert!(thread.attachments.is_empty());
     vcx.update(|window, cx| {
@@ -879,9 +894,8 @@ fn local_media_developer_contract(cx: &mut TestAppContext) {
     vcx.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("media-freshness-rescan-btn").is_none());
-        window.click(attach, cx);
     });
-    vcx.run_until_parked();
+    click_action(&mut vcx, "attach");
     let updated = svc.workspace_thread_by_id(&thread.id).unwrap();
     assert_eq!(updated.attachments.len(), 1);
     let file = &updated.attachments[0];
@@ -890,13 +904,7 @@ fn local_media_developer_contract(cx: &mut TestAppContext) {
     let digest = cloak_core::rag::media::digest(&bytes);
     assert_eq!(file.blob_ref.as_deref(), Some(digest.as_str()));
 
-    vcx.update(|window, cx| {
-        window.render_frame(cx);
-        window.within(format!("media-row-{row}")).click("more", cx);
-    });
-    vcx.run_until_parked();
-    vcx.update(|window, cx| window.click(format!("media-verify-copy-{row}"), cx));
-    vcx.run_until_parked();
+    click_action(&mut vcx, "verify-copy");
     let copied = vcx.read_from_clipboard().unwrap().text().unwrap();
     assert_eq!(copied, format!("chart.png\nsha256:{digest}"));
 }
