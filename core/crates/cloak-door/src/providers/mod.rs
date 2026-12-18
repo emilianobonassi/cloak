@@ -200,7 +200,11 @@ pub async fn compat_stream(
     let key = api_key.to_string();
     tokio::spawn(async move {
         let adapter = OpenAiCompatAdapter::new(hooks, transport);
-        let _ = adapter.stream_completion(&key, &body, None, redaction_map, tx).await;
+        tokio::select! {
+            biased;
+            () = tx.closed() => {}
+            _ = adapter.stream_completion(&key, &body, None, redaction_map, tx.clone()) => {}
+        }
     });
     Ok(rx)
 }

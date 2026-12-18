@@ -682,7 +682,7 @@ fn restore_partial_turn_onto_thread(
 /// Hydrates encrypted `<safe_id>.draft.sealed` sidecars onto loaded threads during startup and
 /// reconstructs draft-only saved threads (including default-titled `"New conversation"`).
 pub(crate) fn hydrate_saved_chat_sidecars(
-    gate_store: &HostGateStore,
+    gate_store: &mut HostGateStore,
     tombstones: &BTreeSet<String>,
     threads: &mut Vec<Arc<ConversationThread>>,
     default_local: &LocalModelChoice,
@@ -693,15 +693,17 @@ pub(crate) fn hydrate_saved_chat_sidecars(
         index_by_id.entry(t.id.clone()).or_insert(idx);
     }
     for safe_id in gate_store.list_sidecar_safe_ids(DRAFT_SIDECAR_SUFFIX) {
-        let Ok(Some(mut meta)) =
-            gate_store.load_sealed_sidecar::<SavedChatThreadMeta>(&safe_id, DRAFT_SIDECAR_SUFFIX)
-        else {
-            continue;
-        };
-        if meta.thread_id.is_empty()
-            || tombstones.contains(&meta.thread_id)
-            || !HostGateStore::safe_id_matches(&meta.thread_id, &safe_id)
+        let mut meta = match gate_store
+            .load_sealed_sidecar::<SavedChatThreadMeta>(&safe_id, DRAFT_SIDECAR_SUFFIX)
         {
+            Ok(Some(meta)) if HostGateStore::safe_id_matches(&meta.thread_id, &safe_id) => meta,
+            Ok(None) => continue,
+            _ => {
+                gate_store.preserve_unreadable_draft(safe_id);
+                continue;
+            }
+        };
+        if tombstones.contains(&meta.thread_id) {
             continue;
         }
         meta.acknowledge_latest();
@@ -732,6 +734,11 @@ pub(crate) fn hydrate_saved_chat_sidecars(
         meta.active_run_gen = thread.active_run_generation;
         restore_partial_turn_onto_thread(thread, &mut meta.partial_turn);
         map.insert(meta.thread_id.clone(), meta);
+    }
+    for thread in threads {
+        if let Some(error) = gate_store.draft_error(&thread.id) {
+            Arc::make_mut(thread).persistence_error = Some(error);
+        }
     }
     map
 }
@@ -989,6 +996,79 @@ fn sync_thread_from_meta_locked(wa: &mut WorkspaceAgentState, thread_id: &str) {
     wa.bump_search_revision();
 }
 
+impl WorkspaceAgentState {
+    // Keep the saved composer and transcript apart from temporary turns. A later full
+    // snapshot includes messages, the generated title, summaries and attachment chips.
+    pub(crate) fn set_paranoid_history(&mut self, enabled: bool, history: Option<bool>) {
+        self.paranoid_mode = enabled;
+        if let Some(history) = history {
+            self.save_history_enabled = history;
+        }
+        for slot in &mut self.threads {
+            if slot.pending_cloud_prompt.is_some() || slot.cloud_inspector.is_some() {
+                let t = Arc::make_mut(slot);
+                t.pending_cloud_prompt = None;
+                t.cloud_inspector = None;
+                if t.staged_patch.is_none()
+                    && matches!(t.run_state, AgentRunState::AwaitingApproval { .. })
+                {
+                    t.run_state = AgentRunState::Ready;
+                }
+            }
+            if enabled && slot.saved {
+                let mut meta = self
+                    .saved_chat_meta
+                    .remove(&slot.id)
+                    .unwrap_or_else(|| SavedChatThreadMeta::from_thread(slot));
+                meta.clear_active_run();
+                meta.in_flight_turn = None;
+                meta.in_flight_waiting_send = None;
+                meta.pending_waiting_sends.clear();
+                self.before_paranoid
+                    .insert(slot.id.clone(), (slot.clone(), meta));
+                let t = Arc::make_mut(slot);
+                t.draft.clear();
+                t.clear_queued_followups();
+                t.attachments.clear();
+            } else if !enabled
+                && let Some((saved, mut meta)) = self.before_paranoid.remove(&slot.id)
+            {
+                let t = Arc::make_mut(slot);
+                let saved = Arc::unwrap_or_clone(saved);
+                t.messages = saved.messages;
+                t.clear_streaming_flags();
+                t.title = saved.title;
+                t.locked_route = saved.locked_route;
+                t.compacted_summary = saved.compacted_summary;
+                t.context_window_start_msg_id = saved.context_window_start_msg_id;
+                t.turn_receipts = saved.turn_receipts;
+                t.estimated_cost_micros = saved.estimated_cost_micros;
+                t.attachments = saved.attachments;
+                meta.saved = t.saved;
+                if t.saved && !meta.pending_retention_unsaved {
+                    t.persistence_error = saved.persistence_error;
+                }
+                t.pending_mode_upgrade_prompt = None;
+                meta.sync_draft(t);
+                meta.draft_rev = meta
+                    .draft_rev
+                    .max(self.saved_chat_meta.get(&t.id).map_or(0, |m| m.draft_rev))
+                    .saturating_add(1);
+                self.saved_chat_meta.insert(t.id.clone(), meta);
+            } else {
+                continue;
+            }
+            let t = Arc::make_mut(slot);
+            t.thread_generation = t.thread_generation.saturating_add(1);
+            if let Some(cancel) = self.active_cancels.get(&t.id) {
+                cancel.request_stop(t.halt_run_state(true, true, false).0);
+            }
+        }
+        self.bump_search_revision();
+        self.sync_worker_contract_for_active();
+    }
+}
+
 fn capture_partial_turn_from_thread(
     t: &ConversationThread,
     run_gen: u64,
@@ -1173,6 +1253,7 @@ struct Sidecar {
     scope: SaveAckScope,
     meta: SavedChatThreadMeta,
     keep: bool,
+    recovery_error: Option<String>,
 }
 
 impl Sidecar {
@@ -1199,11 +1280,15 @@ impl Sidecar {
             scope,
             keep: meta.has_persistable_state(history),
             meta,
+            recovery_error: g.workspace_agent.gate_store.draft_error(id),
         })
     }
 
     fn write(&self, store: &HostGateStore) -> Result<(), String> {
         let id = &self.scope.thread_id;
+        if let Some(error) = &self.recovery_error {
+            return Err(error.clone());
+        }
         if self.keep {
             store.save_sealed_sidecar(id, DRAFT_SIDECAR_SUFFIX, &self.meta)
         } else {
@@ -1257,6 +1342,15 @@ fn request_sidecar(g: &mut ServiceInner, id: &str) {
 }
 
 impl DesktopService {
+    pub(crate) fn lock_chat_history(&self) -> ChatGuard<'_> {
+        let mut g = self.lock_inner();
+        while let Some(writer) = g.workspace_agent.chat_writes.values().next() {
+            let ready = writer.ready.clone();
+            g = ready.wait(g).expect("service lock");
+        }
+        g
+    }
+
     // A slot belongs to one synchronous writer. Condvar::wait atomically releases ServiceInner;
     // neither readers nor writers of other chats wait for this thread's disk operation.
     pub(super) fn lock_chat_writer(&self, id: &str) -> ChatGuard<'_> {
@@ -1285,12 +1379,10 @@ impl DesktopService {
         // A runtime callback may add the terminal event or request a newer checkpoint while
         // we are unlocked. Always finish the transcript before acknowledging the sidecar.
         loop {
-            let paranoid = g.door_gateway.is_paranoid_enabled();
             let wa = &mut g.workspace_agent;
             let pending = wa.chat_writes.get_mut(id).unwrap();
             if let Some((kind, payload, blobs)) = pending.event.take() {
-                let saved =
-                    !paranoid && !wa.paranoid_mode && wa.thread_by_id(id).is_some_and(|t| t.saved);
+                let saved = wa.thread_by_id(id).is_some_and(|t| t.saved);
                 let mut io = wa.gate_store.writer(id, true);
                 drop(g);
                 let result = io.append_host_event_with_blobs(id, saved, kind, payload, blobs);
@@ -1310,27 +1402,9 @@ impl DesktopService {
             {
                 let io = g.workspace_agent.gate_store.writer(id, false);
                 drop(g);
-                let new_file = save.keep && io.sidecar_absent(id, DRAFT_SIDECAR_SUFFIX);
                 let result = save.write(&io);
                 g = self.lock_inner();
-                // Paranoid Mode can change outside this thread's write slot. Never remove
-                // history that was already on disk when the mode changed.
-                if new_file
-                    && result.is_ok()
-                    && (g.workspace_agent.paranoid_mode || g.door_gateway.is_paranoid_enabled())
-                {
-                    drop(g);
-                    let cleanup = io.remove_sealed_sidecar(id, DRAFT_SIDECAR_SUFFIX);
-                    g = self.lock_inner();
-                    if let Err(err) = cleanup {
-                        g.workspace_agent
-                            .thread_mut_by_id(id)
-                            .unwrap()
-                            .persistence_error = Some(err.to_string());
-                    }
-                } else {
-                    let _ = save.commit(&mut g, result);
-                }
+                let _ = save.commit(&mut g, result);
             } else {
                 let write = g.workspace_agent.chat_writes.remove(id).unwrap();
                 write.ready.notify_all();
@@ -1729,7 +1803,7 @@ impl DesktopService {
             expected_draft_rev,
             req_id,
             prompt,
-            |tid, text, turn| self.execute_turn_internal(tid, text, false, Some(turn)),
+            |tid, text, turn| self.execute_turn_internal(tid, text, None, Some(turn)),
         )
     }
 
@@ -1772,7 +1846,7 @@ impl DesktopService {
         req_id: &str,
     ) -> Result<StartTurnResult, StartTurnError> {
         self.chat_send_waiting_item_impl(scope, item_id, expected_rev, req_id, |tid, text, turn| {
-            self.execute_turn_internal(tid, text, false, Some(turn))
+            self.execute_turn_internal(tid, text, None, Some(turn))
         })
     }
 
@@ -2129,27 +2203,34 @@ impl DesktopService {
             return Err(DeleteThreadError::Storage(msg));
         }
 
-        match policy.action {
-            DeleteThreadAction::KeepRecoveryRecord => {
-                for commit in &matching_commits {
-                    let reconciled = commit.reconcile_interrupted();
-                    let record = OrphanedRecoveryRecord::from_commit(commit, &reconciled);
-                    if !wa
-                        .orphaned_recovery
-                        .iter()
-                        .any(|r| r.operation_id == record.operation_id)
-                    {
-                        wa.orphaned_recovery.push(record);
-                    }
+        // Deletion is committed. Keep any records that could not be discarded available for recovery.
+        if policy.action == DeleteThreadAction::DiscardRecoveryRecord {
+            let mut failed = BTreeSet::new();
+            for op in &live_op_ids {
+                if wa.commit_intents.clear_intent(op).is_err() {
+                    failed.insert(op.as_str());
                 }
             }
-            DeleteThreadAction::DiscardRecoveryRecord => {
-                for op in &live_op_ids {
-                    wa.commit_intents
-                        .clear_intent(op)
-                        .map_err(DeleteThreadError::Storage)?;
-                }
-                wa.orphaned_recovery.retain(|r| r.thread_id != thread_id);
+            if !failed.is_empty() {
+                wa.gate_store.report_recovery_error(
+                    "Chat deleted. Some file recovery records could not be removed.".into(),
+                );
+            }
+            matching_commits.retain(|c| failed.contains(c.operation.as_str()));
+            wa.orphaned_recovery
+                .retain(|r| r.thread_id != thread_id || failed.contains(r.operation_id.as_str()));
+        }
+        for commit in &matching_commits {
+            if !wa
+                .orphaned_recovery
+                .iter()
+                .any(|r| r.operation_id == commit.operation)
+            {
+                wa.orphaned_recovery
+                    .push(OrphanedRecoveryRecord::from_commit(
+                        commit,
+                        &commit.reconcile_interrupted(),
+                    ));
             }
         }
 
@@ -2157,6 +2238,7 @@ impl DesktopService {
         crate::domains::preferences::clear_chat_notes_for_thread(&mut g, thread_id);
         let wa = &mut g.workspace_agent;
         wa.saved_chat_meta.remove(thread_id);
+        wa.before_paranoid.remove(thread_id);
         wa.deleted_thread_ids.insert(thread_id.to_owned());
         let removed_rev: u64 = wa
             .threads

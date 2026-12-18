@@ -24,7 +24,7 @@ use cloak_core::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 use crate::anthropic::AnthropicBridge;
 use crate::asked::{self, Asked, Memory};
@@ -265,6 +265,7 @@ struct AgentBox { pass: String, fingerprint: [u8; 32], route: DoorRoute }
 
 #[derive(Clone)]
 pub struct DoorState {
+    shutdown: Option<watch::Receiver<()>>,
     changes: tokio::sync::watch::Sender<()>,
     inner: Arc<Mutex<DoorInner>>,
     upstream: Arc<dyn UpstreamAdapter>,
@@ -278,6 +279,7 @@ pub struct DoorState {
 impl DoorState {
     pub fn new(config: CloakConfig, spend_ledger: SpendLedger, upstream: Arc<dyn UpstreamAdapter>) -> Self {
         Self {
+            shutdown: None,
             changes: tokio::sync::watch::channel(()).0,
             inner: Arc::new(Mutex::new(DoorInner {
                 config, apps: Vec::new(), apps_path: None, apps_stamp: None, spend_ledger, redaction_maps: SessionLruMap::default(),
@@ -716,24 +718,41 @@ fn names_other_model(completion: &[u8], model: &str) -> bool {
     serde_json::from_slice::<Value>(completion).is_ok_and(|v| v.get("model").is_some_and(|n| !n.is_null() && n.as_str() != Some(model)))
 }
 
-pub struct DoorServer { port: u16, shutdown_tx: Option<oneshot::Sender<()>>, join_handle: tokio::task::JoinHandle<()> }
+pub struct DoorServer {
+    port: u16,
+    shutdown_tx: Option<watch::Sender<()>>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
+// A bind owns the only sender. Dropping it also wakes requests that start polling after shutdown.
+async fn wait_for_shutdown(signal: Option<watch::Receiver<()>>) {
+    match signal {
+        Some(mut rx) => {
+            let _ = rx.changed().await;
+        }
+        None => std::future::pending().await,
+    }
+}
 
 impl DoorServer {
     pub async fn bind(state: DoorState, port: u16) -> std::io::Result<Self> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
         let bound_port = listener.local_addr()?.port();
-        let router = build_router(state);
-        let (tx, rx) = oneshot::channel::<()>();
+        let (tx, rx) = watch::channel(());
+        let router = build_router(DoorState { shutdown: Some(rx.clone()), ..state });
         let join_handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).with_graceful_shutdown(async move { let _ = rx.await; }).await;
+            let _ = axum::serve(listener, router).with_graceful_shutdown(wait_for_shutdown(Some(rx))).await;
         });
         Ok(Self { port: bound_port, shutdown_tx: Some(tx), join_handle })
     }
     pub fn port(&self) -> u16 { self.port }
     pub fn base_url(&self) -> String { format!("http://127.0.0.1:{}", self.port) }
     pub fn openai_base_url(&self) -> String { format!("http://127.0.0.1:{}/v1", self.port) }
+    pub fn abort_handle(&self) -> tokio::task::AbortHandle {
+        self.join_handle.abort_handle()
+    }
     pub async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() { let _ = tx.send(()); }
+        drop(self.shutdown_tx.take());
         let _ = self.join_handle.await;
     }
 }
@@ -1484,6 +1503,14 @@ fn log_door_failure(
 }
 
 async fn process_completion_request(state: DoorState, headers: HeaderMap, body: Body, wire: WireFormat, side: Side) -> Response {
+    tokio::select! {
+        biased;
+        () = wait_for_shutdown(state.shutdown.clone()) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        response = run_completion_request(state, headers, body, wire, side) => response,
+    }
+}
+
+async fn run_completion_request(state: DoorState, headers: HeaderMap, body: Body, wire: WireFormat, side: Side) -> Response {
     let started = Instant::now();
     let anthropic = wire.is_anthropic();
     let endpoint = wire.endpoint();
@@ -2059,6 +2086,8 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
         let (st, m_id, m_lbl, ep, sk) = (state.clone(), model.clone(), model_label.clone(), endpoint.to_string(), session_key.clone());
         tokio::spawn(async move {
             let _hold = open_hold;
+            let shutdown = wait_for_shutdown(st.shutdown.clone());
+            tokio::pin!(shutdown);
             let mut ph = perm_hold;
             let mut pguard = pearl_guard;
             let mut mh = margin_hold;
@@ -2068,6 +2097,10 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
             while let Some(ev) = {
                 tokio::select! {
                     biased;
+                    () = &mut shutdown => {
+                        client_disconnected = true;
+                        None
+                    }
                     _ = tx.closed(), if matches!(route, DoorRoute::Local | DoorRoute::Near | DoorRoute::Venice) => {
                         client_disconnected = true;
                         None
@@ -2121,8 +2154,14 @@ async fn process_completion_request(state: DoorState, headers: HeaderMap, body: 
                     record_answered_activity(&st, &admitted, route, m_lbl.clone(), ep.clone(), masked_count, 0, format!("Streamed via {} ({masked_count} masked){cache_note}.", route.provider_name()), started, usage.as_ref());
                     settled = true;
                 }
-                if let Some(frame) = crate::provider_stream::encode_gateway_frame(&m_id, &ev)
-                    && tx.send(Ok(bytes::Bytes::from(frame))).await.is_err() { client_disconnected = true; break; }
+                if let Some(frame) = crate::provider_stream::encode_gateway_frame(&m_id, &ev) {
+                    client_disconnected = tokio::select! {
+                        biased;
+                        () = &mut shutdown => true,
+                        result = tx.send(Ok(bytes::Bytes::from(frame))) => result.is_err(),
+                    };
+                    if client_disconnected { break; }
+                }
                 if matches!(ev, StreamEvent::Completed { .. } | StreamEvent::Cancelled { .. } | StreamEvent::Failed { .. }) {
                     break;
                 }

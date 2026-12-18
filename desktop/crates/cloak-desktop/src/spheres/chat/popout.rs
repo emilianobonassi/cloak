@@ -670,7 +670,7 @@ struct PopOutChatWindow {
     last_title: String,
     locked_flushed: bool,
     scroller: TranscriptScroller,
-    status_notice: Option<String>,
+    status_notice: Option<(Arc<ConversationThread>, &'static str)>,
     subscriber: Arc<Mutex<EventSubscriber>>,
     _stream_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -845,19 +845,6 @@ impl PopOutChatWindow {
         true
     }
 
-    fn cancel_pending_review(&mut self, cx: &mut Context<Self>) {
-        self.status_notice = Some(
-            match self
-                .service
-                .workspace_cancel_pending_thread_review(&self.thread_id)
-            {
-                Ok(_) => "Request cancelled — nothing was sent.".into(),
-                Err(err) => err,
-            },
-        );
-        cx.notify();
-    }
-
     fn dock_self(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closed_cleanly || !self.service.snapshot().is_ok_and(|s| !s.locked) {
             return;
@@ -972,6 +959,7 @@ impl Render for PopOutChatWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.remember_frame(window, cx);
         if !self.service.snapshot().is_ok_and(|s| !s.locked) {
+            self.status_notice = None;
             set_pending_dock(&self.thread_id, false, cx);
             if self.editor.read(cx).has_local_work(cx) {
                 if !self.locked_flushed || self.last_title != "Cloak" {
@@ -1003,6 +991,13 @@ impl Render for PopOutChatWindow {
             window.remove_window();
             return div().id("popout-chat-closed").size_full();
         };
+        if self
+            .status_notice
+            .as_ref()
+            .is_some_and(|(owner, _)| !Arc::ptr_eq(owner, &thread))
+        {
+            self.status_notice = None;
+        }
         let desired_title = format!("Cloak · {}", end_truncate(&thread.title, 44));
         if self.last_title != desired_title {
             self.last_title = desired_title.clone();
@@ -1029,13 +1024,15 @@ impl Render for PopOutChatWindow {
             AgentRunState::Stopping => Some("Stopping cleanly...".into()),
             _ => None,
         };
-        let pending_review_detail = if let Some(preview) = &thread.cloud_inspector {
+        let pending_review_detail = if let Some(preview) = &thread.cloud_inspector
+            && thread.pending_cloud_prompt.is_some()
+        {
             Some(format!(
-                "Folder disclosure required before sending excerpts to {} ({}). Nothing has been sent yet.",
+                "Folder disclosure required before sending excerpts to {} ({}).",
                 preview.provider_name, preview.destination_host
             ))
         } else if let AgentRunState::AwaitingApproval { reason } = &thread.run_state {
-            Some(format!("{reason} Nothing has been sent yet."))
+            Some(reason.clone())
         } else {
             thread.pending_mode_upgrade_prompt.clone()
         };
@@ -1181,6 +1178,7 @@ impl Render for PopOutChatWindow {
                 ))
             })
             .when_some(pending_review_detail, |el, detail| {
+                let review = thread.clone();
                 let actions = h_flex()
                     .gap_1p5()
                     .items_center()
@@ -1190,7 +1188,11 @@ impl Render for PopOutChatWindow {
                             .xsmall()
                             .ghost()
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_pending_review(cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.status_notice =
+                                    this.service.workspace_cancel_review_if_current(&review);
+                                cx.notify();
+                            })),
                     );
                 el.child(
                     review_bar(
@@ -1202,8 +1204,12 @@ impl Render for PopOutChatWindow {
                 )
             })
             .children(review)
-            .when_some(self.status_notice.clone(), |el, msg| {
-                el.child(notice(NoticeTone::SecurityOrange, "Chat Notice", msg))
+            .when_some(self.status_notice.as_ref(), |el, (_, msg)| {
+                el.child(notice(
+                    NoticeTone::SecurityOrange,
+                    "Chat Notice",
+                    (*msg).into(),
+                ))
             })
             .when_some(activity_text, |el, activity| {
                 el.child(

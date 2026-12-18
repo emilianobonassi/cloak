@@ -85,6 +85,7 @@ use crate::service::{
 /// `(thread_id, run_gen)`. Uses `tokio::sync::watch` so pre-poll signals are NEVER lost.
 #[derive(Clone)]
 pub(crate) struct ActiveRunCancel {
+    thread_gen: u64,
     pub(crate) run_gen: u64,
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) stop_ack_gen: Arc<AtomicU64>,
@@ -92,9 +93,10 @@ pub(crate) struct ActiveRunCancel {
 }
 
 impl ActiveRunCancel {
-    pub(crate) fn new(run_gen: u64) -> Self {
+    pub(crate) fn new(thread_gen: u64, run_gen: u64) -> Self {
         let (tx, _rx) = watch::channel(false);
         Self {
+            thread_gen,
             run_gen,
             cancelled: Arc::new(AtomicBool::new(false)),
             stop_ack_gen: Arc::new(AtomicU64::new(0)),
@@ -1476,7 +1478,7 @@ pub(crate) fn prepare_ask_dispatch(
                 observed_model,
             } => (Some(url), None, observed_model, false),
             #[cfg(any(debug_assertions, test))]
-            LocalEndpointPlan::EnvLoopback { url, model_id: m } => (Some(url), None, m, false),
+            LocalEndpointPlan::EnvLoopback { url, model_id: m } => (Some(url), None, m, true),
             LocalEndpointPlan::ApprovedExternal { url, model_id: m } => (Some(url), None, m, true),
             LocalEndpointPlan::AutoStart(g) => (None, Some(g), model_id, false),
         };
@@ -1998,10 +2000,31 @@ impl StreamTarget {
             .filter(|t| t.active_run_generation == self.run_gen)
     }
 
-    fn begin_commit(&self, g: &mut ServiceInner) -> bool {
-        remove_cancel_if_matching(&mut g.workspace_agent, &self.thread_id, self.run_gen);
-        !g.workspace_agent.gate_store.is_tombstoned(&self.thread_id)
-            && g.meta.policy_epoch == self.policy_epoch
+    // Stop and completion compete for the same run under the service lock.
+    fn begin_commit(&self, g: &mut ServiceInner, stop: Option<Result<&str, String>>) -> bool {
+        let ws = &mut g.workspace_agent;
+        if ws
+            .active_cancels
+            .get(&self.thread_id)
+            .is_none_or(|c| c.run_gen != self.run_gen)
+        {
+            return false;
+        }
+        let cancel = ws.active_cancels.remove(&self.thread_id).unwrap();
+        saved_chat::clear_active_run_if_matching(ws, &self.thread_id, self.run_gen);
+        if ws.gate_store.is_tombstoned(&self.thread_id) {
+            return false;
+        }
+        if cancel.is_cancelled() || stop.is_some() || g.meta.policy_epoch != self.policy_epoch {
+            let reason = if cancel.is_cancelled() {
+                "Active request stopped."
+            } else {
+                "Stopped because the security policy changed."
+            };
+            confirm_run_stopped(g, self, &cancel, stop.unwrap_or(Ok(reason)));
+            return false;
+        }
+        true
     }
 
     fn finish(&self, g: &mut ServiceInner, kind: RunTerminalKind) {
@@ -2021,11 +2044,11 @@ impl StreamTarget {
         ws.completed_assistant_replies = ws.completed_assistant_replies.saturating_add(1);
         ws.last_completed_reply_thread_id = Some(self.thread_id.clone());
         ws.persist_completed_turn(&self.thread_id, user, assistant, Some(receipt));
-        let transcript_persisted_ok = ws
-            .gate_store
-            .status_for(&self.thread_id, true)
-            .last_error
-            .is_none();
+        let transcript_persisted_ok = !ws.paranoid_mode
+            && ws.gate_store.loaded_session(&self.thread_id).is_some()
+            && ws
+                .thread_by_id(&self.thread_id)
+                .is_some_and(|t| t.saved && t.persistence_error.is_none());
         self.finish(
             g,
             RunTerminalKind::Completed {
@@ -2074,38 +2097,19 @@ impl ActiveRunCancel {
     }
 }
 
-fn remove_cancel_if_matching(ws: &mut WorkspaceAgentState, thread_id: &str, run_gen: u64) {
-    if ws
-        .active_cancels
-        .get(thread_id)
-        .is_some_and(|c| c.run_gen == run_gen)
-    {
-        ws.active_cancels.remove(thread_id);
-    }
-    saved_chat::clear_active_run_if_matching(ws, thread_id, run_gen);
-}
-
 fn confirm_run_stopped(
+    g: &mut ServiceInner,
     target: &StreamTarget,
     cancel: &ActiveRunCancel,
     outcome: Result<&str, String>,
 ) {
-    let Some(arc) = target.inner.upgrade() else {
-        return;
-    };
-    let mut g = arc.lock().expect("service lock");
-    remove_cancel_if_matching(&mut g.workspace_agent, &target.thread_id, cancel.run_gen);
-    let stop_ack_gen = cancel.stop_ack_gen.load(Ordering::Acquire);
-    if g.workspace_agent
-        .gate_store
-        .is_tombstoned(&target.thread_id)
-    {
-        return;
-    }
+    let stop_gen = cancel
+        .stop_ack_gen
+        .load(Ordering::Acquire)
+        .max(target.run_gen);
     if let Some(t) = g.workspace_agent.thread_mut_by_id(&target.thread_id)
-        && stop_ack_gen != 0
-        && t.active_run_generation == stop_ack_gen
-        && t.run_state == AgentRunState::Stopping
+        && t.active_run_generation == stop_gen
+        && t.run_state.is_active()
     {
         t.clear_streaming_flags();
         if t.messages.last().is_some_and(|m| {
@@ -2132,14 +2136,12 @@ fn confirm_run_stopped(
         };
         t.set_message_completion_status(target.asst_msg_id, msg_status);
         t.updated_at = short_now();
-        saved_chat::on_run_terminal_locked(
-            &mut g,
-            &target.thread_id,
-            cancel.run_gen,
-            Some(target.asst_msg_id),
-            RunTerminalKind::PreservePartial,
-        );
-        broadcast_workspace_update(&mut g, Some(target.thread_id.clone()));
+        if t.thread_generation == cancel.thread_gen {
+            target.finish(g, RunTerminalKind::PreservePartial);
+        } else {
+            // The editor switched histories. A late Stop must not checkpoint the restored chat.
+            broadcast_workspace_update(g, Some(target.thread_id.clone()));
+        }
     }
 }
 
@@ -2152,31 +2154,19 @@ pub(crate) fn spawn_ask_turn(bridge: &RuntimeBridge, task: AskTurnTask) {
             policy_epoch: task.policy_epoch,
             asst_msg_id: task.asst_msg_id,
         };
-        if task.cancel.is_cancelled() {
-            confirm_run_stopped(
+        let res = if task.cancel.is_cancelled() {
+            Err(AskFailure::NotSent("Stopped.".into()))
+        } else {
+            execute_ask_async(
+                task.service.get(),
                 &target,
+                &task.data_dir,
+                task.prepared,
                 &task.cancel,
-                Ok("Active Ask stream stopped cleanly."),
-            );
-            return;
-        }
-        let res = execute_ask_async(
-            task.service.get(),
-            &target,
-            &task.data_dir,
-            task.prepared,
-            &task.cancel,
-            &task.managed_llama,
-        )
-        .await;
-        if task.cancel.is_cancelled() {
-            confirm_run_stopped(
-                &target,
-                &task.cancel,
-                Ok("Active Ask stream stopped cleanly."),
-            );
-            return;
-        }
+                &task.managed_llama,
+            )
+            .await
+        };
         commit_ask_result(
             &target,
             &task.route_id,
@@ -2534,7 +2524,8 @@ async fn execute_ask_async(
                     e.message
                 ))
             })?;
-            let mut done = drain_stream_events(target, rx, cancel, "The local model", true).await?;
+            let mut done =
+                drain_stream_events(target, rx, cancel, "The local model", !is_external).await?;
             let guarded = service.guard_local_completion_text(&done.text);
             if guarded.loop_detected {
                 if !guarded.cleaned_text.trim().is_empty() {
@@ -3062,7 +3053,12 @@ struct ReceiptBuildInput<'a> {
 }
 
 fn build_honest_receipt(r: ReceiptBuildInput<'_>) -> TurnReceipt {
-    let def = route_by_id(r.route_id);
+    let route_id = if r.route_id == "local" && !r.is_local {
+        "external_local"
+    } else {
+        r.route_id
+    };
+    let def = route_by_id(route_id);
     let host = r
         .served_host
         .clone()
@@ -3094,7 +3090,7 @@ fn build_honest_receipt(r: ReceiptBuildInput<'_>) -> TurnReceipt {
     TurnReceipt {
         turn_id: r.turn_id,
         timestamp: short_now(),
-        route_id: r.route_id.to_owned(),
+        route_id: route_id.to_owned(),
         answering_model,
         requested_model: Some(r.requested_model.to_owned()),
         observed_model: r.observed_model,
@@ -3103,7 +3099,11 @@ fn build_honest_receipt(r: ReceiptBuildInput<'_>) -> TurnReceipt {
         usage_kind,
         input_tokens,
         output_tokens,
-        cost_micros: if r.is_local { Some(0) } else { r.obs_cost },
+        cost_micros: match route_id {
+            "external_local" => None,
+            _ if r.is_local => Some(0),
+            _ => r.obs_cost,
+        },
         verification_status: r.verification_override.unwrap_or(default_status),
     }
 }
@@ -3121,7 +3121,7 @@ fn commit_ask_result(
         return;
     };
     let mut g = arc.lock().expect("service lock");
-    if !target.begin_commit(&mut g) {
+    if !target.begin_commit(&mut g, None) {
         return;
     }
     let Some(t) = target.current_thread(&mut g.workspace_agent) else {
@@ -3303,6 +3303,7 @@ pub(crate) struct PreparedAgentDispatch {
     pub(crate) upstream_url: Option<String>,
     pub(crate) auto_start_model: Option<AutoStartGguf>,
     pub(crate) external_discover: bool,
+    is_external: bool,
     pub(crate) pinned_model: String,
     pub(crate) model_label: String,
 }
@@ -3347,6 +3348,7 @@ pub(crate) fn prepare_agent_dispatch(
             upstream_url: configured.clone(),
             auto_start_model: None,
             external_discover: configured.is_none(),
+            is_external: true,
             pinned_model: wire_model,
             model_label: selected_model.to_owned(),
         });
@@ -3360,6 +3362,10 @@ pub(crate) fn prepare_agent_dispatch(
         live_local_models,
         managed_llama,
     )?;
+    let is_external = !matches!(
+        &plan,
+        LocalEndpointPlan::Running { .. } | LocalEndpointPlan::AutoStart(_)
+    );
     let (upstream_url, auto_start_model, pinned_model) = match plan {
         LocalEndpointPlan::Running {
             url,
@@ -3375,6 +3381,7 @@ pub(crate) fn prepare_agent_dispatch(
         upstream_url,
         auto_start_model,
         external_discover: false,
+        is_external,
         pinned_model,
         model_label: selected_model.to_owned(),
     })
@@ -3609,29 +3616,19 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
         let state = match outcome {
             AgentExecOutcome::Stopped(stop_res) => {
                 let confirmed = stop_res.is_ok();
-                confirm_run_stopped(&target, &task.cancel, stop_res);
+                if let Some(arc) = target.inner.upgrade() {
+                    target.begin_commit(&mut arc.lock().expect("service lock"), Some(stop_res));
+                }
                 if confirmed {
                     JobState::Stopped
                 } else {
                     JobState::StopUnconfirmed
                 }
             }
-            _ if task.cancel.is_cancelled() => {
-                confirm_run_stopped(
-                    &target,
-                    &task.cancel,
-                    Ok("Confined agent worker and local CloakDoor bridge stopped cleanly."),
-                );
-                JobState::Stopped
-            }
             AgentExecOutcome::Completed(snap, obs, upstream_url) => {
-                commit_agent_success(&target, &task, *snap, obs, upstream_url);
-                JobState::Completed
+                commit_agent_success(&target, &task, *snap, obs, upstream_url)
             }
-            AgentExecOutcome::Failed(reason) => {
-                commit_agent_failure(&target, task, reason);
-                JobState::Failed
-            }
+            AgentExecOutcome::Failed(reason) => commit_agent_failure(&target, task, reason),
         };
         let saved = tokio::task::spawn_blocking(move || {
             service.get().finish_agent_job(job_id, run_gen, state)
@@ -3649,13 +3646,13 @@ pub(crate) fn spawn_agent_turn(bridge: &RuntimeBridge, task: AgentTurnTask) {
     }));
 }
 
-fn commit_agent_failure(target: &StreamTarget, task: AgentTurnTask, reason: String) {
+fn commit_agent_failure(target: &StreamTarget, task: AgentTurnTask, reason: String) -> JobState {
     let Some(arc) = target.inner.upgrade() else {
-        return;
+        return JobState::Stopped;
     };
     let mut g = arc.lock().expect("service lock");
-    if !target.begin_commit(&mut g) {
-        return;
+    if !target.begin_commit(&mut g, None) {
+        return JobState::Stopped;
     }
     if let Some(t) = target.current_thread(&mut g.workspace_agent) {
         restore_failed_turn(
@@ -3668,6 +3665,7 @@ fn commit_agent_failure(target: &StreamTarget, task: AgentTurnTask, reason: Stri
         );
         target.finish(&mut g, RunTerminalKind::NotSent);
     }
+    JobState::Failed
 }
 
 fn proposal_to_staged_patch(
@@ -3739,7 +3737,7 @@ fn commit_agent_success(
     snap: AgentSessionSnapshot,
     obs: ObservedAgentMeta,
     upstream_url: String,
-) {
+) -> JobState {
     let raw_reply_text = snap
         .messages
         .iter()
@@ -3762,15 +3760,15 @@ fn commit_agent_success(
             .guard_local_completion_text(&raw_reply_text)
     });
     let Some(arc) = task.inner.upgrade() else {
-        return;
+        return JobState::Stopped;
     };
     let mut g = arc.lock().expect("service lock");
-    if !target.begin_commit(&mut g) {
-        return;
+    if !target.begin_commit(&mut g, None) {
+        return JobState::Stopped;
     }
     let policy_snap = agent_policy(&g);
     let Some(t) = target.current_thread(&mut g.workspace_agent) else {
-        return;
+        return JobState::Stopped;
     };
     let reply_text = match guarded {
         Some(rep) if rep.loop_detected => {
@@ -3791,8 +3789,8 @@ fn commit_agent_success(
         observed_model: obs.observed_model,
         served_host: Some(format!("Cloak Agent worker ({upstream_url})")),
         obs_usage: observed_tokens(obs.input_tokens, obs.output_tokens),
-        obs_cost: Some(0),
-        is_local: true,
+        obs_cost: None,
+        is_local: !task.prepared.is_external,
         text_lens: (task.user_msg.content.len(), reply_text.len()),
         verification_override: None,
     });
@@ -3826,6 +3824,7 @@ fn commit_agent_success(
     let asst_msg = t.finish_streaming_message(target.asst_msg_id, reply_text, citations);
     t.updated_at = short_now();
     target.persist_completed(&mut g, task.user_msg.clone(), asst_msg, receipt);
+    JobState::Completed
 }
 
 fn set_thread_activity(target: &StreamTarget, activity: impl Into<String>, step: u8) {

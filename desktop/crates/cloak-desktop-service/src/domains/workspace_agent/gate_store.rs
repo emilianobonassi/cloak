@@ -156,6 +156,7 @@ pub struct HostGateStore {
     legacy_meta_loaded_ok: bool,
     session_scan_failed: bool,
     unreadable_session_ids: BTreeSet<String>,
+    draft_errors: BTreeMap<String, String>,
     shared_blobs: BTreeMap<String, (Vec<u8>, usize)>,
     load_errors: Vec<String>,
     legacy_chat_saving: Option<bool>,
@@ -180,6 +181,7 @@ impl HostGateStore {
             legacy_meta_loaded_ok: true,
             session_scan_failed: false,
             unreadable_session_ids: BTreeSet::new(),
+            draft_errors: BTreeMap::new(),
             shared_blobs: BTreeMap::new(),
             load_errors: Vec::new(),
             legacy_chat_saving: None,
@@ -203,11 +205,6 @@ impl HostGateStore {
             io.sessions.insert(id.to_owned(), bucket.clone());
         }
         io
-    }
-
-    pub(super) fn sidecar_absent(&self, id: &str, suffix: &str) -> bool {
-        let path = self.sidecar_path(&Self::sanitize_session_id(id), suffix);
-        matches!(path.try_exists(), Ok(false))
     }
 
     pub(super) fn session_error(&self, id: &str) -> Option<String> {
@@ -440,6 +437,30 @@ impl HostGateStore {
         &self.load_errors
     }
 
+    pub(super) fn report_recovery_error(&mut self, message: String) {
+        self.load_errors.insert(0, message);
+    }
+
+    pub(super) fn preserve_unreadable_draft(&mut self, safe_id: String) {
+        let error = format!(
+            "Could not read the draft for chat '{safe_id}'. The original file was left untouched."
+        );
+        self.load_errors.push(error.clone());
+        self.draft_errors.insert(safe_id, error);
+    }
+
+    pub(super) fn draft_error(&self, id: &str) -> Option<String> {
+        self.draft_errors
+            .get(&Self::sanitize_session_id(id))
+            .cloned()
+    }
+
+    pub(super) fn clear_draft_error(&mut self, id: &str) {
+        if let Some(error) = self.draft_errors.remove(&Self::sanitize_session_id(id)) {
+            self.load_errors.retain(|e| e != &error);
+        }
+    }
+
     fn checked_session_id(&self, session_id: &str) -> Result<String, GateStoreError> {
         if !self.tombstones_loaded_ok {
             return Err(GateStoreError::Storage(
@@ -550,10 +571,7 @@ impl HostGateStore {
         let retention = super::retention_for(saved);
         let (token, expected_epoch) = self.ensure_session(session_id, retention)?;
         let bucket = self.bucket_mut(session_id)?;
-        if !saved && bucket.retention == GateSessionRetention::SavedEncrypted {
-            bucket.retention = GateSessionRetention::UnsavedRamOnly;
-        }
-        if bucket.writer_token != token {
+        if bucket.retention != retention || bucket.writer_token != token {
             return Err(GateStoreError::WriterConflict(session_id.to_owned()));
         }
         if bucket.epoch != expected_epoch {
@@ -603,6 +621,7 @@ impl HostGateStore {
             .map_err(|err| self.storage_error(session_id, err))?;
         self.tombstoned_sessions = next_tombstones;
         self.remove_session_files(session_id, "Could not delete encrypted chat file")?;
+        self.clear_draft_error(session_id);
         if let Some(removed) = self.sessions.remove(session_id) {
             for blob_id in removed
                 .records

@@ -58,7 +58,6 @@ pub use crate::domains::types::{
     MAX_DOOR_PORT, MIN_DOOR_PORT,
 };
 use crate::domains::types::{LifecycleEvent, ServiceError, ServiceEvent, ServiceEventKind};
-use crate::domains::workspace_agent::AgentRunState;
 use crate::service::{
     DesktopService, ServiceInner, broadcast_event, broadcast_workspace_update, profile_to_wire,
     wire_to_profile,
@@ -781,7 +780,14 @@ fn rewrite_mode_label(mode: FirewallRewriteMode) -> &'static str {
 }
 
 async fn shutdown_server(server: DoorServer) {
-    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, server.shutdown()).await;
+    let listener = server.abort_handle();
+    if tokio::time::timeout(SHUTDOWN_TIMEOUT, server.shutdown())
+        .await
+        .is_err()
+    {
+        listener.abort();
+        eprintln!("Connected Apps shutdown timed out after 2 seconds. Aborted the listener.");
+    }
 }
 
 fn invalid_port_message() -> String {
@@ -2190,9 +2196,7 @@ impl DesktopService {
         let mut g = self.lock_inner();
         g.door_gateway.attach(rt);
         if restored_paranoid {
-            g.workspace_agent.paranoid_mode = true;
-            g.workspace_agent.save_history_enabled = false;
-            g.workspace_agent.sync_worker_contract_for_active();
+            g.workspace_agent.set_paranoid_history(true, Some(false));
             if wire_to_profile(&g.meta.security_profile) != SecurityProfile::AnonCloud {
                 g.meta.security_profile = profile_to_wire(SecurityProfile::AnonCloud).to_owned();
                 let _ = g.ledger.save_meta(&g.meta);
@@ -2568,6 +2572,14 @@ impl DesktopService {
         rt.notify_ui();
     }
 
+    fn switch_chat_history(&self, rt: &DoorGatewayRuntime, enabled: bool, history: Option<bool>) {
+        // Publish the mode and rotate editor scopes together, after outstanding saves finish.
+        let mut g = self.lock_chat_history();
+        g.workspace_agent.set_paranoid_history(enabled, history);
+        rt.paranoid_enabled_atomic.store(enabled, Ordering::Release);
+        broadcast_workspace_update(&mut g, None);
+    }
+
     /// Enables or disables 1-click Paranoid Mode via `CloakConfig::set_paranoid_mode` and
     /// `cloak_core::evaluate_paranoid_status`, saving the prior non-paranoid posture on enable
     /// and restoring it cleanly on disable.
@@ -2645,11 +2657,11 @@ impl DesktopService {
             if let Err(err) = result {
                 return self.door_policy_error(&rt, err);
             }
+            self.switch_chat_history(&rt, true, Some(false));
             let (prev_cfg, applied_route) = {
                 let mut st = lock_unpoison(&rt.state);
                 let prev_cfg = rt.door_state.config();
                 let applied = rt.door_state.update_config(enable);
-                rt.paranoid_enabled_atomic.store(true, Ordering::Release);
                 st.saved_save_history = Some(cur_save_history);
                 st.security_profile = SecurityProfile::AnonCloud;
                 st.rewrite_mode = FirewallRewriteMode::Review;
@@ -2680,7 +2692,6 @@ impl DesktopService {
                     fw.rewrite_mode = before.rewrite_mode;
                     fw.boundless_attribution = before.boundless_attribution;
                 });
-                rt.paranoid_enabled_atomic.store(false, Ordering::Release);
                 st.saved_save_history = None;
                 st.security_profile = cur_profile;
                 st.rewrite_mode = prev_rewrite_mode;
@@ -2689,6 +2700,7 @@ impl DesktopService {
                 st.action_error = Some(err.to_string());
                 rt.generation.fetch_add(1, Ordering::SeqCst);
                 drop(st);
+                self.switch_chat_history(&rt, false, Some(cur_save_history));
                 {
                     let _io = lock_unpoison(&rt.policy_io_lock);
                     if let Err(cleanup_error) = clear_paranoid_state(&rt.data_dir) {
@@ -2704,33 +2716,6 @@ impl DesktopService {
                     lock_unpoison(&rt.state).policy_error = Some(err);
                 }
             }
-            let _ = self.workspace_set_default_save_history(false);
-            {
-                let mut g = self.lock_inner();
-                g.workspace_agent.paranoid_mode = true;
-                g.workspace_agent.save_history_enabled = false;
-                let mut cleared_disclosure = false;
-                for thread_arc in &mut g.workspace_agent.threads {
-                    if thread_arc.pending_cloud_prompt.is_none()
-                        && thread_arc.cloud_inspector.is_none()
-                    {
-                        continue;
-                    }
-                    let t = Arc::make_mut(thread_arc);
-                    t.pending_cloud_prompt = None;
-                    t.cloud_inspector = None;
-                    cleared_disclosure = true;
-                    if t.staged_patch.is_none()
-                        && matches!(t.run_state, AgentRunState::AwaitingApproval { .. })
-                    {
-                        t.run_state = AgentRunState::Ready;
-                    }
-                }
-                g.workspace_agent.sync_worker_contract_for_active();
-                if cleared_disclosure {
-                    broadcast_workspace_update(&mut g, None);
-                }
-            }
         } else {
             let saved_profile = rt
                 .door_state
@@ -2742,7 +2727,6 @@ impl DesktopService {
             let restored_cfg = rt.door_state.update_config(|c| {
                 c.set_paranoid_mode(false);
             });
-            rt.paranoid_enabled_atomic.store(false, Ordering::Release);
             let restored_cover = restored_cfg.firewall_snapshot.cover;
             let restored_mode = restored_cfg.firewall_snapshot.rewrite_mode;
             let restored_rewrite_enabled = restored_mode != FirewallRewriteMode::Off;
@@ -2774,19 +2758,12 @@ impl DesktopService {
                 }
                 lock_unpoison(&rt.state).policy_error = next_err;
             }
+            self.switch_chat_history(&rt, false, restored_history);
             if cur_profile != saved_profile
                 && let Err(err) = self
                     .handle_lifecycle_event(LifecycleEvent::SecurityProfileChanged(saved_profile))
             {
                 lock_unpoison(&rt.state).action_error = Some(err.to_string());
-            }
-            if let Some(prev_hist) = restored_history {
-                let _ = self.workspace_set_default_save_history(prev_hist);
-            }
-            {
-                let mut g = self.lock_inner();
-                g.workspace_agent.paranoid_mode = false;
-                g.workspace_agent.sync_worker_contract_for_active();
             }
         }
 
@@ -2822,6 +2799,13 @@ impl DesktopService {
 
     pub(crate) fn door_gateway_handle_lifecycle(&self, action: DoorLifecycleAction) {
         let rt = self.door_rt();
+        let action = match action {
+            DoorLifecycleAction::ProfileChanged(profile) if self.lock_inner().meta.locked => {
+                lock_unpoison(&rt.state).security_profile = profile;
+                DoorLifecycleAction::HardSuspend("Unlock Cloak to resume Connected Apps.")
+            }
+            action => action,
+        };
         match action {
             DoorLifecycleAction::HardSuspend(reason) => {
                 {
