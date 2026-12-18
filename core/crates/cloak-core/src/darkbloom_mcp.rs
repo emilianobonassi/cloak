@@ -721,6 +721,18 @@ pub fn loopback_http_request_raw(
     limits: LoopbackHttpLimits,
     cancel: Option<&AtomicBool>,
 ) -> Result<LoopbackHttpResponse, LoopbackHttpError> {
+    loopback_http_request_checked(addr, method, path, extra_headers, body, (limits, cancel), || true)
+}
+
+fn loopback_http_request_checked(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    (limits, cancel): (LoopbackHttpLimits, Option<&AtomicBool>),
+    can_send: impl FnOnce() -> bool,
+) -> Result<LoopbackHttpResponse, LoopbackHttpError> {
     let deadline = limits.deadline;
     let now = Instant::now();
     if !addr.ip().is_loopback()
@@ -752,6 +764,9 @@ pub fn loopback_http_request_raw(
         req.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
     }
     req.push_str("\r\n");
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) || !can_send() {
+        return Err(LoopbackHttpError::Cancelled);
+    }
     stream
         .write_all(req.as_bytes())
         .and_then(|_| if body.is_empty() { Ok(()) } else { stream.write_all(body) })
@@ -759,7 +774,7 @@ pub fn loopback_http_request_raw(
         .map_err(|_| LoopbackHttpError::Io)?;
     let max_total = limits.max_body_bytes.saturating_add(limits.max_header_bytes);
     let mut raw = Vec::new();
-    let mut hdr: Option<(usize, u16, bool, Option<usize>, Option<String>, Option<String>)> = None;
+    let mut hdr = None;
     let mut buf = [0u8; 8192];
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -886,6 +901,16 @@ fn loopback_json_request(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, (u16, &'static str, String)> {
+    loopback_json_request_checked(conn, method, path, body, || true)
+}
+
+fn loopback_json_request_checked(
+    conn: &ConnectionFile,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    can_send: impl FnOnce() -> bool,
+) -> Result<Value, (u16, &'static str, String)> {
     debug_assert!(path.starts_with("/control/v1/"));
     if !path.starts_with("/control/v1/") {
         return Err((400, "invalid_control_path", "Invalid Darkbloom control API path.".into()));
@@ -903,14 +928,14 @@ fn loopback_json_request(
         reject_redirects: false,
         deadline: Instant::now() + IO_TIMEOUT,
     };
-    let resp = loopback_http_request_raw(
+    let resp = loopback_http_request_checked(
         SocketAddr::from(([127, 0, 0, 1], conn.port)),
         method,
         path,
         &[("Authorization", auth.as_str()), ("Accept", "application/json")],
         &payload,
-        limits,
-        None,
+        (limits, None),
+        can_send,
     )
     .map_err(map_darkbloom_http_error)?;
     let (status, body_bytes) = (resp.status, resp.body);
@@ -975,6 +1000,17 @@ pub fn dispatch_darkbloom_mcp_tool(
     name: &str,
     args: &Value,
     ctx: &DomainMcpCallContext,
+) -> Result<Value, (u16, &'static str, String)> {
+    dispatch_darkbloom_mcp_tool_with_action_check(home_dir, name, args, ctx, || true)
+}
+
+/// Recheck the caller's session after daemon discovery and immediately before writing an action.
+pub fn dispatch_darkbloom_mcp_tool_with_action_check(
+    home_dir: &Path,
+    name: &str,
+    args: &Value,
+    ctx: &DomainMcpCallContext,
+    can_send: impl FnOnce() -> bool,
 ) -> Result<Value, (u16, &'static str, String)> {
     let eff_profile = ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly);
     let egress = evaluate_egress_policy(
@@ -1173,11 +1209,12 @@ pub fn dispatch_darkbloom_mcp_tool(
                 ));
             }
             let action_id = Uuid::new_v4().to_string();
-            let ack = loopback_json_request(
+            let ack = loopback_json_request_checked(
                 &conn,
                 "POST",
                 "/control/v1/actions",
                 Some(&json!({ "id": action_id, "action": "switch", "models": [model] })),
+                can_send,
             )?;
             Ok(json!({
                 "domain": "darkbloom",
@@ -1237,7 +1274,7 @@ pub fn dispatch_darkbloom_mcp_tool(
                     return Err((400, "invalid_action", format!("Unsupported Autopilot action '{other}'.")));
                 }
             };
-            let ack = loopback_json_request(&conn, "POST", "/control/v1/actions", Some(&payload))?;
+            let ack = loopback_json_request_checked(&conn, "POST", "/control/v1/actions", Some(&payload), can_send)?;
             Ok(json!({
                 "domain": "darkbloom",
                 "action": action_raw,

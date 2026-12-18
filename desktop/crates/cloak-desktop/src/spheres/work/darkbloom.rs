@@ -8,9 +8,9 @@ use super::state::{Cx, WorkWorkbenchView};
 use crate::router::cloud_settings_anchor;
 use crate::state::{AbortSlot, AppSession, CloakSphere};
 use cloak_core::app_platform::{DomainMcpCallContext, read_bounded_json};
-use cloak_core::darkbloom_mcp::dispatch_darkbloom_mcp_tool;
 use cloak_core::darkbloom_mcp::{
-    LoopbackHttpLimits, loopback_http_request_raw, map_darkbloom_http_error,
+    LoopbackHttpLimits, dispatch_darkbloom_mcp_tool, dispatch_darkbloom_mcp_tool_with_action_check,
+    loopback_http_request_raw, map_darkbloom_http_error,
 };
 use cloak_core::diagnostics::redact_diagnostic_text;
 use cloak_core::security_profile::SecurityProfile;
@@ -56,8 +56,8 @@ const UNSUPPORTED_APPLY_MSG: &str = concat!(
 const DAYS: &[&str] = &["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 const SECS: &[&str] = &[
     concat!(
-        "darkbloom-serve-controls|Controls · Serving Mode & Local Handoff|",
-        "Draft edits stay pending until you click Save to Darkbloom (never auto-starts)."
+        "darkbloom-serve-controls|Serving preferences · Saved in Cloak only|",
+        "Cloak saves these preferences on this Mac. Darkbloom does not apply them."
     ),
     "darkbloom-serve-monitor|Live Monitor (Read-Only Telemetry)|Observed from MemoryGovernor and loopback 127.0.0.1.",
     "darkbloom-setup-group|Setup & Remediation Guide|",
@@ -69,7 +69,10 @@ const SECS: &[&str] = &[
         "darkbloom-hw-schedule-group|Controls · Darkbloom Schedule & Settings|",
         "Revision-checked daemon sync (provider.toml) + local 0600 merge."
     ),
-    "darkbloom-limits-qos|Controls · Resource Limits & Auto-Pause QoS|MemoryGovernor: Local Chat > Compute > Background.",
+    concat!(
+        "darkbloom-limits-qos|Resource limits and pauses · Saved in Cloak only|",
+        "Darkbloom does not enforce these RAM, compute, battery, temperature or quiet hours preferences."
+    ),
 ];
 fn split3(s: &'static str) -> (&'static str, &'static str, &'static str) {
     let mut fields = s.split('|');
@@ -92,14 +95,6 @@ impl DarkbloomServingMode {
             Self::Off => "Off",
             Self::Local => "Local",
             Self::Earn => "Earn",
-        }
-    }
-    const fn sub(self, iu: bool) -> &'static str {
-        match self {
-            Self::Off => "Stopped. Choose Local for this Mac or Earn to get paid.",
-            Self::Local => "Serving apps on this Mac only.",
-            Self::Earn if iu => "Earning within your Hardware RAM & QoS caps.",
-            Self::Earn => "Earning while idle. Foreground apps always win.",
         }
     }
 }
@@ -155,7 +150,7 @@ macro_rules! db_switches {
 
 db_switches! {
     HANDOFF: darkbloom_local_handoff =>
-        "darkbloom-instant-handoff-switch|Instant Handoff|Route Connected Apps straight to Darkbloom loopback without double loading.";
+        "darkbloom-instant-handoff-switch|Instant Handoff|Saving this preference does not change app routing.";
     SCHEDULE: schedule_enabled =>
         "darkbloom-hw-schedule-toggle|Native Serving Schedule|Restrict serving by weekday and hour window.";
     IDLE_UNLOAD: idle_unload_enabled =>
@@ -166,18 +161,16 @@ db_switches! {
     PRELOAD: startup_preload =>
         "darkbloom-hw-startup-preload-toggle|Preload Model at Startup|Warm selected model into memory at startup.";
     IN_USE: in_use_serve =>
-        "darkbloom-hw-in-use-toggle|Serve While In Use|", |settings, _| {
-            pick(settings.in_use_serve, "Serves within In-Use RAM cap.", "Paused while you use this Mac.").into()
-        };
+        "darkbloom-hw-in-use-toggle|Serve While In Use|Local preference for when you use this Mac.";
     PAUSE_BATTERY: pause_on_battery =>
-        "darkbloom-hw-pause-battery|Auto-Pause on Battery|Pause serving on battery or Low Power Mode.";
+        "darkbloom-hw-pause-battery|Auto-Pause on Battery|Local preference for battery or Low Power Mode.";
     PAUSE_THERMAL: pause_on_high_thermal =>
-        "darkbloom-hw-pause-thermal|Auto-Pause When Running Hot|Pause serving under elevated macOS thermal state.";
+        "darkbloom-hw-pause-thermal|Auto-Pause When Running Hot|Local preference for high temperatures.";
     QUIET_HOURS: quiet_hours_enabled =>
         "darkbloom-hw-quiet-hours|Auto-Pause Quiet Hours|", |settings, _| {
             let start = fmt_h(settings.quiet_start_hour);
             let end = fmt_h(settings.quiet_end_hour);
-            format!("Pause daily {start} to {end}.")
+            format!("Preferred hours from {start} to {end}.")
         };
 }
 
@@ -303,7 +296,7 @@ impl C {
             Self::DiscardDraft(_) => ("conflict-discard", "Reload Daemon Settings"),
             Self::SaveToDaemon(tag, busy) => {
                 let id = pick(*tag == 0, "draft-save-daemon", "hw-save-daemon");
-                (id, pick(*busy, "Saving…", "Save to Darkbloom"))
+                (id, pick(*busy, "Saving…", "Save Settings"))
             }
             Self::SaveLocalOnly => ("draft-save-local", "Save Locally"),
         };
@@ -841,10 +834,6 @@ impl DarkbloomState {
         self.detected_ram_cap_gb()
             .unwrap_or_else(|| 64u16.max(self.settings.idle_max_ram_gb).min(512))
     }
-    fn effective_mode(&self, ok: bool, lk: bool) -> DarkbloomServingMode {
-        let blk = lk || (self.settings.serving_mode == DarkbloomServingMode::Earn && !ok);
-        pick(blk, DarkbloomServingMode::Off, self.settings.serving_mode)
-    }
     pub fn on_posture_change(&mut self, s: &AppSession, down: bool, drift: bool) {
         self.cancel_in_flight();
         self.pending_confirm = None;
@@ -863,9 +852,9 @@ impl DarkbloomState {
             } else if s.locked {
                 "Session locked — cached telemetry cleared."
             } else if s.offline_session_enforced {
-                "Offline Session active — telemetry cleared, network paused."
+                "Offline Session active. Cloak cleared Darkbloom telemetry."
             } else if s.security_profile == SecurityProfile::LocalOnly {
-                "Local only active — telemetry cleared, Earn paused."
+                "Local only active. Cloak cleared Darkbloom telemetry."
             } else {
                 "Anonymous only active — cached telemetry cleared; click Refresh."
             }
@@ -1601,19 +1590,9 @@ fn apply_darkbloom_settings_blocking(
         .filter(|s| !s.is_empty())
         .unwrap_or("this-mac");
     let final_name: String = resolved_name.chars().take(80).collect();
-    let days_ordered = ordered_days(&draft.schedule_days);
-    let windows = if draft.schedule_enabled && !days_ordered.is_empty() {
-        vec![json!({
-            "days": days_ordered,
-            "start": fmt_h(draft.schedule_start_hour),
-            "end": fmt_h(draft.schedule_end_hour),
-        })]
-    } else {
-        Vec::new()
-    };
     let idle_minutes = pick(draft.idle_unload_enabled, draft.idle_unload_minutes, 0);
     let action_id = Uuid::new_v4().to_string();
-    let payload = json!({
+    let mut payload = json!({
         "id": action_id,
         "action": "settings",
         "revision": live_ds.revision,
@@ -1621,11 +1600,28 @@ fn apply_darkbloom_settings_blocking(
         "idle_minutes": idle_minutes,
         "auto_update": draft.auto_update,
         "startup_preload": draft.startup_preload,
-        "schedule": {
+    });
+    if draft.same_schedule(base) {
+        // The editor shows only the first window and omits minutes.
+        if let Some(schedule) = live_state["settings"].get("schedule") {
+            payload["schedule"] = schedule.clone();
+        }
+    } else {
+        let days = ordered_days(&draft.schedule_days);
+        let windows = if draft.schedule_enabled && !days.is_empty() {
+            vec![json!({
+                "days": days,
+                "start": fmt_h(draft.schedule_start_hour),
+                "end": fmt_h(draft.schedule_end_hour),
+            })]
+        } else {
+            Vec::new()
+        };
+        payload["schedule"] = json!({
             "enabled": draft.schedule_enabled,
             "windows": windows,
-        },
-    });
+        });
+    }
     let classify_rejection = |status, msg: String, fallback: DarkbloomDaemonSettings| {
         let text = msg.to_ascii_lowercase();
         let has = |terms: &[&str]| terms.iter().any(|term| text.contains(*term));
@@ -1938,9 +1934,16 @@ fn build_break_ui_preview(mode: BreakUiMode, net_ok: bool, win_30d: bool) -> Dar
 fn cloud_on(s: &ServiceSnapshot) -> bool {
     !s.offline_session_enforced && s.security_profile == SecurityProfile::PrivateCloud
 }
+fn db_posture(s: &ServiceSnapshot) -> (u64, u64, SecurityProfile, bool) {
+    (
+        s.policy_epoch,
+        s.service_generation,
+        s.security_profile,
+        s.offline_session_enforced,
+    )
+}
 pub(crate) fn posture_eq(l: &ServiceSnapshot, c: (u64, u64, SecurityProfile, bool)) -> bool {
-    let g = !l.locked && l.policy_epoch == c.0 && l.service_generation == c.1;
-    g && l.security_profile == c.2 && l.offline_session_enforced == c.3
+    !l.locked && db_posture(l) == c
 }
 pub(crate) fn probe_darkbloom_running_blocking(
     dir: &Path,
@@ -1975,17 +1978,17 @@ fn pause_copy(s: &AppSession) -> (&'static str, &'static str) {
     } else if s.offline_session_enforced {
         (
             "Offline Session active",
-            "Pauses Darkbloom Earn until turned off in Settings.",
+            "Cloak cannot request earnings data during an Offline Session.",
         )
     } else if s.security_profile == SecurityProfile::LocalOnly {
         (
-            "Local only pauses Earn",
-            "Switch to Cloud allowed in Settings to earn.",
+            "Local only blocks earnings data",
+            "Switch to Cloud allowed in Settings to check earnings.",
         )
     } else {
         (
-            "Anonymous only pauses Earn",
-            "Darkbloom Earn needs Cloud allowed in Settings.",
+            "Anonymous only blocks earnings data",
+            "Switch to Cloud allowed in Settings to check earnings.",
         )
     }
 }
@@ -2242,31 +2245,22 @@ impl WorkWorkbenchView {
         &mut self,
         ctrl: bool,
         snap: &ServiceSnapshot,
-        cancel: Option<Arc<AtomicBool>>,
+        cancel: Arc<AtomicBool>,
         work: impl FnOnce() -> R + Send + 'static,
         done: impl FnOnce(&mut Self, Option<R>, &mut Cx) + 'static,
         cx: &mut Cx,
     ) {
-        let g = if ctrl {
+        if ctrl {
             self.darkbloom.active_validate_id = None;
-            self.darkbloom.control.cancel()
-        } else {
-            self.darkbloom.cancel_in_flight()
-        };
-        let cap = (
-            snap.policy_epoch,
-            snap.service_generation,
-            snap.security_profile,
-            snap.offline_session_enforced,
-        );
+        }
+        let g = self.darkbloom.slot(ctrl).cancel();
+        let cap = db_posture(snap);
         let join = self.service.runtime_bridge().handle().spawn_blocking(work);
         let abort = join.abort_handle();
         let slot = self.darkbloom.slot(ctrl);
         slot.busy = true;
         slot.abort.arm(move || {
-            if let Some(flag) = cancel {
-                flag.store(true, Ordering::Release);
-            }
+            cancel.store(true, Ordering::Release);
             abort.abort();
         });
         slot.task = Some(cx.spawn(async move |weak, cx| {
@@ -2339,19 +2333,27 @@ impl WorkWorkbenchView {
             this.sync_tab_rows(WorkTabId::Darkbloom, cx);
             cx.notify();
         };
-        self.spawn_db_slot(false, &snap, Some(cancel), work, done, cx);
+        self.spawn_db_slot(false, &snap, cancel, work, done, cx);
     }
 
     fn dispatch_db_mcp(
         &mut self,
         snap: &ServiceSnapshot,
         (head, tool, refresh): (&'static str, &'static str, bool),
-        (data, home, ctx, args): (PathBuf, PathBuf, DomainMcpCallContext, Value),
+        (home, ctx, args): (PathBuf, DomainMcpCallContext, Value),
         fmt_ok: impl FnOnce(Value) -> String + Send + 'static,
         cx: &mut Cx,
     ) {
+        let service = self.service.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let cap = db_posture(snap);
         let work = move || {
-            dispatch_darkbloom_mcp_tool(&data, &home, tool, &args, &ctx)
+            let can_send = || {
+                service.snapshot().is_ok_and(|live| posture_eq(&live, cap))
+                    && !flag.load(Ordering::Acquire)
+            };
+            dispatch_darkbloom_mcp_tool_with_action_check(&home, tool, &args, &ctx, can_send)
                 .map(fmt_ok)
                 .map_err(redacted_error)
         };
@@ -2362,7 +2364,7 @@ impl WorkWorkbenchView {
                 None => view.db_stopped(head, cx),
             }
         };
-        self.spawn_db_slot(true, snap, None, work, done, cx);
+        self.spawn_db_slot(true, snap, cancel, work, done, cx);
     }
 
     fn db_success(&mut self, title: &str, message: String, refresh: bool, cx: &mut Cx) {
@@ -2412,9 +2414,9 @@ impl WorkWorkbenchView {
         let note = if self.break_ui_mode(cx) != BreakUiMode::Normal {
             format!("{msg} BreakUI preview draft (not saved).")
         } else if self.darkbloom.has_unsaved_changes() {
-            format!("{msg} Unsaved draft — click Save to Darkbloom to apply.")
+            format!("{msg} Unsaved draft.")
         } else {
-            format!("{msg} Draft matches applied settings.")
+            format!("{msg} Draft matches saved settings.")
         };
         self.succeed(note, cx);
     }
@@ -2450,10 +2452,13 @@ impl WorkWorkbenchView {
             return self.fail("Profile data directory is unavailable.", cx);
         };
         let cap = self.darkbloom.settings_ram_cap_gb();
-        match DarkbloomUiSettings::save_field_scoped_merge(&dir, base, draft, cap) {
+        let daemon = self.darkbloom.daemon_settings.as_ref();
+        match DarkbloomUiSettings::save_field_scoped_merge_with_daemon(
+            &dir, base, draft, daemon, cap,
+        ) {
             Ok(merged) => {
                 self.darkbloom.replace_draft(merged);
-                let msg = "Saved locally to Cloak (darkbloom_ui_settings.json); connect Darkbloom to apply daemon settings.";
+                let msg = "Saved on this Mac. Darkbloom settings are unchanged.";
                 self.db_success("Settings Saved Locally", msg.into(), false, cx);
             }
             Err(e) => self.fail(e, cx),
@@ -2481,6 +2486,9 @@ impl WorkWorkbenchView {
             return self.fail(EARN_REQUIRES_CLOUD, cx);
         }
         let db = &self.darkbloom;
+        if db.settings.native_daemon_fields_eq(&db.applied_settings) {
+            return self.save_darkbloom_settings_locally(cx);
+        }
         let submitted_draft_rev = db.draft_revision;
         let cancel = Arc::new(AtomicBool::new(false));
         let request = SettingsApplyRequest {
@@ -2498,7 +2506,7 @@ impl WorkWorkbenchView {
             cancel: Arc::clone(&cancel),
         };
         let work = move || apply_darkbloom_settings_blocking(request);
-        self.spawn_db_slot(true, &snap, Some(cancel), work, move |this, result, cx| {
+        self.spawn_db_slot(true, &snap, cancel, work, move |this, result, cx| {
             use SettingsApplyOutcome::{AppliedToDaemon, Conflict, SavedLocallyUnsupported};
             let db = &mut this.darkbloom;
             let (merged, title, message, refresh) = match result {
@@ -2512,12 +2520,11 @@ impl WorkWorkbenchView {
                     let action = end_truncate(&action_id, 18);
                     let (title, message) = if pending {
                         ("Submitted to Darkbloom", format!(
-                            "Submitted settings to Darkbloom (action {action}); waiting for daemon \
-                             revision update. Click Refresh to confirm."
+                            "Submitted supported settings to Darkbloom (action {action}). Refresh to confirm."
                         ))
                     } else {
-                        ("Saved to Darkbloom", format!(
-                            "Saved to Darkbloom over verified 127.0.0.1 control API (action {action})."
+                        ("Saved supported settings to Darkbloom", format!(
+                            "Action {action}. Serving mode, handoff, limits and pauses stay local to Cloak."
                         ))
                     };
                     (merged, title, message, true)
@@ -2632,7 +2639,7 @@ impl WorkWorkbenchView {
     fn run_darkbloom_switch_model(&mut self, id: String, dry: bool, cx: &mut Cx) {
         self.darkbloom.pending_confirm = None;
         let lk = "Unlock Cloak before switching or validating models.";
-        let Some((snap, data, home, ctx)) = self.db_ready(lk, cx) else {
+        let Some((snap, _, home, ctx)) = self.db_ready(lk, cx) else {
             return;
         };
         if self.break_ui_mode(cx) != BreakUiMode::Normal {
@@ -2652,17 +2659,19 @@ impl WorkWorkbenchView {
                 format!("Dry-run validated for {id}: {s} (zero daemon mutation).")
             } else {
                 let aid = text_or(&v, "actionId", "accepted");
-                format!("Switched active Darkbloom model to {id} (action {aid}).")
+                format!(
+                    "Model switch submitted for {id} (action {aid}). Check the active model after refresh."
+                )
             }
         };
-        self.dispatch_db_mcp(&snap, meta, (data, home, ctx, args), fmt, cx);
+        self.dispatch_db_mcp(&snap, meta, (home, ctx, args), fmt, cx);
         self.darkbloom.active_validate_id = val_id;
     }
 
     fn run_darkbloom_autopilot(&mut self, op: ApOp, cx: &mut Cx) {
         self.darkbloom.pending_confirm = None;
         let lk = "Unlock Cloak before controlling Model Autopilot.";
-        let Some((snap, data, home, ctx)) = self.db_ready(lk, cx) else {
+        let Some((snap, _, home, ctx)) = self.db_ready(lk, cx) else {
             return;
         };
         let (wire, lbl, _) = op.wire();
@@ -2717,7 +2726,7 @@ impl WorkWorkbenchView {
             format!("Autopilot '{lbl}' dispatched over loopback (action {aid}).")
         };
         let meta = ("Model Autopilot", "cloak_darkbloom_autopilot", true);
-        self.dispatch_db_mcp(&snap, meta, (data, home, ctx, args), fmt, cx);
+        self.dispatch_db_mcp(&snap, meta, (home, ctx, args), fmt, cx);
     }
 
     // ── Renderer: Live Monitor (Read-Only) vs Controls & Local Settings ───────────
@@ -2736,7 +2745,10 @@ impl WorkWorkbenchView {
         let on = (switch.get)(settings);
         let detail = (switch.detail)(settings, description);
         let cb = cx.listener(move |this, enabled: &bool, _, cx| {
-            let message = format!("{title} {}.", pick(*enabled, "enabled", "disabled"));
+            let message = format!(
+                "{title} turned {} in the draft.",
+                pick(*enabled, "on", "off")
+            );
             this.mutate_db(message, |draft| (switch.set)(draft, *enabled), cx);
         });
         switch_row(title, detail, (id, on, locked), cb, cx)
@@ -2840,8 +2852,8 @@ impl WorkWorkbenchView {
             DarkbloomConfirm::EarnMode => (
                 "darkbloom-serving-confirm",
                 T::SecurityOrange,
-                "Confirm Switch to Earn Mode".into(),
-                "Local apps always win. Earns within your Hardware RAM & Auto-Pause caps.".into(),
+                "Confirm Earn preference".into(),
+                "Saving this preference does not start earning or enforce resource limits.".into(),
                 db_p(C::Confirm(0), s.locked || !net_ok, cx),
             ),
             DarkbloomConfirm::SwitchModel { id, name } => (
@@ -2967,7 +2979,7 @@ impl WorkWorkbenchView {
         );
         let dev = is_dev_channel(self.service.is_fixture_mode());
         let dev_t = "Cloak Dev shares your Mac's live Darkbloom service";
-        let dev_n = "Controls in a dev build affect your Mac's shared Darkbloom daemon.";
+        let dev_n = "Supported controls affect your Mac's shared Darkbloom daemon.";
         let hdr_left = db_heading("Apple Silicon Host", sub, cx).min_w_0();
         let hdr_row = wrap_bar().justify_between().child(hdr_left).child(hdr_r);
         let dirty_bar = self.render_draft_banner(s, norm, cx);
@@ -3053,25 +3065,13 @@ impl WorkWorkbenchView {
         cx: &mut Cx,
     ) -> Div {
         let (st, cfg) = (tel.status.as_ref(), &self.darkbloom.settings);
-        let eff = self.darkbloom.effective_mode(net_ok, s.locked);
         let dis = s.locked || self.darkbloom.control.busy;
         let m_btns = row_wrap().children(DarkbloomServingMode::ALL.iter().map(|&m| {
             let blk = m == DarkbloomServingMode::Earn && !net_ok;
-            db_s(C::Mode(m), eff == m && !blk, dis || blk, cx)
+            db_s(C::Mode(m), cfg.serving_mode == m, dis || blk, cx)
         }));
-        let m_sub = if !net_ok && cfg.serving_mode == DarkbloomServingMode::Earn {
-            let tag = pick(
-                self.darkbloom.applied_settings.serving_mode == DarkbloomServingMode::Earn,
-                "saved",
-                "draft",
-            );
-            format!("Earn paused by posture ({tag}: Earn). {}", pause_copy(s).1)
-        } else if !net_ok {
-            let e = eff.sub(cfg.in_use_serve);
-            format!("{e} Earn disabled under current posture.")
-        } else {
-            eff.sub(cfg.in_use_serve).into()
-        };
+        let m_sub =
+            "Change serving mode in Darkbloom. This preference cannot start or stop serving.";
         let mut ctrl = vec![
             row_sub("Serving Mode", m_sub, m_btns, cx),
             self.db_bool(HANDOFF, s.locked, cx),
@@ -3131,15 +3131,8 @@ impl WorkWorkbenchView {
             LeaseKind::Unavailable(_) => "Offline",
             LeaseKind::Stale => "Stale",
         };
-        let cap_gb = self.darkbloom.max_ram_cap_gb();
-        let shown_i = cfg.idle_max_ram_gb.min(cap_gb);
-        let cap = pick(
-            cfg.idle_max_ram_gb == 0,
-            format!("Auto ({cap_gb} GB max)"),
-            format!("{shown_i} GB idle cap"),
-        );
-        let sc = pick(cfg.schedule_enabled, "On", "Off");
-        let hw_s = format!("{cap} · Unload: {} · Schedule: {sc}", cfg.unload_label());
+        let sc = pick(cfg.schedule_enabled, "on", "off");
+        let hw_s = format!("Idle unload {} · Schedule {sc}", cfg.unload_label());
         let cmds = [
             C::Tab(0, 1),
             C::Tab(0, 3),
@@ -3158,7 +3151,7 @@ impl WorkWorkbenchView {
             kv_sub("Darkbloom Service", d_sum, mv, cx),
             kv_sub("Active Model & Autopilot", ap_sub, ap_val, cx),
             row_sub(
-                "Hardware Limits & Schedule",
+                "Schedule and unload preferences",
                 hw_s,
                 db_g(C::Tab(1, 3), cx),
                 cx,
@@ -3418,7 +3411,7 @@ impl WorkWorkbenchView {
         }
         let detail = pick(
             linked,
-            "Rotates top-demand models within your RAM cap.",
+            "Rotates models within Darkbloom’s own memory budget.",
             "Link a free Darkbloom account first.",
         );
         let enable = db_p(C::Ap(ApOp::Enable), dis || !linked, cx);
@@ -3949,7 +3942,7 @@ impl WorkWorkbenchView {
             let (sh, eh) = (cfg.schedule_start_hour, cfg.schedule_end_hour);
             let weekdays = cfg.schedule_days.join(", ");
             let ws = format!("{} to {} ({weekdays})", fmt_h(sh), fmt_h(eh));
-            let detail = "At least one weekday stays active.";
+            let detail = "Editing the schedule replaces all windows with one whole-hour window.";
             sr.push(row_sub("Schedule Days", detail, days, cx));
             sr.push(self.db_hours(false, "Serving Window", ws, (sh, eh), lk, cx));
         }
@@ -3999,7 +3992,7 @@ impl WorkWorkbenchView {
         } else {
             match &self.darkbloom.synced_settings_revision {
                 Some(rev) => format!(
-                    "Synced with Darkbloom daemon (rev {}).",
+                    "Supported settings synced with Darkbloom (rev {}).",
                     end_truncate(rev, 24)
                 ),
                 None => "Connected to loopback daemon; local Cloak settings are up to date.".into(),
@@ -4019,7 +4012,7 @@ impl WorkWorkbenchView {
         }
         sync_acts = sync_acts.child(db_p(C::SaveToDaemon(1, ctrl_busy), !can_save_daemon, cx));
         sr.push(row_sub(
-            "Apply Settings to Darkbloom",
+            "Save supported settings and local preferences",
             sync_sub,
             sync_acts,
             cx,
@@ -4027,9 +4020,12 @@ impl WorkWorkbenchView {
         let ic = self.db_ram(false, 4, (shown_i, cap, lk), i_lbl, cx);
         let co = &[(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
         let io = &[(2, "2m"), (5, "5m"), (10, "10m"), (15, "15m"), (30, "30m")];
-        let id_sub = format!("Active: {act_r} · {} · Local Chat wins.", lease.badge);
-        let compute = "darkbloom-hw-idle-compute|Idle Compute Cap|Max GPU compute while idle.";
-        let after = "darkbloom-hw-idle-after|Idle After|Minutes before idle serving.";
+        let id_sub = format!(
+            "Active memory {act_r} · {} · Local preference only.",
+            lease.badge
+        );
+        let compute = "darkbloom-hw-idle-compute|Idle Compute Cap|Preferred GPU use while idle.";
+        let after = "darkbloom-hw-idle-after|Idle After|Preferred idle delay.";
         let set_compute = |draft: &mut DarkbloomUiSettings, pct| draft.idle_compute_pct = pct;
         let set_after =
             |draft: &mut DarkbloomUiSettings, minutes| draft.idle_after_minutes = minutes;
@@ -4052,7 +4048,7 @@ impl WorkWorkbenchView {
         qr.push(self.db_bool(PAUSE_THERMAL, lk, cx));
         qr.push(self.db_bool(QUIET_HOURS, lk, cx));
         if cfg.quiet_hours_enabled {
-            let sub = "Network serving pauses during this window.".into();
+            let sub = "Darkbloom does not pause during these hours automatically.".into();
             let qh = (cfg.quiet_start_hour, cfg.quiet_end_hour);
             qr.push(self.db_hours(true, "Quiet Hours Window", sub, qh, lk, cx));
         }

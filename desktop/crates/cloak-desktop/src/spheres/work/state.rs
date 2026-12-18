@@ -64,8 +64,8 @@ use cloak_core::science::{
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::taskmarket::{
-    RichTaskDetail, RichTaskSummary, TaskmarketController, TaskmarketDispatchCtx,
-    TaskmarketDispatchError, dispatch_taskmarket_action, task_link_target,
+    RichTaskSummary, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError,
+    dispatch_taskmarket_action, parse_rich_task_detail_with_context, task_link_target,
 };
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_platform::chrome::CloakDestination;
@@ -191,6 +191,7 @@ enum TaskmarketFetchOp {
 
 #[derive(Default)]
 struct TaskmarketFetchOutcome {
+    query: String,
     rows: Option<Vec<WorkItemRow>>,
     resolved_detail: Option<WorkItemRow>,
     highlighted: Option<Vec<WorkItemRow>>,
@@ -617,19 +618,32 @@ async fn dispatch_tm(
 }
 
 async fn fetch_tm_detail(
-    ctrl: &mut TaskmarketController,
-    dir: &Path,
-    input: &str,
-    link_base: Option<&str>,
+    ctrl: &TaskmarketController,
+    id: &str,
+    link: Option<(&str, &str)>,
 ) -> Result<WorkItemRow, String> {
-    let (act, params, src) = match link_base {
-        Some(base) => ("get_task_link", json!({ "link": input }), base),
-        None => ("get_task", json!({ "taskId": input }), "Taskmarket Detail"),
-    };
-    let val = dispatch_tm(ctrl, dir, act, params).await?;
-    let detail: RichTaskDetail =
-        serde_json::from_value(val).map_err(|e| format!("Invalid task response: {e}"))?;
-    Ok(WorkItemRow::from_taskmarket_detail(&detail, src))
+    // The shared dispatcher persists its event-feed snapshot. This view only needs a read.
+    let raw = match link {
+        Some((url, _)) => ctrl.get_task_by_link(url, None).await,
+        None => {
+            ctrl.build_adapter(0)
+                .map_err(|e| e.to_string())?
+                .get_task(id, ctrl.resolve_read_auth(None).as_ref())
+                .await
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    let detail = parse_rich_task_detail_with_context(
+        &raw,
+        chrono::Utc::now(),
+        ctrl.event_feed.unlocked_private_task_ids.contains(id),
+        ctrl.local_tap_state().0,
+    );
+    if detail.summary.id != id {
+        return Err(format!("Taskmarket returned a different task for {id}."));
+    }
+    let source = link.map_or("Taskmarket Detail", |(_, base)| base);
+    Ok(WorkItemRow::from_taskmarket_detail(&detail, source))
 }
 
 async fn fetch_tm_browse(
@@ -675,13 +689,13 @@ async fn execute_taskmarket_op(
             link,
             expected_chain_id,
         } => {
-            let result = if let Some((base, _)) = task_link_target(&link) {
-                fetch_tm_detail(&mut ctrl, &dir, &link, Some(base)).await
+            let result = if let Some((base, id)) = task_link_target(&link) {
+                fetch_tm_detail(&ctrl, &id, Some((&link, base))).await
             } else {
                 if let Some(cid) = expected_chain_id {
                     ctrl.config.chain_id = cid;
                 }
-                fetch_tm_detail(&mut ctrl, &dir, &task_id, None).await
+                fetch_tm_detail(&ctrl, &task_id, None).await
             };
             return match result {
                 Ok(r) if r.id != task_id => TaskmarketFetchOutcome::err(format!(
@@ -704,9 +718,9 @@ async fn execute_taskmarket_op(
             };
         }
         TaskmarketFetchOp::Search(query) | TaskmarketFetchOp::RefreshAll(query) => {
-            let link_base = task_link_target(&query).map(|(base, _)| base);
-            let result = if let Some(base) = link_base {
-                fetch_tm_detail(&mut ctrl, &dir, &query, Some(base))
+            let link = task_link_target(&query);
+            let result = if let Some((base, ref id)) = link {
+                fetch_tm_detail(&ctrl, id, Some((&query, base)))
                     .await
                     .map(|row| TaskmarketFetchOutcome::detail(row, Some(base)))
             } else {
@@ -720,7 +734,7 @@ async fn execute_taskmarket_op(
             out = result.unwrap_or_else(|e| {
                 let action = if refresh {
                     "Browse failed"
-                } else if link_base.is_some() {
+                } else if link.is_some() {
                     "Could not load Taskmarket link"
                 } else {
                     "Could not search Taskmarket"
@@ -728,7 +742,7 @@ async fn execute_taskmarket_op(
                 TaskmarketFetchOutcome::err(format!("{action}: {e}"))
             });
             if let Some(rows) = &out.rows
-                && (refresh || link_base.is_none())
+                && (refresh || link.is_none())
             {
                 let n = human_plural(rows.len(), "task", "tasks");
                 out.notice = Some(match (refresh, rows.is_empty()) {
@@ -741,6 +755,7 @@ async fn execute_taskmarket_op(
                     (false, true) => format!("No tasks matched \"{query}\"."),
                 });
             }
+            out.query = query;
             if !refresh {
                 return out;
             }
@@ -1695,7 +1710,6 @@ impl WorkWorkbenchView {
 
     pub(crate) fn submit_taskmarket_search(&mut self, cx: &mut Cx) {
         let query = self.filter_query.trim().to_owned();
-        self.submitted_query = query.clone();
         self.run_taskmarket_fetch(TaskmarketFetchOp::Search(query), cx);
     }
     pub(crate) fn load_highlighted_tasks(&mut self, cx: &mut Cx) {
@@ -1981,6 +1995,7 @@ impl WorkWorkbenchView {
                 view.tm.pending_detail_retry = None;
             }
             if let Some(rows) = out.rows {
+                view.submitted_query = out.query;
                 view.tm.live_rows = rows;
                 view.sync_tab_rows(WorkTabId::Taskmarket, cx);
             }

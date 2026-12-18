@@ -38,12 +38,12 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::domains::workspace_agent::runtime::OffRuntimeServiceHandle;
-use crate::service::{DesktopService, wire_to_profile};
+use crate::service::{DesktopService, ServiceInner, wire_to_profile};
 
 /// Hugging Face repository pinned for Supertonic 3 offline neural read-aloud.
 pub const SUPERTONIC_REPO: &str = "Supertone/supertonic-3";
@@ -83,6 +83,7 @@ const NOTES_UNREADABLE_MSG: &str =
     "Cloak could not read your voice notes. Restart Cloak, then try again.";
 const NOTE_UNSAVED_MSG: &str = "Cloak could not save this voice note. Try again.";
 const SUMMARY_UNSAVED_MSG: &str = "Cloak could not save the summary. Try again.";
+const SUMMARY_CANCELLED: &str = "Voice note summary cancelled.";
 const TAMPERED_PACK_MSG: &str = "The downloaded Supertonic 3 files changed or failed SHA-256 \
     verification. Download Supertonic 3 again in Local -> Voice.";
 
@@ -417,9 +418,9 @@ pub struct TranscribedWav {
 pub struct VoiceDomainSnapshot {
     pub pack_state: VoicePackState,
     pub playback_state: PlaybackState,
-    /// Verified 7-file Supertonic 3 weights present on disk.
+    /// All pinned files are present at their expected sizes.
     pub pack_installed: bool,
-    /// True ONLY when verified weights, local synthesis runtime, and OS audio backend are all ready.
+    /// Playback checks the file digests before using the installed weights.
     pub synthesis_available: bool,
     /// True ONLY when an on-device live-microphone dictation helper is actually present on this host.
     pub live_mic_available: bool,
@@ -705,6 +706,28 @@ impl DictationRuntime {
     }
 }
 
+#[derive(Clone)]
+struct VoiceSummarySession {
+    inner: Arc<Mutex<ServiceInner>>,
+    service_generation: u64,
+    policy_epoch: u64,
+    generation: watch::Receiver<u64>,
+}
+
+impl VoiceSummarySession {
+    fn current(&self) -> Result<MutexGuard<'_, ServiceInner>, String> {
+        let g = self.inner.lock().expect("service lock");
+        if g.meta.locked
+            || g.meta.service_generation != self.service_generation
+            || g.meta.policy_epoch != self.policy_epoch
+            || self.generation.has_changed().unwrap_or(true)
+        {
+            return Err(SUMMARY_CANCELLED.into());
+        }
+        Ok(g)
+    }
+}
+
 struct VoiceDomainManager {
     data_dir: PathBuf,
     supertonic_root: PathBuf,
@@ -714,6 +737,7 @@ struct VoiceDomainManager {
     dictation: Mutex<DictationRuntime>,
     dictation_stream_done: Arc<(Mutex<u64>, Condvar)>,
     download_gate: Arc<tokio::sync::Mutex<()>>,
+    summary_gen: watch::Sender<u64>,
     notes_revision: AtomicU64,
 }
 
@@ -765,8 +789,14 @@ impl VoiceDomainManager {
             }),
             dictation_stream_done: Arc::new((Mutex::new(0), Condvar::new())),
             download_gate: Arc::new(tokio::sync::Mutex::new(())),
+            summary_gen: watch::channel(0).0,
             notes_revision: AtomicU64::new(1),
         }
+    }
+
+    fn cancel_summary(&self) {
+        self.summary_gen
+            .send_modify(|generation| *generation = generation.saturating_add(1));
     }
 
     fn lock_pack(&self) -> MutexGuard<'_, PackRuntime> {
@@ -838,22 +868,63 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     os.into()
 }
 
+fn remove_pack_dir(root: &Path) -> std::io::Result<()> {
+    reject_symlink_path(root)?;
+    if root.try_exists()? {
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
 /// Removes partial checkpoints and any incomplete pack artifacts (never deletes a complete pack).
-fn remove_incomplete_download_files(root: &Path, pins: &[SupertonicFilePin]) {
+fn remove_incomplete_download_files(
+    root: &Path,
+    pins: &[SupertonicFilePin],
+) -> std::io::Result<()> {
+    let remove = |path: &Path| {
+        if !path.starts_with(root) {
+            return Err(std::io::Error::other("Invalid voice pack path."));
+        }
+        reject_symlink_path(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => fs::remove_file(path),
+            Ok(_) => Err(std::io::Error::other("Expected a regular voice pack file.")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    };
     let all_present =
         !pins.is_empty() && pins.iter().all(|p| file_matches_size_no_symlink(root, p));
     for p in pins {
         let dest = root.join(&p.rel_path);
         let part = with_suffix(&dest, ".part");
-        let _ = fs::remove_file(&part);
-        let _ = fs::remove_file(with_suffix(&part, ".json"));
+        remove(&part)?;
+        remove(&with_suffix(&part, ".json"))?;
         if !all_present {
-            let _ = fs::remove_file(&dest);
+            remove(&dest)?;
         }
     }
-    if !all_present && root.is_dir() {
-        let _ = fs::remove_dir_all(root);
+    if !all_present {
+        remove_pack_dir(root)?;
     }
+    Ok(())
+}
+
+fn clean_voice_pack(root: &Path, pack: &PackRuntime, remove_pack: bool) -> VoicePackState {
+    let result = if remove_pack {
+        remove_pack_dir(root)
+    } else {
+        remove_incomplete_download_files(root, &pack.pins)
+    };
+    let disk = scan_disk_state_with_pins(root, &pack.pins, pack.last_used.is_some());
+    if result.is_err() && (!remove_pack || disk == VoicePackState::NotInstalled) {
+        return VoicePackState::Failed {
+            reason:
+                "Some voice pack files could not be removed. Check file permissions and try again."
+                    .into(),
+        };
+    }
+    disk
 }
 
 fn file_matches_size_no_symlink(root: &Path, pin: &SupertonicFilePin) -> bool {
@@ -886,7 +957,10 @@ fn scan_disk_state_with_pins(
         }
         all_present = false;
         let part = with_suffix(&root.join(&p.rel_path), ".part");
-        if part.is_file() {
+        if reject_symlink_path(&part).is_ok()
+            && reject_symlink_path(&with_suffix(&part, ".json")).is_ok()
+            && part.is_file()
+        {
             let got = partial_downloaded_bytes(&part, p.bytes);
             downloaded = downloaded.saturating_add(got);
             has_any |= got > 0;
@@ -1442,23 +1516,24 @@ impl DesktopService {
         Ok(())
     }
 
-    /// Unconditionally cancels any active Supertonic download when posture disallows downloads.
-    /// Already-installed offline TTS weights remain ready for 100% offline synthesis/playback.
+    /// Cancel summaries and downloads on teardown. Keep installed voice files for offline use.
     pub fn voice_enforce_policy_teardown(&self) -> bool {
         let locked = self.is_voice_session_locked();
-        if locked {
-            let _ = self.voice_stop_dictation();
-            let _ = self.voice_stop_playback();
-        }
         if !locked && self.check_voice_download_policy().is_ok() {
             return false;
         }
         let mgr = self.voice_manager();
+        let was_summarizing = mgr.summary_gen.receiver_count() != 0;
+        mgr.cancel_summary();
+        if locked {
+            let _ = self.voice_stop_dictation();
+            let _ = self.voice_stop_playback();
+        }
         let was_downloading = matches!(mgr.lock_pack().state, VoicePackState::Downloading { .. });
         if was_downloading {
             let _ = self.voice_cancel_supertonic_download();
         }
-        locked || was_downloading
+        locked || was_downloading || was_summarizing
     }
 
     /// Starts or resumes a verified SHA-256 download of the 7-file Supertonic 3 voice pack.
@@ -1614,13 +1689,10 @@ impl DesktopService {
                 };
                 let root = &mgr_bg.supertonic_root;
                 g.state = match effective {
-                    Err(stop) => {
-                        if stop == VoiceDownloadStop::Cancel {
-                            remove_incomplete_download_files(root, &g.pins);
-                        }
+                    Err(VoiceDownloadStop::Cancel) => clean_voice_pack(root, &g, false),
+                    Err(VoiceDownloadStop::Pause) => {
                         let disk = scan_disk_state_with_pins(root, &g.pins, g.last_used.is_some());
-                        if stop == VoiceDownloadStop::Pause && disk == VoicePackState::NotInstalled
-                        {
+                        if disk == VoicePackState::NotInstalled {
                             VoicePackState::Paused {
                                 downloaded_bytes: 0,
                                 total_bytes,
@@ -1676,28 +1748,7 @@ impl DesktopService {
     /// Cancels an active, paused, or failed Supertonic 3 download and cleans incomplete files.
     /// Never deletes an already-complete `Ready` pack (use `voice_remove_supertonic_pack`).
     pub fn voice_cancel_supertonic_download(&self) -> VoiceDomainSnapshot {
-        let mgr = self.voice_manager();
-        let (pins, cancel_gen, was_ready) = {
-            let mut g = mgr.lock_pack();
-            let ready = matches!(g.state, VoicePackState::Ready { .. });
-            g.stop_download(VoiceDownloadStop::Cancel);
-            if !ready {
-                g.state = VoicePackState::NotInstalled;
-            }
-            (g.pins.clone(), g.download_gen, ready)
-        };
-        if !was_ready {
-            remove_incomplete_download_files(&mgr.supertonic_root, &pins);
-            // Post-gate sweep ensures no aborting parallel worker leaves straggling `.part` files.
-            self.runtime_bridge().spawn(async move {
-                let _gate = mgr.download_gate.lock().await;
-                let g = mgr.lock_pack();
-                if g.download_gen == cancel_gen && !matches!(g.state, VoicePackState::Ready { .. })
-                {
-                    remove_incomplete_download_files(&mgr.supertonic_root, &g.pins);
-                }
-            });
-        }
+        self.stop_and_clean_voice_pack(false);
         self.updated_voice_snapshot()
     }
 
@@ -1707,25 +1758,41 @@ impl DesktopService {
             return self.voice_snapshot();
         }
         self.voice_stop_playback();
-        let mgr = self.voice_manager();
-        let remove_gen = {
-            let mut g = mgr.lock_pack();
-            g.stop_download(VoiceDownloadStop::Cancel);
-            g.unload();
-            let _ = fs::remove_dir_all(&mgr.supertonic_root);
-            g.state = VoicePackState::NotInstalled;
-            g.download_gen
-        };
-        mgr.drop_loaded_engine();
-        self.runtime_bridge().spawn(async move {
-            let _gate = mgr.download_gate.lock().await;
-            let g = mgr.lock_pack();
-            if g.download_gen == remove_gen {
-                let _ = fs::remove_dir_all(&mgr.supertonic_root);
-            }
-        });
+        self.stop_and_clean_voice_pack(true);
         self.zero_supertonic_governor_bytes();
         self.updated_voice_snapshot()
+    }
+
+    fn stop_and_clean_voice_pack(&self, remove_pack: bool) {
+        let mgr = self.voice_manager();
+        if remove_pack {
+            mgr.drop_loaded_engine();
+        }
+        let generation = {
+            let mut g = mgr.lock_pack();
+            g.stop_download(VoiceDownloadStop::Cancel);
+            if remove_pack {
+                g.unload();
+            } else if matches!(g.state, VoicePackState::Ready { .. }) {
+                return;
+            }
+            if let Ok(_gate) = mgr.download_gate.try_lock() {
+                g.state = clean_voice_pack(&mgr.supertonic_root, &g, remove_pack);
+                return;
+            }
+            g.download_gen
+        };
+        // Wait for an aborting worker to release its files before reporting the result.
+        let service = OffRuntimeServiceHandle::new(self.clone());
+        self.runtime_bridge().spawn(async move {
+            let _gate = mgr.download_gate.lock().await;
+            let mut g = mgr.lock_pack();
+            if g.download_gen == generation {
+                g.state = clean_voice_pack(&mgr.supertonic_root, &g, remove_pack);
+                drop(g);
+                service.get().notify_workspace_updated(None);
+            }
+        });
     }
 
     /// Releases ONLY `SupertonicVoice`'s byte reservation in `MemoryGovernor` without ever
@@ -2562,16 +2629,58 @@ impl DesktopService {
         explicit_loopback_url: Option<String>,
         model_override: Option<String>,
     ) -> Result<VoiceNote, String> {
+        self.voice_summary_task(id, explicit_loopback_url, model_override)
+            .await
+    }
+
+    // Register before scheduling so a lock followed by a quick unlock also cancels queued work.
+    fn voice_summary_task(
+        &self,
+        id: Uuid,
+        url: Option<String>,
+        model: Option<String>,
+    ) -> impl Future<Output = Result<VoiceNote, String>> + use<> {
+        let mgr = self.voice_manager();
+        let g = self.inner.lock().expect("service lock");
+        mgr.cancel_summary();
+        let session = VoiceSummarySession {
+            inner: Arc::clone(&self.inner),
+            service_generation: g.meta.service_generation,
+            policy_epoch: g.meta.policy_epoch,
+            generation: mgr.summary_gen.subscribe(),
+        };
+        let mut cancelled = session.generation.clone();
+        let service = OffRuntimeServiceHandle::new(self.clone());
+        async move {
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => Err(SUMMARY_CANCELLED.into()),
+                result = service.get().run_voice_summary(id, url, model, session) => result,
+            }
+        }
+    }
+
+    async fn run_voice_summary(
+        &self,
+        id: Uuid,
+        explicit_loopback_url: Option<String>,
+        model_override: Option<String>,
+        session: VoiceSummarySession,
+    ) -> Result<VoiceNote, String> {
         let root = self.data_dir();
         let note = {
             let root_r = root.clone();
-            tokio::task::spawn_blocking(move || reopen_note(&root_r, id))
-                .await
-                .map_err(|_| "Cloak was interrupted. Try again.".to_owned())??
+            let reader = session.clone();
+            tokio::task::spawn_blocking(move || {
+                drop(reader.current()?);
+                reopen_note(&root_r, id)
+            })
+            .await
+            .map_err(|_| "Cloak was interrupted. Try again.".to_owned())??
         };
 
         let (managed_url, managed_model, readonly_dir) = {
-            let g = self.inner.lock().expect("service lock");
+            let g = session.current()?;
             let st = g.workspace_agent.managed_llama.status();
             (st.base_url, st.model_name, g.readonly_host_dir.clone())
         };
@@ -2603,6 +2712,7 @@ impl DesktopService {
             }
             (url, None)
         } else {
+            drop(session.current()?);
             let srv = discover_loopback_servers(Duration::from_millis(600))
                 .await
                 .into_iter()
@@ -2627,6 +2737,7 @@ impl DesktopService {
         }))
         .map_err(|e| format!("Could not encode summary request: {e}"))?;
 
+        drop(session.current()?);
         let mut rx = upstream
             .complete_stream(DoorRoute::Local, body, "", None)
             .await
@@ -2656,19 +2767,24 @@ impl DesktopService {
         }
         let (summary, action_items) = parse_voice_note_summary(&reply);
         let updated = tokio::task::spawn_blocking(move || {
+            drop(session.current()?);
             with_voice_tx(&root, SUMMARY_UNSAVED_MSG, |tx| {
+                drop(session.current()?);
                 let mut live = read_saved_note(tx, &root, id)?;
                 live.local_summary = Some(summary);
                 live.action_items = action_items;
                 live.model_used = Some(model_name);
                 let sealed = seal_voice_note(&root, &live)?;
+                // Keep lock and commit ordered even if teardown races the blocking writer.
+                let current = session.current()?;
                 tx.execute(
                     "UPDATE voice_notes SET sealed=?2 WHERE id=?1",
                     params![id.to_string(), sealed],
                 )
                 .map_err(|_| SUMMARY_UNSAVED_MSG)?;
-                Ok(live)
+                Ok((live, current))
             })
+            .map(|(live, _)| live)
         })
         .await
         .map_err(|_| "Cloak was interrupted. Try again.".to_owned())??;
@@ -2684,13 +2800,9 @@ impl DesktopService {
         model_override: Option<String>,
     ) -> smol::channel::Receiver<Result<VoiceNote, String>> {
         let (tx, rx) = smol::channel::bounded(1);
-        let svc = OffRuntimeServiceHandle::new(self.clone());
+        let summary = self.voice_summary_task(id, explicit_loopback_url, model_override);
         self.runtime_bridge().spawn(async move {
-            let res = svc
-                .get()
-                .voice_summarize_note_loopback_async(id, explicit_loopback_url, model_override)
-                .await;
-            let _ = tx.send(res).await;
+            let _ = tx.send(summary.await).await;
         });
         rx
     }

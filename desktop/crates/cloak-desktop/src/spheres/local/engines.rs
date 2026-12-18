@@ -1021,6 +1021,7 @@ impl Drop for ManagedMlxHandle {
 }
 
 pub(crate) struct ActiveLoraRunHandle {
+    data_dir: PathBuf,
     cancel: Arc<AtomicBool>,
     suppress_disk_persist: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
@@ -2387,18 +2388,18 @@ fn update_lora_job_status(
     status: &str,
     latest_metric: Option<&LoraMetricsPoint>,
     only_if_running: bool,
-) {
+) -> bool {
     if reject_symlink_path(data_dir).is_err() {
-        return;
+        return false;
     }
     let canon = canonical_data_root(data_dir);
     let jobs_path = canon.join("lora-jobs.json");
     if reject_symlink_path(&jobs_path).is_err()
         || reject_windows_reparse_points(&jobs_path, "").is_err()
     {
-        return;
+        return false;
     }
-    let _ = with_io_lock(&jobs_path, || {
+    with_io_lock(&jobs_path, || {
         let store = LoraJobStore::new(&canon);
         let mut jobs = store.load()?;
         let Some(entry) = jobs.iter_mut().find(|j| j.job_id == job_id) else {
@@ -2417,7 +2418,8 @@ fn update_lora_job_status(
             }
         }
         store.save(&jobs)
-    });
+    })
+    .is_ok()
 }
 
 fn shell_quote(s: &str) -> String {
@@ -2889,8 +2891,15 @@ impl LocalEnginesState {
     }
 
     pub(crate) fn on_enter_break_ui(&mut self) {
-        if let Some(h) = self.lora_run_handle.as_ref() {
-            h.suppress_disk_persist.store(true, Ordering::Release);
+        if let Some(h) = &self.lora_run_handle {
+            // A launch still awaiting its job ID is finalized by the rejected-install path.
+            if let Some(id) = &self.lora_run.job_id
+                && update_lora_job_status(&h.data_dir, id, "cancelled", None, true)
+            {
+                h.suppress_disk_persist.store(true, Ordering::Release);
+            }
+            self.lora_jobs.clear();
+            self.lora_jobs_loaded = false;
         }
         self.cancel_all(false);
     }
@@ -3871,6 +3880,7 @@ impl WorkspaceWindow {
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let total_iters = form.values.computed_iters;
         let uses_remote = !form.is_local_model;
+        let data_dir = self.service.data_dir();
         let run = ent.update(cx, |s, cx| {
             s.engines.lora_run_gen = s.engines.lora_run_gen.saturating_add(1);
             s.engines.lora_action_error = None;
@@ -3885,6 +3895,7 @@ impl WorkspaceWindow {
                 ..LoraRunView::default()
             };
             s.engines.lora_run_handle = Some(ActiveLoraRunHandle {
+                data_dir: data_dir.clone(),
                 cancel: Arc::clone(&cancel),
                 suppress_disk_persist: Arc::clone(&suppress_persist),
                 child: Arc::clone(&child_slot),
@@ -3893,7 +3904,6 @@ impl WorkspaceWindow {
             cx.notify();
             s.engines.capture_run(&ent, |e| e.lora_run_gen)
         });
-        let data_dir = self.service.data_dir();
         let data_dir_done = data_dir.clone();
         let expected_svc_gen = sess.service_generation;
         let offline_env = !online_ok || form.is_local_model;
@@ -4373,7 +4383,8 @@ impl WorkspaceWindow {
             );
         } else {
             for (ix, srv) in servers.iter().enumerate() {
-                let is_approved = cfg.approved_server_url.as_deref() == Some(srv.base_url.as_str());
+                let is_approved = cfg.approved_server_url.as_deref() == Some(srv.base_url.as_str())
+                    && cfg.approved_server_kind.as_deref() == Some(srv.kind.as_str());
                 let (dot_tone, status_label) = match srv.health_status.as_deref() {
                     Some("warming") => (NoticeTone::SecurityOrange, "Warming"),
                     Some("loading") => (NoticeTone::SecurityOrange, "Loading"),
@@ -4402,6 +4413,7 @@ impl WorkspaceWindow {
                         let Some(canon) = canonicalize_loopback_to_numeric(&url) else {
                             return Err("Refused non-loopback URL.".into());
                         };
+                        config.routing_enabled = false;
                         config.approved_server_url = Some(canon.clone());
                         config.approved_server_kind = Some(kind.clone());
                         Ok(format!(

@@ -488,7 +488,7 @@ impl WorkspaceWindow {
                 (
                     format!("Downloading {pct}%"),
                     NoticeTone::InfoBlue,
-                    format!("{bytes} verified SHA-256{cur}"),
+                    format!("{bytes} downloaded{cur}"),
                     Some(pct),
                 )
             }
@@ -505,22 +505,26 @@ impl WorkspaceWindow {
                 )
             }
             VoicePackState::Ready { loaded } => (
-                pick(*loaded, "Ready · Loaded", "Ready · Verified").to_owned(),
-                NoticeTone::LiveGreen,
+                pick(*loaded, "Ready · Loaded", "Installed · Files present").to_owned(),
+                if *loaded {
+                    NoticeTone::LiveGreen
+                } else {
+                    NoticeTone::Neutral
+                },
                 format!(
                     "{} · {} ({}s idle unload; works 100% offline)",
                     cap.engine_label,
                     pick(
                         *loaded,
                         "Resident in Memory Governor",
-                        "Unloaded until read-aloud"
+                        "Cloak will check the files before playback"
                     ),
                     snap.idle_unload_secs,
                 ),
                 None,
             ),
             VoicePackState::Failed { reason } => (
-                "Install failed".to_owned(),
+                "Voice pack error".to_owned(),
                 NoticeTone::ErrorRed,
                 end_truncate(reason, 120),
                 None,
@@ -566,8 +570,7 @@ impl WorkspaceWindow {
             "voice-tts-group",
             "1. Speech Output · Supertonic 3 Offline TTS",
             Some(
-                "Verified 7-file SHA-256 neural read-aloud pack. Already-installed packs \
-                     keep working 100% offline in Local only and Offline Session."
+                "Cloak checks all 7 files with SHA-256 before playback. Installed packs work offline."
                     .into(),
             ),
             [
@@ -667,8 +670,11 @@ impl WorkspaceWindow {
                 label,
                 style,
                 cx.listener(move |this, _, _, cx| {
-                    action(&this.service);
-                    this.set_local_status_notice(notice.into(), cx);
+                    let message = match action(&this.service).pack_state {
+                        VoicePackState::Failed { reason } => reason,
+                        _ => notice.into(),
+                    };
+                    this.set_local_status_notice(message, cx);
                 }),
             )
         };
@@ -676,7 +682,7 @@ impl WorkspaceWindow {
             VoicePackState::NotInstalled => base.child(download(
                 "voice-supertonic-install",
                 "Install Voice Pack",
-                Some("Started verified SHA-256 Supertonic 3 voice pack download."),
+                Some("Started downloading the Supertonic 3 voice pack."),
             )),
             VoicePackState::Downloading { .. } => base
                 .child(pack_action(
@@ -691,20 +697,20 @@ impl WorkspaceWindow {
                     "Cancel",
                     Btn::Danger,
                     DesktopService::voice_cancel_supertonic_download,
-                    "Cancelled Supertonic 3 download and removed incomplete files.",
+                    "Cancelled the Supertonic 3 download.",
                 )),
             VoicePackState::Paused { .. } => base
                 .child(download(
                     "voice-supertonic-resume",
                     "Resume",
-                    Some("Resumed verified SHA-256 Supertonic 3 download."),
+                    Some("Resumed the Supertonic 3 download."),
                 ))
                 .child(pack_action(
                     "voice-supertonic-cancel",
                     "Cancel",
                     Btn::Ghost,
                     DesktopService::voice_cancel_supertonic_download,
-                    "Cleared incomplete Supertonic 3 download files.",
+                    "Cancelled the Supertonic 3 download.",
                 )),
             VoicePackState::Ready { .. } => base
                 .child(btn(
@@ -747,12 +753,18 @@ impl WorkspaceWindow {
                         this.set_local_status_notice(notice.into(), cx);
                     }),
                 ))
-                .child(pack_action(
+                .child(act_btn(
                     "voice-supertonic-remove",
                     "Remove",
                     Btn::Danger,
-                    DesktopService::voice_remove_supertonic_pack,
-                    "Removed Supertonic 3 voice pack and released memory reservation.",
+                    cx.listener(|this, _, _, cx| {
+                        let message = match this.service.voice_remove_supertonic_pack().pack_state {
+                            VoicePackState::NotInstalled => "Removed the Supertonic 3 voice pack.".into(),
+                            VoicePackState::Failed { reason } => reason,
+                            _ => "Could not confirm voice pack removal. Check the files and try again.".into(),
+                        };
+                        this.set_local_status_notice(message, cx);
+                    }),
                 )),
             VoicePackState::Failed { .. } => base
                 .child(download("voice-supertonic-retry", "Retry Install", None))
