@@ -923,12 +923,15 @@ impl PrivateFundsUiState {
     }
 
     pub fn advance_aztec_stepper(&mut self, mode: BreakUiMode) {
-        if !Self::is_synthetic_preview_mode(mode) {
+        if !cfg!(debug_assertions) || !Self::is_synthetic_preview_mode(mode) {
             self.reset_aztec_handoff();
-            self.set_status(
-                "Handoff inputs passed PII and wire checks. Attach a verified Aztec custody \
-                 sidecar to sign a live mobile QR pointer.",
-            );
+            self.set_status(if cfg!(debug_assertions) {
+                "Handoff inputs passed PII checks. Use Regents → Mobile in a dev build to stage \
+                 an unverified preview stub; live sidecar required for production."
+            } else {
+                "Revolut zkTLS preview handoff is disabled in production builds until the verified \
+                 Aztec sidecar and zkTLS verifier ship."
+            });
             return;
         }
         self.aztec_revolut_step = if self.aztec_revolut_step >= 4 {
@@ -939,7 +942,8 @@ impl PrivateFundsUiState {
         let net = self.aztec_network.wire_name();
         self.aztec_handoff_qr = (self.aztec_revolut_step > 1).then(|| {
             format!(
-                "regentsmobile://aztec-handoff?v=1&action=fund&network={net}&fp=9a8b7c6d5e4f3a2b"
+                "regentsmobile://aztec-handoff?v=1&sessionId=550e8400-e29b-41d4-a716-446655440000\
+                 &action=fund&network={net}&fp=9a8b7c6d5e4f3a2b&expiresAt=2026-12-31T23%3A59%3A59Z"
             )
         });
     }

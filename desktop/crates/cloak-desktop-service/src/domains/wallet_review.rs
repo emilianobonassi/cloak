@@ -2682,11 +2682,16 @@ pub mod private_funds_policy {
             None
         } else {
             let ok = (3..=32).contains(&clean.len())
+                && !clean.starts_with('.')
+                && !clean.ends_with('.')
+                && !clean.contains("..")
                 && clean.bytes().all(|b| {
                     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
                 });
             if !ok {
-                return Err("Revtag must be 3–32 chars (a-z, 0-9, ., _, -).".into());
+                return Err(
+                    "Revtag must be 3–32 characters (a-z, 0-9, ., _, -) with no leading, trailing or repeated dots.".into(),
+                );
             }
             Some(clean)
         };

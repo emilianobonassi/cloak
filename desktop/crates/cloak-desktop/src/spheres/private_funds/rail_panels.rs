@@ -2283,94 +2283,114 @@ impl WorkspaceWindow {
     fn panel_aztec(&self, panel: RailPanel<'_>, cx: &mut Context<Self>) -> Div {
         let st = panel.state;
         let network_blocked = !panel.policy.network_allowed;
-        let val = validate_aztec_revolut_handoff(
-            st.aztec_network.wire_name(),
-            st.aztec_fiat_currency,
-            &st.amount_draft,
-            &st.aztec_revtag,
-            &st.memo_draft,
-        );
-        let inp_el = self.input_fields(
-            st,
-            ("aztec-edit-handoff", "Edit Amount, Revtag & Memo…"),
-            &[
-                ("aztec-amount-input", 110., |i| &i.amount),
-                ("aztec-revtag-input", 120., |i| &i.recipient),
-                ("aztec-memo-input", 130., |i| &i.memo),
-            ],
-            cx,
-        );
-        let pii_sub = match &val {
-            Ok((m, r)) => format!(
-                "Valid {} (revtag {}) · {}",
-                format_fiat_minor(st.aztec_fiat_currency, *m),
-                r.as_deref().unwrap_or("none"),
-                st.aztec_handoff_qr
-                    .as_deref()
-                    .unwrap_or("Attach verified Aztec sidecar to sign QR pointer")
-            ),
-            Err(_) if st.amount_draft.trim().is_empty() && st.memo_draft.trim().is_empty() => {
-                "Enter amount (1.00–5,000.00), optional @revtag, and PII-free memo.".into()
-            }
-            Err(e) => format!("Blocked by PII/Wire Guard: {e}"),
-        };
-        let step = st.aztec_revolut_step;
-        let step_lbl = match step {
-            1 => "1 → Validate & Sign QR",
-            2 => "2 → Verify zkTLS",
-            3 => "3 → Owner Review",
-            _ => "Reset Stepper",
-        };
-        let amount = st.amount_draft.trim();
-        let amt_shown = pick(amount.is_empty(), "—", amount);
-        let mut stepper_rows = vec![
-            pf_row(
-                format!("Step {step} of 4 · Currency & zkTLS Scheme"),
-                format!(
-                    "{} {amt_shown} → {} · {}",
-                    st.aztec_fiat_currency, st.aztec_target_asset, st.aztec_zktls_scheme
+        let revolut = if cfg!(debug_assertions) {
+            let val = validate_aztec_revolut_handoff(
+                st.aztec_network.wire_name(),
+                st.aztec_fiat_currency,
+                &st.amount_draft,
+                &st.aztec_revtag,
+                &st.memo_draft,
+            );
+            let inp_el = self.input_fields(
+                st,
+                ("aztec-edit-handoff", "Edit Amount, Revtag & Memo…"),
+                &[
+                    ("aztec-amount-input", 110., |i| &i.amount),
+                    ("aztec-revtag-input", 120., |i| &i.recipient),
+                    ("aztec-memo-input", 130., |i| &i.memo),
+                ],
+                cx,
+            );
+            let pii_sub = match &val {
+                Ok((m, r)) => format!(
+                    "Valid {} (revtag {}) · {}",
+                    format_fiat_minor(st.aztec_fiat_currency, *m),
+                    r.as_deref().unwrap_or("none"),
+                    st.aztec_handoff_qr
+                        .as_deref()
+                        .unwrap_or("Unverified preview only")
                 ),
-                choice_bar(
-                    "aztec-cur",
-                    st.aztec_fiat_currency,
-                    &["EUR", "GBP", "USD"].map(|currency| (currency, currency)),
-                    &self.window_id,
-                    |s, c| {
-                        s.aztec_fiat_currency = c;
-                        s.reset_aztec_handoff();
-                    },
+                Err(_) if st.amount_draft.trim().is_empty() && st.memo_draft.trim().is_empty() => {
+                    "Enter amount (1.00–5,000.00), optional @revtag, and PII-free memo.".into()
+                }
+                Err(e) => format!("Blocked by PII/Wire Guard: {e}"),
+            };
+            let step = st.aztec_revolut_step;
+            let step_lbl = match step {
+                1 => "1 → Validate & Preview QR",
+                2 => "2 → Stage Stub Proof",
+                3 => "3 → Preview Stub Review",
+                _ => "Reset Stepper",
+            };
+            let amount = st.amount_draft.trim();
+            let amt_shown = pick(amount.is_empty(), "—", amount);
+            let mut stepper_rows = vec![
+                pf_row(
+                    format!("Step {step} of 4 · Currency & zkTLS Scheme"),
+                    format!(
+                        "{} {amt_shown} → {} · {}",
+                        st.aztec_fiat_currency, st.aztec_target_asset, st.aztec_zktls_scheme
+                    ),
+                    choice_bar(
+                        "aztec-cur",
+                        st.aztec_fiat_currency,
+                        &["EUR", "GBP", "USD"].map(|currency| (currency, currency)),
+                        &self.window_id,
+                        |s, c| {
+                            s.aztec_fiat_currency = c;
+                            s.reset_aztec_handoff();
+                        },
+                        cx,
+                    ),
                     cx,
                 ),
-                cx,
-            ),
-            input_strip(inp_el),
-            selectable_row(
-                "aztec-handoff-diag",
-                "Banking PII Guard & Signed QR Pointer",
-                pii_sub,
-                st.aztec_handoff_qr.is_some(),
-                btn(
-                    "aztec-advance-stepper",
-                    step_lbl,
-                    Btn::Primary,
-                    network_blocked || val.is_err() || st.aztec_needs_reconcile,
-                    cx.listener(|this, _, _, cx| {
-                        let mode = this.break_ui_mode(cx);
-                        this.pf_update(cx, |s| s.advance_aztec_stepper(mode));
-                    }),
+                input_strip(inp_el),
+                selectable_row(
+                    "aztec-handoff-diag",
+                    "Banking PII Guard & Preview QR Pointer",
+                    pii_sub,
+                    st.aztec_handoff_qr.is_some(),
+                    btn(
+                        "aztec-advance-stepper",
+                        step_lbl,
+                        Btn::Primary,
+                        network_blocked || val.is_err() || st.aztec_needs_reconcile,
+                        cx.listener(|this, _, _, cx| {
+                            let mode = this.break_ui_mode(cx);
+                            this.pf_update(cx, |s| s.advance_aztec_stepper(mode));
+                        }),
+                    ),
+                    cx,
                 ),
+            ];
+            if let Some(ref qr_payload) = st.aztec_handoff_qr {
+                stepper_rows.push(self.render_receive_qr_row(
+                    "aztec-handoff",
+                    "Preview Aztec Revolut Handoff QR (Unverified Stub)",
+                    qr_payload,
+                    panel,
+                    cx,
+                ));
+            }
+            action_group(
+                "aztec-revolut-stepper",
+                "4-Step Revolut → zkTLS → Aztec Handoff (Wire v1)",
+                Some(
+                    "Dev-only unverified preview stub · aligned with iOS 29229ad8 & Android 75f398ec."
+                        .into(),
+                ),
+                stepper_rows,
                 cx,
-            ),
-        ];
-        if let Some(ref qr_payload) = st.aztec_handoff_qr {
-            stepper_rows.push(self.render_receive_qr_row(
-                "aztec-handoff",
-                "Signed Aztec Revolut Handoff QR",
-                qr_payload,
-                panel,
+            )
+            .into_any_element()
+        } else {
+            pf_row(
+                "Revolut → zkTLS Handoff (Preview Stub)",
+                "Disabled in production builds until the cryptographic zkTLS verifier and Aztec PXE runtime pack ship.",
+                quiet_value("Disabled", cx),
                 cx,
-            ));
-        }
+            )
+        };
         rail_stack(
             Some((
                 NoticeTone::SecurityOrange,
@@ -2379,7 +2399,9 @@ impl WorkspaceWindow {
                     "Preview-Only Lock (aztec-sandbox / aztec-testnet)",
                     "Aztec Audited Build",
                 ),
-                "Mainnet compile-locked off. Wire simulation flags and banking PII blocked.".into(),
+                "Mainnet locked off. Aztec UltraHonk uses BN254 — keep preview balances modest. \
+                 Wire simulation flags and banking PII are blocked."
+                    .into(),
             )),
             Vec::new(),
             "aztec-runtime-group",
@@ -2432,13 +2454,7 @@ impl WorkspaceWindow {
             ],
             cx,
         )
-        .child(action_group(
-            "aztec-revolut-stepper",
-            "4-Step Revolut → zkTLS → Aztec Handoff (Wire v1)",
-            Some("Aligned with iOS 29229ad8 & Android 75f398ec.".into()),
-            stepper_rows,
-            cx,
-        ))
+        .child(revolut)
     }
 
     fn panel_zama(&self, panel: RailPanel<'_>, cx: &mut Context<Self>) -> Div {

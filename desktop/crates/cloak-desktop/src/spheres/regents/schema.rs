@@ -262,10 +262,19 @@ pub struct MeshPeerItem {
 
 pub const CLOAK_HANDOFF_BONJOUR_SERVICE: &str = "_cloak-handoff._tcp.";
 pub const CLOAK_HANDOFF_DEFAULT_PORT: u16 = 17654;
+#[cfg(debug_assertions)]
 pub const CLOAK_HANDOFF_CAPABILITIES: &str = concat!(
     "chat,stream,models,embeddings,decisions,wallets,approvals,",
     "control,screenshots,transfers,aztec-zktls"
 );
+#[cfg(not(debug_assertions))]
+pub const CLOAK_HANDOFF_CAPABILITIES: &str =
+    "chat,stream,models,embeddings,decisions,wallets,approvals,control,screenshots,transfers";
+
+pub const AZTEC_PREVIEW_STUB_ENABLED: bool = cfg!(debug_assertions);
+pub const ZERO_AZTEC_FINGERPRINT: &str = "0000000000000000";
+pub const MAX_AZTEC_SESSIONS: usize = 64;
+pub const MAX_AZTEC_NULLIFIERS_PER_NET: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -284,10 +293,9 @@ impl AztecZkTlsAction {
         }
     }
     pub fn parse_wire(raw: &str) -> Option<Self> {
-        let raw = raw.trim();
         [Self::Fund, Self::Claim, Self::Status]
             .into_iter()
-            .find(|action| action.wire_str().eq_ignore_ascii_case(raw))
+            .find(|action| action.wire_str() == raw)
     }
 }
 
@@ -299,6 +307,7 @@ pub enum AztecZkTlsStatus {
     ProofVerifiedLocally,
     AwaitingDesktopApproval,
     ProvingAztecNote,
+    ApprovedPreviewStub,
     SettledShielded,
     Rejected,
     Expired,
@@ -306,16 +315,20 @@ pub enum AztecZkTlsStatus {
 
 impl AztecZkTlsStatus {
     pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::SettledShielded | Self::Rejected | Self::Expired)
+        matches!(
+            self,
+            Self::ApprovedPreviewStub | Self::SettledShielded | Self::Rejected | Self::Expired
+        )
     }
     pub const fn display_label(self) -> &'static str {
         match self {
             Self::IntentReady => "Intent Ready",
             Self::PaymentInitiated => "Payment Initiated",
-            Self::ProofVerifiedLocally => "Proof Verified",
+            Self::ProofVerifiedLocally => "Proof Received (Unverified)",
             Self::AwaitingDesktopApproval => "Awaiting Approval",
             Self::ProvingAztecNote => "Proving Note",
-            Self::SettledShielded => "Shielded (Preview)",
+            Self::ApprovedPreviewStub => "Approved (Preview Stub)",
+            Self::SettledShielded => "Shielded",
             Self::Rejected => "Rejected",
             Self::Expired => "Expired",
         }
@@ -436,6 +449,13 @@ pub struct AztecZkTlsHandoffSession {
     pub error_message: Option<String>,
 }
 
+pub(super) fn sha256_prefixed(input: &str) -> String {
+    format!(
+        "sha256:{}",
+        cloak_core::trust_bundle::sha256_hex(input.as_bytes())
+    )
+}
+
 impl AztecZkTlsHandoffSession {
     pub fn new_intent(
         session_id: String,
@@ -447,6 +467,8 @@ impl AztecZkTlsHandoffSession {
         let (action, currency, amount_minor, scheme) = params;
         let (intent_hash, qr_url) = links;
         let (created_at, expires_at) = timestamps;
+        let recipient_commitment =
+            sha256_prefixed(&format!("aztec-recipient-v1:preview:{session_id}"));
         Self {
             session_id,
             status: AztecZkTlsStatus::IntentReady,
@@ -465,11 +487,10 @@ impl AztecZkTlsHandoffSession {
             zk_tls_scheme: scheme,
             notary_label: scheme.default_notary_label().into(),
             intent_hash,
-            recipient_commitment:
-                "0x2a7b9c4d1e0f8877665544332211aabbccddeeff00112233445566778899aa11".into(),
-            aztec_recipient_short: Some("0x2a7b…aa11".into()),
+            recipient_commitment,
+            aztec_recipient_short: None,
             qr_url,
-            tor_routed: true,
+            tor_routed: false,
             local_proof_verified: false,
             proof_commitment: None,
             nullifier_hash: None,
@@ -496,12 +517,14 @@ impl AztecZkTlsHandoffSession {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AztecHandoffQRPointer {
     pub v: u32,
     pub session_id: String,
     pub action: AztecZkTlsAction,
     pub network: String,
+    #[serde(rename = "fp")]
     pub fingerprint: String,
     pub expires_at: String,
 }
@@ -510,13 +533,21 @@ pub struct AztecHandoffQRCodec;
 
 impl AztecHandoffQRCodec {
     pub fn is_valid_fingerprint(fp: &str) -> bool {
-        fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit())
+        fp.len() == 16
+            && fp.bytes().all(|b| b.is_ascii_hexdigit())
+            && !fp.eq_ignore_ascii_case(ZERO_AZTEC_FINGERPRINT)
     }
     pub fn is_preview_network(network: &str) -> bool {
-        matches!(network, "aztec-testnet" | "aztec-devnet" | "aztec-sandbox")
+        matches!(network, "aztec-sandbox" | "aztec-testnet")
+    }
+    pub fn is_valid_sha256_prefixed(raw: &str) -> bool {
+        raw.strip_prefix("sha256:").is_some_and(|h| {
+            h.len() == 64 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
     }
     fn is_valid_fields(session_id: &str, network: &str, fp: &str, expires_at: &str) -> bool {
-        uuid::Uuid::parse_str(session_id).is_ok()
+        session_id.len() == 36
+            && uuid::Uuid::parse_str(session_id).is_ok()
             && Self::is_preview_network(network)
             && Self::is_valid_fingerprint(fp)
             && chrono::DateTime::parse_from_rfc3339(expires_at).is_ok()
@@ -541,34 +572,66 @@ impl AztecHandoffQRCodec {
     }
 
     pub fn parse_url(raw: &str) -> Option<AztecHandoffQRPointer> {
-        let rest = raw.trim().strip_prefix("regentsmobile://aztec-handoff?")?;
-        let (mut v, mut sid, mut act, mut net, mut fp, mut exp) =
-            (None, None, None, None, None, None);
-        for pair in rest.split('&') {
-            let (k, val) = pair.split_once('=')?;
-            match k {
-                "v" => v = val.parse::<u32>().ok(),
-                "sessionId" => sid = Some(val.to_ascii_lowercase()),
-                "action" => act = AztecZkTlsAction::parse_wire(val),
-                "network" => net = Some(val.to_owned()),
-                "fp" => fp = Some(val.to_ascii_lowercase()),
-                "expiresAt" => exp = Some(val.replace("%3A", ":").replace("%2B", "+")),
-                _ => {}
-            }
-        }
-        let (v, session_id, action, network, fingerprint, expires_at) =
-            (v?, sid?, act?, net?, fp?, exp?);
-        if v != 1 || !Self::is_valid_fields(&session_id, &network, &fingerprint, &expires_at) {
+        if raw.len() > 1024 || raw.trim().is_empty() {
             return None;
         }
-        Some(AztecHandoffQRPointer {
-            v,
-            session_id,
-            action,
-            network,
-            fingerprint,
-            expires_at,
-        })
+        let raw = raw.trim();
+        let mut pointer = if raw.starts_with('{') {
+            #[derive(Deserialize)]
+            #[serde(tag = "type")]
+            enum JsonQr {
+                #[serde(rename = "aztec_handoff", alias = "aztec-handoff")]
+                Handoff(AztecHandoffQRPointer),
+            }
+            let JsonQr::Handoff(pointer) = serde_json::from_str(raw).ok()?;
+            pointer
+        } else {
+            if raw.contains('#') {
+                return None;
+            }
+            let query = raw
+                .strip_prefix("regentsmobile://aztec-handoff?")
+                .or_else(|| raw.strip_prefix("cloak://aztec-handoff?"))
+                .or_else(|| raw.strip_prefix("https://regents.sh/mobile/aztec-handoff?"))?;
+            let mut fields = std::collections::BTreeMap::new();
+            for pair in query.split('&') {
+                let (k, val) = pair.split_once('=')?;
+                if k.is_empty()
+                    || val.is_empty()
+                    || val.contains('=')
+                    || fields.insert(k, val).is_some()
+                {
+                    return None;
+                }
+            }
+            if fields.len() != 6 || *fields.get("v")? != "1" {
+                return None;
+            }
+            AztecHandoffQRPointer {
+                v: 1,
+                session_id: fields.get("sessionId")?.to_string(),
+                action: AztecZkTlsAction::parse_wire(fields.get("action")?)?,
+                network: fields.get("network")?.to_string(),
+                fingerprint: fields.get("fp")?.to_string(),
+                expires_at: fields
+                    .get("expiresAt")?
+                    .replace("%3A", ":")
+                    .replace("%2B", "+"),
+            }
+        };
+        if pointer.v != 1
+            || !Self::is_valid_fields(
+                &pointer.session_id,
+                &pointer.network,
+                &pointer.fingerprint,
+                &pointer.expires_at,
+            )
+        {
+            return None;
+        }
+        pointer.session_id.make_ascii_lowercase();
+        pointer.fingerprint.make_ascii_lowercase();
+        Some(pointer)
     }
 }
 
@@ -737,15 +800,15 @@ pub fn preview_aztec_zktls_sessions() -> Vec<AztecZkTlsHandoffSession> {
         2500,
         AztecZkTlsScheme::PeerTeeNitroV3,
         "@revolut-preview-escrow",
-        "sha256:88f1c2d3e4a5b6c7d8e9f00112233445566778899aabbccddeeff0011223344",
+        "sha256:88f1c2d3e4a5b6c7d8e9f000112233445566778899aabbccddeeff0011223344",
     );
     fund.status = AztecZkTlsStatus::AwaitingDesktopApproval;
-    fund.local_proof_verified = true;
+    fund.local_proof_verified = false;
     fund.proof_commitment =
         Some("sha256:55aa11bb22cc33dd44ee55ff6600771188229933aa44bb55cc66dd77ee88ff99".into());
     fund.nullifier_hash =
-        Some("0x99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa".into());
-    fund.approval_id = Some("apv-aztec-7a1d4f90".into());
+        Some("sha256:99887766554433221100ffeeddccbbaa99887766554433221100ffeeddccbbaa".into());
+    fund.approval_id = Some("daefbf84-1129-4272-939d-7a1d4f901218".into());
     fund.memo_tag = Some("zk-preview-01".into());
     fund.revision = 3;
     let claim = preview(

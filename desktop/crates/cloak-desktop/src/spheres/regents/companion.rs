@@ -3,9 +3,9 @@
 //! + `aztec-zktls` Revolut handoff queue).
 
 use super::schema::{
-    AztecHandoffQRCodec, AztecZkTlsStatus, CLOAK_HANDOFF_BONJOUR_SERVICE,
-    CLOAK_HANDOFF_CAPABILITIES, CLOAK_HANDOFF_DEFAULT_PORT, PkceDeviceLinkState,
-    regents_online_allowed,
+    AZTEC_PREVIEW_STUB_ENABLED, AztecHandoffQRCodec, AztecZkTlsStatus,
+    CLOAK_HANDOFF_BONJOUR_SERVICE, CLOAK_HANDOFF_CAPABILITIES, CLOAK_HANDOFF_DEFAULT_PORT,
+    PkceDeviceLinkState, regents_online_allowed,
 };
 use super::state::RegentsWorkbenchView;
 use crate::state::{AppSession, CloakSphere};
@@ -540,11 +540,21 @@ impl RegentsWorkbenchView {
         now: i64,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        if !AZTEC_PREVIEW_STUB_ENABLED {
+            return vec![row_sub(
+                "aztec-zktls Revolut Handoff",
+                "Disabled in production builds until live zkTLS verifier and Aztec PXE runtime pack ship.",
+                quiet_value("Disabled", cx),
+                cx,
+            )];
+        }
         let sum = self.aztec_companion_summary(sess);
         let can_net = !sess.locked
             && !sess.offline_session_enforced
             && sess.security_profile != SecurityProfile::LocalOnly
-            && sess.tor_available;
+            && sess.tor_available
+            && self.break_ui_mode(cx) == cloak_ui_kit::BreakUiMode::Normal;
+        let paired = self.paired_aztec_fingerprint().is_some();
         let count = human_plural(
             sum.pending_handoff_count,
             "active handoff",
@@ -554,25 +564,25 @@ impl RegentsWorkbenchView {
             "aztec-create-handoff",
             "New Intent",
             Btn::Ghost,
-            !can_net,
+            !can_net || !is_macos || !paired,
             Self::create_aztec_zktls_handoff,
             cx,
         );
         let mut rows = vec![row_sub(
+            "aztec-zktls Revolut Handoff (Unverified Preview Stub)",
             format!(
-                "aztec-zktls Revolut Handoff Queue ({}{})",
+                "{}{} · Status: {} · Tor: {} · PXE ready: {} · Revolut rail: {} · {}",
                 sum.network,
-                pick(sum.is_preview_network, " · Preview", "")
-            ),
-            format!(
-                "Status: {} · Tor: {} · PXE ready: {} · Revolut rail: {} · {}",
+                pick(sum.is_preview_network, " · Preview", ""),
                 sum.status,
                 sum.tor_posture,
                 sum.pxe_ready,
                 sum.revolut_rail_enabled,
-                sum.shielded_balance_text
-                    .as_deref()
-                    .unwrap_or("No active shielded balance")
+                sum.shielded_balance_text.as_deref().unwrap_or(pick(
+                    paired,
+                    "No active shielded balance",
+                    "Pair Regents Mobile first"
+                ))
             ),
             btn_pair(quiet_value(count, cx), new_intent).gap_1(),
             cx,
@@ -591,20 +601,21 @@ impl RegentsWorkbenchView {
                 .filter(|(id, _)| id == session_id)
                 .map(|(_, matrix)| matrix);
             let staged = self.staged_aztec_ids.contains(session_id);
+            let has_proof = handoff.proof_commitment.is_some();
             let can_proof =
-                status == AztecZkTlsStatus::IntentReady && !handoff.local_proof_verified && can_net;
+                status == AztecZkTlsStatus::IntentReady && !has_proof && can_net && is_macos;
             let can_approve = status == AztecZkTlsStatus::AwaitingDesktopApproval
-                && handoff.local_proof_verified
+                && has_proof
                 && !staged
                 && can_net
                 && is_macos;
             let proof_note = handoff
                 .proof_commitment
                 .as_deref()
-                .map(|proof| format!("proof {}", middle_truncate(proof, 18)))
+                .map(|proof| format!("unverified commitment {}", middle_truncate(proof, 18)))
                 .unwrap_or_else(|| "awaiting mobile zkTLS proof".into());
             let actions = if !status.is_terminal() {
-                let label = pick(staged, "Staged", "Stage Settlement");
+                let label = pick(staged, "Approved", "Approve Stub");
                 let decisions = [
                     ("aztec-approve", label, Btn::Primary, !can_approve, true),
                     ("aztec-decline", "Decline", Btn::Ghost, sess.locked, false),
@@ -621,11 +632,11 @@ impl RegentsWorkbenchView {
                             cx,
                         ))
                     })
-                    .when(!handoff.local_proof_verified, |row| {
+                    .when(!has_proof, |row| {
                         let id = session_id.clone();
                         row.child(v_btn(
                             format!("aztec-proof-{session_id}"),
-                            "Stage Proof",
+                            "Stage Stub Proof",
                             Btn::Ghost,
                             !can_proof,
                             move |this, cx| this.submit_aztec_zktls_proof(&id, cx),
@@ -656,7 +667,7 @@ impl RegentsWorkbenchView {
                 format!(
                     "{} · {} · rev {} · {proof_note} · {}",
                     handoff.zk_tls_scheme.display_label(),
-                    pick(staged, "Preview Staged", status.display_label()),
+                    status.display_label(),
                     handoff.revision,
                     handoff
                         .aztec_recipient_short
@@ -710,10 +721,10 @@ impl RegentsWorkbenchView {
                 ),
                 cx,
             ))
-            .when(caps.os != "macos", |el| {
+            .when(AZTEC_PREVIEW_STUB_ENABLED && caps.os != "macos", |el| {
                 el.child(banner(
                     NoticeTone::Neutral,
-                    "Aztec Revolut zkTLS handoffs are preview-only on Windows/Linux until the runtime pack ships",
+                    "The Revolut zkTLS handoff preview requires macOS.",
                     format!(
                         "Running on {}/{}. Phone Companion LAN/Tailscale pairing and Mesh peers work cross-platform.",
                         caps.os, caps.arch

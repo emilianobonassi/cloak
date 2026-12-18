@@ -11,11 +11,12 @@ use super::handoff_bridge::{
     HandoffWireStatus, detect_primary_lan_origin,
 };
 use super::schema::{
-    AztecCompanionSummary, AztecFiatCurrency, AztecHandoffQRCodec, AztecZkTlsAction,
-    AztecZkTlsHandoffSession, AztecZkTlsScheme, AztecZkTlsStatus, CLOAK_HANDOFF_DEFAULT_PORT,
-    MeshPeerItem, PkceDeviceLinkState, RegentsLocalDraft, RegentsResultItem, RegentsSlug,
-    SiwaAgentIdentity, TechtreeOrderItem, build_regents_results, preview_aztec_zktls_sessions,
-    preview_siwa_agents, preview_techtree_orders, regents_online_allowed,
+    AZTEC_PREVIEW_STUB_ENABLED, AztecCompanionSummary, AztecFiatCurrency, AztecHandoffQRCodec,
+    AztecZkTlsAction, AztecZkTlsHandoffSession, AztecZkTlsScheme, AztecZkTlsStatus,
+    CLOAK_HANDOFF_DEFAULT_PORT, MAX_AZTEC_NULLIFIERS_PER_NET, MAX_AZTEC_SESSIONS, MeshPeerItem,
+    PkceDeviceLinkState, RegentsLocalDraft, RegentsResultItem, RegentsSlug, SiwaAgentIdentity,
+    TechtreeOrderItem, build_regents_results, preview_aztec_zktls_sessions, preview_siwa_agents,
+    preview_techtree_orders, regents_online_allowed, sha256_prefixed,
 };
 use crate::state::{AppSession, CloakSphere, HostReadOnlyStore};
 use crate::workspace::WorkspaceWindow;
@@ -348,7 +349,7 @@ pub struct RegentsWorkbenchView {
     pub(crate) aztec_handoffs: Vec<AztecZkTlsHandoffSession>,
     pub(crate) expanded_aztec_qr: Option<(String, Arc<QrMatrix>)>,
     pub(crate) staged_aztec_ids: BTreeSet<String>,
-    pub(crate) spent_nullifiers: BTreeSet<String>,
+    pub(crate) spent_nullifiers: BTreeSet<(String, String)>,
     pub(crate) busy_label: Option<String>,
     pub(crate) status_notice: Option<String>,
     pub(crate) error_notice: Option<String>,
@@ -429,11 +430,19 @@ fn preview_for_mode<T>(mode: BreakUiMode, build: fn() -> Vec<T>) -> Vec<T> {
     }
 }
 
-fn sha256_prefixed(input: &str) -> String {
-    format!(
-        "sha256:{}",
-        cloak_core::trust_bundle::sha256_hex(input.as_bytes())
-    )
+fn aztec_nullifier_error(
+    spent: &BTreeSet<(String, String)>,
+    key: &(String, String),
+) -> Option<&'static str> {
+    if spent.contains(key) {
+        return Some("Replay refused: zkTLS nullifier already spent.");
+    }
+    let count = spent
+        .iter()
+        .filter(|(network, _)| network == &key.0)
+        .count();
+    (count >= MAX_AZTEC_NULLIFIERS_PER_NET)
+        .then_some("Anti-replay nullifier log is full; refusing new proofs without eviction.")
 }
 
 impl RegentsWorkbenchView {
@@ -2453,28 +2462,37 @@ impl RegentsWorkbenchView {
             .iter()
             .filter(|s| !s.effective_status(now).is_terminal())
             .count();
-        let pxe_ready = caps.os == "macos" && !sess.offline_session_enforced;
+        let online =
+            !sess.offline_session_enforced && sess.security_profile != SecurityProfile::LocalOnly;
+        let pxe_ready = false;
         AztecCompanionSummary {
-            status: if sess.offline_session_enforced
-                || sess.security_profile == SecurityProfile::LocalOnly
-            {
-                "offline"
-            } else if pxe_ready {
-                "preview_ready"
-            } else {
-                "pack_pending"
-            },
+            status: pick(online, "pack_pending", "offline"),
             network: "aztec-testnet",
             is_preview_network: true,
             pxe_ready,
-            tor_posture: pick(sess.tor_available, "running", "offline"),
+            tor_posture: pick(online && sess.tor_available, "connected", "offline"),
             shielded_balance_text: None,
-            revolut_rail_enabled: pxe_ready,
-            pending_handoff_count: pending,
+            revolut_rail_enabled: AZTEC_PREVIEW_STUB_ENABLED && caps.os == "macos" && online,
+            pending_handoff_count: if AZTEC_PREVIEW_STUB_ENABLED {
+                pending
+            } else {
+                0
+            },
         }
     }
 
     fn require_aztec_net(&mut self, action: &str, cx: &mut Context<Self>) -> bool {
+        if !AZTEC_PREVIEW_STUB_ENABLED {
+            self.fail(
+                "Revolut zkTLS preview handoff is disabled in production builds.",
+                cx,
+            );
+            return false;
+        }
+        if self.service.platform_capabilities().os != "macos" {
+            self.fail("Aztec Revolut zkTLS handoffs require the macOS runtime pack (501 aztec_pack_pending).", cx);
+            return false;
+        }
         let Some(snap) = self.live_snapshot(cx) else {
             return false;
         };
@@ -2484,7 +2502,7 @@ impl RegentsWorkbenchView {
             || snap.security_profile == SecurityProfile::LocalOnly
         {
             format!("Aztec zkTLS is blocked under Local only or Offline Session ({action}).")
-        } else if !snap.tor_available {
+        } else if !snap.tor_available || !self.session.read(cx).tor_available {
             format!("Start Tor before {action} (clearnet fallback blocked).")
         } else {
             return true;
@@ -2493,10 +2511,28 @@ impl RegentsWorkbenchView {
         false
     }
 
+    pub(super) fn paired_aztec_fingerprint(&self) -> Option<&str> {
+        // Creating an invitation already populates the desktop fingerprint.
+        if self.companion.devices.is_empty() && self.companion.paired_device.is_none() {
+            return None;
+        }
+        self.companion
+            .fingerprint
+            .as_deref()
+            .filter(|fp| AztecHandoffQRCodec::is_valid_fingerprint(fp))
+    }
+
     pub(crate) fn create_aztec_zktls_handoff(&mut self, cx: &mut Context<Self>) {
         if !self.require_aztec_net("creating an Aztec zkTLS handoff", cx) {
             return;
         }
+        let tor_active = self.session.read(cx).tor_available;
+        let Some(fp) = self.paired_aztec_fingerprint() else {
+            return self.fail(
+                "Pair Regents Mobile in Phone Companion before creating an Aztec handoff QR.",
+                cx,
+            );
+        };
         let now = chrono::Utc::now();
         let (ts, exp) = (
             now_rfc3339(now),
@@ -2510,36 +2546,58 @@ impl RegentsWorkbenchView {
             AztecZkTlsScheme::PeerTeeNitroV3,
             "aztec-testnet",
         );
+        if act == AztecZkTlsAction::Status {
+            return self.fail("Handoff action must be fund or claim.", cx);
+        }
         let req_json = json!({
             "action": act, "fiatCurrency": cur, "fiatAmountMinor": minor, "targetAsset": "OXDAI",
             "network": net, "zkTlsScheme": scheme, "revolutRevtag": "@revolut-preview-escrow", "memoTag": "desktop-handoff",
         });
-        let intent_hash = cloak_core::jcs::sha256_prefixed_jcs(&req_json)
-            .unwrap_or_else(|_| sha256_prefixed(&sid));
-        let fp = &cloak_core::trust_bundle::sha256_hex(sid.as_bytes())[..16];
-        let qr_url = AztecHandoffQRCodec::encode_url(&sid, act, net, fp, &exp).filter(|u| {
+        let Ok(intent_hash) = cloak_core::jcs::sha256_prefixed_jcs(&req_json) else {
+            return self.fail("Could not calculate the handoff intent digest.", cx);
+        };
+        let Some(qr_url) = AztecHandoffQRCodec::encode_url(&sid, act, net, fp, &exp).filter(|u| {
             AztecHandoffQRCodec::parse_url(u).is_some_and(|p| p.v == 1 && p.session_id == sid)
-        });
-        self.expanded_aztec_qr = qr_url
-            .as_deref()
-            .and_then(|u| encode_qr(u.as_bytes()))
-            .map(|m| (sid.clone(), m));
+        }) else {
+            return self.fail("Could not create a valid Aztec handoff QR.", cx);
+        };
+        let now_ts = now.timestamp();
+        while self.aztec_handoffs.len() >= MAX_AZTEC_SESSIONS {
+            let Some(index) = self
+                .aztec_handoffs
+                .iter()
+                .rposition(|s| s.effective_status(now_ts).is_terminal())
+            else {
+                return self.fail(
+                    "Maximum active handoff sessions (64) reached; decline or wait for expiry.",
+                    cx,
+                );
+            };
+            let removed = self.aztec_handoffs.remove(index);
+            self.staged_aztec_ids.remove(&removed.session_id);
+        }
+        self.expanded_aztec_qr = encode_qr(qr_url.as_bytes()).map(|m| (sid.clone(), m));
         let mut session = AztecZkTlsHandoffSession::new_intent(
-            sid.clone(),
+            sid,
             (act, cur, minor, scheme),
             Some("@revolut-preview-escrow".into()),
-            (intent_hash, qr_url),
+            (intent_hash, Some(qr_url)),
             (ts, exp),
         );
+        session.tor_routed = tor_active;
         session.memo_tag = Some("desktop-handoff".into());
         self.aztec_handoffs.insert(0, session);
-        self.ok_note(format!("Created aztec-zktls Revolut intent preview {} (regentsmobile://aztec-handoff QR ready).", &sid[..8]), cx);
+        self.ok_note(
+            "Created a Revolut zkTLS handoff (unverified preview stub).",
+            cx,
+        );
     }
 
     pub(crate) fn submit_aztec_zktls_proof(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        if !self.require_aztec_net("staging mobile zkTLS proofs", cx) {
+        if !self.require_aztec_net("staging a zkTLS stub proof", cx) {
             return;
         }
+        let tor_active = self.session.read(cx).tor_available;
         let now = chrono::Utc::now();
         let Some(entry) = self
             .aztec_handoffs
@@ -2557,27 +2615,21 @@ impl RegentsWorkbenchView {
         let (cur, minor) = (entry.fiat_currency.code(), entry.fiat_amount_minor);
         let proof_commitment =
             sha256_prefixed(&format!("{session_id}:cHJldmlldy16a3Rscy1wcm9vZg=="));
-        let nullifier_hash = format!(
-            "0x{}",
-            cloak_core::trust_bundle::sha256_hex(
-                format!("nullifier:{session_id}:{cur}:{minor}").as_bytes()
-            )
-        );
-        if self.spent_nullifiers.contains(&nullifier_hash) {
-            return self.fail("Replay refused: zkTLS nullifier already spent.", cx);
+        let nullifier_hash = sha256_prefixed(&format!("nullifier:{session_id}:{cur}:{minor}"));
+        let key = (entry.network.clone(), nullifier_hash.clone());
+        if let Some(error) = aztec_nullifier_error(&self.spent_nullifiers, &key) {
+            return self.fail(error, cx);
         }
         entry.proof_commitment = Some(proof_commitment);
         entry.nullifier_hash = Some(nullifier_hash);
-        entry.local_proof_verified = true;
+        entry.tor_routed = tor_active;
+        entry.local_proof_verified = false;
         entry.status = AztecZkTlsStatus::AwaitingDesktopApproval;
-        entry.approval_id = Some(format!(
-            "apv-aztec-{}",
-            &entry.session_id[..8.min(entry.session_id.len())]
-        ));
+        entry.approval_id = Some(uuid::Uuid::new_v4().to_string());
         entry.revision = entry.revision.saturating_add(1);
         entry.updated_at = now_rfc3339(now);
         self.ok_note(
-            format!("Preview proof staged for {cur} {minor} minor units."),
+            "Unverified stub proof staged (SHA-256 commitment only; no live zkTLS verifier yet).",
             cx,
         );
     }
@@ -2596,13 +2648,13 @@ impl RegentsWorkbenchView {
         approve: bool,
         cx: &mut Context<Self>,
     ) {
-        if approve && !self.require_aztec_net("settling an Aztec zkTLS handoff", cx) {
+        if approve && !self.require_aztec_net("approving an Aztec zkTLS preview stub", cx) {
             return;
         }
         if !approve && self.session.read(cx).locked {
             return self.fail("Unlock Cloak before resolving Aztec zkTLS handoffs.", cx);
         }
-        let caps = self.service.platform_capabilities();
+        let tor_active = self.session.read(cx).tor_available;
         let now = chrono::Utc::now();
         let Some(entry) = self
             .aztec_handoffs
@@ -2617,50 +2669,53 @@ impl RegentsWorkbenchView {
             return self.fail("Handoff session is already terminal or expired.", cx);
         }
         let note = if approve {
-            let block = if self.staged_aztec_ids.contains(session_id) {
-                Some("Settlement preview is already staged for this handoff session.")
-            } else if caps.os != "macos" {
-                Some(
-                    "Aztec Revolut zkTLS settlement requires the macOS runtime pack (preview-only on Windows/Linux).",
-                )
-            } else if !entry.local_proof_verified {
-                Some("Cannot settle before local zkTLS proof verification completes.")
-            } else {
-                None
-            };
-            if let Some(msg) = block {
-                return self.fail(msg, cx);
+            if eff != AztecZkTlsStatus::AwaitingDesktopApproval
+                || self.staged_aztec_ids.contains(session_id)
+            {
+                return self.fail("This handoff is not awaiting desktop approval.", cx);
+            }
+            if !entry
+                .proof_commitment
+                .as_deref()
+                .is_some_and(AztecHandoffQRCodec::is_valid_sha256_prefixed)
+            {
+                return self.fail("A valid SHA-256 proof commitment is required.", cx);
             }
             let Some(nullifier) = entry
                 .nullifier_hash
-                .as_deref()
-                .filter(|n| !n.trim().is_empty())
-                .map(str::to_owned)
+                .as_ref()
+                .filter(|hash| AztecHandoffQRCodec::is_valid_sha256_prefixed(hash))
             else {
-                return self.fail("Cannot settle without a verified zkTLS nullifier hash.", cx);
+                return self.fail("A valid SHA-256 nullifier hash is required.", cx);
             };
-            if self.spent_nullifiers.contains(&nullifier) {
-                return self.fail("Replay refused: nullifier hash already spent.", cx);
+            let key = (entry.network.clone(), nullifier.clone());
+            if let Some(error) = aztec_nullifier_error(&self.spent_nullifiers, &key) {
+                return self.fail(error, cx);
             }
             let meta = json!({
                 "protocolBadge": "Aztec zk.money Revolut zkTLS", "network": entry.network,
                 "isPreviewNetwork": entry.is_preview_network, "fiatRail": entry.fiat_rail,
                 "fiatAmountDisplay": entry.expected_amount_display,
-                "zkTlsScheme": entry.zk_tls_scheme.display_label(), "notaryLabel": entry.notary_label,
-                "proofCommitment": entry.proof_commitment.as_deref().unwrap_or(""),
+                "zkTlsScheme": entry.zk_tls_scheme, "notaryLabel": entry.notary_label,
+                "proofCommitment": entry.proof_commitment,
                 "nullifierHash": nullifier, "aztecRecipientShort": entry.aztec_recipient_short,
-                "torRouted": true, "localProofVerified": entry.local_proof_verified,
-                "warnings": ["Preview network — live PXE settlement pending runtime pack."],
+                "torRouted": tor_active, "localProofVerified": false,
+                "warnings": ["Unverified preview stub. No live zkTLS verification or Aztec PXE settlement."],
             });
-            let digest = cloak_core::jcs::sha256_prefixed_jcs(&meta)
-                .unwrap_or_else(|_| "sha256:unavailable".into());
-            self.spent_nullifiers.insert(nullifier);
+            let Ok(digest) = cloak_core::jcs::sha256_prefixed_jcs(&meta) else {
+                return self.fail("Could not calculate the handoff approval digest.", cx);
+            };
+            self.spent_nullifiers.insert(key);
             self.staged_aztec_ids.insert(session_id.to_owned());
-            entry.error_message = None;
+            entry.tor_routed = tor_active;
+            entry.local_proof_verified = false;
+            entry.status = AztecZkTlsStatus::ApprovedPreviewStub;
+            entry.error_message = Some(
+                "Approved locally (preview stub); awaiting real zkTLS verifier and Aztec PXE settlement.".into(),
+            );
             format!(
-                "ApprovalBindingV3 handoff preview staged for {} (digest {}…).",
-                &entry.session_id[..8.min(entry.session_id.len())],
-                &digest[..19.min(digest.len())]
+                "Approved unverified preview stub (digest {}…). No funds moved.",
+                &digest[..19]
             )
         } else {
             self.staged_aztec_ids.remove(session_id);
