@@ -1,9 +1,10 @@
 //! Dev-only `/break-ui` stress datasets across all 7 Local pillars (data-boundary injection only).
 
 use crate::spheres::local::catalog::{
-    CategorizedOfflinePack, LocalModelEntry, LocalPqcAuditReport, LocalPqcFinding,
-    ModelCategoryTab, OfflinePackGroup,
+    CategorizedOfflinePack, LocalModelEntry, ModelCategoryTab, OfflinePackGroup,
+    uses_external_decision_runtime,
 };
+use cloak_core::pqc_audit::{PqcAuditMode, PqcAuditReport, PqcAuditSummary, PqcFinding, PqcStatus};
 pub(crate) use cloak_ui_kit::WORST_NAME as WORST_LONG_NAME;
 use cloak_ui_kit::{
     BreakUiMode, WORST_EMAIL, WORST_MARKUP, WORST_MULTILINE, WORST_SHORT_NAME, WORST_SUFFIX_NAME,
@@ -91,6 +92,7 @@ fn mk_model(
     flags: (bool, bool, u64, bool, bool, bool, bool),
     highlight_tag: Option<&str>,
 ) -> LocalModelEntry {
+    let is_external_decision = uses_external_decision_runtime(&id, meta.0, None);
     LocalModelEntry {
         id,
         display_name,
@@ -101,6 +103,7 @@ fn mk_model(
         download_url: meta.3.into(),
         license: meta.4.into(),
         summary: meta.5,
+        evidence: String::new(),
         download_gb: specs.0,
         working_memory_gb: specs.1,
         min_ram_gib: specs.2,
@@ -112,6 +115,9 @@ fn mk_model(
         opt_in_large: flags.3,
         supports_vision: flags.4,
         supports_tools: flags.5,
+        is_external_decision,
+        chat_runnable: category.chat_runnable(specs.3, is_external_decision),
+        supports_unfiltered_lora: false,
         recommended_for_host: flags.6,
         highlight_tag: highlight_tag.map(str::to_owned),
     }
@@ -132,7 +138,7 @@ pub(crate) fn apply_models_break_ui(
                 format!("NVIDIA Nemotron-3.5-Decision-8B ({WORST_LONG_NAME})"),
                 C::FastDecisions,
                 (
-                    "llama.cpp (NVFP4)",
+                    "vLLM / SGLang (NVFP4)",
                     WORST_REPO_ID,
                     "9f8e7d6c5b4a",
                     WORST_URL,
@@ -140,7 +146,7 @@ pub(crate) fn apply_models_break_ui(
                     format!("Stress row for {WORST_EMAIL}."),
                 ),
                 (250.4, 64.0, 64, 131_072),
-                (false, true, 42_000_000, true, true, true, true),
+                (false, true, 42_000_000, true, true, true, false),
                 Some("64 GB+ · Stress Test"),
             ),
             (
@@ -156,7 +162,7 @@ pub(crate) fn apply_models_break_ui(
                     format!("1-char name check · {WORST_ZWJ_EMOJI} · {WORST_VIETNAMESE}"),
                 ),
                 (0.4, 1.0, 8, 4_096),
-                (true, false, 0, false, false, false, false),
+                (true, false, 0, false, false, false, true),
                 None,
             ),
             (
@@ -191,6 +197,22 @@ pub(crate) fn apply_models_break_ui(
                 (false, false, 0, false, false, false, false),
                 Some("Recommended for Science"),
             ),
+            (
+                "worst-abliterated-deepseek",
+                format!("DeepSeek-V4.1-Flash-1214 Abliterated ({WORST_LONG_NAME})"),
+                C::UncensoredAbliterated,
+                (
+                    "MLX",
+                    WORST_REPO_ID,
+                    "d84dcdef7b15",
+                    WORST_URL,
+                    "MIT",
+                    format!("Opt-in research model · {WORST_MULTILINE}"),
+                ),
+                (250.4, 256.0, 512, 32_768),
+                (false, false, 0, true, false, true, false),
+                None,
+            ),
         ]
         .into_iter()
         .map(|(id, name, cat, meta, sp, fl, tag)| mk_model(id.into(), name, cat, meta, sp, fl, tag))
@@ -198,7 +220,7 @@ pub(crate) fn apply_models_break_ui(
         BreakUiMode::Huge => {
             let mut out = live;
             out.extend((0..1_024usize).map(|i| {
-                let cat = C::ALL[i % 4];
+                let cat = C::ALL[i % C::ALL.len()];
                 let repo = format!("org-{i:04}/model-checkpoint-gguf-q4");
                 let rev = format!("{i:040x}");
                 let url = format!("https://huggingface.co/{repo}/resolve/main/weights.gguf");
@@ -512,48 +534,71 @@ pub(crate) fn media_items_for_mode(mode: BreakUiMode) -> Vec<MediaItemRow> {
 }
 
 pub(crate) fn pqc_report_for_mode(
-    live: Option<LocalPqcAuditReport>,
+    live: Option<PqcAuditReport>,
     mode: BreakUiMode,
-) -> Option<LocalPqcAuditReport> {
-    let wrap = |ssh_dir_scanned: String, findings| {
-        Some(LocalPqcAuditReport {
-            audited_at: "09:59:59 UTC".into(),
-            ssh_dir_scanned,
-            zero_egress_verified: true,
-            findings,
-        })
+) -> Option<PqcAuditReport> {
+    let sample = |i: usize| PqcFinding {
+        id: format!("pqc-preview-{i:04}"),
+        technology: "openssh".into(),
+        title: format!("OpenSSH host #{:04}", i + 1),
+        source: "machine".into(),
+        evidence: "SSH key exchange order".into(),
+        status: match i % 3 {
+            0 => PqcStatus::UpgradeRecommended,
+            1 => PqcStatus::ManualCheck,
+            _ => PqcStatus::QuantumReady,
+        },
+        urgency: "prepare_soon".into(),
+        owner: "you".into(),
+        summary: "Review the preferred key exchange algorithm.".into(),
+        verify_command: "ssh -G example.com | grep -i '^kexalgorithms'".into(),
+        cookbook_id: "openssh".into(),
     };
-    match mode {
-        BreakUiMode::Normal => live,
-        BreakUiMode::Empty => None,
-        BreakUiMode::One => live.map(|mut r| {
-            r.findings.truncate(1);
-            r
-        }),
-        BreakUiMode::WorstCase => wrap(
-            format!("/Users/{WORST_LONG_NAME}/.ssh"),
-            vec![LocalPqcFinding {
-                id: "pqc-worst".into(),
-                area: "SSH Public Keys · Legacy RSA-2048".into(),
-                status: "Review",
-                summary: format!("Legacy id_rsa.pub for {WORST_EMAIL} uses classical RSA."),
-                remediation: "Generate Ed25519 + enable mlkem768x25519-sha256 in ~/.ssh/config."
-                    .into(),
-            }],
-        ),
-        BreakUiMode::Huge => wrap(
-            "~/.ssh".into(),
-            (0..1_024usize)
-                .map(|i| LocalPqcFinding {
-                    id: format!("pqc-huge-{i:04}"),
-                    area: format!("Host Key #{:04}", i + 1),
-                    status: pick(i % 5 == 0, "Review", "Ready"),
-                    summary: format!("Offline known_hosts entry #{:04} verified locally.", i + 1),
-                    remediation: "Prefer ssh-ed25519 and hybrid ML-KEM-768 KEX.".into(),
-                })
-                .collect(),
-        ),
+    let fixture = |findings| PqcAuditReport {
+        schema_version: cloak_core::pqc_audit::PQC_AUDIT_SCHEMA_VERSION.into(),
+        mode: PqcAuditMode::OfflineMachine,
+        offline_only: true,
+        target_label: "This Device".into(),
+        scanned_at: "2026-12-16T09:59:59Z".into(),
+        platform: std::env::consts::OS.into(),
+        summary: PqcAuditSummary::default(),
+        findings,
+        not_in_use: Vec::new(),
+        notes: Vec::new(),
+    };
+    let mut report = match mode {
+        BreakUiMode::Normal => return live,
+        BreakUiMode::Empty => return None,
+        BreakUiMode::One => {
+            let mut report = live
+                .filter(|r| !r.findings.is_empty())
+                .unwrap_or_else(|| fixture(vec![sample(0)]));
+            report.findings.truncate(1);
+            report
+        }
+        BreakUiMode::WorstCase => fixture(vec![PqcFinding {
+            title: format!("OpenSSH · {WORST_LONG_NAME}"),
+            evidence: format!("{WORST_EMAIL} prefers a classical key exchange"),
+            ..sample(0)
+        }]),
+        BreakUiMode::Huge => fixture((0..1_024).map(sample).collect()),
+    };
+    let mut summary = PqcAuditSummary {
+        files_scanned: report.summary.files_scanned,
+        symlinks_skipped: report.summary.symlinks_skipped,
+        not_in_use_count: report.not_in_use.len(),
+        bytes_sent: 0,
+        ..Default::default()
+    };
+    for finding in &report.findings {
+        match finding.status {
+            PqcStatus::UpgradeRecommended => summary.upgrade_recommended += 1,
+            PqcStatus::ManualCheck => summary.manual_check += 1,
+            PqcStatus::QuantumReady => summary.quantum_ready += 1,
+        }
     }
+    report.summary = summary;
+    Some(report)
 }
 
 pub(crate) fn websites_for_mode(

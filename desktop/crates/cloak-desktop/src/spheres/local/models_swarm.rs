@@ -4,8 +4,9 @@ use crate::spheres::local::break_ui::{
     SwarmCatalogRow, apply_models_break_ui, swarm_rows_for_mode,
 };
 use crate::spheres::local::catalog::{
-    LocalModelEntry, ModelCategoryTab, append_adopted_local_models, build_local_model_catalog,
-    detect_host_hardware, inspect_kv_cache_readonly,
+    LocalModelEntry, ModelCategoryTab, append_adopted_local_models, best_fit_orcarouter_mlx_id,
+    build_local_model_catalog, detect_host_hardware, external_decision_launch_commands,
+    inspect_kv_cache_readonly, is_orcarouter_abliterated_mlx, model_matches_category,
 };
 use crate::spheres::local::content_tools::read_input_trimmed;
 use crate::spheres::local::model_download::{
@@ -30,7 +31,8 @@ use cloak_core::local_models_studio::{
     normalize_hf_repo_id, search_hf_gguf_repos, search_hf_mlx_repos,
 };
 use cloak_core::models::{
-    CatalogModelSpec, default_models_dir, detect_system_memory_gib, inspect_model_on_disk,
+    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, default_models_dir, detect_system_memory_gib,
+    inspect_model_on_disk,
 };
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::default_data_dir;
@@ -63,7 +65,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -376,21 +378,38 @@ impl WorkspaceWindow {
         let models_scroll = ui.models_scroll.clone();
 
         let hw = detect_host_hardware();
+        let best_abliterated_id = best_fit_orcarouter_mlx_id(&hw);
+        let ram = hw.ram_gib;
+        let show_mlx = hw.is_apple_silicon() && ram >= 256 && break_mode == BreakUiMode::Normal;
+        let is_best_fit = move |m: &LocalModelEntry| {
+            best_abliterated_id == Some(m.id.as_str()) && ram >= m.min_ram_gib
+        };
         let online_ok =
             direct_downloads_allowed(sess.security_profile, sess.offline_session_enforced);
         let picker_models = self.service.workspace_agent_snapshot().local_models;
         let mut live_models = build_local_model_catalog(&host.local_models, &observed_models, &hw);
         append_adopted_local_models(&mut live_models, &picker_models);
         let all_models = apply_models_break_ui(live_models, break_mode);
-        let cat_models: Vec<LocalModelEntry> = all_models
+        let mut cat_models: Vec<LocalModelEntry> = all_models
             .iter()
-            .filter(|m| m.category == active_cat)
+            .filter(|m| model_matches_category(m, active_cat))
             .cloned()
             .collect();
-        let recommended = all_models
-            .iter()
-            .find(|m| m.recommended_for_host)
-            .or_else(|| all_models.first());
+        if active_cat == ModelCategoryTab::UncensoredAbliterated {
+            let rank = |m: &LocalModelEntry| (m.min_ram_gib <= ram, is_best_fit(m));
+            cat_models.sort_by(|a, b| {
+                rank(b)
+                    .cmp(&rank(a))
+                    .then_with(|| b.working_memory_gb.total_cmp(&a.working_memory_gb))
+            });
+        }
+        let recommended = all_models.iter().find(|m| m.recommended_for_host);
+        let models_dir = self.local_models_dir();
+        let cross_tab_dl = active_dl.as_ref().filter(|dl| {
+            !cat_models
+                .iter()
+                .any(|m| dl.matches_model(&m.id, m.pinned_catalog_id.as_deref()))
+        });
         let installed_count = all_models.iter().filter(|m| m.installed).count();
 
         local_page_shell("local-models-page")
@@ -400,7 +419,7 @@ impl WorkspaceWindow {
                     format!(
                         "{} · {} GB RAM · {} · {} installed",
                         hw.gpu_backend,
-                        hw.ram_gib,
+                        ram,
                         hw.os_label,
                         human_plural(installed_count, "model", "models")
                     )
@@ -426,13 +445,18 @@ impl WorkspaceWindow {
             .when_some(recommended, |el, rec| {
                 el.child(render_recommended_model_card(
                     rec,
-                    hw.ram_gib,
+                    ram,
                     active_dl.as_ref(),
                     online_ok,
                     blocked_label.as_deref(),
                     &sess,
                     cx,
                 ))
+            })
+            .children(if show_mlx {
+                render_high_ram_abliterated_mlx_card(&all_models, ram, best_abliterated_id, cx)
+            } else {
+                None
             })
             .child(
                 col()
@@ -441,7 +465,10 @@ impl WorkspaceWindow {
                             .id("local-models-category-tabs")
                             .gap_1p5()
                             .children(ModelCategoryTab::ALL.iter().copied().map(|cat| {
-                                let count = all_models.iter().filter(|m| m.category == cat).count();
+                                let count = all_models
+                                    .iter()
+                                    .filter(|m| model_matches_category(m, cat))
+                                    .count();
                                 choice_btn(
                                     cat.id(),
                                     format!("{} ({})", cat.label(), format_thousands(count as u64)),
@@ -454,6 +481,35 @@ impl WorkspaceWindow {
                     )
                     .child(quiet_value(active_cat.subtitle(), cx)),
             )
+            .when_some(cross_tab_dl, |el, dl| {
+                let cancel = btn(
+                    "models-cross-tab-cancel",
+                    "Cancel",
+                    Btn::Ghost,
+                    dl.cancelling,
+                    cx.listener(|this, _, _, cx| this.cancel_active_model_download(cx)),
+                );
+                let source = ui_ent
+                    .read(cx)
+                    .active_download
+                    .as_ref()
+                    .and_then(|active| active.spec.files.first())
+                    .map(|file| file.download_url(DEFAULT_HUGGINGFACE_BASE_URL));
+                el.child(
+                    card_box("models-cross-tab-download", cx)
+                        .gap_1()
+                        .child(adaptive_row(dl.spec_id.clone(), None, cancel, cx))
+                        .child(render_active_download_progress(dl, cx))
+                        .when_some(source, |card, url| {
+                            card.child(render_wrapped_url_row(
+                                "models-cross-tab-source",
+                                "Download source",
+                                &url,
+                                cx,
+                            ))
+                        }),
+                )
+            })
             .child(if cat_models.is_empty() {
                 render_empty_state(
                     "models-empty-state",
@@ -467,24 +523,30 @@ impl WorkspaceWindow {
                 let render_card = move |model: &LocalModelEntry, cx: &mut Context<Self>| {
                     render_model_row_card(
                         model,
-                        hw.ram_gib,
+                        (ram, is_best_fit(model)),
                         active_dl.as_ref(),
                         selected_model.as_deref(),
                         &observed_models,
+                        &models_dir,
                         cx,
                     )
                 };
                 if cat_models.len() > 12 || break_mode == BreakUiMode::Huge {
-                    render_virtual_rows(
-                        "models-virtual-list",
-                        cat_models.len(),
-                        if narrow_320 { 384.0 } else { 280.0 },
-                        380.0,
-                        &models_scroll,
-                        cx,
-                        move |_, ix, _, cx| render_card(&cat_models[ix], cx),
-                    )
-                    .into_any_element()
+                    // Launch instructions need more room than a fixed-height virtual row.
+                    let (decisions, rows): (Vec<_>, Vec<_>) =
+                        cat_models.into_iter().partition(|m| m.is_external_decision);
+                    col()
+                        .children(decisions.iter().map(|m| render_card(m, cx)))
+                        .child(render_virtual_rows(
+                            "models-virtual-list",
+                            rows.len(),
+                            if narrow_320 { 384.0 } else { 280.0 },
+                            380.0,
+                            &models_scroll,
+                            cx,
+                            move |_, ix, _, cx| render_card(&rows[ix], cx),
+                        ))
+                        .into_any_element()
                 } else {
                     col()
                         .children(cat_models.iter().map(|model| render_card(model, cx)))
@@ -755,13 +817,14 @@ impl WorkspaceWindow {
                 "studio-staged-decision-group",
                 vec![row_sub(
                     "Staged Decision Model (NVIDIA Nemotron-3.5-Decision-8B-NVFP4 · Backend-Dependent)",
-                    if nemotron_installed {
-                        "Weights detected on disk. Stored preference is enabled for staged local \
-                         triage when a compatible local runner loads this model."
-                    } else {
-                        "Not installed on disk (preference only — no staged decision model is \
-                         running until Nemotron-3.5-Decision-8B is installed)."
-                    },
+                    format!(
+                        "{} Staged decisions require an NVIDIA Blackwell GPU via vLLM or SGLang serving /v1/systemone.",
+                        pick(
+                            nemotron_installed,
+                            "Weights detected on disk.",
+                            "Weights are not staged on disk."
+                        )
+                    ),
                     toggle(
                         "staged-decision-toggle",
                         pick(staged_decision, "Disable Preference", "Enable Preference"),
@@ -3100,6 +3163,60 @@ fn render_recommended_model_card(
     })
 }
 
+fn render_high_ram_abliterated_mlx_card(
+    all_models: &[LocalModelEntry],
+    host_ram_gib: u32,
+    best_abliterated_id: Option<&str>,
+    cx: &mut Context<WorkspaceWindow>,
+) -> Option<Stateful<Div>> {
+    let mut tiers = all_models
+        .iter()
+        .filter(|m| is_orcarouter_abliterated_mlx(&m.id))
+        .peekable();
+    let first = *tiers.peek()?;
+    let card = model_card(
+        "local-models-high-ram-abliterated-card",
+        "DeepSeek V4.1 Flash 1214 Abliterated (MLX · 256 GB+ Mac)",
+        "Opt-in abliterated 763B MLX (MIT · gated Hugging Face access). Serve externally via \
+         Lazarus-931/mlx-vlm@wip/deepseek-v41-support (mtp.* DSpark blocks discarded; \
+         peak RAM and tok/s unmeasured; refusal guardrails reduced).",
+        cx,
+    )
+    .children(tiers.map(|m| {
+        let fit = if host_ram_gib < m.min_ram_gib {
+            format!("Needs {} GB RAM", m.min_ram_gib)
+        } else {
+            pick(
+                best_abliterated_id == Some(m.id.as_str()),
+                "Best fit",
+                "Fits RAM",
+            )
+            .into()
+        };
+        let line = format!(
+            "{} · {:.1} GB download · {fit}",
+            m.display_name, m.download_gb
+        );
+        quiet_value(line, cx)
+    }))
+    .child(render_wrapped_url_row(
+        "models-high-ram-mlx-url",
+        "Gated Hugging Face repository",
+        &first.download_url,
+        cx,
+    ));
+    Some(card.child(act_btn(
+        "models-open-uncensored-tab",
+        "Show in Uncensored / Abliterated",
+        Btn::Ghost,
+        cx.listener(|this, _, _, cx| {
+            this.update_local_ui(cx, |s| {
+                s.model_category = ModelCategoryTab::UncensoredAbliterated
+            })
+        }),
+    )))
+}
+
 fn render_swarm_p2p_confirm_card(
     target: &PendingSwarmTarget,
     downloads: SwarmDownloads,
@@ -3822,7 +3939,7 @@ fn model_download_button(
     let is_downloading = active.is_some();
     let is_cancelling = active.is_some_and(|a| a.cancelling);
     let label = if m.installed {
-        "Installed"
+        pick(m.is_external_decision, "Staged on disk", "Installed")
     } else if is_cancelling {
         "Cancelling…"
     } else if is_downloading {
@@ -3877,10 +3994,11 @@ fn model_requirements(model: &LocalModelEntry) -> String {
 
 fn render_model_row_card(
     m: &LocalModelEntry,
-    host_ram_gib: u32,
+    (host_ram_gib, is_best_fit): (u32, bool),
     active_download: Option<&ActiveDownloadView>,
     selected_model_id: Option<&str>,
     observed: &BTreeMap<String, cloak_core::models::InstalledModelStatus>,
+    models_dir: &Path,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Stateful<Div> {
     let can_delete_curated = m
@@ -3892,14 +4010,28 @@ fn render_model_row_card(
     let fits = host_ram_gib >= m.min_ram_gib;
     let row_active =
         active_download.filter(|a| a.matches_model(&m.id, m.pinned_catalog_id.as_deref()));
-    let context = format_thousands(m.context_tokens as u64);
-    let fit = pick(fits, "Fits RAM", "Exceeds host RAM");
-    let mut meta = format!("{} · {context} ctx · {fit}", model_requirements(m));
+    let can_select = m.installed && m.chat_runnable && !m.is_external_decision;
+    let mut meta = model_requirements(m);
+    if m.context_tokens > 0 {
+        let context = format_thousands(m.context_tokens as u64);
+        meta.push_str(&format!(" · {context} ctx"));
+    }
+    let opt_in_tag = m
+        .opt_in_large
+        .then(|| format!("{} GB+ Opt-in", m.min_ram_gib.max(64)));
+    let highlight = is_best_fit
+        .then_some("Best fit")
+        .or(m.highlight_tag.as_deref())
+        .filter(|tag| !m.is_external_decision || !tag.contains("Decision"));
     for tag in [
+        Some(pick(fits, "Fits RAM", "Exceeds host RAM")),
         m.supports_vision.then_some("Vision"),
         m.supports_tools.then_some("Tools"),
-        m.opt_in_large.then_some("64 GB+ Opt-in"),
-        m.highlight_tag.as_deref(),
+        opt_in_tag.as_deref().filter(|tag| Some(*tag) != highlight),
+        m.is_external_decision.then_some("Decision · /v1/systemone"),
+        (m.supports_unfiltered_lora && m.category != ModelCategoryTab::UncensoredAbliterated)
+            .then_some("Optional Unfiltered LoRA"),
+        highlight,
     ]
     .into_iter()
     .flatten()
@@ -3911,7 +4043,7 @@ fn render_model_row_card(
     let actions = h_flex()
         .flex_shrink_0()
         .gap_1p5()
-        .when(m.installed, |bar| {
+        .when(can_select, |bar| {
             let model_id = m.id.clone();
             let chat_id = m.pinned_catalog_id.clone().unwrap_or_else(|| m.id.clone());
             let name = m.display_name.clone();
@@ -3983,6 +4115,12 @@ fn render_model_row_card(
         )
         .children(model_download_details(m, row_active, cx))
         .child(quiet_value(end_truncate(&m.summary, 180), cx))
+        .when(
+            m.category == ModelCategoryTab::UncensoredAbliterated
+                && m.pinned_catalog_id.is_none()
+                && !m.evidence.is_empty(),
+            |el| el.child(quiet_value(end_truncate(&m.evidence, 220), cx)),
+        )
         .child(render_wrapped_url_row(
             format!("model-url-{}", m.id),
             &format!(
@@ -3994,11 +4132,47 @@ fn render_model_row_card(
             &m.download_url,
             cx,
         ))
+        .when(m.is_external_decision, |el| {
+            let (vllm, sglang) = external_decision_launch_commands(m, models_dir);
+            let commands = [("vLLM", vllm), ("SGLang", sglang)];
+            el.child(banner(
+                NoticeTone::Neutral,
+                "NVIDIA Blackwell GPU · vLLM / SGLang · /v1/systemone",
+                "Not runnable in bundled llama.cpp or Apple Silicon vMLX. Stage weights here or \
+                 run vLLM / SGLang on a Blackwell host; Cloak auto-discovers loopback \
+                 /v1/systemone on ports 8000 and 30000.",
+                cx,
+            ))
+            .children(commands.into_iter().map(|(runtime, cmd)| {
+                let id = format!("model-launch-{}-{runtime}", m.id);
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(selectable_mono(id.clone(), cmd.clone(), cx).flex_1())
+                    .child(act_btn(
+                        format!("copy-{id}"),
+                        "Copy",
+                        Btn::Ghost,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
+                            this.set_local_status_notice(
+                                format!("Copied {runtime} launch command."),
+                                cx,
+                            );
+                        }),
+                    ))
+            }))
+        })
         .when(m.opt_in_large && !fits, |el| {
             el.child(banner(
                 NoticeTone::Neutral,
                 format!("Opt-in large model (requires >= {} GB RAM)", m.min_ram_gib),
-                "SSD-streamed Engram / large MoE model stays strictly opt-in.",
+                pick(
+                    m.working_memory_gb < m.download_gb,
+                    "SSD-streamed Engram / large MoE model stays strictly opt-in.",
+                    "Large opt-in model — verify unified RAM and free disk before downloading.",
+                ),
                 cx,
             ))
         })

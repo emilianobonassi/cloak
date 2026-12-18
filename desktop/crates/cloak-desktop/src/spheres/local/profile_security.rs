@@ -1,4 +1,4 @@
-//! Pillar 5 (`inbox`, `memory_projects`), Pillar 6 (`secrets_broker` + nested offline Local PQC
+//! Pillar 5 (`inbox`, `memory_projects`), Pillar 6 (`secrets_broker` + Local PQC
 //! Audit), and Pillar 7 (`datasets`, `archive` + PRD §11.2 Legacy Chat History Continuity,
 //! `local_access`, `overview`) renderers.
 
@@ -11,8 +11,8 @@ use crate::spheres::local::break_ui::{
     snapshots_for_mode,
 };
 use crate::spheres::local::catalog::{
-    CategorizedOfflinePack, LocalPqcAuditReport, OfflinePackGroup, build_categorized_offline_packs,
-    build_local_model_catalog, detect_host_hardware, friendly_os_name, run_offline_local_pqc_audit,
+    CategorizedOfflinePack, OfflinePackGroup, build_categorized_offline_packs,
+    build_local_model_catalog, detect_host_hardware, friendly_os_name,
 };
 use crate::spheres::local::content_tools::read_input_raw;
 use crate::spheres::local::registry::{
@@ -20,10 +20,14 @@ use crate::spheres::local::registry::{
     render_inline_mode_switch_bar, render_virtual_or_empty, render_virtual_rows,
     render_wrapped_url_row, vrow_line,
 };
-use crate::spheres::local::state::local_ui_entity;
+use crate::spheres::local::state::{LocalUiState, local_ui_entity};
 use crate::spheres::settings::SettingsAnchor;
+use crate::state::AppSession;
 use crate::workspace::WorkspaceWindow;
 use cloak_core::knowledge_history::{KnowledgeHistoryStore, KnowledgeSnapshotKind};
+use cloak_core::pqc_audit::{
+    self, PqcAuditMode, PqcCookbookEntry, PqcFinding, PqcStatus, PqcTlsProbeRequest,
+};
 use cloak_core::private_inbox::{
     PrivateInboxItem, PrivateInboxSource, PrivateInboxStatus, PrivateInboxStore,
     is_refused_secret_file, safe_library_slug,
@@ -40,17 +44,19 @@ use cloak_ui_kit::{
     BreakUiMode, Btn, NoticeTone, PrivacyBadgeTone, act_btn, action_group, action_row, banner, btn,
     btn_pair, choice_btn, col, end_truncate, format_bytes, grouped_rows, header_bar, human_plural,
     input_bar, inset_text_box, kv_sub, metrics_rows, middle_truncate, page_header, pick,
-    quiet_value, row_sub, row_wrap, section_card, section_sub, selectable_mono, wrap_bar,
+    quiet_value, row_sub, row_wrap, section_card, section_sub, selectable_mono, toggle_btn,
+    wrap_bar,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, h_flex,
+    ActiveTheme as _,
+    button::Button,
+    h_flex,
     input::{Input, InputState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use uuid::Uuid;
 
 fn profile_page(
@@ -761,12 +767,17 @@ impl WorkspaceWindow {
         }
         let ui = ui_ent.read(cx);
         let busy = ui.secrets_broker_busy;
-        let pqc_running = ui.pqc_audit_running;
-        let pqc_scroll = ui.pqc_scroll.clone();
-        let pqc_report = pqc_report_for_mode(ui.pqc_audit_report.clone(), self.break_ui_mode(cx));
         let broker = ui.secrets_broker_snapshot.as_ref();
         let running = !sess.locked && broker.is_some_and(|s| s.is_running);
         let preview = self.is_any_break_ui_active(cx);
+        let pqc_running = ui.pqc_audit_running;
+        let scan_disabled = pqc_running || sess.locked || preview;
+        let scan_label = pick(caps.os == "macos", "Scan This Mac", "Scan This Device");
+        let live_probe = render_pqc_live_probe(ui, &sess, preview, cx);
+        let cookbook = ui
+            .pqc_selected_cookbook
+            .as_deref()
+            .and_then(pqc_audit::lookup_cookbook);
         let git_only = broker.is_some_and(|s| s.git_signing_only);
         let blocked_start_reason = if sess.locked {
             Some("Session is locked. Broker sockets are stopped and approvals revoked.")
@@ -870,7 +881,7 @@ impl WorkspaceWindow {
             "local-secrets-broker-page",
             "Secrets & SSH Broker",
             "Real owner-only local sockets (secrets.sock + agent.sock) with OS owner \
-             presence approval, hostbound SSH verification, and nested offline Local PQC Audit.",
+             presence approval, hostbound SSH verification, and post-quantum readiness checks.",
             Some(broker_actions),
             cx,
         )
@@ -974,25 +985,35 @@ impl WorkspaceWindow {
             )
         })
         .child(header_bar(
-            "Local PQC Audit (Offline-First)",
+            "Post-Quantum Readiness",
             Some(
-                "Scans local SSH public keys, ~/.ssh/config hybrid KEX, and local AEAD \
-                     storage with zero network egress."
+                "Checks SSH, OpenSSL, CLI tools, and project folders offline. Read-only and sends nothing."
                     .into(),
             ),
             Some(
-                btn(
-                    "local-pqc-audit-run",
-                    pick(pqc_running, "Auditing…", "Run Offline PQC Audit"),
-                    Btn::Primary,
-                    pqc_running || sess.locked || preview,
-                    cx.listener(|this, _, _, cx| this.trigger_offline_pqc_audit(cx)),
+                btn_pair(
+                    btn(
+                        "local-pqc-audit-run",
+                        pick(pqc_running, "Scanning…", scan_label),
+                        Btn::Primary,
+                        scan_disabled,
+                        cx.listener(|this, _, _, cx| this.trigger_offline_pqc_audit(cx)),
+                    ),
+                    btn(
+                        "local-pqc-audit-folder",
+                        "Scan Folder…",
+                        Btn::Ghost,
+                        scan_disabled,
+                        cx.listener(|this, _, _, cx| this.trigger_offline_pqc_repo_scan(cx)),
+                    ),
                 )
                 .into_any_element(),
             ),
             cx,
         ))
-        .child(render_pqc_report(pqc_report, narrow_320, &pqc_scroll, cx))
+        .child(render_pqc_report(&ui_ent, self.break_ui_mode(cx), caps.os, narrow_320, cx))
+        .when_some(cookbook, |el, cb| el.child(render_pqc_cookbook(cb, cx)))
+        .child(live_probe)
     }
 
     pub(crate) fn render_local_datasets_page(
@@ -1515,18 +1536,59 @@ impl WorkspaceWindow {
     }
 
     pub(crate) fn trigger_offline_pqc_audit(&mut self, cx: &mut Context<Self>) {
+        if let Some(expected_svc_gen) = self.local_action_generation(cx) {
+            self.start_offline_pqc_scan(None, expected_svc_gen, cx);
+        }
+    }
+
+    fn trigger_offline_pqc_repo_scan(&mut self, cx: &mut Context<Self>) {
         let Some(expected_svc_gen) = self.local_action_generation(cx) else {
             return;
         };
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose folder to audit offline".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(mut paths))) = picker.await else {
+                return;
+            };
+            let Some(path) = paths.pop() else {
+                return;
+            };
+            let _ = weak.update(cx, |this, cx| {
+                if this.local_action_generation(cx) == Some(expected_svc_gen) {
+                    this.start_offline_pqc_scan(Some(path), expected_svc_gen, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_offline_pqc_scan(
+        &self,
+        folder: Option<PathBuf>,
+        expected_svc_gen: u64,
+        cx: &mut Context<Self>,
+    ) {
         let captured_gen = local_ui_entity(&self.window_id, cx).update(cx, |s, cx| {
             s.pqc_audit_gen = s.pqc_audit_gen.saturating_add(1);
             s.pqc_audit_running = true;
+            s.pqc_audit_error = None;
             cx.notify();
             s.pqc_audit_gen
         });
+        cx.notify();
         cx.spawn(async move |weak, cx| {
-            let report = cx
-                .background_spawn(async { run_offline_local_pqc_audit() })
+            let result = cx
+                .background_spawn(async move {
+                    match folder {
+                        Some(path) => pqc_audit::scan_repo(&path),
+                        None => Ok(pqc_audit::scan_machine()),
+                    }
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let allowed = this.local_unlocked_generation(cx) == Some(expected_svc_gen);
@@ -1536,11 +1598,91 @@ impl WorkspaceWindow {
                     }
                     s.pqc_audit_running = false;
                     if allowed {
-                        s.pqc_audit_report = Some(report);
-                        s.status_notice = Some(
-                            "Offline Local PQC Audit complete (0 outbound network requests)."
-                                .into(),
-                        );
+                        match result {
+                            Ok(report) => {
+                                s.pqc_audit_report = Some(report);
+                                s.pqc_audit_error = None;
+                                s.status_notice = Some(
+                                    "Offline Post-Quantum Audit complete (0 bytes sent).".into(),
+                                );
+                            }
+                            Err(err) => s.pqc_audit_error = Some(err.to_string()),
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_pqc_tls_probe(&mut self, cx: &mut Context<Self>) {
+        let Some(expected_svc_gen) = self.local_action_generation(cx) else {
+            return;
+        };
+        let Ok(live) = self.service.snapshot() else {
+            return;
+        };
+        let ui_ent = local_ui_entity(&self.window_id, cx);
+        let ui = ui_ent.read(cx);
+        let host = read_input_raw(&ui.pqc_probe_host_input, cx)
+            .trim()
+            .to_owned();
+        if host.is_empty() {
+            self.update_local_ui(cx, |s| {
+                s.pqc_probe_result = None;
+                s.pqc_probe_error = Some("Enter a plain public domain such as example.com.".into());
+            });
+            return;
+        }
+        let expected_profile = live.security_profile;
+        let expected_offline = live.offline_session_enforced;
+        let expected_epoch = live.policy_epoch;
+        let expected_tor = expected_profile == SecurityProfile::AnonCloud || ui.pqc_probe_via_tor;
+        let tor_available = live.tor_available;
+        let captured_gen = ui_ent.update(cx, |s, cx| {
+            s.invalidate_pqc_probe();
+            s.pqc_probe_running = true;
+            cx.notify();
+            s.pqc_probe_gen
+        });
+        cx.notify();
+        let svc = self.service.clone();
+        cx.spawn(async move |weak, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let tor_socks_proxy = expected_tor
+                        .then(|| svc.discover_managed_tor_endpoint(tor_available))
+                        .flatten();
+                    let req = PqcTlsProbeRequest {
+                        host,
+                        port: Some(443),
+                        security_profile: expected_profile,
+                        offline_session_enforced: expected_offline,
+                        via_tor: expected_tor,
+                        tor_socks_proxy,
+                    };
+                    pqc_audit::probe_tls_endpoint(&req).map_err(|err| err.to_string())
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let allowed = this.local_unlocked_generation(cx) == Some(expected_svc_gen)
+                    && this.service.snapshot().is_ok_and(|now| {
+                        now.security_profile == expected_profile
+                            && now.offline_session_enforced == expected_offline
+                            && now.policy_epoch == expected_epoch
+                    });
+                this.update_local_ui(cx, |s| {
+                    if s.pqc_probe_gen != captured_gen {
+                        return;
+                    }
+                    s.pqc_probe_running = false;
+                    let via_tor =
+                        expected_profile == SecurityProfile::AnonCloud || s.pqc_probe_via_tor;
+                    if allowed && via_tor == expected_tor {
+                        match result {
+                            Ok(res) => s.pqc_probe_result = Some(res),
+                            Err(err) => s.pqc_probe_error = Some(err),
+                        }
                     }
                 });
             });
@@ -1710,72 +1852,344 @@ fn render_inbox_row(
     )
 }
 
+fn pqc_copy_btn(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    command: String,
+    cx: &Context<WorkspaceWindow>,
+) -> Button {
+    act_btn(
+        id,
+        label,
+        Btn::Ghost,
+        cx.listener(move |this, _, _, cx| {
+            this.copy_with_local_notice(command.clone(), "Copied verification command.".into(), cx);
+        }),
+    )
+}
+
+fn pqc_status(status: PqcStatus) -> (&'static str, PrivacyBadgeTone) {
+    match status {
+        PqcStatus::UpgradeRecommended => ("Upgrade", PrivacyBadgeTone::Caution),
+        PqcStatus::ManualCheck => ("Check", PrivacyBadgeTone::Neutral),
+        PqcStatus::QuantumReady => ("Ready", PrivacyBadgeTone::LocalOnly),
+    }
+}
+
+fn pqc_actions(f: &PqcFinding, compact: bool, cx: &Context<WorkspaceWindow>) -> Div {
+    let (label, tone) = pqc_status(f.status);
+    let tech = f.cookbook_id.clone();
+    row_wrap()
+        .child(local_boundary_pill(label, tone, cx))
+        .when(!f.verify_command.is_empty(), |row| {
+            row.child(pqc_copy_btn(
+                format!("local-pqc-copy-{}", f.id),
+                pick(compact, "Copy", "Copy verify"),
+                f.verify_command.clone(),
+                cx,
+            ))
+        })
+        .child(act_btn(
+            format!("local-pqc-guide-{}", f.id),
+            "Guide",
+            Btn::Ghost,
+            cx.listener(move |this, _, _, cx| {
+                this.update_local_ui(cx, |s| {
+                    s.pqc_selected_cookbook =
+                        (s.pqc_selected_cookbook.as_ref() != Some(&tech)).then(|| tech.clone());
+                });
+            }),
+        ))
+}
+
 fn render_pqc_report(
-    pqc_report: Option<LocalPqcAuditReport>,
+    ui_ent: &Entity<LocalUiState>,
+    mode: BreakUiMode,
+    os: &str,
     narrow_320: bool,
-    pqc_scroll: &gpui_kit::component::VirtualListScrollHandle,
     cx: &mut Context<WorkspaceWindow>,
-) -> AnyElement {
-    let Some(rep) = pqc_report else {
-        return render_empty_state(
-            "pqc-audit-empty",
-            "No Local PQC Audit results",
-            "Click Run Offline PQC Audit above to inspect local SSH keys and storage cryptography offline.",
-            None,
-            cx,
-        )
-        .into_any_element();
+) -> Div {
+    let ui = ui_ent.read(cx);
+    let mut body = col().when_some(ui.pqc_audit_error.clone(), |el, err| {
+        el.child(banner(NoticeTone::ErrorRed, "Scan stopped", err, cx).id("local-pqc-error"))
+    });
+    let Some(rep) = pqc_report_for_mode(ui.pqc_audit_report.clone(), mode) else {
+        return if ui.pqc_audit_running {
+            body.child(quiet_value("Scanning locally (offline, read-only)…", cx))
+        } else {
+            body.child(render_empty_state(
+                "pqc-audit-empty",
+                "Not scanned yet",
+                "Audits run locally on this device and send nothing over the network.",
+                None,
+                cx,
+            ))
+        };
     };
-    let count = rep.findings.len();
-    let egress = pick(rep.zero_egress_verified, "0 bytes out", "External check");
-    let findings = Arc::new(rep.findings);
-    col()
-        .child(quiet_value(
-            format!(
-                "Audited at {} · Scanned {} · {} · {egress}",
-                rep.audited_at,
-                middle_truncate(&rep.ssh_dir_scanned, 48),
-                human_plural(count, "check", "checks")
-            ),
+    let pqc_scroll = ui.pqc_scroll.clone();
+    let show_not_in_use = ui.pqc_show_not_in_use;
+    let target = if rep.mode == PqcAuditMode::OfflineMachine {
+        pick(os == "macos", "This Mac", "This Device")
+    } else {
+        rep.target_label.as_str()
+    };
+    let summary = &rep.summary;
+    let mut details = vec![target.to_owned(), rep.platform];
+    for (n, singular, plural) in [
+        (summary.files_scanned, "file scanned", "files scanned"),
+        (
+            summary.symlinks_skipped,
+            "symlink skipped",
+            "symlinks skipped",
+        ),
+    ] {
+        if n > 0 {
+            details.push(human_plural(n, singular, plural));
+        }
+    }
+    details.push(format!("{} bytes sent", summary.bytes_sent));
+    let metrics = [
+        (
+            "Needs Upgrade",
+            summary.upgrade_recommended,
+            "Classical defaults or pins",
+        ),
+        (
+            "Manual Check",
+            summary.manual_check,
+            "Review version or vendor",
+        ),
+        (
+            "Quantum-Ready",
+            summary.quantum_ready,
+            "Hybrid ML-KEM capable",
+        ),
+    ];
+    body = body
+        .child(metrics_rows(
+            metrics.map(|(title, count, detail)| (title, count.to_string(), detail)),
             cx,
         ))
-        .child(if count > 8 {
-            render_virtual_rows(
-                "local-pqc-virtual",
-                count,
-                if narrow_320 { 114.0 } else { 84.0 },
-                300.0,
-                pqc_scroll,
-                cx,
-                move |_this, ix, _win, cx| {
-                    let f = &findings[ix];
-                    vrow_line(
-                        format!("pqc-row-{}", f.id),
-                        format!("{} · {}", f.area, f.status),
-                        format!("{} — {}", f.summary, f.remediation),
-                        quiet_value(f.status, cx),
-                        cx,
-                    )
-                },
-            )
-            .into_any_element()
-        } else {
-            let rows = findings.iter().map(|f| {
-                let tone = if f.status == "Ready" {
-                    PrivacyBadgeTone::LocalOnly
-                } else {
-                    PrivacyBadgeTone::Caution
-                };
-                row_sub(
-                    format!("{} · {}", f.area, f.status),
-                    format!("{} — {}", f.summary, f.remediation),
-                    local_boundary_pill(f.status, tone, cx),
+        .child(quiet_value(details.join(" · "), cx));
+
+    let count = rep.findings.len();
+    let row = move |f: &PqcFinding, cx: &Context<WorkspaceWindow>| {
+        let mut title = f.title.clone();
+        if f.owner == "vendor" {
+            title.push_str(" · Vendor-managed");
+        }
+        let subtitle = format!("{} — {}", f.evidence, f.summary);
+        (title, subtitle, pqc_actions(f, count > 8, cx))
+    };
+    if count == 0 {
+        body = body.child(quiet_value(
+            format!("No cryptographic findings detected in {target}."),
+            cx,
+        ));
+    } else if count > 8 {
+        body = body.child(render_virtual_rows(
+            "local-pqc-virtual",
+            count,
+            if narrow_320 { 118.0 } else { 86.0 },
+            320.0,
+            &pqc_scroll,
+            cx,
+            move |_, ix, _, cx| {
+                let f = &rep.findings[ix];
+                let (title, subtitle, actions) = row(f, cx);
+                // Grouped actions live in the More menu, so keep the status visible here too.
+                let (label, _) = pqc_status(f.status);
+                vrow_line(
+                    format!("pqc-row-{}", f.id),
+                    format!("{label} · {title}"),
+                    subtitle,
+                    actions,
                     cx,
                 )
-            });
-            grouped_rows("local-pqc-findings-group", rows, cx).into_any_element()
-        })
-        .into_any_element()
+            },
+        ));
+    } else {
+        let rows = rep.findings.iter().map(|f| {
+            let (title, subtitle, actions) = row(f, cx);
+            row_sub(title, subtitle, actions, cx)
+        });
+        body = body.child(grouped_rows("local-pqc-findings-group", rows, cx));
+    }
+    if !rep.not_in_use.is_empty() {
+        body = body.child(toggle_btn(
+            "local-pqc-not-in-use",
+            "Not installed",
+            show_not_in_use,
+            cx.listener(|this, _, _, cx| {
+                this.update_local_ui(cx, |s| s.pqc_show_not_in_use = !s.pqc_show_not_in_use);
+            }),
+        ));
+        if show_not_in_use {
+            body = body.child(quiet_value(rep.not_in_use.join(" · "), cx));
+        }
+    }
+    let (url, license) = pqc_audit::catalog_attribution();
+    body.children(rep.notes.into_iter().map(|note| quiet_value(note, cx)))
+        .child(render_wrapped_url_row(
+            "local-pqc-attribution",
+            &format!("Inspired by ({license} License)"),
+            url,
+            cx,
+        ))
+}
+
+fn render_pqc_cookbook(cb: PqcCookbookEntry, cx: &mut Context<WorkspaceWindow>) -> Stateful<Div> {
+    let subtitle = format!(
+        "Read-only guide · {} -> {}",
+        cb.problem_algorithm, cb.solution_algorithm
+    );
+    let mut card = section_card(
+        "local-pqc-cookbook-card",
+        cb.title,
+        Some(subtitle.into()),
+        cx,
+    )
+    .child(inset_text_box(cb.summary, false, cx))
+    .children(
+        cb.steps
+            .iter()
+            .enumerate()
+            .map(|(i, step)| quiet_value(format!("{}. {step}", i + 1), cx)),
+    );
+    if !cb.verify_command.is_empty() {
+        card = card
+            .child(selectable_mono(
+                "local-pqc-cookbook-cmd",
+                cb.verify_command.clone(),
+                cx,
+            ))
+            .child(pqc_copy_btn(
+                "local-pqc-cookbook-copy",
+                "Copy Verify Command",
+                cb.verify_command,
+                cx,
+            ));
+    }
+    for note in cb.quiet_failures {
+        card = card.child(quiet_value(format!("Watch out: {note}"), cx));
+    }
+    for (i, url) in cb.sources.iter().enumerate() {
+        card = card.child(render_wrapped_url_row(
+            format!("local-pqc-source-{i}"),
+            "Source",
+            url,
+            cx,
+        ));
+    }
+    card.child(act_btn(
+        "local-pqc-cookbook-close",
+        "Close",
+        Btn::Ghost,
+        cx.listener(|this, _, _, cx| {
+            this.update_local_ui(cx, |s| s.pqc_selected_cookbook = None);
+        }),
+    ))
+}
+
+fn render_pqc_live_probe(
+    ui: &LocalUiState,
+    sess: &AppSession,
+    preview: bool,
+    cx: &Context<WorkspaceWindow>,
+) -> Div {
+    let expanded = ui.pqc_show_live_probe;
+    let body = col().child(toggle_btn(
+        "local-pqc-show-probe",
+        pick(
+            expanded,
+            "Hide Live Website Check (TLS)",
+            "Optional: Check a Live Website (TLS)",
+        ),
+        expanded,
+        cx.listener(|this, _, _, cx| {
+            this.update_local_ui(cx, |s| s.pqc_show_live_probe = !s.pqc_show_live_probe);
+        }),
+    ));
+    if !expanded {
+        return body;
+    }
+    let tor_required = sess.security_profile == SecurityProfile::AnonCloud;
+    let blocked = if sess.locked {
+        Some("Unlock Cloak to check a live website.")
+    } else if sess.offline_session_enforced {
+        Some("Disabled while Offline Session is active.")
+    } else if sess.security_profile == SecurityProfile::LocalOnly {
+        Some("Disabled in Local only mode. Offline device and folder audits remain available.")
+    } else if tor_required && !sess.tor_available {
+        Some("Start Tor first to check a live website in Anonymous cloud mode.")
+    } else {
+        None
+    };
+    if let Some(reason) = blocked {
+        return body.child(banner(
+            NoticeTone::Neutral,
+            "Live Website Check Unavailable",
+            reason,
+            cx,
+        ));
+    }
+    let check_btn = btn(
+        "local-pqc-probe-run",
+        pick(ui.pqc_probe_running, "Checking…", "Check Endpoint"),
+        Btn::Primary,
+        ui.pqc_probe_running || sess.locked || preview,
+        cx.listener(|this, _, _, cx| this.trigger_pqc_tls_probe(cx)),
+    );
+    let route = if tor_required {
+        row_wrap().child(local_boundary_pill(
+            "Tor required",
+            PrivacyBadgeTone::AnonymousTor,
+            cx,
+        ))
+    } else {
+        row_wrap().child(toggle_btn(
+            "local-pqc-probe-tor",
+            pick(
+                ui.pqc_probe_via_tor,
+                "Route via Tor: ON",
+                "Route via Tor: OFF",
+            ),
+            ui.pqc_probe_via_tor,
+            cx.listener(|this, _, _, cx| {
+                this.update_local_ui(cx, |s| {
+                    s.pqc_probe_via_tor = !s.pqc_probe_via_tor;
+                    s.invalidate_pqc_probe();
+                });
+            }),
+        ))
+    };
+    body.child(input_bar(
+        "local-pqc-probe-bar",
+        ui.pqc_probe_host_input.as_ref(),
+        check_btn,
+    ))
+    .child(route)
+    .child(quiet_value(
+        "Tests whether a public HTTPS host negotiates TLS 1.3 hybrid X25519MLKEM768. \
+             Private and loopback addresses are blocked.",
+        cx,
+    ))
+    .when_some(ui.pqc_probe_error.clone(), |el, err| {
+        el.child(banner(
+            NoticeTone::ErrorRed,
+            "Endpoint check failed",
+            err,
+            cx,
+        ))
+    })
+    .when_some(ui.pqc_probe_result.as_ref(), |el, res| {
+        el.child(row_sub(
+            format!("{}:{} · {}", res.host, res.port, res.route_label),
+            res.summary.clone(),
+            pqc_actions(&res.finding, false, cx),
+            cx,
+        ))
+    })
 }
 
 fn pack_title(pack: &CategorizedOfflinePack, name: &str, detail: &str) -> String {

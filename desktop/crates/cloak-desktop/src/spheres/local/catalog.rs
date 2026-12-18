@@ -1,12 +1,12 @@
-//! Local Models 4-category catalog (`cloak-core`), hardware-matched recommendations,
-//! categorized Offline Packs, and offline-first Local PQC Audit.
+//! Local Models catalog (`cloak-core`), hardware-matched recommendations,
+//! and categorized Offline Packs.
 
 use crate::runtime_packs::{
     PackCardMeta, RELEASES_FALLBACK_URL, RuntimePackGroup, RuntimePackStatus,
     catalog as runtime_pack_catalog,
 };
 use cloak_core::models::{
-    CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus, ModelRole,
+    CatalogCategory, CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus,
     OFFLINE_DATASETS_JSON, TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib,
     load_curated_catalog,
 };
@@ -14,12 +14,11 @@ use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     ExecutionBackendDescriptor, ExecutionHostBackendKind, current_host_has_execution_backend,
 };
 use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry, OfflinePackStatus};
-use cloak_ui_kit::{format_bytes, human_plural, pick};
+use cloak_ui_kit::{format_bytes, pick};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum ModelCategoryTab {
@@ -28,6 +27,19 @@ pub(crate) enum ModelCategoryTab {
     EverydayAgentic,
     SmarterSlower,
     Scientific,
+    UncensoredAbliterated,
+}
+
+impl From<CatalogCategory> for ModelCategoryTab {
+    fn from(category: CatalogCategory) -> Self {
+        match category {
+            CatalogCategory::FastDecisions => Self::FastDecisions,
+            CatalogCategory::EverydayAgentic => Self::EverydayAgentic,
+            CatalogCategory::SmarterSlower => Self::SmarterSlower,
+            CatalogCategory::Scientific => Self::Scientific,
+            CatalogCategory::UncensoredAbliterated => Self::UncensoredAbliterated,
+        }
+    }
 }
 
 impl ModelCategoryTab {
@@ -36,6 +48,7 @@ impl ModelCategoryTab {
         Self::EverydayAgentic,
         Self::SmarterSlower,
         Self::Scientific,
+        Self::UncensoredAbliterated,
     ];
 
     const fn meta(self) -> (&'static str, &'static str, &'static str) {
@@ -60,6 +73,12 @@ impl ModelCategoryTab {
                 "Scientific",
                 "Local protein ensembles, biomedical literature, and offline scientific analysis.",
             ),
+            Self::UncensoredAbliterated => (
+                "models-cat-uncensored-abliterated",
+                "Uncensored / Abliterated",
+                "Opt-in refusal-removed and abliterated models (plus built-in models with an \
+                 optional Unfiltered LoRA) for research and red-teaming.",
+            ),
         }
     }
 
@@ -71,6 +90,10 @@ impl ModelCategoryTab {
     }
     pub const fn subtitle(self) -> &'static str {
         self.meta().2
+    }
+
+    pub(super) fn chat_runnable(self, context_tokens: u32, is_external_decision: bool) -> bool {
+        !is_external_decision && (self != Self::Scientific || context_tokens > 0)
     }
 }
 
@@ -85,6 +108,7 @@ pub(crate) struct LocalModelEntry {
     pub download_url: String,
     pub license: String,
     pub summary: String,
+    pub evidence: String,
     pub download_gb: f64,
     pub working_memory_gb: f64,
     pub min_ram_gib: u32,
@@ -96,8 +120,37 @@ pub(crate) struct LocalModelEntry {
     pub opt_in_large: bool,
     pub supports_vision: bool,
     pub supports_tools: bool,
+    pub is_external_decision: bool,
+    pub chat_runnable: bool,
+    pub supports_unfiltered_lora: bool,
     pub recommended_for_host: bool,
     pub highlight_tag: Option<String>,
+}
+
+pub(crate) fn model_matches_category(entry: &LocalModelEntry, cat: ModelCategoryTab) -> bool {
+    entry.category == cat
+        || (cat == ModelCategoryTab::UncensoredAbliterated && entry.supports_unfiltered_lora)
+}
+
+pub(crate) fn external_decision_launch_commands(
+    entry: &LocalModelEntry,
+    models_dir: &Path,
+) -> (String, String) {
+    let mut target = if entry.installed {
+        models_dir
+            .join(entry.pinned_catalog_id.as_deref().unwrap_or(&entry.id))
+            .display()
+            .to_string()
+    } else {
+        entry.repo.clone()
+    };
+    if target.contains(char::is_whitespace) {
+        target = format!("\"{target}\"");
+    }
+    (
+        format!("vllm serve {target} --port 8000"),
+        format!("python3 -m sglang.launch_server --model-path {target} --port 30000"),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -105,6 +158,26 @@ pub(crate) struct HostHardwareSummary {
     pub ram_gib: u32,
     pub gpu_backend: String,
     pub os_label: String,
+}
+
+impl HostHardwareSummary {
+    pub(crate) fn is_apple_silicon(&self) -> bool {
+        self.os_label == "macOS (aarch64)"
+    }
+}
+
+pub(crate) const ORCAROUTER_ABLITERATED_PREFIX: &str = "deepseek-v41-flash-1214-abliterated-mlx-";
+
+pub(crate) fn is_orcarouter_abliterated_mlx(id: &str) -> bool {
+    id.starts_with(ORCAROUTER_ABLITERATED_PREFIX)
+}
+
+pub(crate) fn best_fit_orcarouter_mlx_id(hw: &HostHardwareSummary) -> Option<&'static str> {
+    match (hw.is_apple_silicon(), hw.ram_gib) {
+        (true, 512..) => Some("deepseek-v41-flash-1214-abliterated-mlx-4bit"),
+        (true, 256..512) => Some("deepseek-v41-flash-1214-abliterated-mlx-2bit"),
+        _ => None,
+    }
 }
 
 pub(crate) fn friendly_os_name(os: &str) -> &'static str {
@@ -135,6 +208,8 @@ pub(crate) fn detect_host_hardware() -> HostHardwareSummary {
 struct TestedModelCaps {
     images: bool,
     tools: bool,
+    #[serde(default)]
+    decision: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,7 +219,11 @@ struct RawTestedModel {
     built_in_model_name: Option<String>,
     name: String,
     role: String,
+    #[serde(default)]
+    catalog_category: Option<CatalogCategory>,
     used_for: String,
+    #[serde(default)]
+    evidence: String,
     repo: String,
     revision: String,
     license: String,
@@ -160,12 +239,30 @@ struct RawTestedModel {
     highlight_badge: Option<String>,
 }
 
-fn map_tested_role(id: &str, role: &str, min_ram: u32) -> ModelCategoryTab {
-    if role == "science" {
+pub(super) fn uses_external_decision_runtime(
+    id: &str,
+    engine: &str,
+    curated: Option<&CatalogModelSpec>,
+) -> bool {
+    let engine = engine.to_ascii_lowercase();
+    curated.is_some_and(CatalogModelSpec::is_external_decision_runtime)
+        || id == "nvidia-nemotron-3.5-decision-8b-nvfp4"
+        || engine.contains("vllm")
+        || engine.contains("sglang")
+}
+
+fn map_tested_role(id: &str, role: &str, _min_ram: u32) -> ModelCategoryTab {
+    let id = id.to_ascii_lowercase();
+    if id.contains("abliterated") || id.contains("uncensored") || id.contains("unbound") {
+        ModelCategoryTab::UncensoredAbliterated
+    } else if role == "science" {
         ModelCategoryTab::Scientific
-    } else if role == "fastSmall" || id.to_ascii_lowercase().contains("nemotron") {
+    } else if role == "fastSmall" || id.contains("nemotron-3.5-decision") {
         ModelCategoryTab::FastDecisions
-    } else if role == "codingTools" || role == "specialist" || min_ram >= 36 {
+    } else if id.contains("deepseek-v41-flash")
+        || id.contains("flash-next")
+        || id.contains("kolibri")
+    {
         ModelCategoryTab::SmarterSlower
     } else {
         ModelCategoryTab::EverydayAgentic
@@ -222,6 +319,9 @@ pub(crate) fn build_local_model_catalog(
 
     if let Ok(raw_list) = serde_json::from_str::<Vec<RawTestedModel>>(TESTED_LOCAL_MODELS_JSON) {
         for raw in raw_list {
+            if is_orcarouter_abliterated_mlx(&raw.id) && !hw.is_apple_silicon() {
+                continue;
+            }
             let manifest = raw.built_in_model_name.as_deref();
             let curated = curated_by_manifest
                 .get(raw.id.as_str())
@@ -235,8 +335,18 @@ pub(crate) fn build_local_model_catalog(
             seen_keys.insert(raw.id.clone());
             seen_keys.extend(raw.built_in_model_name);
             seen_keys.extend(pinned_catalog_id.clone());
+            let category = raw
+                .catalog_category
+                .map(ModelCategoryTab::from)
+                .unwrap_or_else(|| map_tested_role(&raw.id, &raw.role, raw.min_ram_gib));
+            let is_external_decision = raw.capabilities.decision
+                || uses_external_decision_runtime(&raw.id, &raw.engine, curated);
             entries.push(LocalModelEntry {
-                category: map_tested_role(&raw.id, &raw.role, raw.min_ram_gib),
+                category,
+                is_external_decision,
+                chat_runnable: category
+                    .chat_runnable(raw.tested_context_tokens, is_external_decision),
+                supports_unfiltered_lora: curated.is_some_and(|s| s.unfiltered_lora.is_some()),
                 opt_in_large: raw.min_ram_gib >= 64 || raw.download_gb >= 100.0,
                 id: raw.id,
                 display_name: raw.name,
@@ -246,6 +356,7 @@ pub(crate) fn build_local_model_catalog(
                 download_url,
                 license: raw.license,
                 summary: raw.used_for,
+                evidence: raw.evidence,
                 download_gb: raw.download_gb,
                 working_memory_gb: raw.working_memory_gb,
                 min_ram_gib: raw.min_ram_gib,
@@ -270,11 +381,9 @@ pub(crate) fn build_local_model_catalog(
         let (installed, has_partials, partial_bytes) =
             disk_flags(&spec.id, Some(&spec.manifest_name), Some(&spec.id));
         let min_ram = spec.memory_gib.ceil().max(4.0) as u32;
-        let category = match spec.role {
-            ModelRole::FastSmall => ModelCategoryTab::FastDecisions,
-            ModelRole::Everyday => ModelCategoryTab::EverydayAgentic,
-            ModelRole::CodingTools | ModelRole::MoreModels => ModelCategoryTab::SmarterSlower,
-        };
+        let category = ModelCategoryTab::from(spec.catalog_category);
+        let is_external_decision =
+            uses_external_decision_runtime(&spec.id, &spec.engine, Some(spec));
         let opt_in_large = spec.requires_engram_ssd_streaming() || min_ram >= 48;
         entries.push(LocalModelEntry {
             id: spec.id.clone(),
@@ -286,6 +395,7 @@ pub(crate) fn build_local_model_catalog(
             download_url: catalog_download_url(Some(spec), &spec.repo, &spec.revision),
             license: spec.license.clone(),
             summary: spec.summary.clone(),
+            evidence: String::new(),
             download_gb: (spec.total_bytes as f64) / 1_000_000_000.0,
             working_memory_gb: spec.memory_gib,
             min_ram_gib: min_ram,
@@ -297,19 +407,31 @@ pub(crate) fn build_local_model_catalog(
             opt_in_large,
             supports_vision: spec.has_mmproj,
             supports_tools: true,
+            is_external_decision,
+            chat_runnable: category.chat_runnable(spec.context_tokens, is_external_decision),
+            supports_unfiltered_lora: spec.unfiltered_lora.is_some(),
             recommended_for_host: false,
-            highlight_tag: opt_in_large.then(|| "64 GB+ Opt-in".into()),
+            highlight_tag: opt_in_large.then(|| format!("{} GB+ Opt-in", min_ram.max(64))),
         });
     }
 
-    let best_id = match hw.ram_gib {
-        32.. => "qwen4-35b-a3b-ud-q3",
-        16..32 => "inkling-mini-ora-2.6bpw",
-        12..16 => "nvidia-nemotron-3.5-decision-8b-nvfp4",
-        _ => "qwen35-4b-vmlx",
+    let priority: &[&str] = match hw.ram_gib {
+        32.. => &[
+            "qwen4-35b-a3b-ud-q3",
+            "inkling-mini-ora-2.6bpw",
+            "qwen35-4b-vmlx",
+        ],
+        16..32 => &["inkling-mini-ora-2.6bpw", "qwen35-4b-vmlx"],
+        _ => &["qwen35-4b-vmlx", "qwen35-4b", "qwen3-4b"],
     };
-    if let Some(e) = entries.iter_mut().find(|e| e.id == best_id) {
-        e.recommended_for_host = true;
+    for &id in priority {
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|e| e.id == id && e.chat_runnable && !e.is_external_decision)
+        {
+            entry.recommended_for_host = true;
+            break;
+        }
     }
     entries
 }
@@ -327,7 +449,10 @@ pub(crate) fn append_adopted_local_models(
         }
         let download_gb = (model.total_bytes as f64) / 1_000_000_000.0;
         let manifest = &model.manifest_name;
-        let summary = if model.runnable_on_host {
+        let is_external_decision =
+            uses_external_decision_runtime(&model.model_id, &model.engine, None);
+        let chat_runnable = model.runnable_on_host && !is_external_decision;
+        let summary = if chat_runnable {
             format!("Verified local/Swarm bundle ({manifest}) ready for on-device Local Chat.")
         } else {
             format!(
@@ -345,6 +470,7 @@ pub(crate) fn append_adopted_local_models(
             download_url: format!("local://{manifest}"),
             license: "Verified local / Swarm".into(),
             summary,
+            evidence: String::new(),
             download_gb,
             working_memory_gb: (download_gb * 1.2).max(1.0),
             min_ram_gib: 8,
@@ -360,6 +486,9 @@ pub(crate) fn append_adopted_local_models(
             opt_in_large: false,
             supports_vision: false,
             supports_tools: true,
+            is_external_decision,
+            chat_runnable,
+            supports_unfiltered_lora: false,
             recommended_for_host: false,
             highlight_tag: Some("Swarm / Local Adopted".into()),
         });
@@ -519,168 +648,6 @@ pub(crate) fn build_categorized_offline_packs(
     out
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct LocalPqcFinding {
-    pub id: String,
-    pub area: String,
-    pub status: &'static str,
-    pub summary: String,
-    pub remediation: String,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct LocalPqcAuditReport {
-    pub audited_at: String,
-    pub ssh_dir_scanned: String,
-    pub zero_egress_verified: bool,
-    pub findings: Vec<LocalPqcFinding>,
-}
-
-const MAX_PQC_AUDIT_FILE_BYTES: u64 = 64 * 1024;
-
-fn read_regular_file_capped(path: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PQC_AUDIT_FILE_BYTES {
-        return None;
-    }
-    let mut buf = String::with_capacity(meta.len() as usize);
-    File::open(path)
-        .ok()?
-        .take(MAX_PQC_AUDIT_FILE_BYTES)
-        .read_to_string(&mut buf)
-        .ok()?;
-    Some(buf)
-}
-
-pub(crate) fn ssh_config_has_active_pq_kex(raw_config: &str) -> bool {
-    raw_config.lines().any(|raw_line| {
-        let code = raw_line.split('#').next().unwrap_or("").trim();
-        let lower = code.to_ascii_lowercase();
-        lower
-            .strip_prefix("kexalgorithms")
-            .and_then(|s| s.strip_prefix([' ', '\t', '=']))
-            .is_some_and(|val| val.contains("mlkem768x25519") || val.contains("sntrup761x25519"))
-    })
-}
-
-pub(crate) fn run_offline_local_pqc_audit_in(ssh_dir: &Path) -> LocalPqcAuditReport {
-    let mut legacy_keys = Vec::new();
-    let mut modern_ed25519_keys = 0usize;
-    let mut skipped_symlinks = 0usize;
-
-    if let Ok(rd) = fs::read_dir(ssh_dir) {
-        for ent in rd.flatten().take(256) {
-            let p = ent.path();
-            if p.extension().and_then(|e| e.to_str()) != Some("pub") {
-                continue;
-            }
-            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
-                skipped_symlinks += 1;
-                continue;
-            }
-            let Some(raw) = read_regular_file_capped(&p) else {
-                continue;
-            };
-            let first = raw.split_whitespace().next().unwrap_or("");
-            if first.starts_with("ssh-rsa")
-                || first.starts_with("ssh-dss")
-                || first.starts_with("ecdsa-")
-            {
-                legacy_keys.push(ent.file_name().to_str().unwrap_or("key.pub").to_owned());
-            } else if first.starts_with("ssh-ed25519") || first.starts_with("sk-ssh-ed25519") {
-                modern_ed25519_keys += 1;
-            }
-        }
-    }
-
-    let mk =
-        |id: &str, area: &str, status: &'static str, summary: String, rem: &str| LocalPqcFinding {
-            id: id.into(),
-            area: area.into(),
-            status,
-            summary,
-            remediation: rem.into(),
-        };
-    let key_finding = if legacy_keys.is_empty() {
-        let sym = if skipped_symlinks > 0 {
-            format!(
-                " (skipped {} symlinked .pub file)",
-                human_plural(skipped_symlinks, "entry", "entries")
-            )
-        } else {
-            String::new()
-        };
-        mk(
-            "pqc-ssh-keys",
-            "SSH Public Keys",
-            "Ready",
-            format!(
-                "No legacy RSA/DSA/ECDSA .pub keys detected ({} found){sym}.",
-                human_plural(modern_ed25519_keys, "Ed25519 key", "Ed25519 keys")
-            ),
-            "Keep hostbound Ed25519 or hardware-backed FIDO2 keys for Git signing.",
-        )
-    } else {
-        mk(
-            "pqc-ssh-keys",
-            "SSH Public Keys",
-            "Review",
-            format!(
-                "Found {}: {}",
-                human_plural(legacy_keys.len(), "legacy key", "legacy keys"),
-                legacy_keys.join(", ")
-            ),
-            "Rotate legacy RSA/DSA/ECDSA keys to ssh-ed25519 and enable OpenSSH 9.9+ hybrid KEX (mlkem768x25519-sha256).",
-        )
-    };
-    let has_pq_kex = ssh_config_has_active_pq_kex(
-        &read_regular_file_capped(&ssh_dir.join("config")).unwrap_or_default(),
-    );
-    let findings = vec![
-        key_finding,
-        mk(
-            "pqc-ssh-kex",
-            "SSH Hybrid Key Exchange",
-            pick(has_pq_kex, "Ready", "Advisory"),
-            if has_pq_kex {
-                "~/.ssh/config actively configures post-quantum hybrid KEX.".into()
-            } else {
-                "No active KexAlgorithms hybrid PQ directive found in ~/.ssh/config (relies on OpenSSH default).".into()
-            },
-            "Add `KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com` for OpenSSH 9.9+.",
-        ),
-        mk(
-            "pqc-local-storage",
-            "Local Storage & KV Cache",
-            "Ready",
-            "XChaCha20-Poly1305 (256-bit) KV cache + AES-256-GCM .cloaklibrary v1 folder archives + SHA-256 digests.".into(),
-            "256-bit symmetric AEAD retains 128-bit post-quantum security margin under Grover's algorithm.",
-        ),
-        mk(
-            "pqc-cloud-tls",
-            "Hybrid PQ TLS Policy",
-            "Ready",
-            "X25519MLKEM768 hybrid TLS 1.3 enforced for supported attested cloud routes when Cloud is enabled.".into(),
-            "Audit ran 100% locally with zero outbound sockets.",
-        ),
-    ];
-
-    LocalPqcAuditReport {
-        audited_at: chrono::Utc::now().format("%H:%M:%S UTC").to_string(),
-        ssh_dir_scanned: ssh_dir.display().to_string(),
-        zero_egress_verified: true,
-        findings,
-    }
-}
-
-pub(crate) fn run_offline_local_pqc_audit() -> LocalPqcAuditReport {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    run_offline_local_pqc_audit_in(&home.join(".ssh"))
-}
-
 pub(crate) fn inspect_kv_cache_readonly(data_dir: &Path) -> (usize, u64) {
     let Ok(rd) =
         fs::read_dir(cloak_core::encrypted_kv_cache::EncryptedKvCache::default_dir(data_dir))
@@ -700,4 +667,176 @@ pub(crate) fn inspect_kv_cache_readonly(data_dir: &Path) -> (usize, u64) {
         }
     }
     (count, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ModelCategoryTab as C;
+
+    const NEMOTRON: &str = "nvidia-nemotron-3.5-decision-8b-nvfp4";
+    const APPLE_SILICON: &str = "macOS (aarch64)";
+    const MLX_4BIT: &str = "deepseek-v41-flash-1214-abliterated-mlx-4bit";
+    const MLX_3BIT: &str = "deepseek-v41-flash-1214-abliterated-mlx-3bit";
+    const MLX_2BIT: &str = "deepseek-v41-flash-1214-abliterated-mlx-2bit";
+
+    fn host(os_label: &str, ram_gib: u32) -> HostHardwareSummary {
+        HostHardwareSummary {
+            ram_gib,
+            gpu_backend: String::new(),
+            os_label: os_label.into(),
+        }
+    }
+
+    fn catalog(ram_gib: u32) -> Vec<LocalModelEntry> {
+        let hw = host(APPLE_SILICON, ram_gib);
+        build_local_model_catalog(&[], &BTreeMap::new(), &hw)
+    }
+
+    fn model<'a>(entries: &'a [LocalModelEntry], id: &str) -> &'a LocalModelEntry {
+        entries.iter().find(|m| m.id == id).expect(id)
+    }
+
+    #[test]
+    fn catalog_populates_all_tabs_and_shares_optional_loras() {
+        let entries = catalog(32);
+        for &cat in C::ALL {
+            assert!(
+                entries.iter().any(|m| model_matches_category(m, cat)),
+                "{cat:?}"
+            );
+        }
+        for id in ["qwen38-27b-vmlx", "inkling-mini-cyber-iq4"] {
+            assert_eq!(model(&entries, id).category, C::EverydayAgentic);
+        }
+        let inkling = model(&entries, "inkling-mini-ora-2.6bpw");
+        assert!(inkling.supports_unfiltered_lora);
+        assert!(model_matches_category(inkling, C::EverydayAgentic));
+        assert!(model_matches_category(inkling, C::UncensoredAbliterated));
+        assert!(!model(&entries, "bioemu2-mlx").chat_runnable);
+        assert!(model(&entries, "biomistral-7b").chat_runnable);
+    }
+
+    #[test]
+    fn recommendations_only_select_chat_models() {
+        for ram in [8, 12, 16, 32, 64] {
+            let entries = catalog(ram);
+            let nemotron = model(&entries, NEMOTRON);
+            assert_eq!(nemotron.category, C::FastDecisions);
+            assert!(nemotron.is_external_decision);
+            assert!(!nemotron.chat_runnable && !nemotron.recommended_for_host);
+            let mut picks = entries.iter().filter(|m| m.recommended_for_host);
+            let pick = picks.next().unwrap();
+            assert!(pick.chat_runnable && !pick.is_external_decision);
+            assert_eq!(
+                pick.id,
+                match ram {
+                    8 | 12 => "qwen35-4b-vmlx",
+                    16 => "inkling-mini-ora-2.6bpw",
+                    _ => "qwen4-35b-a3b-ud-q3",
+                }
+            );
+            assert!(picks.next().is_none());
+        }
+    }
+
+    #[test]
+    fn decision_commands_switch_from_repo_to_quoted_staged_path() {
+        let mut entry = model(&catalog(16), NEMOTRON).clone();
+        let dir = Path::new("Local Models");
+        let commands = |target: &str| {
+            (
+                format!("vllm serve {target} --port 8000"),
+                format!("python3 -m sglang.launch_server --model-path {target} --port 30000"),
+            )
+        };
+        assert_eq!(
+            external_decision_launch_commands(&entry, dir),
+            commands(&entry.repo)
+        );
+        entry.installed = true;
+        entry.pinned_catalog_id = Some("pinned-id".into());
+        let path = dir.join("pinned-id");
+        assert_eq!(
+            external_decision_launch_commands(&entry, dir),
+            commands(&format!("\"{}\"", path.display()))
+        );
+    }
+
+    #[test]
+    fn opt_in_tab_follows_scientific() {
+        assert_eq!(
+            C::ALL,
+            &[
+                C::FastDecisions,
+                C::EverydayAgentic,
+                C::SmarterSlower,
+                C::Scientific,
+                C::UncensoredAbliterated,
+            ]
+        );
+        assert_eq!(
+            C::UncensoredAbliterated.id(),
+            "models-cat-uncensored-abliterated"
+        );
+        assert_eq!(C::UncensoredAbliterated.label(), "Uncensored / Abliterated");
+    }
+
+    #[test]
+    fn apple_silicon_catalog_keeps_opt_in_models_separate_at_every_ram_tier() {
+        for ram in [16, 32, 256, 512] {
+            let models = catalog(ram);
+            let entry = |id: &str| model(&models, id);
+            assert_eq!(entry("qwen4-35b-a3b-ud-q3").category, C::EverydayAgentic);
+            assert_eq!(
+                entry("deepseek-v41-flash-1214-iq1m").category,
+                C::SmarterSlower
+            );
+            for id in ["inkling-mini-unbound", MLX_4BIT, MLX_3BIT, MLX_2BIT] {
+                let m = entry(id);
+                assert_eq!(m.category, C::UncensoredAbliterated, "{id}");
+                assert!(!model_matches_category(m, C::SmarterSlower), "{id}");
+            }
+            for id in [MLX_4BIT, MLX_3BIT, MLX_2BIT] {
+                let m = entry(id);
+                assert_eq!(m.revision, "778b94fb1e705cdcb234e1fee141b97fbbd9c5e8");
+                assert_eq!(m.license, "MIT");
+                assert!(m.pinned_catalog_id.is_none());
+                assert!(!m.evidence.is_empty());
+                assert!(m.opt_in_large);
+            }
+            let inkling = entry("inkling-mini-ora-2.6bpw");
+            assert_eq!(inkling.category, C::EverydayAgentic);
+        }
+    }
+
+    #[test]
+    fn other_hosts_keep_unbound_but_omit_orcarouter_mlx() {
+        for os in ["Windows (x86_64)", "Linux (x86_64)", "macOS (x86_64)"] {
+            let hw = host(os, 512);
+            let models = build_local_model_catalog(&[], &BTreeMap::new(), &hw);
+            for id in [MLX_4BIT, MLX_3BIT, MLX_2BIT] {
+                assert!(!models.iter().any(|m| m.id == id), "{id} on {os}");
+            }
+            assert!(models.iter().any(|m| {
+                m.id == "inkling-mini-unbound" && m.category == C::UncensoredAbliterated
+            }));
+            assert_eq!(best_fit_orcarouter_mlx_id(&hw), None);
+        }
+    }
+
+    #[test]
+    fn orcarouter_best_fit_uses_apple_silicon_ram_thresholds() {
+        for (ram, expected) in [
+            (192, None),
+            (256, Some(MLX_2BIT)),
+            (384, Some(MLX_2BIT)),
+            (512, Some(MLX_4BIT)),
+        ] {
+            assert_eq!(
+                best_fit_orcarouter_mlx_id(&host(APPLE_SILICON, ram)),
+                expected
+            );
+        }
+    }
 }

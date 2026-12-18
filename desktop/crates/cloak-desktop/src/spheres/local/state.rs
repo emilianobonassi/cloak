@@ -3,12 +3,12 @@
 //! Stored in a GPUI `Global` keyed by `window_id` so multiple windows never collide and
 //! `workspace.rs` stays strictly untouched. Enforces:
 //! - Monotonic generation tokens (`download_gen`, `scan_gen`, `import_gen`, `benchmark_gen`,
-//!   `bench_submit_gen`, `legacy_import_gen`, `pqc_audit_gen`)
+//!   `bench_submit_gen`, `legacy_import_gen`, `pqc_audit_gen`, `pqc_probe_gen`)
 //! - Unconditional teardown when policy downgrades to `Local only` or `Offline Session`
 //! - Read-only snapshot access (zero mutation during listing/rendering)
 
 use crate::spheres::local::break_ui::{LocalInboxEntry, SnapshotRow};
-use crate::spheres::local::catalog::{LocalPqcAuditReport, ModelCategoryTab};
+use crate::spheres::local::catalog::ModelCategoryTab;
 use crate::spheres::local::engines::{LocalEnginesInputs, LocalEnginesState};
 use crate::spheres::local::model_download::ActiveModelDownload;
 use crate::spheres::local::registry::{LocalPage, direct_downloads_allowed};
@@ -21,6 +21,7 @@ use cloak_core::notebooks::{
     NotebookDocument, NotebookLibrarySnapshot, NotebookTemplateKind, ProposedCellEdit,
     build_template_cells, render_marimo_source,
 };
+use cloak_core::pqc_audit::{PqcAuditReport, PqcTlsProbeResult};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::domains::benchmarks::{
     ActiveBenchmarkHandle, ActiveBenchmarkSubmitHandle, BenchProgress, BenchmarkSubmitPreview,
@@ -292,6 +293,7 @@ local_ui_state! {
     pub bench_submit_gen: u64 = 1,
     pub legacy_import_gen: u64 = 1,
     pub pqc_audit_gen: u64 = 1,
+    pub pqc_probe_gen: u64 = 1,
     pub notebook_load_gen: u64 = 1,
     pub notebook_mutate_gen: u64 = 1,
     pub notebook_launch_gen: u64 = 1,
@@ -461,6 +463,7 @@ local_ui_state! {
     pub bench_endpoint_input: Option<Entity<InputState>>,
     pub bench_model_input: Option<Entity<InputState>>,
     pub inbox_note_input: Option<Entity<InputState>>,
+    pub pqc_probe_host_input: Option<Entity<InputState>>,
     pub legacy_import_path_input: Option<Entity<InputState>>,
     pub notebook_import_path_input: Option<Entity<InputState>>,
     pub studio_local_path_input: Option<Entity<InputState>>,
@@ -477,7 +480,15 @@ local_ui_state! {
     pub secrets_broker_snapshot: Option<SecretsBrokerRuntimeSnapshot>,
     pub git_signing_only: bool,
     pub pqc_audit_running: bool,
-    pub pqc_audit_report: Option<LocalPqcAuditReport>,
+    pub pqc_audit_report: Option<PqcAuditReport>,
+    pub pqc_audit_error: Option<String>,
+    pub pqc_selected_cookbook: Option<String>,
+    pub pqc_show_not_in_use: bool,
+    pub pqc_show_live_probe: bool,
+    pub pqc_probe_running: bool,
+    pub pqc_probe_via_tor: bool,
+    pub pqc_probe_result: Option<PqcTlsProbeResult>,
+    pub pqc_probe_error: Option<String>,
     pub pqc_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
 
     // Offline Packs, Archive v2, Legacy Chat Continuity, Local Access
@@ -490,7 +501,15 @@ local_ui_state! {
 }
 
 impl LocalUiState {
+    pub(super) fn invalidate_pqc_probe(&mut self) {
+        self.pqc_probe_gen = self.pqc_probe_gen.saturating_add(1);
+        self.pqc_probe_running = false;
+        self.pqc_probe_error = None;
+        self.pqc_probe_result = None;
+    }
+
     fn cancel_online_jobs(&mut self, all_jobs: bool) -> Option<(CatalogModelSpec, PathBuf)> {
+        self.invalidate_pqc_probe();
         let mut aborted_model = None;
         if let Some(mut download) = self.active_download.take() {
             download.cancel_and_abort();
@@ -629,11 +648,14 @@ impl LocalUiState {
         offline_enforced: bool,
     ) -> Option<(CatalogModelSpec, PathBuf)> {
         if self.last_policy_epoch != policy_epoch {
+            self.invalidate_pqc_probe();
             self.recipes_cloud_preview = None;
             self.recipes_cloud_error = None;
             self.engines.cancel_online_lora();
         }
-        if profile == SecurityProfile::LocalOnly || offline_enforced {
+        let probes_blocked = profile == SecurityProfile::LocalOnly || offline_enforced;
+        if probes_blocked {
+            self.pqc_probe_error = None;
             self.secrets_broker_gen = self.secrets_broker_gen.saturating_add(1);
             self.secrets_broker_busy = false;
             self.secrets_broker_running = false;
@@ -654,7 +676,9 @@ impl LocalUiState {
             || self.studio_inspect_abort.is_some()
             || self.studio_search_abort.is_some()
             || has_swarm
-            || self.engines.has_active_online_lora();
+            || self.engines.has_active_online_lora()
+            // Anonymous cloud blocks direct downloads but permits a probe over Tor.
+            || self.pqc_probe_running && probes_blocked;
         let mut aborted_model = None;
         if online_allowed {
             self.blocked_download_label = None;
@@ -867,6 +891,7 @@ pub(crate) fn ensure_local_inputs(window_id: &str, window: &mut Window, cx: &mut
         bench_endpoint_input => ("Loopback endpoint (default http://127.0.0.1:8742, localhost, or [::1])", 512),
         bench_model_input => ("Optional model ID (leave blank to auto-discover via /v1/models)", 256),
         inbox_note_input => ("Capture a local note into Private Inbox (saved to private-inbox/items.json)...", 8_192),
+        pqc_probe_host_input => ("Public domain (e.g. example.com)", 253),
         legacy_import_path_input => ("Optional legacy Cloak (0.11.x) data folder (blank uses default OS Cloak path)", 4_096),
         notebook_import_path_input => ("Local .ipynb or .py file path to import as a read-only marimo notebook...", 4_096),
         studio_local_path_input => ("Absolute path to a local .gguf file or MLX snapshot directory...", 4_096),
