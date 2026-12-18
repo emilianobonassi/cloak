@@ -809,7 +809,7 @@
       "doorRoute": "boundlessX402",
       "protocol": "boundlessX402",
       "requiredProfile": "privateCloud",
-      "torSupport": "testedSupported",
+      "torSupport": "optInExperimental",
       "plaintextAccess": "servingHostOnly",
       "verificationStatus": "none",
       "executionLocation": "directCloudHost",
@@ -817,9 +817,9 @@
       "retentionKind": "providerStandard",
       "cancellationSemantics": "streamAbortBestEffort",
       "supportedPlatforms": {
-        "macos": true,
-        "linux": true,
-        "windows": true
+        "macos": false,
+        "linux": false,
+        "windows": false
       }
     },
     {

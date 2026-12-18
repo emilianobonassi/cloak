@@ -121,7 +121,8 @@ impl DoorRoute {
             Self::BoundlessX402 => (
                 "boundless_x402", "Boundless", "Boundless x402", "Boundless · x402 Base USDC", "Boundless x402",
                     "api.inference.boundless.network", true,
-                "Boundless Base USDC", "Paid per message in USDC on Base from your isolated wallet via x402 (payment visible onchain).",
+                "Boundless Base USDC",
+                "Paid per message in USDC on Base via x402 from your Surplus wallet (same Base address; payment visible onchain).",
             ),
             Self::Zkapi => (
                 "zkapi", "zkAPI", "zkAPI", "zkAPI · Unlinkable ETH", "zkAPI", "zkapi.regents.sh", true,

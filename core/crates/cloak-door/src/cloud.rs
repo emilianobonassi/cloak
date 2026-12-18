@@ -711,9 +711,8 @@ impl SurplusClient {
                 self.route().provider_name()))); }
         let Some((addr, key)) = wallet else {
             return Err(Self::wallet_required(self.route())); };
-        let mut allow_upto = prefer_permit2_upto; loop { // Boundless: a 412 on an upto turn falls back once to the exact offer.
         let p2 = self.sender.surplus_permit2_status(addr).await.ok();
-        let prefer_upto = allow_upto && p2.as_ref().is_some_and(|s| s.upto_ready && s.allowance_micro_usd > 0);
+        let prefer_upto = prefer_permit2_upto && p2.as_ref().is_some_and(|s| s.upto_ready && s.allowance_micro_usd > 0);
         let mut terms = SurplusX402Terms::parse_challenge(&resp_hdrs, &body, prefer_upto)
             .map_err(|e| DoorFailure::new(StatusCode::BAD_GATEWAY, "surplus_invalid_402", e.to_string()))?;
         if terms.scheme == SurplusPaymentScheme::Upto && p2.as_ref().is_none_or(|s| s.allowance_micro_usd < terms.amount_micro_usd) {
@@ -724,7 +723,7 @@ impl SurplusClient {
                     else { "Approve Surplus Permit2 allowance in Private Cloud → Surplus or use an exact USDC route." })),
             }
         }
-        terms.enforce_budget(max_turn_micro_usd, spend_policy)
+        terms.enforce_budget(max_turn_micro_usd, spend_policy, if boundless { "boundless_x402" } else { "surplus" })
             .map_err(|e| DoorFailure::new(StatusCode::PAYMENT_REQUIRED, "surplus_cap_exceeded", e.to_string()))?;
         let now = chrono::Utc::now().timestamp().max(0) as u64;
         let mut nonce = [0u8; 32]; OsRng.fill_bytes(&mut nonce);
@@ -754,12 +753,16 @@ impl SurplusClient {
         let paid_ans = self.proxy_stream("POST", &url, paid_hdrs, Some(&enriched)).await.map_err(|s| self.map_send_err(s))?;
         if !(200..300).contains(&paid_ans.status) {
             let paid_st = paid_ans.status; let _ = paid_ans.whole().await;
-            if boundless && paid_st == 412 && terms.scheme == SurplusPaymentScheme::Upto && allow_upto { allow_upto = false; continue; }
+            if boundless && paid_st == 412 && terms.scheme == SurplusPaymentScheme::Upto {
+                // The signed upto authorization may still be settleable: never sign a second one. The guard keeps its nonce.
+                return Err(DoorFailure::new(StatusCode::BAD_GATEWAY, "surplus_upstream_uncertain",
+                    "Boundless needs a Permit2 allowance before an upto payment. The signed payment may still settle, \
+                     so Cloak did not retry. Check your Base USDC balance, approve the Permit2 allowance, and try again."));
+            }
             let (st, code) = if matches!(paid_st, 400..=404 | 422 | 429) { (StatusCode::from_u16(paid_st).unwrap_or(StatusCode::PAYMENT_REQUIRED), if paid_st == 402 { "insufficient_funds" } else { "surplus_payment_rejected" }) } else { (StatusCode::BAD_GATEWAY, "surplus_upstream_uncertain") };
             return Err(DoorFailure::new(st, code, format!("{} rejected x402 payment with HTTP {paid_st}.", self.route().provider_name())));
         }
-        return Ok((paid_ans, Some(terms.scheme)));
-        }
+        Ok((paid_ans, Some(terms.scheme)))
     }
     #[allow(clippy::too_many_arguments)] pub async fn chat_completions<F: FnMut(SurplusPaymentGuard) -> Result<(), String>>(
         &self, openai_body: &[u8], requested_model: Option<&str>, require_zdr: bool, privacy_level: SurplusPrivacyLevel, route_objective: SurplusRouteObjective,
@@ -2159,5 +2162,46 @@ mod tests { use super::*;
             assert_eq!(vc.usd_micro_units(), Some(50_000));
         }
         assert!(asked.lock().unwrap().iter().any(|r| r["op"] == "venice_sign"));
+    }
+
+    #[tokio::test]
+    async fn boundless_upto_412_stops_without_a_second_signature_and_keeps_the_guard() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); let addr = l.local_addr().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<Value>::new())); let kept = Arc::clone(&asked);
+        let (payto, facilitator) = ("0x70997970C51812dc3A010C7d01b50e0d17dc79C8", "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC");
+        let challenge = json!({"x402Version": 2, "accepts": [
+            {"scheme": "upto", "network": "eip155:8453", "asset": cloak_core::SURPLUS_BASE_USDC, "amount": "120000", "payTo": payto, "maxTimeoutSeconds": 180,
+             "extra": {"name": "USD Coin", "version": "2", "facilitatorAddress": facilitator}},
+            {"scheme": "exact", "network": "eip155:8453", "asset": cloak_core::SURPLUS_BASE_USDC, "amount": "120000", "payTo": facilitator, "maxTimeoutSeconds": 120,
+             "extra": {"name": "USD Coin", "version": "2"}}]}).to_string();
+        std::thread::spawn(move || { for mut s in l.incoming().flatten() {
+            let _ = write_wire_frame(&mut s, SENDER_FRAME_TURN, &[]);
+            let Ok(Some((SENDER_FRAME_REQUEST, p))) = read_wire_frame(&mut s) else { continue; };
+            let req: Value = serde_json::from_slice(&p).unwrap(); kept.lock().unwrap().push(req.clone());
+            if req["op"] == "surplus_permit2_status" {
+                let ok = json!({"usdcBalance": "5000000", "permit2Allowance": "1000000000", "ethBalanceWei": "0"});
+                let _ = write_wire_frame(&mut s, SENDER_FRAME_ANSWER, json!({"ok": ok}).to_string().as_bytes()); continue; }
+            let paid = req["headers"].get("payment-signature").is_some();
+            let (status, body) = if paid { (412, "{}".to_string()) } else { (402, challenge.clone()) };
+            let _ = write_wire_frame(&mut s, SENDER_FRAME_HEAD, json!({"status": status, "headers": {"content-type": "application/json"}}).to_string().as_bytes());
+            let _ = write_wire_frame(&mut s, SENDER_FRAME_PIECE, body.as_bytes());
+            let _ = write_wire_frame(&mut s, SENDER_FRAME_ANSWER, json!({"ok": {}}).to_string().as_bytes()); } });
+        let opened = Arc::new(AtomicUsize::new(0));
+        let client = SurplusClient::new(counted(addr, &opened), fresh_64_hex_identity(), false).for_route(DoorRoute::BoundlessX402);
+        let (address, key) = cloak_core::generate_secp256k1_evm_keypair(); let key: WalletSigningKey = key.into();
+        let signed = Arc::new(Mutex::new(Vec::new())); let sink = Arc::clone(&signed);
+        let err = client.chat_completions(br#"{"model":"m","messages":[]}"#, Some("m"), false, SurplusPrivacyLevel::Default, SurplusRouteObjective::Price,
+            None, None, None, Some((address.as_str(), &key)), 250_000, true, None, move |g| { sink.lock().unwrap().push(g); Ok(()) }).await.unwrap_err();
+        assert_eq!(err.code, "surplus_upstream_uncertain");
+        let reqs = asked.lock().unwrap();
+        let paid_posts = reqs.iter().filter(|r| r["op"] != "surplus_permit2_status" && r["headers"].get("payment-signature").is_some()).count();
+        assert_eq!(paid_posts, 1, "a second payment signature must never be sent after an upto 412");
+        let guards = signed.lock().unwrap(); assert_eq!(guards.len(), 1);
+        assert_eq!(guards[0].scheme.as_deref(), Some("upto")); assert!(guards[0].nonce.is_some());
+        // Boundless never receives Surplus-only headers or body fields.
+        for r in reqs.iter().filter(|r| r["op"] != "surplus_permit2_status") {
+            assert!(r["headers"].as_object().unwrap().keys().all(|k| matches!(k.as_str(), "content-type" | "accept" | "payment-signature")));
+            assert!(!r["body"].as_str().unwrap().contains("min_privacy"));
+        }
     }
 }

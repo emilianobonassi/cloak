@@ -85,7 +85,7 @@ Regents Cloak is `$0` (MIT open source) for Local, which runs offline on your ma
 | **NEAR AI (Hardware TEE)** | Pay-as-you-go to NEAR AI Cloud | Bring your own NEAR AI Cloud API key (`0 GB` download; 8 GB+ machine) |
 | **Private Cloud · Venice AI (Private / TEE)** | Pay-as-you-go to Venice AI | Base `USDC` via HTTP `x402`, Venice DIEM/USD API key, or card / Stripe Link / Apple Pay top-up |
 | **Private Cloud · Boundless + Tempo** | Pay-as-you-go to Boundless | Tempo `USDC.e` payment channels via HTTP 402 `MPP` (or Relay.link + CCTP V2 bridge) |
-| **Private Cloud · Boundless x402** *(source only, preview access may be limited, not released)* | Pay-per-request to Boundless | Base `USDC` via `x402` v2 (`upto` Permit2 first, then `exact`); unused funds are refunded |
+| **Private Cloud · Boundless x402** *(core + Door only, no app UI yet, preview access may be limited, not released)* | Pay-per-request to Boundless | Base `USDC` via `x402` v2 (`upto` Permit2 first, then `exact`); unused funds are refunded; shares the Surplus Base wallet |
 | **Private Cloud · Surplus Intelligence (`@AskSurplus`)** | Pay-as-you-go to Surplus | Surplus API key or keyless Base `USDC` via `x402` (`exact` or bounded Permit2 `upto`) with strict `:zdr` checks |
 | **Anon Inference (`zkAPI`)** | Pay-as-you-go (actual token cost) | Reusable Ethereum Mainnet `ETH` deposit (`$5+` recommended; 30-day limit; fresh one-time ZK key per turn) |
 | **Darkbloom Earn (macOS 27+)** | Earn on idle Apple Silicon (`0%` platform cut) | **My apps** (`$0`, no account) or optional **Earn** via `console.darkbloom.dev` |
