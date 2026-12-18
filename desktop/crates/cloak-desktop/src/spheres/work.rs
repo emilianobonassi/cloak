@@ -11,6 +11,7 @@ mod panels;
 mod schema;
 mod shell;
 mod state;
+mod taskmarket;
 mod visa;
 mod yukon;
 

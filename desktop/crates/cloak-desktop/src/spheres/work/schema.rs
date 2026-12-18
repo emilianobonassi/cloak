@@ -19,9 +19,7 @@ use cloak_core::poidh::{PoidhFeedItem, PoidhOpRecord, PoidhOpStatus};
 use cloak_core::science::{ScienceOpKind, ScienceOpPhase, ScienceOperation, SciencePrivacyProfile};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::spend_guard::parse_usd_to_micro;
-use cloak_core::taskmarket::{
-    RichTaskDetail, RichTaskSummary, network_spec_for_chain, task_link_target,
-};
+use cloak_core::taskmarket::{RichTaskDetail, RichTaskSummary, network_spec_for_chain};
 use cloak_core::visa::{self, Brief, Command, VisaProposal};
 use cloak_desktop_service::DesktopService;
 use cloak_platform::PlatformCapabilities;
@@ -275,8 +273,8 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
         (WorkTabId::Taskmarket, "taskmarket", "Taskmarket"),
         "Unlisted task lookup, isolated Local Chat drafts, holdout staging.",
         (Mkt, AllOs, 1),
-        "cloak_taskmarket_list_tasks, cloak_taskmarket_stage_artifact, cloak_taskmarket_prepare_op, cloak_taskmarket_reconcile",
-        "task ID, link, or chain",
+        "cloak_tm_list_tasks, cloak_tm_stage_and_check, cloak_tm_propose_action, cloak_tm_reconcile_op",
+        "TSK- ID, link, or keyword",
         ("task", "tasks"),
         "All|Base 8453|Tempo 4217|Holdout|Reconcile",
     ),
@@ -414,6 +412,14 @@ pub struct ActionGraphInput {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskmarketPublicBrief {
+    pub reference_code: Option<String>,
+    pub mode: Option<String>,
+    pub requires_tap: bool,
+    pub free_submission: bool,
+    pub submission_count: u64,
+    pub submission_visibility: Option<String>,
+    pub expiry_remaining_secs: Option<i64>,
+    pub web_url: Option<String>,
     pub description: String,
     pub feedback: Option<String>,
     pub acceptance_checks_json: Option<String>,
@@ -423,6 +429,33 @@ pub struct TaskmarketPublicBrief {
 }
 
 impl TaskmarketPublicBrief {
+    pub(super) fn summary_line(&self, tap_ready: bool, tap_pending: bool) -> String {
+        let mut parts = Vec::new();
+        parts.extend(self.reference_code.clone());
+        parts.extend(self.mode.clone());
+        parts.push(human_plural(
+            self.submission_count as usize,
+            "submission",
+            "submissions",
+        ));
+        parts.extend(
+            self.expiry_remaining_secs
+                .map(super::taskmarket::format_expiry_short),
+        );
+        if self.free_submission {
+            parts.push("Free submission".into());
+        }
+        if self.requires_tap {
+            let status = match (tap_ready, tap_pending) {
+                (true, _) => "verified",
+                (_, true) => "verification pending",
+                _ => "verify in Taskmarket",
+            };
+            parts.push(format!("TAP required ({status})"));
+        }
+        parts.join(" · ")
+    }
+
     fn extra_fields(&self) -> [Option<&str>; 4] {
         [
             self.feedback.as_deref(),
@@ -509,8 +542,13 @@ impl WorkItemRow {
         if q.is_empty() {
             return true;
         }
-        if let Some((_, tid)) = task_link_target(q)
-            && self.id.eq_ignore_ascii_case(&tid)
+        let reference = self
+            .public_brief
+            .as_ref()
+            .and_then(|b| b.reference_code.as_deref());
+        if self.tab == WorkTabId::Taskmarket
+            && let Some(lookup) = super::taskmarket::extract_task_lookup(q)
+            && lookup.matches_row(&self.id, reference)
         {
             return true;
         }
@@ -525,12 +563,28 @@ impl WorkItemRow {
         ]
         .iter()
         .any(|f| f.to_ascii_lowercase().contains(&ql))
+            || reference.is_some_and(|code| code.to_ascii_lowercase().contains(&ql))
     }
 
     pub fn from_taskmarket_summary(
         sum: &RichTaskSummary,
         extra_body: &str,
         source_label: &str,
+    ) -> Self {
+        let brief = TaskmarketPublicBrief {
+            description: sum.description_preview.clone(),
+            metric_description: nonblank(sum.metric_description.as_deref()),
+            metric_target: nonblank(sum.metric_target.as_deref()),
+            ..TaskmarketPublicBrief::default()
+        };
+        Self::taskmarket_row(sum, extra_body, source_label, brief)
+    }
+
+    fn taskmarket_row(
+        sum: &RichTaskSummary,
+        extra_body: &str,
+        source_label: &str,
+        brief: TaskmarketPublicBrief,
     ) -> Self {
         let clean_title: String = PrivacyShield::strip_invisible_smuggling_chars(&sum.title)
             .trim()
@@ -567,6 +621,9 @@ impl WorkItemRow {
             note("Source", source_label),
             note("Network", task_network_label(chain_id)),
         ];
+        if let Some(code) = &sum.reference_code {
+            notes.push(note("Reference", code));
+        }
         if flagged {
             let mut reasons = sum.brief_safety.reasons.clone();
             for r in inj.reasons {
@@ -591,10 +648,18 @@ impl WorkItemRow {
             ));
         }
         let summary_brief = TaskmarketPublicBrief {
-            description: sum.description_preview.clone(),
-            metric_description: nonblank(sum.metric_description.as_deref()),
-            metric_target: nonblank(sum.metric_target.as_deref()),
-            ..TaskmarketPublicBrief::default()
+            reference_code: sum.reference_code.clone(),
+            mode: sum.mode.clone(),
+            requires_tap: sum
+                .verified_by
+                .iter()
+                .any(|v| v.to_ascii_lowercase().contains("tap")),
+            free_submission: sum.submit_requires_payment == Some(false),
+            submission_count: sum.submission_count,
+            submission_visibility: sum.submission_visibility.clone(),
+            expiry_remaining_secs: sum.expiry_remaining_secs,
+            web_url: nonblank(Some(&sum.settlement.web_url)),
+            ..brief
         };
         Self {
             id: sum.id.clone(),
@@ -646,15 +711,15 @@ impl WorkItemRow {
             metric_description: metric(&detail.metric_description, &summary.metric_description),
             metric_target: metric(&detail.metric_target, &summary.metric_target),
             is_full_detail: true,
+            ..TaskmarketPublicBrief::default()
         };
         let extra = std::iter::once(brief.description.as_str())
             .chain(brief.extra_fields().into_iter().flatten())
             .collect::<Vec<_>>()
             .join("\n");
-        let mut row = Self::from_taskmarket_summary(summary, &extra, api_base);
+        let mut row = Self::taskmarket_row(summary, &extra, api_base, brief);
         row.detail_notes
             .push(note("Public Brief", "Full task detail resolved & scanned"));
-        row.public_brief = Some(brief);
         row
     }
 

@@ -631,19 +631,22 @@ impl WorkWorkbenchView {
                 el.child(
                     Input::new(inp)
                         .id("work-inline-search")
-                        .cleanable(self.active_tab == WorkTabId::Overview)
+                        .cleanable(self.active_tab == WorkTabId::Overview || is_tm)
                         .flex_1()
                         .min_w(px(100.))
                         .max_w(px(260.)),
                 )
             })
             .when(is_tm, |row| {
-                let sl = pick(self.refresh_busy, "Loading…", "Search");
+                let has_lookup =
+                    super::taskmarket::extract_task_lookup(&self.filter_query).is_some();
+                let action = pick(has_lookup, "Open Task", "Search");
+                let sl = pick(self.refresh_busy, "Loading…", action);
                 let sb = btn(
                     "tm-search-submit-btn",
                     sl,
                     Btn::Primary,
-                    self.refresh_busy || !online || sess.locked,
+                    self.refresh_busy || (!has_lookup && (!online || sess.locked)),
                     cx.listener(|t, _, _, cx| t.submit_taskmarket_search(cx)),
                 );
                 let tl = pick(self.taskmarket_via_tor, "Tor: On", "Tor: Direct");

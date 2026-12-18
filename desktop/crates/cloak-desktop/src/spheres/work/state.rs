@@ -16,13 +16,18 @@ use super::schema::{
     LivePosture, WorkItemRow, WorkProposalDrawer, WorkTabId, arkhai_stage_label, build_work_rows,
     check_visa_tempo_collision, evaluate_action_graph, is_arkhai_deal_in_flight,
 };
+use super::taskmarket::{
+    TaskLookup, TaskmarketAgentHandoff, brief_expects_video, extract_task_lookup,
+};
 use crate::spheres::local::{LocalUiState, local_ui_entity};
 use crate::spheres::settings::SettingsAnchor;
 use crate::state::{
     AbortSlot, AppSession, CancelTask, CloakSphere, GuardToken, HostReadOnlyStore, spawn_guarded,
 };
 use crate::workspace::WorkspaceWindow;
-use cloak_core::agents::{DetectedCodingTool, LocalToolDetector};
+use cloak_core::agents::{
+    DetectedCodingTool, HarnessLaunchMode, LocalToolDetector, build_harness_launch_plan,
+};
 use cloak_core::antseed_mcp::{AntseedOperationalHealthSnapshot, dispatch_antseed_mcp_tool};
 use cloak_core::app_platform::{
     DomainMcpCallContext, EgressTransport, MalibuHostJournal, MalibuHostProposal,
@@ -65,8 +70,10 @@ use cloak_core::science::{
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::storage::write_owner_only_atomically;
 use cloak_core::taskmarket::{
-    RichTaskSummary, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError,
-    dispatch_taskmarket_action, parse_rich_task_detail_with_context, task_link_target,
+    DirectApiAdapter, RichTaskDetail, RichTaskSummary, TASKMARKET_NETWORKS, TaskFilter,
+    TaskmarketAdapter, TaskmarketController, TaskmarketDispatchCtx, TaskmarketDispatchError,
+    create_isolated_workspace_in, dispatch_taskmarket_action, parse_rich_task_detail_with_context,
+    task_link_target, validate_taskmarket_path_id,
 };
 use cloak_desktop_service::{DesktopService, ServiceSnapshot};
 use cloak_platform::chrome::CloakDestination;
@@ -175,10 +182,11 @@ pub(crate) struct AntseedBuyerProbe {
     pub model_count: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskDetailIntent {
     Inspect,
     IsolatedChat,
+    AssignAgent(Option<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +214,9 @@ struct TaskmarketFetchOutcome {
     query: String,
     rows: Option<Vec<WorkItemRow>>,
     resolved_detail: Option<WorkItemRow>,
+    resolved_raw: Option<RichTaskDetail>,
+    is_direct_lookup: bool,
+    tap_state: Option<(bool, bool)>,
     highlighted: Option<Vec<WorkItemRow>>,
     highlighted_partial_error: Option<String>,
     notice: Option<String>,
@@ -219,20 +230,20 @@ impl TaskmarketFetchOutcome {
         }
     }
 
-    fn detail(row: WorkItemRow, link_base: Option<&str>) -> Self {
+    fn detail(row: WorkItemRow, raw: RichTaskDetail, direct: bool) -> Self {
         let id = &row.id;
         let mut out = Self::default();
         if row.flagged_untrusted {
             out.error = Some(format!(
-                "Loaded {id}, but safety checks flagged prompt-injection or secret patterns. Chat handoff blocked."
+                "Loaded {id}, but safety checks flagged prompt-injection or secret patterns. Agent handoff blocked."
             ));
         } else {
-            out.notice = Some(match link_base {
-                Some(base) => format!("Loaded task {id} via {base} (safety scan clean)."),
-                None => format!("Resolved full Taskmarket brief for {id} (safety scan clean)."),
-            });
+            let label = raw.summary.reference_code.as_deref().unwrap_or(id);
+            out.notice = Some(format!("Loaded the full Taskmarket brief for {label}."));
         }
-        out.rows = link_base.map(|_| vec![row.clone()]);
+        out.is_direct_lookup = direct;
+        out.rows = direct.then(|| vec![row.clone()]);
+        out.resolved_raw = Some(raw);
         out.resolved_detail = Some(row);
         out
     }
@@ -394,10 +405,107 @@ pub(crate) struct TaskmarketUiState {
     pub live_rows: Vec<WorkItemRow>,
     pub highlighted_rows: Vec<WorkItemRow>,
     pub resolved_details: BTreeMap<(String, Option<u64>), WorkItemRow>,
+    pub resolved_details_raw: BTreeMap<String, RichTaskDetail>,
+    pub detected_tools: Vec<DetectedCodingTool>,
+    pub tools_loaded: bool,
+    pub tools_busy: bool,
+    pub tap_ready: bool,
+    pub tap_pending: bool,
+    pub pending_lookup_query: Option<String>,
+    pub last_auto_lookup: Option<String>,
+    pub active_handoff: Option<TaskmarketAgentHandoff>,
+    pub aux_token: AsyncToken,
+    pub aux_abort: AbortSlot,
     pub pending_detail_retry: Option<PendingTaskDetailRetry>,
     pub highlighted_partial_error: Option<String>,
     pub last_selected_id: Option<String>,
     pub last_isolated_draft: Option<IsolatedTaskmarketDraft>,
+}
+
+impl TaskmarketUiState {
+    pub(super) fn highlighted_summary(&self) -> String {
+        let networks = TASKMARKET_NETWORKS
+            .iter()
+            .filter(|n| !n.is_testnet)
+            .map(|n| format!("{} ({} · {})", n.display_name, n.chain_id, n.token_symbol))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let count = human_plural(self.highlighted_rows.len(), "listing", "listings");
+        format!("{count} loaded · {networks}")
+    }
+
+    pub(super) fn assignment_hint(
+        &self,
+        row: Option<&WorkItemRow>,
+        locked: bool,
+    ) -> (bool, &'static str) {
+        let last = self
+            .last_isolated_draft
+            .as_ref()
+            .map(|draft| &draft.task_id);
+        match row {
+            _ if locked => (true, "Unlock Cloak to assign a task."),
+            None => (true, "Select a task to assign it."),
+            Some(r) if r.flagged_untrusted => {
+                (true, "Assignment blocked by the brief safety check.")
+            }
+            Some(row) if last == Some(&row.id) => (
+                false,
+                "Draft prepared in isolated Local Chat (built-in) without personal AI Profile & Memory.",
+            ),
+            _ => (
+                false,
+                "Isolated Local Chat (built-in) excludes personal AI Profile & Memory.",
+            ),
+        }
+    }
+
+    pub(super) fn handoff_for(
+        &self,
+        row: &WorkItemRow,
+        locked: bool,
+    ) -> Option<&TaskmarketAgentHandoff> {
+        self.active_handoff
+            .as_ref()
+            .filter(|h| !locked && !row.flagged_untrusted && h.task_id == row.id)
+    }
+
+    fn cancel_aux(&mut self) {
+        self.aux_token.generation = self.aux_token.generation.saturating_add(1);
+        self.aux_abort.cancel();
+        self.tools_busy = false;
+    }
+
+    fn update_tap(&mut self, state: Option<(bool, bool)>) {
+        if let Some((ready, pending)) = state {
+            self.tap_ready = ready;
+            self.tap_pending = pending;
+            if let Some(handoff) = &mut self.active_handoff {
+                handoff.tap_ready = ready;
+            }
+        }
+    }
+
+    fn raw_detail(&self, row: &WorkItemRow) -> Option<&RichTaskDetail> {
+        self.resolved_details_raw
+            .get(&row.id)
+            .filter(|raw| raw.summary.chain_id == row.chain_id)
+    }
+}
+
+impl TaskmarketAgentHandoff {
+    pub(super) fn preview(&self) -> String {
+        if let Some(command) = &self.shell_command {
+            return end_truncate(command, 160);
+        }
+        if self.is_gui {
+            return format!(
+                "Open this folder in {} and paste the prompt.",
+                self.tool_name
+            );
+        }
+        "Open this folder in your agent and paste the prompt.".into()
+    }
 }
 
 pub(crate) struct LocalPanelsState {
@@ -590,6 +698,7 @@ pub struct WorkWorkbenchView {
 
 impl Drop for WorkWorkbenchView {
     fn drop(&mut self) {
+        self.tm.aux_abort.cancel();
         self.darkbloom.cancel_in_flight();
         self.local.bio_viewer.clear_and_cancel();
     }
@@ -641,33 +750,135 @@ async fn dispatch_tm(
         .ok_or_else(|| format!("Taskmarket action '{act}' returned no result."))
 }
 
+pub(super) fn is_hex_id(id: &str) -> bool {
+    id.len() == 66
+        && (id.starts_with("0x") || id.starts_with("0X"))
+        && id[2..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn task_url(base: &str, id: &str) -> String {
+    let origin = TASKMARKET_NETWORKS.iter().find(|n| n.api_base_url == base);
+    format!("{}/tasks/{id}", origin.map_or("", |n| n.web_origin))
+}
+
+fn tm_read_adapter(
+    ctrl: &TaskmarketController,
+    link_base: Option<&str>,
+) -> Result<Box<dyn TaskmarketAdapter>, String> {
+    let Some(base) = link_base else {
+        return ctrl.build_adapter(0).map_err(|e| e.to_string());
+    };
+    let cfg = &ctrl.config;
+    let adapter = DirectApiAdapter::new_with_unix(
+        base,
+        cfg.security_profile,
+        cfg.tor_socks_port,
+        cfg.tor_socks_unix_path.as_deref(),
+        cfg.require_tor,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(Box::new(adapter))
+}
+
 async fn fetch_tm_detail(
     ctrl: &TaskmarketController,
     id: &str,
     link: Option<(&str, &str)>,
-) -> Result<WorkItemRow, String> {
+) -> Result<(WorkItemRow, RichTaskDetail), String> {
     // The shared dispatcher persists its event-feed snapshot. This view only needs a read.
-    let raw = match link {
-        Some((url, _)) => ctrl.get_task_by_link(url, None).await,
-        None => {
-            ctrl.build_adapter(0)
-                .map_err(|e| e.to_string())?
-                .get_task(id, ctrl.resolve_read_auth(None).as_ref())
-                .await
-        }
+    let norm_id = if is_hex_id(id) {
+        id.to_ascii_lowercase()
+    } else {
+        id.to_owned()
+    };
+    let base = link.map(|(_, base)| base);
+    let raw = tm_read_adapter(ctrl, base)?
+        .get_task(&norm_id, ctrl.resolve_read_auth(None).as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    if raw.is_null() {
+        return Err(format!("Task not found on Taskmarket for {id}."));
     }
-    .map_err(|e| e.to_string())?;
-    let detail = parse_rich_task_detail_with_context(
+    let mut detail = parse_rich_task_detail_with_context(
         &raw,
         chrono::Utc::now(),
-        ctrl.event_feed.unlocked_private_task_ids.contains(id),
+        ctrl.event_feed.unlocked_private_task_ids.contains(&norm_id),
         ctrl.local_tap_state().0,
     );
-    if detail.summary.id != id {
+    if is_hex_id(&detail.summary.id) {
+        detail.summary.id.make_ascii_lowercase();
+    }
+    if detail.summary.id != norm_id {
         return Err(format!("Taskmarket returned a different task for {id}."));
     }
-    let source = link.map_or("Taskmarket Detail", |(_, base)| base);
-    Ok(WorkItemRow::from_taskmarket_detail(&detail, source))
+    if let Some((url, base)) = link {
+        detail.summary.settlement.web_url = if id == norm_id {
+            url.to_owned()
+        } else {
+            task_url(base, &norm_id)
+        };
+    }
+    let row = WorkItemRow::from_taskmarket_detail(&detail, base.unwrap_or("Taskmarket Detail"));
+    Ok((row, detail))
+}
+
+async fn resolve_tm_lookup(
+    ctrl: &TaskmarketController,
+    lookup: &TaskLookup,
+) -> Result<(WorkItemRow, RichTaskDetail), String> {
+    match lookup {
+        TaskLookup::DirectId {
+            id,
+            link_base,
+            canonical_url,
+        } => fetch_tm_detail(ctrl, id, canonical_url.as_deref().zip(*link_base)).await,
+        TaskLookup::ReferenceCode { code, link_base } => {
+            let filter = TaskFilter {
+                chain_id: None,
+                q: Some(code.clone()),
+                limit: Some(10),
+                ..TaskFilter::default()
+            };
+            let raw = tm_read_adapter(ctrl, *link_base)?
+                .list_tasks(&filter, ctrl.resolve_read_auth(None).as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let id = raw
+                .get("tasks")
+                .and_then(Value::as_array)
+                .and_then(|tasks| {
+                    tasks.iter().find(|t| {
+                        t["referenceCode"]
+                            .as_str()
+                            .is_some_and(|r| r.eq_ignore_ascii_case(code))
+                    })
+                })
+                .and_then(|t| t["id"].as_str())
+                .ok_or_else(|| format!("No Taskmarket task found for {code}."))?;
+            let id = validate_taskmarket_path_id("taskId", id).map_err(|e| e.to_string())?;
+            let url = link_base.map(|base| task_url(base, id));
+            let (mut row, mut detail) =
+                fetch_tm_detail(ctrl, id, url.as_deref().zip(*link_base)).await?;
+            if detail
+                .summary
+                .reference_code
+                .as_ref()
+                .is_some_and(|r| !r.eq_ignore_ascii_case(code))
+            {
+                return Err(format!(
+                    "Taskmarket returned a different reference for {code}."
+                ));
+            }
+            if detail.summary.reference_code.is_none() {
+                detail.summary.reference_code = Some(code.clone());
+                row = WorkItemRow::from_taskmarket_detail(
+                    &detail,
+                    link_base.unwrap_or("Taskmarket Detail"),
+                );
+            }
+            Ok((row, detail))
+        }
+    }
 }
 
 async fn fetch_tm_browse(
@@ -706,6 +917,7 @@ async fn execute_taskmarket_op(
     ctrl.config.tor_socks_port = tor_port;
     ctrl.config.tor_socks_unix_path = tor_unix;
     let refresh = matches!(op, TaskmarketFetchOp::RefreshAll(_));
+    let load_highlighted = refresh || matches!(op, TaskmarketFetchOp::HighlightedOnly);
     let mut out = TaskmarketFetchOutcome::default();
     match op {
         TaskmarketFetchOp::Detail {
@@ -721,12 +933,17 @@ async fn execute_taskmarket_op(
                 }
                 fetch_tm_detail(&ctrl, &task_id, None).await
             };
-            return match result {
-                Ok(r) if r.id != task_id => TaskmarketFetchOutcome::err(format!(
-                    "Task detail mismatch: expected {task_id}, received {}.",
-                    r.id
-                )),
-                Ok(r) if expected_chain_id.is_some_and(|exp| r.chain_id != Some(exp)) => {
+            out = match result {
+                Ok((r, _))
+                    if r.id != task_id
+                        && !(is_hex_id(&task_id) && r.id.eq_ignore_ascii_case(&task_id)) =>
+                {
+                    TaskmarketFetchOutcome::err(format!(
+                        "Task detail mismatch: expected {task_id}, received {}.",
+                        r.id
+                    ))
+                }
+                Ok((r, _)) if expected_chain_id.is_some_and(|exp| r.chain_id != Some(exp)) => {
                     let exp = expected_chain_id.unwrap_or(0);
                     let got = r
                         .chain_id
@@ -735,18 +952,18 @@ async fn execute_taskmarket_op(
                         "Task network mismatch for {task_id}: expected chain {exp}, received {got}.",
                     ))
                 }
-                Ok(row) => TaskmarketFetchOutcome::detail(row, None),
+                Ok((row, raw)) => TaskmarketFetchOutcome::detail(row, raw, false),
                 Err(e) => TaskmarketFetchOutcome::err(format!(
                     "Could not load full task brief for {task_id}: {e}"
                 )),
             };
         }
         TaskmarketFetchOp::Search(query) | TaskmarketFetchOp::RefreshAll(query) => {
-            let link = task_link_target(&query);
-            let result = if let Some((base, ref id)) = link {
-                fetch_tm_detail(&ctrl, id, Some((&query, base)))
+            let lookup = extract_task_lookup(&query);
+            let result = if let Some(lookup) = &lookup {
+                resolve_tm_lookup(&ctrl, lookup)
                     .await
-                    .map(|row| TaskmarketFetchOutcome::detail(row, Some(base)))
+                    .map(|(row, raw)| TaskmarketFetchOutcome::detail(row, raw, true))
             } else {
                 fetch_tm_browse(&mut ctrl, &dir, &query)
                     .await
@@ -758,15 +975,15 @@ async fn execute_taskmarket_op(
             out = result.unwrap_or_else(|e| {
                 let action = if refresh {
                     "Browse failed"
-                } else if link.is_some() {
-                    "Could not load Taskmarket link"
+                } else if lookup.is_some() {
+                    "Could not open Taskmarket task"
                 } else {
                     "Could not search Taskmarket"
                 };
                 TaskmarketFetchOutcome::err(format!("{action}: {e}"))
             });
             if let Some(rows) = &out.rows
-                && (refresh || link.is_none())
+                && lookup.is_none()
             {
                 let n = human_plural(rows.len(), "task", "tasks");
                 out.notice = Some(match (refresh, rows.is_empty()) {
@@ -780,11 +997,17 @@ async fn execute_taskmarket_op(
                 });
             }
             out.query = query;
-            if !refresh {
-                return out;
-            }
         }
         TaskmarketFetchOp::HighlightedOnly => {}
+    }
+    let configured_chain = ctrl.config.chain_id;
+    if let Some(chain) = out.resolved_detail.as_ref().and_then(|r| r.chain_id) {
+        ctrl.config.chain_id = chain;
+    }
+    out.tap_state = Some(ctrl.local_tap_state());
+    ctrl.config.chain_id = configured_chain;
+    if !load_highlighted {
+        return out;
     }
     match dispatch_tm(&mut ctrl, &dir, "highlighted_tasks", json!({})).await {
         Ok(val) => {
@@ -1141,6 +1364,7 @@ impl WorkWorkbenchView {
         let changed = previous != target;
         if changed && previous == WorkTabId::Taskmarket {
             self.tm.last_selected_id = self.selected_item_id.clone();
+            self.tm.cancel_aux();
         }
         self.invalidate_in_flight();
         self.live_dots.cancel();
@@ -1196,6 +1420,9 @@ impl WorkWorkbenchView {
     }
 
     fn refresh_after_navigation(&mut self, cx: &mut Cx) {
+        if self.active_tab == WorkTabId::Taskmarket {
+            self.refresh_taskmarket_tools(false, cx);
+        }
         self.maybe_auto_refresh_darkbloom_from_session(cx);
         let session = self.session.read(cx).clone();
         self.refresh_live_daemon_dots(&session, true, false, cx);
@@ -1223,7 +1450,7 @@ impl WorkWorkbenchView {
 
     fn search_placeholder(&self) -> SharedString {
         if self.active_tab == WorkTabId::Taskmarket {
-            "Search tasks, IDs, or paste taskmarket.dev/tasks/<id>...".into()
+            "Search tasks or paste link / TSK-… ID".into()
         } else {
             format!("Search {}…", self.active_tab.spec().filter_hint).into()
         }
@@ -1233,6 +1460,9 @@ impl WorkWorkbenchView {
         if let Some(input) = &self.search_input
             && let Some(value) = self.pending_sync_search.take()
         {
+            if self.active_tab == WorkTabId::Taskmarket {
+                self.tm.last_auto_lookup = extract_task_lookup(&value).map(|l| l.canonical_input());
+            }
             input.update(cx, |state, cx| {
                 state.set_placeholder(self.search_placeholder(), w, cx);
                 state.set_value(value, w, cx);
@@ -1241,14 +1471,34 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn ensure_mounted(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.active_tab == WorkTabId::Taskmarket && !self.tm.tools_loaded {
+            self.refresh_taskmarket_tools(false, cx);
+        }
         if self.search_input.is_none() {
             let ph = self.search_placeholder();
-            let inp = cx.new(|cx| capped_input(w, cx, ph, 512));
+            let inp = cx.new(|cx| capped_input(w, cx, ph, 2048));
             let sub = cx.subscribe_in(&inp, w, |this, state, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Change => {
                     let val = state.read(cx).value().to_string();
-                    this.filter_query = val.clone();
-                    if this.active_tab == WorkTabId::Antseed
+                    let prev = std::mem::replace(&mut this.filter_query, val.clone());
+                    if this.active_tab == WorkTabId::Taskmarket {
+                        if val.trim().is_empty() {
+                            this.tm.last_auto_lookup = None;
+                            this.tm.pending_lookup_query = None;
+                        } else if val.len() >= prev.len().saturating_add(8)
+                            && this.break_ui_mode(cx) == BreakUiMode::Normal
+                            && let Some(lookup) = extract_task_lookup(&val)
+                        {
+                            let canon = lookup.canonical_input();
+                            if this.tm.last_auto_lookup.as_deref() != Some(canon.as_str())
+                                && !this.refresh_busy
+                            {
+                                this.tm.last_auto_lookup = Some(canon.clone());
+                                this.tm.pending_lookup_query = None;
+                                this.run_taskmarket_lookup_or_queue(canon, cx);
+                            }
+                        }
+                    } else if this.active_tab == WorkTabId::Antseed
                         && this.antseed_nav().active_sub_tab == AntseedSubTab::Network
                     {
                         this.antseed_nav_mut().network_query = val;
@@ -1299,6 +1549,7 @@ impl WorkWorkbenchView {
         self.is_visible = vis;
         if !vis {
             self.live_dots.cancel();
+            self.tm.cancel_aux();
             self.invalidate_in_flight();
             self.darkbloom.clear_pending_confirmations();
             self.local.bio_viewer.cancel_in_flight();
@@ -1332,12 +1583,22 @@ impl WorkWorkbenchView {
         }
         if down || drift {
             self.invalidate_in_flight();
+            self.tm.cancel_aux();
             self.darkbloom.on_posture_change(s, down, drift);
             if s.service_generation != lp.service_generation {
                 self.local.bio_viewer.cancel_in_flight();
             }
             if s.locked {
                 self.live_dots.clear();
+                self.tm.active_handoff = None;
+                self.tm.detected_tools.clear();
+                self.tm.tools_loaded = false;
+                self.tm.tap_ready = false;
+                self.tm.tap_pending = false;
+                self.tm.resolved_details_raw.clear();
+                self.tm.pending_lookup_query = None;
+                self.tm.last_auto_lookup = None;
+                self.tm.pending_detail_retry = None;
             } else {
                 self.live_dots.cancel();
                 if down {
@@ -1443,6 +1704,7 @@ impl WorkWorkbenchView {
 
     pub(crate) fn on_break_ui_mode_changed(&mut self, mode: BreakUiMode, cx: &mut Cx) {
         self.invalidate_in_flight();
+        self.tm.cancel_aux();
         self.darkbloom.clear_pending_confirmations();
         super::yukon::on_yukon_break_ui_changed(&self.window_id, mode, cx);
         let locked = self.session.read(cx).locked;
@@ -1737,7 +1999,49 @@ impl WorkWorkbenchView {
 
     pub(crate) fn submit_taskmarket_search(&mut self, cx: &mut Cx) {
         let query = self.filter_query.trim().to_owned();
+        if let Some(lookup) = extract_task_lookup(&query) {
+            return self.run_taskmarket_lookup_or_queue(lookup.canonical_input(), cx);
+        }
+        self.tm.pending_lookup_query = None;
         self.run_taskmarket_fetch(TaskmarketFetchOp::Search(query), cx);
+    }
+
+    fn run_taskmarket_lookup_or_queue(&mut self, query: String, cx: &mut Cx) {
+        self.tm.pending_lookup_query = Some(query.clone());
+        self.run_taskmarket_fetch(TaskmarketFetchOp::Search(query), cx);
+    }
+
+    pub(super) fn retry_taskmarket_lookup(&mut self, cx: &mut Cx) {
+        if let Some(query) = self.tm.pending_lookup_query.clone() {
+            self.run_taskmarket_lookup_or_queue(query, cx);
+        }
+    }
+
+    pub(super) fn use_direct_and_retry_lookup(&mut self, cx: &mut Cx) {
+        self.taskmarket_via_tor = false;
+        self.retry_taskmarket_lookup(cx);
+    }
+
+    pub(super) fn taskmarket_lookup_hint(&self, s: &AppSession) -> (&'static str, bool) {
+        if s.locked {
+            ("Unlock Cloak, then retry the lookup.", false)
+        } else if s.offline_session_enforced {
+            ("End the offline session in Settings, then retry.", false)
+        } else if !self.is_network_allowed(s) {
+            ("Choose Cloud allowed in Settings, then retry.", false)
+        } else if self.taskmarket_via_tor
+            && (!s.tor_available || self.live_tor_proxy_uri(s.tor_available).is_none())
+        {
+            ("Start Tor and retry, or use a direct connection.", true)
+        } else {
+            ("Retry to open the task.", false)
+        }
+    }
+
+    pub(super) fn dismiss_taskmarket_lookup(&mut self, cx: &mut Cx) {
+        self.tm.pending_lookup_query = None;
+        self.error_notice = None;
+        cx.notify();
     }
     pub(crate) fn load_highlighted_tasks(&mut self, cx: &mut Cx) {
         self.run_taskmarket_fetch(TaskmarketFetchOp::HighlightedOnly, cx);
@@ -1796,6 +2100,211 @@ impl WorkWorkbenchView {
         None
     }
 
+    pub(super) fn launch_selected_taskmarket_draft(&mut self, w: &mut Window, cx: &mut Cx) {
+        if let Some(row) = self.selected_row(cx) {
+            self.launch_isolated_taskmarket_draft(&row, w, cx);
+        }
+    }
+
+    pub(super) fn connect_taskmarket_agent(&self, w: &mut Window, cx: &mut Cx) {
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| ws.select_sphere(CloakSphere::Apps, w, cx));
+        }
+    }
+
+    pub(super) fn copy_taskmarket_text(&mut self, text: &str, cx: &mut Cx) {
+        if !self.session.read(cx).locked {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            self.succeed("Copied to the clipboard.", cx);
+        }
+    }
+
+    fn spawn_taskmarket_aux<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Cx) + 'static,
+        cx: &mut Cx,
+    ) {
+        self.tm.cancel_aux();
+        let handle = self.service.runtime_bridge().handle();
+        self.tm.tools_busy = spawn_guarded(
+            self,
+            cx,
+            &self.service,
+            (&self.tm.aux_abort, None),
+            |view, cx| view.work_guard(view.tm.aux_token.generation, false, cx),
+            async move {
+                handle
+                    .spawn_blocking(work)
+                    .await
+                    .map_err(|e| e.to_string())?
+            },
+            move |view, result, cx| {
+                view.tm.tools_busy = false;
+                match result {
+                    Ok(value) => apply(view, value, cx),
+                    Err(e) => view.fail(format!("Taskmarket agent setup failed: {e}"), cx),
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    pub(crate) fn refresh_taskmarket_tools(&mut self, force: bool, cx: &mut Cx) {
+        if self.tm.tools_busy || (self.tm.tools_loaded && !force) || self.session.read(cx).locked {
+            return;
+        }
+        let Some(dir) = self.data_dir() else { return };
+        let home = self.user_home_dir(&dir);
+        let door = format!(
+            "http://127.0.0.1:{}",
+            self.host_readonly.read(cx).host.door_port
+        );
+        let chain = self.selected_row(cx).and_then(|row| row.chain_id);
+        let scan = move || {
+            let tools = LocalToolDetector::detect_installed(
+                &home,
+                &door,
+                &format!("{door}/v1"),
+                None,
+                true,
+            );
+            let tap = TaskmarketController::open_readonly(dir)
+                .ok()
+                .map(|mut ctrl| {
+                    if let Some(chain) = chain {
+                        ctrl.config.chain_id = chain;
+                    }
+                    ctrl.local_tap_state()
+                });
+            Ok((tools, tap))
+        };
+        self.spawn_taskmarket_aux(
+            scan,
+            move |view, (tools, tap), cx| {
+                if view.selected_row(cx).and_then(|row| row.chain_id) == chain {
+                    view.tm.update_tap(tap);
+                }
+                if let Some(h) = &mut view.tm.active_handoff {
+                    h.wired = tools
+                        .iter()
+                        .any(|tool| Some(&tool.id) == h.tool_id.as_ref() && tool.wired);
+                }
+                view.tm.detected_tools = tools;
+                view.tm.tools_loaded = true;
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn assign_taskmarket_to_agent(
+        &mut self,
+        row: WorkItemRow,
+        tool_id: Option<String>,
+        w: &mut Window,
+        cx: &mut Cx,
+    ) {
+        self.open_taskmarket_row(row, TaskDetailIntent::AssignAgent(tool_id), w, cx);
+    }
+
+    fn prepare_taskmarket_agent_handoff(
+        &mut self,
+        detail: &WorkItemRow,
+        tool_id: Option<String>,
+        cx: &mut Cx,
+    ) {
+        if detail.flagged_untrusted {
+            return self.fail(FLAGGED_BRIEF, cx);
+        }
+        let Some(dir) = self.unlocked_data_dir("Unlock Cloak to prepare a workspace.", cx) else {
+            return;
+        };
+        let Some(rich) = self.tm.raw_detail(detail).cloned() else {
+            return self.fail("Reopen this task to load the full brief.", cx);
+        };
+        let tool = self
+            .tm
+            .detected_tools
+            .iter()
+            .find(|t| Some(&t.id) == tool_id.as_ref())
+            .cloned();
+        if tool_id.is_some() && tool.is_none() {
+            return self.fail("Refresh agents and choose an installed agent.", cx);
+        }
+        let port = self.host_readonly.read(cx).host.door_port;
+        let tap_ready = self.tm.tap_ready;
+        let requires_tap = detail.public_brief.as_ref().is_some_and(|b| b.requires_tap);
+        let service = self.service.clone();
+        let prepare = move || {
+            if !service.snapshot().is_ok_and(|s| !s.locked) {
+                return Err("Unlock Cloak to prepare a workspace.".into());
+            }
+            let ws = create_isolated_workspace_in(&dir.join("taskmarket"), &rich)
+                .map_err(|e| e.to_string())?;
+            let plan = tool.as_ref().map(|tool| {
+                build_harness_launch_plan(
+                    tool,
+                    &ws.workspace_path,
+                    &ws.prompt_seed,
+                    &ws.task_id,
+                    port,
+                    None,
+                )
+            });
+            let is_gui = plan
+                .as_ref()
+                .is_some_and(|p| p.mode == HarnessLaunchMode::GuiFolder);
+            Ok(TaskmarketAgentHandoff {
+                task_id: ws.task_id,
+                reference_code: rich.summary.reference_code,
+                tool_id,
+                tool_name: tool
+                    .as_ref()
+                    .map_or_else(|| "Personal agent".into(), |t| t.name.clone()),
+                workspace_path: ws.workspace_path,
+                shell_command: plan.filter(|_| !is_gui).map(|p| p.shell_command),
+                prompt_seed: ws.prompt_seed,
+                is_gui,
+                wired: tool.is_some_and(|t| t.wired),
+                requires_tap,
+                tap_ready,
+                free_submission: rich.summary.submit_requires_payment == Some(false),
+                expects_video: brief_expects_video(&rich.description),
+            })
+        };
+        self.spawn_taskmarket_aux(
+            prepare,
+            |view, handoff, cx| {
+                if view.selected_item_id.as_ref() != Some(&handoff.task_id) {
+                    return;
+                }
+                let (text, kind) = match &handoff.shell_command {
+                    Some(command) => (command, "command"),
+                    None => (&handoff.prompt_seed, "prompt"),
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                let task = handoff
+                    .reference_code
+                    .as_deref()
+                    .unwrap_or(&handoff.task_id);
+                let mut msg =
+                    format!("Workspace ready for {task}. Copied the {kind} to the clipboard.");
+                if handoff.expects_video {
+                    msg.push_str(" Review the video before uploading.");
+                }
+                if handoff.free_submission {
+                    msg.push_str(" No submission fee.");
+                }
+                view.tm.active_handoff = Some(handoff);
+                view.succeed(msg, cx);
+            },
+            cx,
+        );
+        if self.tm.tools_busy {
+            self.succeed("Preparing the isolated workspace…", cx);
+        }
+    }
+
     pub(crate) fn open_taskmarket_row(
         &mut self,
         row: WorkItemRow,
@@ -1814,10 +2323,15 @@ impl WorkWorkbenchView {
             return;
         }
         self.tm.pending_detail_retry = None;
-        if let Some(detail) = self.cached_taskmarket_detail(&row) {
+        if let Some(detail) = self.cached_taskmarket_detail(&row)
+            && (!matches!(intent, TaskDetailIntent::AssignAgent(_))
+                || self.tm.raw_detail(&detail).is_some())
+        {
             self.cache_resolved_taskmarket_detail(&detail, cx);
             self.select_row_id(detail.id.clone(), cx);
-            if launch {
+            if let TaskDetailIntent::AssignAgent(tool_id) = intent {
+                self.prepare_taskmarket_agent_handoff(&detail, tool_id, cx);
+            } else if launch {
                 self.launch_isolated_taskmarket_draft_ready(&detail, w, cx);
             } else {
                 self.error_notice = None;
@@ -1930,8 +2444,20 @@ impl WorkWorkbenchView {
         }
     }
 
-    fn accept_taskmarket_detail(&mut self, detail: &WorkItemRow, cx: &App) {
+    fn accept_taskmarket_detail(
+        &mut self,
+        detail: &WorkItemRow,
+        raw: Option<RichTaskDetail>,
+        cx: &App,
+    ) {
         self.tm.pending_detail_retry = None;
+        if let Some(raw) = raw {
+            let cache = &mut self.tm.resolved_details_raw;
+            if cache.len() >= 4 && !cache.contains_key(&detail.id) {
+                cache.pop_first();
+            }
+            cache.insert(detail.id.clone(), raw);
+        }
         self.cache_resolved_taskmarket_detail(detail, cx);
         self.select_taskmarket_id(detail.id.clone());
     }
@@ -1946,10 +2472,11 @@ impl WorkWorkbenchView {
         let Some(snap) = self.visible_snapshot(cx) else {
             return;
         };
+        let retry_intent = intent.clone();
         let retry = move |this: &mut Self, row: WorkItemRow, error: String, cx: &mut Cx| {
             this.tm.pending_detail_retry = Some(PendingTaskDetailRetry {
                 row,
-                intent,
+                intent: retry_intent,
                 error: error.clone(),
             });
             this.fail(error, cx);
@@ -1959,7 +2486,7 @@ impl WorkWorkbenchView {
             link: row.identifier.clone(),
             expected_chain_id: row.chain_id,
         };
-        let lm = "Unlock Cloak to load the full task brief before opening Isolated Chat.";
+        let lm = "Unlock Cloak to load the full task brief.";
         let nm = "Full task brief unavailable while privacy mode blocks network calls. Switch to Cloud allowed and click Retry.";
         let tm = "Managed Tor daemon is not running yet. Start Tor or switch Tor to Direct, then click Retry.";
         let work = match self.taskmarket_request(op, &snap, (lm, nm, tm)) {
@@ -1973,18 +2500,21 @@ impl WorkWorkbenchView {
             if !cx.windows().contains(&win_h) {
                 return;
             }
+            view.tm.update_tap(out.tap_state);
             let Some(detail) = out.resolved_detail else {
                 let error = out
                     .error
                     .unwrap_or_else(|| format!("Could not load full brief for {}.", row.id));
                 return retry(view, row, error, cx);
             };
-            view.accept_taskmarket_detail(&detail, cx);
+            view.accept_taskmarket_detail(&detail, out.resolved_raw, cx);
             if detail.flagged_untrusted {
                 let error = out.error.unwrap_or_else(|| FLAGGED_BRIEF.into());
                 return view.fail(error, cx);
             }
-            if intent == TaskDetailIntent::IsolatedChat {
+            if let TaskDetailIntent::AssignAgent(tool_id) = intent {
+                view.prepare_taskmarket_agent_handoff(&detail, tool_id, cx);
+            } else if intent == TaskDetailIntent::IsolatedChat {
                 let Some(on_tab) = view.launch_isolated_taskmarket_draft_in_window(&detail, cx)
                 else {
                     return;
@@ -2008,6 +2538,7 @@ impl WorkWorkbenchView {
             return;
         };
         let is_all = matches!(op, TaskmarketFetchOp::RefreshAll(_));
+        let is_search = matches!(op, TaskmarketFetchOp::Search(_));
         let lm = "Unlock Cloak before querying live Taskmarket listings.";
         let nm = "Taskmarket network requests are paused by your privacy mode. Switch to Cloud allowed in Settings.";
         let tm = "Managed Tor daemon is not running yet. Start Tor or switch Tor to Direct before retrying.";
@@ -2017,8 +2548,12 @@ impl WorkWorkbenchView {
         };
         let spec = FetchSpec::new(&snap, "Loading live Taskmarket data…");
         let finish = move |view: &mut Self, out: TaskmarketFetchOutcome, cx: &mut Cx| {
+            if out.resolved_detail.is_some() || view.selected_item_id.is_none() {
+                view.tm.update_tap(out.tap_state);
+            }
             if is_all && (out.rows.is_some() || out.highlighted.is_some()) {
                 view.tm.resolved_details.clear();
+                view.tm.resolved_details_raw.clear();
                 view.tm.pending_detail_retry = None;
             }
             if let Some(rows) = out.rows {
@@ -2027,7 +2562,16 @@ impl WorkWorkbenchView {
                 view.sync_tab_rows(WorkTabId::Taskmarket, cx);
             }
             if let Some(d) = out.resolved_detail {
-                view.accept_taskmarket_detail(&d, cx);
+                if out.is_direct_lookup {
+                    view.tm.pending_lookup_query = None;
+                    if view.active_facet != "All"
+                        && !d.facet.eq_ignore_ascii_case(&view.active_facet)
+                    {
+                        view.active_facet = "All".into();
+                    }
+                    view.reset_scroll();
+                }
+                view.accept_taskmarket_detail(&d, out.resolved_raw, cx);
             }
             if out.highlighted.is_some() || out.highlighted_partial_error.is_some() {
                 view.tm.highlighted_partial_error = out.highlighted_partial_error;
@@ -2039,6 +2583,9 @@ impl WorkWorkbenchView {
             view.error_notice = out.error;
         };
         self.spawn_private_cloud_fetch(spec, work, finish, cx);
+        if is_search && self.refresh_busy {
+            self.tm.pending_lookup_query = None;
+        }
     }
 
     pub(crate) fn refresh_live_daemon_dots(

@@ -9,7 +9,7 @@ use super::schema::{
 };
 use super::state::{
     AntseedOfferSort, AntseedProjectNav, AntseedSubTab, ArkhaiDealStageParams, Cx,
-    TaskDetailIntent, WorkWorkbenchView, antseed_activity,
+    WorkWorkbenchView, antseed_activity,
 };
 use crate::spheres::settings::SettingsAnchor;
 use crate::state::{AppSession, gallery};
@@ -30,7 +30,6 @@ use cloak_core::science::{
     COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
 };
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::taskmarket::TASKMARKET_NETWORKS;
 use cloak_ui_kit::{
     Btn, NoticeTone, act_btn, action_row, banner, btn, btn_pair, card_box, choice_strip, col,
     end_truncate, format_usd_micros, grouped_rows, human_plural, kv_group, kv_sub, metrics_rows,
@@ -726,121 +725,9 @@ impl WorkWorkbenchView {
     }
 
     fn render_taskmarket_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
-        let (sel, online) = (self.selected_row(cx), self.is_network_allowed(s));
-        let net_sum = TASKMARKET_NETWORKS
-            .iter()
-            .filter(|n| !n.is_testnet)
-            .map(|n| format!("{} ({} · {})", n.display_name, n.chain_id, n.token_symbol))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let draft_s = self.tm.last_isolated_draft.as_ref().map_or_else(
-            || "Select a clean task to open an isolated Local Chat thread.".into(),
-            |d| {
-                format!(
-                    "Last handoff: {} (return {}) · {}",
-                    d.task_id,
-                    d.return_tab,
-                    end_truncate(&d.prompt_body, 52)
-                )
-            },
-        );
-        let hl_n = self.tm.highlighted_rows.len();
-        let hl_s = if hl_n == 0 {
-            "Not loaded yet — click Load Highlighted or Refresh when Cloud is allowed.".into()
-        } else {
-            let p = human_plural(hl_n, "highlighted listing", "highlighted listings");
-            format!("{p} loaded via highlighted_tasks.")
-        };
-        let hl_b = (
-            "tm-load-highlighted-btn",
-            pick(self.refresh_busy, "Loading…", "Load Highlighted"),
-            Btn::Ghost,
-            self.refresh_busy || !online || s.locked,
-        );
-        let specs = format!("{} specs", TASKMARKET_NETWORKS.len());
-        let r0 = kv_sub("Registered Mainnets (cloak-core)", net_sum, specs, cx);
-        let r1 = v_row_btn(
-            "Highlighted Taskmarket Listings",
-            hl_s,
-            hl_b,
-            Self::load_highlighted_tasks,
-            cx,
-        );
-        let mut rows = vec![r0, r1];
-        for (ix, hl) in self.tm.highlighted_rows.iter().enumerate() {
-            let val = hl.formatted_value().unwrap_or_else(|| "Open".into());
-            let sub = format!("{val} · {}", end_truncate(&hl.subtitle, 56));
-            let open = |intent| {
-                let (id, label, style) = match intent {
-                    TaskDetailIntent::Inspect => {
-                        (format!("tm-hl-select-{ix}"), "Inspect", Btn::Ghost)
-                    }
-                    TaskDetailIntent::IsolatedChat => {
-                        (format!("tm-hl-chat-{ix}"), "Isolated Chat", Btn::Primary)
-                    }
-                };
-                let row = hl.clone();
-                let cb = cx.listener(move |view, _, w, cx| {
-                    view.open_taskmarket_row(row.clone(), intent, w, cx)
-                });
-                act_btn(id, label, style, cb)
-            };
-            let acts = row_wrap()
-                .child(open(TaskDetailIntent::Inspect))
-                .when(!hl.flagged_untrusted, |bar| {
-                    bar.child(open(TaskDetailIntent::IsolatedChat))
-                });
-            rows.push(row_sub(end_truncate(&hl.title, 48), sub, acts, cx));
-        }
-        let d_dis = sel.as_ref().is_none_or(|r| r.flagged_untrusted);
-        let d_cb = cx.listener(|t, _, w, cx| {
-            if let Some(r) = t.selected_row(cx) {
-                t.launch_isolated_taskmarket_draft(&r, w, cx);
-            }
-        });
-        let db = (
-            "tm-launch-isolated-draft",
-            "Open Isolated Local Chat",
-            Btn::Primary,
-            d_dis,
-        );
-        let rd = "Clean-room dictionary inverted locally; metadata scrubbed before staging.";
-        let rec_b = ghost_row_action("tm-reconcile-ops", "Inspect Reconcile", !online || s.locked);
-        rows.push(action_row(
-            "Isolated Local Chat Draft Launcher",
-            draft_s,
-            db,
-            d_cb,
-            cx,
-        ));
-        rows.push(v_row_btn(
-            "Holdout, De-Abstraction & Reconcile",
-            rd,
-            rec_b,
-            Self::batch_reconcile_active_tab,
-            cx,
-        ));
         let ht = "Taskmarket 10x · Highlighted Listings & Isolated Local Chat";
         let hs = "Paste taskmarket.dev/tasks/<id> or search above; isolated drafts exclude personal context.";
-        panel_header(ht, hs, cx)
-            .when_some(self.tm.highlighted_partial_error.clone(), |el, w| {
-                el.child(notice_banner(NoticeTone::SecurityOrange, w, None, cx))
-            })
-            .when_some(self.tm.pending_detail_retry.clone(), |el, r| {
-                let t = format!("Full brief unavailable for {}", r.row.id);
-                let bn = banner(NoticeTone::SecurityOrange, t, r.error, cx);
-                let cb = cx.listener(|t, _, w, cx| t.retry_pending_taskmarket_detail(w, cx));
-                let rb = act_btn("tm-detail-retry-btn", "Retry", Btn::Primary, cb);
-                let row = h_flex()
-                    .id("tm-detail-retry-banner")
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap();
-                el.child(row.child(div().flex_1().min_w_0().child(bn)).child(rb))
-            })
-            .child(grouped_rows("taskmarket-workflow-group", rows, cx))
+        panel_header(ht, hs, cx).child(self.render_taskmarket_panel_body(s, cx))
     }
 
     fn render_poidh_panel(&self, s: &AppSession, cx: &mut Cx) -> impl IntoElement {
