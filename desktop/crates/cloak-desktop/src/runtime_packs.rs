@@ -251,8 +251,10 @@ pub(crate) enum RuntimePackStatus {
     InstalledNeedsReinstall {
         bytes_on_disk: u64,
         reason: String,
+        unpublished: bool,
     },
     Checking,
+    Cancelling,
     Removing,
     Downloading {
         bytes_done: u64,
@@ -266,7 +268,7 @@ impl RuntimePackStatus {
     pub(crate) fn is_busy(&self) -> bool {
         matches!(
             self,
-            Self::Checking | Self::Removing | Self::Downloading { .. }
+            Self::Checking | Self::Removing | Self::Cancelling | Self::Downloading { .. }
         )
     }
 
@@ -308,6 +310,7 @@ impl RuntimePackStatus {
             Self::InstalledNeedsReinstall { bytes_on_disk, .. } => {
                 format!("Needs Reinstall ({})", format_bytes(*bytes_on_disk))
             }
+            Self::Cancelling => "Cancelling…".into(),
             Self::Removing => "Removing…".into(),
             Self::Downloading {
                 bytes_done,
@@ -351,7 +354,7 @@ pub(crate) struct RuntimePackActionView {
     unpublished: bool,
     pub needs_reinstall: bool,
     pub is_busy: bool,
-    removing: bool,
+    can_cancel: bool,
     pub can_act: bool,
     pub can_remove: bool,
     pub button_label: &'static str,
@@ -386,11 +389,17 @@ pub(crate) fn pack_action_view_for_availability(
     let needs_tor_now = policy.requires_tor_for(pack);
     let blocked_avail = linux_vm_availability.filter(|a| !a.can_download_pack());
     let unpublished = !on_disk
-        && (matches!(st, RuntimePackStatus::Unpublished)
-            || matches!(
-                blocked_avail,
-                Some(HostIsolatedCheckAvailability::PackNotPublishedYet(_))
-            ));
+        && (matches!(
+            st,
+            RuntimePackStatus::Unpublished
+                | RuntimePackStatus::InstalledNeedsReinstall {
+                    unpublished: true,
+                    ..
+                }
+        ) || matches!(
+            blocked_avail,
+            Some(HostIsolatedCheckAvailability::PackNotPublishedYet(_))
+        ));
     let mode = match st {
         RuntimePackStatus::Refreshing(mode) => *mode,
         _ => BreakUiMode::Normal,
@@ -476,7 +485,10 @@ pub(crate) fn pack_action_view_for_availability(
         unpublished,
         needs_reinstall,
         is_busy: st.is_busy(),
-        removing: matches!(st, RuntimePackStatus::Removing),
+        can_cancel: matches!(
+            st,
+            RuntimePackStatus::Checking | RuntimePackStatus::Downloading { .. }
+        ),
         can_act,
         can_remove,
         button_label,
@@ -518,18 +530,27 @@ struct WindowRuntimePacksState {
 cloak_ui_kit::impl_window_store_global!(pub(crate) RuntimePacksGlobal, WindowRuntimePacksState);
 
 impl WindowRuntimePacksState {
-    fn finish_job(&mut self, id: &'static str, status: RuntimePackStatus, meta: PackCardMeta) {
-        self.active_jobs.remove(id);
-        self.statuses.insert(id, status);
-        self.card_meta.insert(id, meta);
+    fn request_cancel(&mut self, id: &'static str) {
+        if let Some(job) = self.active_jobs.get(id) {
+            job.cancel.store(true, Ordering::SeqCst);
+            self.statuses.insert(id, RuntimePackStatus::Cancelling);
+        }
     }
 
-    fn apply_scan(&mut self, fresh: PackDiskCatalogScan) {
+    fn apply_scan(&mut self, mut fresh: PackDiskCatalogScan) {
         self.dataset_installed = fresh.dataset_installed;
-        self.card_meta = fresh.card_meta;
         for (id, status) in fresh.statuses {
-            if !self.active_jobs.contains_key(id) {
+            if !self.active_jobs.contains_key(id)
+                && (self.scan.is_none()
+                    || matches!(
+                        self.statuses.get(id),
+                        Some(RuntimePackStatus::Refreshing(_))
+                    ))
+            {
                 self.statuses.insert(id, status);
+                if let Some(meta) = fresh.card_meta.remove(id) {
+                    self.card_meta.insert(id, meta);
+                }
             }
         }
     }
@@ -588,13 +609,14 @@ impl RuntimePacksGlobal {
         let mut cancelled_any = false;
         if st.last_scope != Some(scope) || st.scanned_dir.as_deref() != Some(data_dir) {
             cancelled_any = !st.active_jobs.is_empty();
-            st.active_jobs.clear();
+            for job in st.active_jobs.values() {
+                job.cancel.store(true, Ordering::SeqCst);
+            }
             st.scan = None;
             st.policy_gen = st.policy_gen.saturating_add(1);
             st.last_scope = Some(scope);
             st.scanned_dir = Some(data_dir.to_owned());
-            st.last_notice = (cancelled_any && !policy.locked && mode == BreakUiMode::Normal)
-                .then(|| "Workspace settings changed. The pack operation stopped.".to_owned());
+            st.last_notice = None;
             st.card_meta.clear();
             st.dataset_installed.clear();
             st.statuses = catalog()
@@ -602,6 +624,9 @@ impl RuntimePacksGlobal {
                 .map(|p| (p.id, RuntimePackStatus::Refreshing(mode)))
                 .collect();
             if !policy.locked && mode == BreakUiMode::Normal {
+                for &id in st.active_jobs.keys() {
+                    st.statuses.insert(id, RuntimePackStatus::Cancelling);
+                }
                 let id = window_id.to_owned();
                 let dir = data_dir.to_owned();
                 let generation = st.policy_gen;
@@ -687,26 +712,12 @@ impl RuntimePacksGlobal {
             st.apply_scan(fresh);
         });
     }
-
-    fn cancel_pack(window_id: &str, data_dir: &Path, pack_id: &'static str, cx: &mut App) {
-        let (disk_st, meta) = inspect_single_pack_and_meta_readonly(data_dir, pack_id);
-        Self::update_existing(cx, window_id, |st| st.finish_job(pack_id, disk_st, meta));
-    }
 }
 
 #[derive(Clone, Copy)]
 enum PackRequest {
     CheckOrInstall { force_reinstall: bool },
     Remove,
-}
-
-enum PackWorkerEvent {
-    Progress(RuntimePackStatus),
-    Finished {
-        status: RuntimePackStatus,
-        meta: PackCardMeta,
-        notice: String,
-    },
 }
 
 fn is_directory_pack(id: &str) -> bool {
@@ -925,6 +936,31 @@ fn pack_root(data_dir: &Path, pack_id: &str) -> PathBuf {
     data_dir.join(root)
 }
 
+fn removable_pack_paths(
+    data_dir: &Path,
+    id: &str,
+    doc: Option<&RuntimeManifestDoc>,
+) -> Vec<PathBuf> {
+    let root = pack_root(data_dir, id);
+    if is_directory_pack(id) {
+        return vec![root.join(id)];
+    }
+    let mut paths: Vec<_> = resolve_pack_part_specs(id, doc)
+        .into_iter()
+        .filter(|(_, rel, _)| is_safe_rel_path(rel))
+        .map(|(_, rel, _)| root.join(rel))
+        .collect();
+    if id == "linux_vm" {
+        for rel in ["guest/Image", "guest/vmlinux", "guest/initrd.gz"] {
+            let path = root.join(rel);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
 fn locate_existing_part_file(
     data_dir: &Path,
     bundle_dir: Option<&Path>,
@@ -978,7 +1014,7 @@ fn scan_pack_disk_parts(
             }
         }
     }
-    let dir_bytes = if is_directory_pack(pack_id) && present_files.len() == total_parts {
+    let dir_bytes = if is_directory_pack(pack_id) {
         walk_pack_tree(&data_dir.join("runtime-packs").join(pack_id), false).unwrap_or(0)
     } else {
         0
@@ -1003,10 +1039,26 @@ fn inspect_pack(
         RuntimePackStatus::InstalledUnverified {
             bytes_on_disk: scan.total_bytes,
         }
-    } else if find_spec(id).is_some_and(|pack| published_archive(pack, doc).is_err()) {
-        RuntimePackStatus::Unpublished
     } else {
-        RuntimePackStatus::NotInstalled
+        let unpublished = find_spec(id).is_some_and(|pack| published_archive(pack, doc).is_err());
+        if removable_pack_paths(data_dir, id, doc).iter().any(|path| {
+            reject_symlink_path(path).is_ok()
+                && if is_directory_pack(id) {
+                    path.is_dir()
+                } else {
+                    path.is_file()
+                }
+        }) {
+            RuntimePackStatus::InstalledNeedsReinstall {
+                bytes_on_disk: scan.total_bytes,
+                reason: "Some pack files are missing. Use Remove to clean up.".into(),
+                unpublished,
+            }
+        } else if unpublished {
+            RuntimePackStatus::Unpublished
+        } else {
+            RuntimePackStatus::NotInstalled
+        }
     };
     let source_url = doc
         .and_then(|doc| {
@@ -1463,6 +1515,7 @@ async fn verify_installed_parts_offline(
         let status = RuntimePackStatus::InstalledNeedsReinstall {
             bytes_on_disk,
             reason: reason.clone(),
+            unpublished: false,
         };
         (status, reason)
     };
@@ -1599,7 +1652,7 @@ async fn run_pack_verify_or_install(
     force_reinstall: bool,
     download_policy: Option<PackPolicy>,
     cancel: Arc<AtomicBool>,
-    tx: smol::channel::Sender<PackWorkerEvent>,
+    tx: smol::channel::Sender<RuntimePackStatus>,
 ) -> Result<(RuntimePackStatus, String), String> {
     let manifest_pair = load_runtime_manifest_readonly(&data_dir);
     if !force_reinstall {
@@ -1722,7 +1775,7 @@ async fn stream_pack_archive(
     archive: &RuntimeManifestPack,
     (must_use_tor, tor_proxy): (bool, Option<String>),
     cancel: &AtomicBool,
-    tx: &smol::channel::Sender<PackWorkerEvent>,
+    tx: &smol::channel::Sender<RuntimePackStatus>,
 ) -> Result<Option<u64>, String> {
     let title = pack.title;
     let archive_size = archive.archive_size;
@@ -1785,12 +1838,10 @@ async fn stream_pack_archive(
         ));
     }
     let mut written = 0u64;
-    let progress = |bytes_done| {
-        PackWorkerEvent::Progress(RuntimePackStatus::Downloading {
-            bytes_done,
-            total_bytes,
-            via_tor: must_use_tor,
-        })
+    let progress = |bytes_done| RuntimePackStatus::Downloading {
+        bytes_done,
+        total_bytes,
+        via_tor: must_use_tor,
     };
     let _ = tx.try_send(progress(0));
     let mut last_progress = Instant::now();
@@ -1971,9 +2022,9 @@ impl WorkspaceWindow {
         if view.is_busy {
             return btn(
                 format!("pack-cancel-{id}"),
-                pick(view.removing, "Removing…", "Cancel"),
+                pick(view.can_cancel, "Cancel", &view.status_label).to_owned(),
                 Btn::Ghost,
-                view.removing,
+                !view.can_cancel,
                 cx.listener(move |this, _, _, cx| this.cancel_runtime_pack_operation(pack, cx)),
             )
             .into_any_element();
@@ -2020,37 +2071,14 @@ impl WorkspaceWindow {
             Ok(()) => removed_any = true,
             Err(err) => remove_err = Some(err),
         };
-        let root = pack_root(data_dir, pack.id);
-        if reject_symlink_path(&root).is_err() {
-            refused_symlink = true;
-        } else if is_directory_pack(pack.id) {
-            let dir = root.join(pack.id);
-            if reject_symlink_path(&dir).is_err() {
+        let doc = manifest_pair.as_ref().map(|(_, doc)| doc);
+        for path in removable_pack_paths(data_dir, pack.id, doc) {
+            if reject_symlink_path(&path).is_err() {
                 refused_symlink = true;
-            } else if dir.is_dir() {
-                record(fs::remove_dir_all(&dir));
-            }
-        } else {
-            let mut rel_paths: Vec<String> =
-                resolve_pack_part_specs(pack.id, manifest_pair.as_ref().map(|(_, m)| m))
-                    .into_iter()
-                    .map(|(_, rel, _)| rel)
-                    .collect();
-            if pack.id == "linux_vm" {
-                for alt in ["guest/Image", "guest/vmlinux", "guest/initrd.gz"] {
-                    if !rel_paths.iter().any(|r| r == alt) {
-                        rel_paths.push(alt.to_owned());
-                    }
-                }
-            }
-            for rel in rel_paths.into_iter().filter(|rel| is_safe_rel_path(rel)) {
-                let path = root.join(rel);
-                let parent_safe = path.parent().is_none_or(|p| reject_symlink_path(p).is_ok());
-                if !parent_safe || reject_symlink_path(&path).is_err() {
-                    refused_symlink = true;
-                } else if path.is_file() {
-                    record(fs::remove_file(&path));
-                }
+            } else if is_directory_pack(pack.id) && path.is_dir() {
+                record(fs::remove_dir_all(&path));
+            } else if !is_directory_pack(pack.id) && path.is_file() {
+                record(fs::remove_file(&path));
             }
         }
         let title = pack.title;
@@ -2091,9 +2119,8 @@ impl WorkspaceWindow {
         pack: RuntimePackSpec,
         cx: &mut Context<Self>,
     ) {
-        let d = self.service.data_dir();
-        RuntimePacksGlobal::cancel_pack(&self.window_id, &d, pack.id, cx);
-        self.emit_runtime_pack_notice(format!("Cancelled operation for '{}'.", pack.title), cx);
+        RuntimePacksGlobal::update_existing(cx, &self.window_id, |st| st.request_cancel(pack.id));
+        cx.notify();
     }
 
     fn start_pack_job(
@@ -2169,13 +2196,13 @@ impl WorkspaceWindow {
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = smol::channel::bounded::<PackWorkerEvent>(16);
-        let (cancel_worker, tx_finish) = (Arc::clone(&cancel), tx.clone());
+        let (tx, rx) = smol::channel::bounded(16);
+        let cancel_worker = Arc::clone(&cancel);
         let service = Arc::new(self.service.clone());
         let worker_service = Arc::downgrade(&service);
+        let data_dir_worker = data_dir.clone();
         let join = self.service.runtime_bridge().spawn(async move {
-            let data_dir_worker = data_dir.clone();
-            let (result, notice) = if removing {
+            if removing {
                 let notice = run_blocking_io(move || {
                     let current = worker_service.upgrade().is_some_and(|svc| {
                         !svc.has_external_readonly_host()
@@ -2205,17 +2232,9 @@ impl WorkspaceWindow {
                 .await
                 .unwrap_or_else(pack_err);
                 (Some(status), notice)
-            };
-            let (disk, meta) = inspect_single_pack_and_meta_readonly(&data_dir, pack.id);
-            let status = result.unwrap_or(disk);
-            let _ = tx_finish
-                .send(PackWorkerEvent::Finished {
-                    status,
-                    meta,
-                    notice,
-                })
-                .await;
+            }
         });
+        let abort = join.abort_handle();
 
         let (policy_gen, pack_gen) = RuntimePacksGlobal::update_win(cx, &win_id, |st| {
             st.next_pack_gen = st.next_pack_gen.saturating_add(1);
@@ -2230,7 +2249,7 @@ impl WorkspaceWindow {
             let job = ActivePackJob {
                 pack_gen,
                 cancel,
-                abort: Some(Box::new(move || join.abort())),
+                abort: Some(Box::new(move || abort.abort())),
             };
             st.active_jobs.insert(pack.id, job);
             (st.policy_gen, pack_gen)
@@ -2238,65 +2257,86 @@ impl WorkspaceWindow {
         cx.notify();
 
         cx.spawn(async move |weak, cx| {
-            let mut done = false;
-            while !done {
-                let event = rx.recv().await;
-                done = event.is_err();
+            let live = |this: &Self, cx: &App| {
+                service.snapshot().is_ok_and(|snap| {
+                    policy == PackPolicy::from_snapshot(&snap)
+                        && !this.is_any_break_ui_active(cx)
+                        && (!writes_disk || !service.has_external_readonly_host())
+                })
+            };
+            while let Ok(progress) = rx.recv().await {
                 let _ = weak.update(cx, |this, cx| {
-                    let current = RuntimePacksGlobal::get_win(cx, &this.window_id)
-                        .filter(|st| st.policy_gen == policy_gen)
-                        .and_then(|st| st.active_jobs.get(pack.id))
-                        .is_some_and(|job| job.pack_gen == pack_gen);
-                    if !current {
-                        done = true;
-                        return;
-                    }
-                    let Ok(ev) = event else {
-                        let d = this.service.data_dir();
-                        RuntimePacksGlobal::cancel_pack(&this.window_id, &d, pack.id, cx);
-                        let title = pack.title;
-                        let msg =
-                            format!("Runtime pack worker stopped unexpectedly for '{title}'.");
-                        this.emit_runtime_pack_notice(msg, cx);
-                        return;
-                    };
-                    let live_ok = service.snapshot().is_ok_and(|live| {
-                        policy == PackPolicy::from_snapshot(&live)
-                            && !this.is_any_break_ui_active(cx)
-                            && (!writes_disk || !service.has_external_readonly_host())
-                    });
-                    if !live_ok {
-                        let d = this.service.data_dir();
-                        RuntimePacksGlobal::cancel_pack(&this.window_id, &d, pack.id, cx);
-                        cx.notify();
-                        done = true;
-                        return;
-                    }
-                    let wid = &this.window_id;
-                    match ev {
-                        PackWorkerEvent::Progress(status) => {
-                            RuntimePacksGlobal::update_win(cx, wid, |st| {
-                                st.statuses.insert(pack.id, status);
-                            });
-                            cx.notify();
-                        }
-                        PackWorkerEvent::Finished {
-                            status,
-                            meta,
-                            notice,
-                        } => {
-                            done = true;
-                            RuntimePacksGlobal::update_win(cx, wid, |st| {
-                                st.finish_job(pack.id, status, meta);
-                            });
-                            if pack.id == "linux_vm" {
-                                let _ = this.service.workspace_refresh_execution_guest();
+                    let current = live(this, cx);
+                    RuntimePacksGlobal::update_existing(cx, &this.window_id, |st| {
+                        if let Some(job) = st.active_jobs.get(pack.id)
+                            && job.pack_gen == pack_gen
+                            && !job.cancel.load(Ordering::SeqCst)
+                        {
+                            if current {
+                                st.statuses.insert(pack.id, progress);
+                            } else {
+                                st.request_cancel(pack.id);
                             }
-                            this.emit_runtime_pack_notice(notice, cx);
                         }
-                    }
+                    });
+                    cx.notify();
                 });
             }
+            // The final file swap can win a race with Cancel. Only the worker knows the outcome.
+            let (result, notice) = join.await.unwrap_or_else(|_| {
+                (
+                    None,
+                    format!("The worker for '{}' stopped unexpectedly.", pack.title),
+                )
+            });
+            let (disk, meta) = cx
+                .background_executor()
+                .spawn(async move { inspect_single_pack_and_meta_readonly(&data_dir, pack.id) })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                let current = live(this, cx);
+                let mut refresh_guest = false;
+                RuntimePacksGlobal::update_existing(cx, &this.window_id, |st| {
+                    if st
+                        .active_jobs
+                        .get(pack.id)
+                        .is_none_or(|job| job.pack_gen != pack_gen)
+                    {
+                        return;
+                    }
+                    st.active_jobs.remove(pack.id);
+                    if st
+                        .last_scope
+                        .is_some_and(|(p, mode)| p.locked || mode != BreakUiMode::Normal)
+                    {
+                        return;
+                    }
+                    let mut status = disk;
+                    if current && st.policy_gen == policy_gen {
+                        st.last_notice = Some(notice);
+                        refresh_guest = pack.id == "linux_vm";
+                        if let Some(outcome) = result {
+                            let keep = match &outcome {
+                                RuntimePackStatus::InstalledVerified { .. }
+                                | RuntimePackStatus::InstalledNeedsReinstall { .. } => {
+                                    status.is_on_disk()
+                                }
+                                RuntimePackStatus::Error(_) => status.bytes_on_disk().is_none(),
+                                _ => false,
+                            };
+                            if keep {
+                                status = outcome;
+                            }
+                        }
+                    }
+                    st.statuses.insert(pack.id, status);
+                    st.card_meta.insert(pack.id, meta);
+                });
+                if refresh_guest {
+                    let _ = this.service.workspace_refresh_execution_guest();
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

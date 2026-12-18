@@ -48,12 +48,13 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::domains::model_share::{
-    AdoptedLocalModelEntry, available_volume_bytes, compute_imported_model_key,
-    load_valid_adopted_local_models_readonly,
+    AdoptedLocalModelEntry, AdoptedSwarmModel, CommittedInstallRecord, available_volume_bytes,
+    compute_imported_model_key, load_valid_adopted_local_models_readonly,
 };
+use crate::domains::workspace_agent::catalog::LocalPickerModel;
 use crate::domains::workspace_agent::runtime::{imported_model_labels, inspect_imported_model};
 use crate::domains::workspace_agent::sha256_hex;
-use crate::service::{DesktopService, ServiceInner, wire_to_profile};
+use crate::service::{DesktopService, ServiceInner, broadcast_workspace_update, wire_to_profile};
 
 const KV_MODE_FILE: &str = "kv-cache-mode.txt";
 const KV_SEALED_KEY_FILE: &str = "kv-cache.key.sealed";
@@ -395,16 +396,16 @@ impl Default for LocalInferencePolicy {
     }
 }
 
-fn load_inference_policy_readonly(data_dir: &Path) -> LocalInferencePolicy {
+fn load_inference_policy_readonly(data_dir: &Path) -> Result<LocalInferencePolicy, String> {
     let path = data_dir.join(INFERENCE_POLICY_FILE);
-    if reject_symlink_path(&path).is_err() {
-        return LocalInferencePolicy::default();
-    }
-    read_bounded_regular_file_if_present(&path, 64 * 1024, "local inference settings")
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default()
+    // The bounded reader returns None only for a missing file.
+    let Some(raw) =
+        read_bounded_regular_file_if_present(&path, 64 * 1024, "local inference settings")
+            .map_err(|e| format!("Could not read local inference settings: {e}"))?
+    else {
+        return Ok(LocalInferencePolicy::default());
+    };
+    serde_json::from_slice(&raw).map_err(|e| format!("Invalid local inference settings: {e}"))
 }
 
 fn save_inference_policy(data_dir: &Path, policy: &LocalInferencePolicy) -> Result<(), String> {
@@ -571,6 +572,18 @@ fn read_pinned_artifacts_readonly(data_dir: &Path) -> PinnedArtifactStoreData {
         return PinnedArtifactStoreData::default();
     }
     PinnedArtifactStore::open(data_dir).data
+}
+
+fn open_pin_store(data_dir: &Path) -> Result<PinnedArtifactStore, String> {
+    reject_symlink_path(&PinnedArtifactStore::default_path(data_dir))
+        .map_err(|e| format!("Could not access pinned models: {e}"))?;
+    Ok(PinnedArtifactStore::open(data_dir))
+}
+
+fn remove_pin(data_dir: &Path, artifact_id: &str) -> Result<bool, String> {
+    open_pin_store(data_dir)?
+        .remove_artifact(artifact_id)
+        .map_err(|e| e.to_string())
 }
 
 fn pin_artifact(
@@ -1960,9 +1973,15 @@ impl DesktopService {
     /// Strictly read-only snapshot of the single `LocalInferencePolicy`.
     pub fn local_inference_policy(&self) -> LocalInferencePolicy {
         let slot = kv_slot_for_service(self);
-        lock_slot(&slot.inference_policy)
-            .get_or_insert_with(|| load_inference_policy_readonly(&self.data_dir()))
-            .clone()
+        let mut cached = lock_slot(&slot.inference_policy);
+        if let Some(policy) = cached.as_ref() {
+            return policy.clone();
+        }
+        let Ok(policy) = load_inference_policy_readonly(&self.data_dir()) else {
+            return LocalInferencePolicy::default();
+        };
+        *cached = Some(policy.clone());
+        policy
     }
 
     /// Serialized, field-scoped update of `LocalInferencePolicy` (Invariant #3: concurrent
@@ -1976,9 +1995,7 @@ impl DesktopService {
         let _lock = lock_slot(&slot.inference_policy_lock);
         self.require_unlocked_same_gen(expected_gen)?;
         let data_dir = self.data_dir();
-        let mut next = lock_slot(&slot.inference_policy)
-            .clone()
-            .unwrap_or_else(|| load_inference_policy_readonly(&data_dir));
+        let mut next = load_inference_policy_readonly(&data_dir)?;
         mutate(&mut next);
         self.require_unlocked_same_gen(expected_gen)?;
         save_inference_policy(&data_dir, &next)?;
@@ -2036,6 +2053,83 @@ impl DesktopService {
         } else {
             inspect_local_gguf_file(path, ram_bytes, free_disk).map_err(|e| e.to_string())
         }
+    }
+
+    /// Read the Swarm inventory without opening the coordinator or recovering interrupted jobs.
+    pub fn studio_swarm_inventory_readonly(
+        &self,
+    ) -> Result<(BTreeMap<String, CommittedInstallRecord>, bool), String> {
+        let journal =
+            cloak_model_share::ModelDistributionCoordinator::read_journal(&self.data_dir())
+                .map_err(|e| format!("Could not read installed Swarm models: {e}"))?;
+        let worker = cloak_model_share::worker_ipc::resolve_share_worker_binary(
+            std::env::current_exe().ok().as_deref(),
+        );
+        Ok((journal.installs, worker.is_some()))
+    }
+
+    /// Refresh the picker without auto-selecting a default in an unrelated empty chat.
+    pub fn studio_adopt_swarm_model(&self, install_id: &str) -> Result<AdoptedSwarmModel, String> {
+        let session = self.unlocked_generation_for("adopting a Swarm model")?;
+        let adopted = self
+            .model_share_service()
+            .adopt_install_for_local_chat(install_id, false)?;
+        let path = Path::new(&adopted.runtime_path);
+        reject_symlink_path(path).map_err(|e| e.to_string())?;
+        let path = fs::canonicalize(path).map_err(|e| e.to_string())?;
+        let info = inspect_imported_model(&path);
+        if !info.installed {
+            return Err("The adopted model is no longer available on disk.".into());
+        }
+
+        // Merge just this row. A full workspace refresh also fills the current empty chat.
+        let mut g = lock_slot(&self.inner);
+        if g.meta.locked || g.meta.service_generation != session {
+            return Err("Model imported. The session changed before selection.".into());
+        }
+        let wa = &mut g.workspace_agent;
+        let model_id = compute_imported_model_key(&wa.imported_local_models, &path);
+        let (filename, picker_display_name) = imported_model_labels(&model_id, &path);
+        let mut models = wa.cached_local_models.to_vec();
+        let running = models.iter().any(|m| m.model_id == model_id && m.running);
+        models.retain(|m| m.model_id != model_id);
+        let index = models
+            .partition_point(|m| m.running || (!running && m.installed && m.runnable_on_host));
+        models.insert(
+            index,
+            LocalPickerModel {
+                model_id: model_id.clone(),
+                manifest_name: filename.clone(),
+                display_name: picker_display_name.clone(),
+                engine: info.engine.into(),
+                total_bytes: info.total_bytes,
+                context_tokens: 0,
+                installed: true,
+                runnable_on_host: info.runnable_on_host,
+                running,
+                imported: true,
+            },
+        );
+        wa.imported_local_models.insert(model_id.clone(), path);
+        wa.cached_local_models = models.into();
+        if info.runnable_on_host || running {
+            wa.cached_missing_local_model = false;
+        }
+        wa.missing_local_model_override = None;
+        wa.local_models_refresh_gen = wa.local_models_refresh_gen.saturating_add(1);
+        broadcast_workspace_update(&mut g, None);
+        Ok(AdoptedSwarmModel {
+            install_id: adopted.install_id,
+            artifact_id: adopted.artifact.artifact_id,
+            model_id,
+            filename,
+            display_name: adopted.artifact.display_name,
+            picker_display_name,
+            format: adopted.format,
+            runtime_path: adopted.runtime_path,
+            total_bytes: info.total_bytes,
+            activated: adopted.activated,
+        })
     }
 
     /// Strictly read-only listing of ordinary persisted local model imports.
@@ -2212,10 +2306,13 @@ impl DesktopService {
             agent.local_models_refresh_gen = agent.local_models_refresh_gen.saturating_add(1);
         }
         if let Some(art) = artifact
-            && reject_symlink_path(&PinnedArtifactStore::default_path(&data_dir)).is_ok()
+            && let Err(err) = open_pin_store(&data_dir)
+                .and_then(|mut store| pin_artifact(&mut store, art.clone(), pin_source))
         {
-            let mut store = PinnedArtifactStore::open(&data_dir);
-            let _ = pin_artifact(&mut store, art.clone(), pin_source);
+            self.refresh_local_models_off_lock();
+            return Err(format!(
+                "Imported the model, but could not pin its metadata: {err}"
+            ));
         }
         Ok((entry, canon))
     }
@@ -2268,7 +2365,7 @@ impl DesktopService {
         artifact.files_verified = false;
         artifact.local_dir = None;
         let data_dir = self.data_dir();
-        let mut store = PinnedArtifactStore::open(&data_dir);
+        let mut store = open_pin_store(&data_dir)?;
         pin_artifact(&mut store, artifact, "hf-metadata-pin")?;
         Ok(store.data)
     }
@@ -2279,25 +2376,23 @@ impl DesktopService {
         self.unlocked_generation_for("removing an imported model pin")?;
         let slot = kv_slot_for_service(self);
         let _import_guard = lock_slot(&slot.import_lock);
-        self.studio_remove_imported_model_locked(model_id)
+        let persisted = load_persisted_imported_models_checked(&self.data_dir())?;
+        self.studio_remove_imported_model_locked(model_id, persisted)
     }
 
-    fn studio_remove_imported_model_locked(&self, model_id: &str) -> Result<bool, String> {
+    fn studio_remove_imported_model_locked(
+        &self,
+        model_id: &str,
+        mut persisted: Vec<PersistedImportedModel>,
+    ) -> Result<bool, String> {
         let data_dir = self.data_dir();
-        let mut persisted = load_persisted_imported_models_checked(&data_dir)?;
         let existing = persisted.iter().find(|m| m.model_id == model_id);
-        let removed_from_file = if let Some(entry) = existing {
-            let artifact_id = entry.artifact_id.clone();
+        let artifact_id = existing.and_then(|entry| entry.artifact_id.clone());
+        let removed_from_file = existing.is_some();
+        if removed_from_file {
             persisted.retain(|m| m.model_id != model_id);
             save_persisted_imported_models(&data_dir, &persisted)?;
-            if let Some(id) = artifact_id {
-                let mut store = PinnedArtifactStore::open(&data_dir);
-                let _ = store.remove_artifact(&id);
-            }
-            true
-        } else {
-            false
-        };
+        }
         let removed_from_mem = {
             let mut g = self.inner.lock().expect("service lock");
             let agent = &mut g.workspace_agent;
@@ -2310,6 +2405,13 @@ impl DesktopService {
         if removed_from_file || removed_from_mem {
             let _ = self.workspace_refresh_local_models();
         }
+        if let Some(id) = artifact_id {
+            remove_pin(&data_dir, &id).map_err(|err| {
+                format!(
+                    "Removed the imported model, but could not remove its pinned metadata: {err}"
+                )
+            })?;
+        }
         Ok(removed_from_file || removed_from_mem)
     }
 
@@ -2319,18 +2421,15 @@ impl DesktopService {
         let slot = kv_slot_for_service(self);
         let _import_guard = lock_slot(&slot.import_lock);
         let data_dir = self.data_dir();
-        let mut store = PinnedArtifactStore::open(&data_dir);
-        let removed = store
-            .remove_artifact(artifact_id)
-            .map_err(|e| e.to_string())?;
-        let matching_model_id = load_persisted_imported_models_readonly(&data_dir)
-            .into_iter()
+        let persisted = load_persisted_imported_models_checked(&data_dir)?;
+        if let Some(id) = persisted
+            .iter()
             .find(|m| m.artifact_id.as_deref() == Some(artifact_id))
-            .map(|m| m.model_id);
-        if let Some(mid) = matching_model_id {
-            let _ = self.studio_remove_imported_model_locked(&mid);
+            .map(|m| m.model_id.clone())
+        {
+            return self.studio_remove_imported_model_locked(&id, persisted);
         }
-        Ok(removed)
+        remove_pin(&data_dir, artifact_id)
     }
 
     // --- Real Secrets & SSH Broker Lifecycle ---
