@@ -1,6 +1,7 @@
 //! Arkhai Simple Compute Market (SCM) & Alkahest Escrow Engine.
 
 pub mod evm;
+pub mod identity;
 pub mod mcp;
 pub mod registry;
 pub use evm::{
@@ -10,7 +11,12 @@ pub use evm::{
     build_arkhai_clear_sign_preview,
 };
 pub use mcp::{ArkhaiMcpContext, arkhai_mcp_tool_definitions, dispatch_arkhai_mcp_tool_with_context};
-pub use registry::{DEFAULT_ARKHAI_REGISTRY_URL, LiveOrderbookListing, LiveOrderbookSnapshot, LiveRegistryDescriptor};
+pub use identity::{ScmBuyerIdentity, ScmEd25519Signer, ScmPrincipal, ScmScheme};
+pub use registry::{
+    DEFAULT_ARKHAI_REGISTRY_URL, DEFAULT_ARKHAI_WEBAPP_LOGIN_URL, LiveOrderbookListing, LiveOrderbookSnapshot,
+    LiveRegistryDescriptor, ScmCatalogEntry, ScmDiscoveryContext, ScmDiscoveryQuery, ScmDomainKind, ScmOfferingMode, ScmRegistryEntry,
+    bootstrap_registry_descriptor, discover_registries,
+};
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -542,6 +548,29 @@ pub fn route_compute_intent(req: &ComputeIntentRequest) -> ComputeRouteRecommend
 #[serde(rename_all = "camelCase")]
 pub enum AlkahestStage { Demand, EscrowLocked, ArbiterCheck, Fulfilled, Settled, Reclaimable, Reclaimed, Disputed }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlkahestSettlementOutcome {
+    Collected,
+    #[serde(alias = "manualRequired")]
+    ManualRequired,
+    Expired,
+    Reclaimed,
+    Failed,
+}
+
+impl AlkahestSettlementOutcome {
+    pub fn ends_deal(self) -> bool { matches!(self, Self::Expired | Self::Reclaimed | Self::Failed) }
+    pub fn requires_operator(self) -> bool { self == Self::ManualRequired }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Collected => "collected", Self::ManualRequired => "manual_required", Self::Expired => "expired",
+            Self::Reclaimed => "reclaimed", Self::Failed => "failed",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> { Self::deserialize(Value::String(s.into())).ok() }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ArbiterKind { #[default] HardwareTruthProbe, SignedSshBenchmark, ManualOwnerRelease }
@@ -642,6 +671,14 @@ pub struct AlkahestDeal {
     pub broadcast_status: Option<String>,
     #[serde(default)]
     pub last_reconciled_at_utc: Option<String>,
+    #[serde(default)] pub settlement_outcome: Option<AlkahestSettlementOutcome>,
+}
+
+impl AlkahestDeal {
+    pub fn is_ended(&self) -> bool {
+        matches!(self.stage, AlkahestStage::Settled | AlkahestStage::Reclaimed)
+            || self.settlement_outcome.is_some_and(AlkahestSettlementOutcome::ends_deal)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,6 +761,18 @@ pub struct ArkhaiUserConfig {
     pub registry_url: Option<String>,
     #[serde(default)]
     pub custom_rpc_url: Option<String>,
+    #[serde(default)] pub registries: Vec<ScmRegistryEntry>,
+}
+
+impl ArkhaiUserConfig {
+    pub fn effective_registries(&self) -> Vec<ScmRegistryEntry> {
+        let mut entries = self.registries.clone();
+        if entries.is_empty() && let Some(url) = self.registry_url.as_deref().filter(|s| !s.trim().is_empty()) {
+            entries.push(ScmRegistryEntry::new(url));
+        }
+        entries.retain(|e| e.enabled);
+        entries
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -763,6 +812,7 @@ pub struct ArkhaiSnapshot {
     pub deals: Vec<AlkahestDeal>,
     pub proposals: Vec<AgentDealProposal>,
     pub action_graph: ArkhaiActionGraph,
+    #[serde(default)] pub buyer_identity: Option<ScmBuyerIdentity>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -941,6 +991,7 @@ fn build_action_graph(
     s: &JournalState,
     posture: &ArkhaiNetworkPosture,
     now: DateTime<Utc>,
+    identity_invalid: bool,
 ) -> ArkhaiActionGraph {
     let is_in_flight = |d: &AlkahestDeal| {
         matches!(
@@ -950,17 +1001,15 @@ fn build_action_graph(
     };
     let is_expired = |utc: &str| parse_utc(utc).is_some_and(|dl| now >= dl);
     let in_flight_tx_count = s.deals.iter().filter(|d| d.live_broadcast && is_in_flight(d)).count();
-    let expired_demand_count = s.deals.iter().filter(|d| {
-        d.stage == AlkahestStage::Demand && !is_in_flight(d) && is_expired(&d.terms.reclaim_deadline_utc)
-    }).count();
-    let active_demand_count = s.deals.iter().filter(|d| {
-        d.stage == AlkahestStage::Demand && !is_in_flight(d) && !is_expired(&d.terms.reclaim_deadline_utc)
-    }).count();
-    let verify_count = s.deals.iter().filter(|d| {
+    let open = s.deals.iter().filter(|d| !d.is_ended());
+    let demands = open.clone().filter(|d| d.stage == AlkahestStage::Demand && !is_in_flight(d));
+    let expired_demand_count = demands.clone().filter(|d| is_expired(&d.terms.reclaim_deadline_utc)).count();
+    let active_demand_count = demands.count() - expired_demand_count;
+    let verify_count = open.clone().filter(|d| {
         matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck)
             && (!d.live_broadcast || d.broadcast_status.as_deref() == Some("confirmed") || d.escrow_uid.is_some())
     }).count();
-    let disputed_awaiting_deadline_count = s.deals.iter().filter(|d| {
+    let disputed_awaiting_deadline_count = open.clone().filter(|d| {
         d.live_broadcast && d.stage == AlkahestStage::Disputed && !is_expired(&d.terms.reclaim_deadline_utc)
     }).count();
     let reclaim_ready_count = s.deals.iter().filter(|d| {
@@ -969,12 +1018,9 @@ fn build_action_graph(
                 || (d.stage == AlkahestStage::Disputed
                     && (!d.live_broadcast || is_expired(&d.terms.reclaim_deadline_utc))))
     }).count();
-    let live_pending_proposals = s.proposals.iter().filter(|p| {
-        p.status == ArkhaiProposalStatus::PendingOwnerApproval && !is_expired(&p.terms.reclaim_deadline_utc)
-    }).count();
-    let expired_proposal_count = s.proposals.iter().filter(|p| {
-        p.status == ArkhaiProposalStatus::PendingOwnerApproval && is_expired(&p.terms.reclaim_deadline_utc)
-    }).count();
+    let pending = s.proposals.iter().filter(|p| p.status == ArkhaiProposalStatus::PendingOwnerApproval);
+    let expired_proposal_count = pending.clone().filter(|p| is_expired(&p.terms.reclaim_deadline_utc)).count();
+    let live_pending_proposals = pending.count() - expired_proposal_count;
 
     let mut blockers = Vec::new();
     let push = |out: &mut Vec<ArkhaiActionBlocker>, code: &str, summary: String, action: &str| {
@@ -988,26 +1034,25 @@ fn build_action_graph(
         let msg = format!("Alkahest escrow is not deployed on {} yet.", s.config.network.label());
         push(&mut blockers, "read_only_network", msg, "Switch Network to Ethereum Mainnet or Base Sepolia.");
     }
-    if in_flight_tx_count > 0 {
-        let msg = format!("{in_flight_tx_count} on-chain transaction(s) awaiting confirmation.");
-        push(&mut blockers, "in_flight_tx", msg, "Open Deals and select Check Status before retrying.");
+    if identity_invalid {
+        push(&mut blockers, "buyer_identity_invalid", "Local SCM buyer key is invalid or has unsafe permissions.".into(),
+            "Rotate or retire the key in Market to restore signed discovery.");
     }
-    if reclaim_ready_count > 0 {
-        let msg = format!("{reclaim_ready_count} escrow(s) eligible for 100% reclaim.");
-        push(&mut blockers, "reclaim_ready", msg, "Open Deals and select Reclaim to recover funds.");
-    }
-    if disputed_awaiting_deadline_count > 0 {
-        let msg = format!("{disputed_awaiting_deadline_count} live disputed deal(s) awaiting reclaim deadline.");
-        push(&mut blockers, "disputed_awaiting_deadline", msg, "Wait for the reclaim countdown in Deals.");
-    }
-    if expired_demand_count > 0 {
-        let msg = format!("{expired_demand_count} staged demand(s) passed their deadline.");
-        push(&mut blockers, "expired_demand", msg, "Open Deals to re-stage fresh terms or dismiss.");
-    }
-    if expired_proposal_count > 0 {
-        let msg = format!("{expired_proposal_count} agent proposal(s) expired before approval.");
-        push(&mut blockers, "expired_proposal", msg, "Dismiss expired proposals in Agents.");
-    }
+    let manual = open.filter(|d| d.settlement_outcome.is_some_and(AlkahestSettlementOutcome::requires_operator)).count();
+    let mut counted = |n: usize, code: &str, summary: &str, action: &str| {
+        if n > 0 { push(&mut blockers, code, format!("{n} {summary}"), action); }
+    };
+    counted(manual, "manual_required", "deal(s) need manual settlement.", "Review settlement in Deals.");
+    counted(in_flight_tx_count, "in_flight_tx", "on-chain transaction(s) awaiting confirmation.",
+        "Open Deals and select Check Status before retrying.");
+    counted(reclaim_ready_count, "reclaim_ready", "escrow(s) eligible for 100% reclaim.",
+        "Open Deals and select Reclaim to recover funds.");
+    counted(disputed_awaiting_deadline_count, "disputed_awaiting_deadline", "live disputed deal(s) awaiting reclaim deadline.",
+        "Wait for the reclaim countdown in Deals.");
+    counted(expired_demand_count, "expired_demand", "staged demand(s) passed their deadline.",
+        "Open Deals to re-stage fresh terms or dismiss.");
+    counted(expired_proposal_count, "expired_proposal", "agent proposal(s) expired before approval.",
+        "Dismiss expired proposals in Agents.");
 
     let mut available_agent_tools: Vec<String> = [
         "cloak_arkhai_compare_quotes",
@@ -1016,34 +1061,24 @@ fn build_action_graph(
         "cloak_arkhai_deal_status",
     ].into_iter().map(String::from).collect();
     let mut blocked_agent_tools = Vec::new();
-    if !s.deals.is_empty() {
-        available_agent_tools.push("cloak_arkhai_verify_hardware".into());
+    let verify = "cloak_arkhai_verify_hardware";
+    if s.deals.is_empty() {
+        push(&mut blocked_agent_tools, verify, "No staged or active deal exists yet.".into(),
+            "Stage a deal first or propose one via cloak_arkhai_propose_deal.");
     } else {
-        push(
-            &mut blocked_agent_tools,
-            "cloak_arkhai_verify_hardware",
-            "No staged or active deal exists yet.".into(),
-            "Stage a deal first or propose one via cloak_arkhai_propose_deal.",
-        );
+        available_agent_tools.push(verify.into());
     }
-    let has_reg = s.config.registry_url.as_deref().is_some_and(|u| !u.trim().is_empty());
-    if posture.allowed && has_reg {
-        available_agent_tools.push("cloak_arkhai_fetch_live_listings".into());
-    } else if !posture.allowed {
+    let fetch = "cloak_arkhai_fetch_live_listings";
+    let has_reg = !s.config.effective_registries().is_empty();
+    if !posture.allowed {
         let reason = posture.block_reason.clone().unwrap_or_else(|| "Registry fetches blocked by posture.".into());
-        push(
-            &mut blocked_agent_tools,
-            "cloak_arkhai_fetch_live_listings",
-            reason,
-            "Use Private Cloud (Offline off), or call cloak_arkhai_compare_quotes with pasted offers.",
-        );
+        push(&mut blocked_agent_tools, fetch, reason,
+            "Use Private Cloud (Offline off), or call cloak_arkhai_compare_quotes with pasted offers.");
+    } else if !has_reg {
+        push(&mut blocked_agent_tools, fetch, "No owner-approved SCM Registry URL is saved yet.".into(),
+            "Open Work -> Arkhai SCM -> Connect Live Registry (default https://registry.arkhai.io).");
     } else {
-        push(
-            &mut blocked_agent_tools,
-            "cloak_arkhai_fetch_live_listings",
-            "No owner-approved SCM Registry URL is saved yet.".into(),
-            "Open Work -> Arkhai SCM -> Connect Live Registry (default https://registry.arkhai.io).",
-        );
+        available_agent_tools.push(fetch.into());
     }
 
     let (stage, headline, next_step) = if s.config.live_mode && !posture.allowed {
@@ -1163,6 +1198,7 @@ impl ArkhaiJournal {
             reclaim_tx_hash: None,
             broadcast_status: Some(if live_broadcast { "stagedLive" } else { "simulated" }.into()),
             last_reconciled_at_utc: None,
+            settlement_outcome: None,
         };
         s.deals.insert(0, deal.clone());
         s.deals.truncate(128);
@@ -1199,7 +1235,7 @@ impl ArkhaiJournal {
             .journal
             .read_or_reconcile(|st| Self::reconcile_st(st, now) > 0)
             .map_err(Self::map_io)?;
-        Ok(Self::build_snapshot(s, posture, now))
+        self.build_snapshot(s, posture, now)
     }
 
     pub fn snapshot_readonly(
@@ -1208,15 +1244,12 @@ impl ArkhaiJournal {
         now: DateTime<Utc>,
     ) -> Result<ArkhaiSnapshot, ArkhaiError> {
         let s = self.journal.load_read_only().map_err(Self::map_io)?;
-        Ok(Self::build_snapshot(s, posture, now))
+        self.build_snapshot(s, posture, now)
     }
 
-    fn build_snapshot(
-        s: JournalState,
-        posture: ArkhaiNetworkPosture,
-        now: DateTime<Utc>,
-    ) -> ArkhaiSnapshot {
-        let active = |d: &&AlkahestDeal| matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Fulfilled);
+    fn build_snapshot(&self, s: JournalState, posture: ArkhaiNetworkPosture, now: DateTime<Utc>) -> Result<ArkhaiSnapshot, ArkhaiError> {
+        let active = |d: &&AlkahestDeal| !d.is_ended() && (d.settlement_outcome.is_some()
+            || matches!(d.stage, AlkahestStage::EscrowLocked | AlkahestStage::ArbiterCheck | AlkahestStage::Fulfilled));
         let live_ready = s.config.live_mode && s.config.network.live_escrow_supported();
         let honesty_notice = if live_ready {
             format!(
@@ -1232,8 +1265,14 @@ impl ArkhaiJournal {
             ARKHAI_SIMULATION_HONESTY_NOTICE.into()
         };
         let has_confirmed_live = s.deals.iter().any(|d| d.evidence_state == ArkhaiEvidenceState::LiveVerified);
-        let action_graph = build_action_graph(&s, &posture, now);
-        ArkhaiSnapshot {
+        let data_dir = self.journal.path().parent().unwrap_or(Path::new("."));
+        let (buyer_identity, identity_invalid) = match identity::load_public_identity(data_dir) {
+            Ok(id) => (id, false),
+            Err(_) => (None, true),
+        };
+        let action_graph = build_action_graph(&s, &posture, now, identity_invalid);
+        Ok(ArkhaiSnapshot {
+            buyer_identity,
             evidence_state: if has_confirmed_live {
                 ArkhaiEvidenceState::LiveVerified
             } else if live_ready {
@@ -1251,7 +1290,7 @@ impl ArkhaiJournal {
             deals: s.deals,
             proposals: s.proposals,
             action_graph,
-        }
+        })
     }
 
     pub fn update_config(
@@ -1261,32 +1300,79 @@ impl ArkhaiJournal {
         registry_url: Option<Option<String>>,
         custom_rpc_url: Option<Option<String>>,
     ) -> Result<ArkhaiUserConfig, ArkhaiError> {
-        if let Some(Some(ref url)) = registry_url && !url.trim().is_empty() {
-            evm::validate_https_endpoint(url, false)?;
+        for url in [&registry_url, &custom_rpc_url].into_iter().flatten().flatten() {
+            if !url.trim().is_empty() { evm::validate_https_endpoint(url, false)?; }
         }
-        if let Some(Some(ref rpc)) = custom_rpc_url && !rpc.trim().is_empty() {
-            evm::validate_https_endpoint(rpc, false)?;
-        }
-        let mut registry_changed = false;
-        let out = self.mutate(|s| {
+        let clean = |s: Option<String>| s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+        self.mutate(|s| {
             if let Some(n) = network { s.config.network = n; }
             if let Some(m) = live_mode { s.config.live_mode = m; }
-            if let Some(r) = registry_url {
-                let next_reg = r.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-                if s.config.registry_url != next_reg {
-                    registry_changed = true;
-                    s.config.registry_url = next_reg;
-                }
+            if let Some(url) = registry_url {
+                let next = clean(url);
+                if s.config.registry_url != next { registry::clear_live_orderbook_cache(); }
+                s.config.registry_url = next;
             }
-            if let Some(c) = custom_rpc_url {
-                s.config.custom_rpc_url = c.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-            }
+            if let Some(rpc) = custom_rpc_url { s.config.custom_rpc_url = clean(rpc); }
             Ok(s.config.clone())
-        })?;
-        if registry_changed {
+        })
+    }
+
+    pub fn upsert_registry(&self, mut entry: ScmRegistryEntry) -> Result<ArkhaiUserConfig, ArkhaiError> {
+        entry.url = evm::validate_https_endpoint(&entry.url, false)?.as_str().trim_end_matches('/').into();
+        for p in &entry.pinned_principals { p.validate()?; }
+        self.mutate(|s| {
+            let entries = &mut s.config.registries;
+            if entries.is_empty() && let Some(legacy) = s.config.registry_url.as_deref().filter(|s| !s.trim().is_empty()) {
+                entries.push(ScmRegistryEntry::new(legacy));
+            }
+            if let Some(old) = entries.iter().find(|e| e.url == entry.url) {
+                ensure(old.pinned_principals.is_empty() || old.pinned_principals == entry.pinned_principals,
+                    "signature_invalid", "The saved registry keys do not match.")?;
+            }
+            entries.retain(|e| e.url != entry.url);
+            ensure(entries.len() < registry::MAX_CONFIGURED_REGISTRIES, "invalid_input", "Up to eight registries are supported.")?;
+            entries.push(entry);
+            if s.config.registry_url.is_none() {
+                s.config.registry_url = entries.last().filter(|e| e.enabled).map(|e| e.url.clone());
+            }
             registry::clear_live_orderbook_cache();
-        }
-        Ok(out)
+            Ok(s.config.clone())
+        })
+    }
+
+    pub fn remove_registry(&self, url: &str) -> Result<ArkhaiUserConfig, ArkhaiError> {
+        let url = url.trim().trim_end_matches('/');
+        self.mutate(|s| {
+            s.config.registries.retain(|e| e.url.trim_end_matches('/') != url);
+            if s.config.registry_url.as_deref().is_some_and(|u| u.trim_end_matches('/') == url) {
+                s.config.registry_url = s.config.registries.iter().find(|e| e.enabled).map(|e| e.url.clone());
+            }
+            registry::clear_live_orderbook_cache();
+            Ok(s.config.clone())
+        })
+    }
+
+    pub fn apply_settlement_outcome(
+        &self, id: &str, outcome: AlkahestSettlementOutcome, now: DateTime<Utc>,
+    ) -> Result<(AlkahestDeal, bool), ArkhaiError> {
+        use AlkahestStage::*;
+        self.mutate(|s| {
+            let d = Self::deal_mut(s, id)?;
+            d.settlement_outcome = Some(outcome);
+            d.last_reconciled_at_utc = Some(now.to_rfc3339());
+            match outcome {
+                AlkahestSettlementOutcome::Reclaimed => {
+                    d.stage = Reclaimed;
+                    d.broadcast_status = Some("reclaimed".into());
+                }
+                AlkahestSettlementOutcome::Expired if matches!(d.stage, EscrowLocked | ArbiterCheck | Fulfilled | Disputed) => {
+                    d.stage = Reclaimable;
+                }
+                AlkahestSettlementOutcome::Failed => d.broadcast_status = Some("failed".into()),
+                _ => (),
+            }
+            Ok((d.clone(), d.is_ended()))
+        })
     }
 
     pub fn config(&self) -> Result<ArkhaiUserConfig, ArkhaiError> {
@@ -1744,14 +1830,15 @@ fn verify_optional_clear_sign(
     Ok(())
 }
 
+fn to_val<T: Serialize>(v: T) -> Result<Value, ArkhaiError> {
+    serde_json::to_value(v).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))
+}
+
 /// Shared cross-platform JSON action dispatcher used by macOS (`cloak-ffi`) and Windows/Linux (`src-tauri`).
 pub fn dispatch_arkhai_action(
     data_dir: &Path, action: &str, params: Value,
     security_profile: SecurityProfile, offline_session_enforced: bool, has_tor_socket: bool, now: DateTime<Utc>,
 ) -> Result<Value, ArkhaiError> {
-    fn to_val<T: Serialize>(v: T) -> Result<Value, ArkhaiError> {
-        serde_json::to_value(v).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))
-    }
     let opt = |k: &str| params.get(k).and_then(Value::as_str);
     let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ArkhaiError::coded("invalid_input", format!("{k} is required")));
     let b = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
@@ -1761,6 +1848,25 @@ pub fn dispatch_arkhai_action(
     let include_snapshot = b("includeSnapshot");
     let res = match action.strip_prefix("arkhai.").unwrap_or(action) {
         "snapshot" => return to_val(j()?.snapshot(posture, now)?),
+        "identity_status" => Ok(json!({ "identity": identity::load_public_identity(data_dir)? })),
+        "ensure_identity" => {
+            let (identity, created) = identity::ensure_identity(data_dir)?;
+            Ok(json!({ "identity": identity, "created": created }))
+        }
+        "rotate_identity" => {
+            let (identity, previous) = identity::rotate_identity(data_dir)?;
+            Ok(json!({ "identity": identity, "previousPrincipal": previous }))
+        }
+        "retire_identity" => Ok(json!({ "retired": identity::retire_identity(data_dir)? })),
+        "upsert_registry" => to_val(j()?.upsert_registry(ScmRegistryEntry::deserialize(params.get("entry").unwrap_or(&params))
+            .map_err(|e| ArkhaiError::coded("invalid_input", e.to_string()))?)?),
+        "remove_registry" => to_val(j()?.remove_registry(req("registryUrl")?)?),
+        "record_settlement_outcome" => {
+            let outcome = AlkahestSettlementOutcome::parse(req("outcome")?)
+                .ok_or_else(|| ArkhaiError::coded("invalid_input", "Unknown settlement outcome."))?;
+            let (deal, ended) = j()?.apply_settlement_outcome(req("dealId")?, outcome, now)?;
+            Ok(json!({ "deal": deal, "ended": ended }))
+        }
         "update_config" => {
             let net = opt("network").map(|s| ArkhaiNetwork::parse(s).ok_or_else(|| ArkhaiError::coded("invalid_input", format!("unknown network '{s}'")))).transpose()?;
             let live_mode = params.get("liveMode").and_then(Value::as_bool);
@@ -1876,9 +1982,6 @@ pub async fn dispatch_arkhai_action_async(
     has_tor_socket: bool,
     now: DateTime<Utc>,
 ) -> Result<Value, ArkhaiError> {
-    fn to_val<T: Serialize>(v: T) -> Result<Value, ArkhaiError> {
-        serde_json::to_value(v).map_err(|e| ArkhaiError::coded("serialization_error", e.to_string()))
-    }
     let opt = |k: &str| params.get(k).and_then(Value::as_str);
     let req = |k: &str| opt(k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ArkhaiError::coded("invalid_input", format!("{k} is required")));
     let b = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
@@ -2002,15 +2105,31 @@ pub async fn dispatch_arkhai_action_async(
                 "results": results,
             })
         }
-        "fetch_live_listings" => {
-            let reg_url = opt("registryUrl")
-                .or(cfg.registry_url.as_deref())
-                .ok_or_else(|| ArkhaiError::coded("invalid_input", "Enter an SCM Registry HTTPS URL first."))?;
-            let hours = params.get("defaultHours").and_then(Value::as_u64).unwrap_or(4).clamp(1, 9_999) as u32;
-            to_val(registry::fetch_live_listings(
-                reg_url, opt("readApiKey"), hours, b("forceRefresh"),
-                security_profile, offline_session_enforced, now, false,
-            ).await?)?
+        "bootstrap_registry" => {
+            let url = req("registryUrl")?;
+            let d = bootstrap_registry_descriptor(url, security_profile, offline_session_enforced, now, false).await?;
+            if b("pin") {
+                ensure(d.signature_verified, "signature_invalid", "A signed descriptor is required to pin a registry.")?;
+                j.upsert_registry(ScmRegistryEntry {
+                    url: d.registry_url.clone(), label: d.name.clone(), authority_name: d.authority_name.clone(),
+                    pinned_principals: d.authority_principals.clone(), schema_id: d.schema_id.clone(),
+                    filter_spec_etag: d.filter_spec_etag.clone(), enabled: true,
+                })?;
+            }
+            to_val(d)?
+        }
+        "discover_registries" | "fetch_live_listings" => {
+            let mut entries = cfg.effective_registries();
+            if let Some(url) = opt("registryUrl").map(str::trim).filter(|s| !s.is_empty()) {
+                let url = evm::validate_https_endpoint(url, false)?.as_str().trim_end_matches('/').to_owned();
+                entries = vec![cfg.registries.iter().find(|e| e.url == url).cloned().unwrap_or_else(|| ScmRegistryEntry::new(&url))];
+            }
+            let query = ScmDiscoveryQuery::deserialize(&params).map_err(|e| ArkhaiError::coded("invalid_input", e.to_string()))?;
+            let signer = identity::load_signer(data_dir).ok().flatten();
+            let ctx = ScmDiscoveryContext {
+                security_profile, offline: offline_session_enforced, now, allow_loopback_http: false, read_api_key: opt("readApiKey"),
+            };
+            to_val(discover_registries(&entries, signer.as_ref(), &query, ctx).await?)?
         }
         _ => return dispatch_arkhai_action(data_dir, action, params, security_profile, offline_session_enforced, has_tor_socket, now),
     };

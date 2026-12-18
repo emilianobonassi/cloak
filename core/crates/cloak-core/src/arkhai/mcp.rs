@@ -55,7 +55,13 @@ pub fn arkhai_mcp_tool_definitions() -> Vec<Value> {
             &[],
             &[],
         ),
-        tool_def("cloak_arkhai_fetch_live_listings", "Fetch and scrub open GPU listings from the owner-configured SCM registry over direct HTTPS (Private Cloud only; updates live router pricing).", &[("defaultHours", "integer"), ("forceRefresh", "boolean")], &[]),
+        tool_def(
+            "cloak_arkhai_fetch_live_listings",
+            "Find open compute and API credit offers on registries configured by the owner. Requires Private Cloud.",
+            &[("defaultHours", "integer"), ("forceRefresh", "boolean"), ("registryUrl", "string"),
+              ("domain", "string"), ("gpuModel", "string"), ("offeringMode", "string"), ("mechanism", "string"),
+              ("region", "string"), ("maxAskingRate", "string")], &[],
+        ),
     ]
 }
 
@@ -173,34 +179,25 @@ pub fn dispatch_arkhai_mcp_tool_with_context(
         "cloak_arkhai_deal_status" => to_json(ArkhaiJournal::open(data_dir).map_err(map_err)?.snapshot(posture, now).map_err(map_err)?),
         "cloak_arkhai_fetch_live_listings" => {
             let cfg = ArkhaiJournal::open(data_dir).map_err(map_err)?.config().map_err(map_err)?;
-            let configured = cfg
-                .registry_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    (
-                        403u16,
-                        "registry_not_configured",
-                        concat!(
-                            "Configure an approved SCM Registry URL in Work -> Arkhai SCM -> ",
-                            "Connect Live Registry (default https://registry.arkhai.io), or use ",
-                            "cloak_arkhai_compare_quotes / cloak_arkhai_route_intent."
-                        )
-                        .into(),
-                    )
-                })?;
-            if let Some(requested) = args.get("registryUrl").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                && !requested.eq_ignore_ascii_case(configured)
-            {
-                return Err((403u16, "registry_not_configured", "Coding agents can only query the owner-configured SCM Registry URL.".into()));
+            let mut entries = cfg.effective_registries();
+            match args.get("registryUrl") {
+                None | Some(Value::Null) => (),
+                Some(Value::String(s)) if s.trim().is_empty() => (),
+                Some(Value::String(s)) => {
+                    let want = s.trim().trim_end_matches('/');
+                    entries.retain(|e| e.url.trim_end_matches('/').eq_ignore_ascii_case(want));
+                }
+                _ => return Err((400, "invalid_input", "registryUrl must be a string.".into())),
             }
-            let hours = args.get("defaultHours").and_then(Value::as_u64).unwrap_or(4).clamp(1, 9_999) as u32;
-            let force = args.get("forceRefresh").and_then(Value::as_bool).unwrap_or(false);
-            let snap = crate::arkhai::registry::fetch_live_listings_blocking(
-                configured, None, hours, force, profile, offline, now, false,
-            ).map_err(map_err)?;
-            to_json(snap)
+            if entries.is_empty() {
+                return Err((403, "registry_not_configured", "Choose a registry configured by the owner.".into()));
+            }
+            let query = serde_json::from_value(args.clone()).map_err(|e| (400, "invalid_input", e.to_string()))?;
+            let signer = super::identity::load_signer(data_dir).map_err(map_err)?;
+            let ctx = super::ScmDiscoveryContext {
+                security_profile: profile, offline, now, allow_loopback_http: false, read_api_key: None,
+            };
+            to_json(super::registry::discover_registries_blocking(&entries, signer.as_ref(), &query, ctx).map_err(map_err)?)
         }
         other => Err((400, "unknown_tool", format!("Unknown Arkhai MCP tool '{other}'"))),
     }
