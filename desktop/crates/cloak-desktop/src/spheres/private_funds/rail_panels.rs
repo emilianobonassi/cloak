@@ -3,11 +3,6 @@
 use cloak_core::bridge::BridgeAsset;
 use cloak_core::seal::{BACKUP_WARNING, SEAL_MAINNET_AUDITED, SEPOLIA_POOL, SEPOLIA_RFQ_ADAPTER};
 use cloak_core::security_profile::SecurityProfile;
-use cloak_core::starfish::{QUANTUM_STATUS_NOTICE, STARFISH_MAINNET_LANDER};
-use cloak_core::starfish_live::{
-    CREATEX_FACTORY, ERC8810_PQ_REGISTRY, STARFISH_SEATS_V2, VanityMineRequest, VanityScheme,
-    mine_vanity_batch,
-};
 use cloak_core::zama::{
     SEPOLIA_USDC_ADDRESS, SEPOLIA_WRAPPER_REGISTRY_ADDRESS, ZAMA_MAINNET_AUDITED,
 };
@@ -42,10 +37,10 @@ use gpui_kit::*;
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-struct RailPanel<'a> {
-    state: &'a PrivateFundsUiState,
-    session: &'a AppSession,
-    policy: &'a PrivateFundsPostureDecision,
+pub(super) struct RailPanel<'a> {
+    pub(super) state: &'a PrivateFundsUiState,
+    pub(super) session: &'a AppSession,
+    pub(super) policy: &'a PrivateFundsPostureDecision,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,7 +59,7 @@ struct PrivateFundsQrSlot {
     matrix: Option<Arc<QrMatrix>>,
 }
 
-fn funds_session_open(snapshot: &ServiceSnapshot) -> bool {
+pub(super) fn funds_session_open(snapshot: &ServiceSnapshot) -> bool {
     !snapshot.locked
         && !snapshot.offline_session_enforced
         && snapshot.security_profile != SecurityProfile::LocalOnly
@@ -256,7 +251,7 @@ fn rail_website(rail: PrivateFundsRailId) -> Option<&'static str> {
     })
 }
 
-fn rail_stack(
+pub(super) fn rail_stack(
     notice: Option<(NoticeTone, &'static str, String)>,
     metrics: Vec<(&'static str, String, &'static str)>,
     group_id: &'static str,
@@ -487,7 +482,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn state_button(
+    pub(super) fn state_button(
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
@@ -517,7 +512,7 @@ impl WorkspaceWindow {
         )
     }
 
-    fn verify_button(
+    pub(super) fn verify_button(
         &self,
         id: &'static str,
         labels: (&'static str, &'static str),
@@ -555,7 +550,7 @@ impl WorkspaceWindow {
         }
     }
 
-    fn verify_sidecar(
+    pub(super) fn verify_sidecar(
         &self,
         env_var: &str,
         bin_stem: &str,
@@ -567,7 +562,7 @@ impl WorkspaceWindow {
         Ok(format!("Verified {bin_stem} binary ({}).", path.display()))
     }
 
-    fn edit_inputs(
+    pub(super) fn edit_inputs(
         &self,
         id: &'static str,
         label: impl Into<SharedString>,
@@ -653,7 +648,11 @@ impl WorkspaceWindow {
         (badge, tone, detail, p.requires_hard_teardown)
     }
 
-    fn rail_runtime_status_row(&self, st: &PrivateFundsUiState, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn rail_runtime_status_row(
+        &self,
+        st: &PrivateFundsUiState,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let rail = st.active_rail;
         let (badge, tone, detail, teardown) = self.rail_status(st, rail);
         let probing = st.rails_status_gen.is_some();
@@ -2036,112 +2035,7 @@ impl WorkspaceWindow {
     }
 
     fn panel_tacit(&self, panel: RailPanel<'_>, cx: &mut Context<Self>) -> Div {
-        let st = panel.state;
-        let can_pool = panel.session.security_profile == SecurityProfile::PrivateCloud
-            && panel.policy.network_allowed;
-        let progress = format!(
-            "Factory {CREATEX_FACTORY} · {} salts",
-            st.tacit_vanity_iterations
-        );
-        let vanity_sub = match &st.tacit_vanity_best {
-            Some((addr, bits, salt)) => {
-                format!("{progress} · Best {addr} ({bits} zero bits) · salt {salt}")
-            }
-            None => format!("{progress} searched · Gen {}", st.tacit_vanity_gen),
-        };
-        rail_stack(
-            Some((
-                NoticeTone::InfoBlue,
-                "STARFISH V2 Exodus & Successor Advisory",
-                QUANTUM_STATUS_NOTICE.into(),
-            )),
-            Vec::new(),
-            "tacit-core-group",
-            vec![
-                self.rail_runtime_status_row(st, cx),
-                rail_readout(
-                    "tacit-pinned-contracts",
-                    "Durable 0600 Journal & Contracts",
-                    format!(
-                        "Lander {STARFISH_MAINNET_LANDER}\nSeats {STARFISH_SEATS_V2}\nERC-8810 {ERC8810_PQ_REGISTRY}"
-                    ),
-                    "Owner-only 0600",
-                    cx,
-                ),
-                selectable_row(
-                    "tacit-vanity-best-readout",
-                    "CreateX Vanity Salt Miner (Keccak-256)",
-                    vanity_sub,
-                    true,
-                    self.state_button(
-                        "tacit-vanity-step",
-                        "Mine 512 Salts",
-                        panel.session.locked || panel.session.offline_session_enforced,
-                        |s| {
-                            let req = VanityMineRequest {
-                                scheme: VanityScheme::TacitCreate3,
-                                deployer: None,
-                                factory: None,
-                                init_code_hash: None,
-                                chain_id: 1,
-                                start_nonce: s.tacit_vanity_iterations,
-                                iterations: 512,
-                            };
-                            match mine_vanity_batch(&req) {
-                                Ok(res) => {
-                                    s.tacit_vanity_gen = s.ui_generation;
-                                    s.tacit_vanity_iterations = res.next_nonce;
-                                    let improve = s
-                                        .tacit_vanity_best
-                                        .as_ref()
-                                        .is_none_or(|(_, bits, _)| res.leading_zero_bits > *bits);
-                                    if improve {
-                                        s.tacit_vanity_best = Some((
-                                            res.predicted_address,
-                                            res.leading_zero_bits,
-                                            res.salt,
-                                        ));
-                                    }
-                                    s.error_banner = None;
-                                }
-                                Err(err) => s.set_error(err),
-                            }
-                        },
-                        cx,
-                    ),
-                    cx,
-                ),
-                pf_row(
-                    "Confined tacit-prover Supervisor",
-                    "SHA-256 pinned binary; remote pool mining needs Cloud allowed.",
-                    btn_pair(
-                        self.state_button(
-                            "tacit-pool-optin",
-                            pick(st.tacit_pool_mining_opt_in, "Pool Opt-In: ON", "Local Only"),
-                            !can_pool,
-                            |s| s.tacit_pool_mining_opt_in = !s.tacit_pool_mining_opt_in,
-                            cx,
-                        ),
-                        self.verify_button(
-                            "tacit-verify-prover",
-                            ("Binary Verified", "Verify Local Binary"),
-                            (st.tacit_prover_binary_verified, Btn::Primary, false),
-                            |this| {
-                                this.verify_sidecar(
-                                    "CLOAK_TACIT_PROVER_BIN",
-                                    "tacit-prover",
-                                    &["tacit", "binaries", ""],
-                                )
-                            },
-                            |s, ok| s.tacit_prover_binary_verified = ok,
-                            cx,
-                        ),
-                    ),
-                    cx,
-                ),
-            ],
-            cx,
-        )
+        self.panel_tacit_view(panel, cx)
     }
 
     fn panel_seal(&self, panel: RailPanel<'_>, cx: &mut Context<Self>) -> Div {

@@ -5,6 +5,7 @@ mod models;
 mod rail_panels;
 mod shell;
 mod state;
+mod tacit;
 
 use std::collections::BTreeSet;
 use std::path::Path;

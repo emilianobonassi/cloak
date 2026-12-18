@@ -523,11 +523,7 @@ pub struct PrivateFundsUiState {
     pub zcash_unknown_outcome_txs: Vec<String>,
     pub pqai_devnet: PqaiDevnetChoice,
     pub pqai_dry_run_note: Option<String>,
-    pub tacit_vanity_gen: u64,
-    pub tacit_vanity_iterations: u64,
-    pub tacit_vanity_best: Option<(String, u8, String)>,
-    pub tacit_prover_binary_verified: bool,
-    pub tacit_pool_mining_opt_in: bool,
+    pub(super) tacit: super::tacit::TacitUiState,
     pub seal_backup_gate: SealBackupGate,
     pub seal_quote_ready: Option<String>,
     pub seal_quote_amount_snapshot: String,
@@ -663,11 +659,7 @@ impl Default for PrivateFundsUiState {
             zcash_unknown_outcome_txs: Vec::new(),
             pqai_devnet: PqaiDevnetChoice::HegotaDevnet0,
             pqai_dry_run_note: None,
-            tacit_vanity_gen: 0,
-            tacit_vanity_iterations: 0,
-            tacit_vanity_best: None,
-            tacit_prover_binary_verified: false,
-            tacit_pool_mining_opt_in: false,
+            tacit: Default::default(),
             seal_backup_gate: SealBackupGate::NotExported,
             seal_quote_ready: None,
             seal_quote_amount_snapshot: String::new(),
@@ -822,6 +814,7 @@ impl PrivateFundsUiState {
     }
 
     pub fn bump_generation(&mut self) -> u64 {
+        self.tacit.cancel_in_flight();
         self.rails_status_gen = None;
         self.wallet_views = WalletViews::default();
         self.discard_quote();
@@ -1201,7 +1194,7 @@ impl PrivateFundsUiState {
             self.pending_clipboard_scrub |= self.owned_clipboard_digest.is_some();
         }
         if sess.security_profile != SecurityProfile::PrivateCloud || sess.offline_session_enforced {
-            self.tacit_pool_mining_opt_in = false;
+            self.tacit.pool_mining_opt_in = false;
             self.gnosis_connected = false;
             self.monerium_oauth_connected = false;
         }
@@ -1288,6 +1281,7 @@ impl PrivateFundsUiState {
 
     pub fn force_volatile_teardown(&mut self, notice: Option<&str>, hard_disconnect: bool) {
         self.revoke_network_previews();
+        self.tacit.teardown(hard_disconnect);
         self.clear_allowances();
         self.clear_activity();
         self.clear_sensitive_operations();
@@ -1297,9 +1291,6 @@ impl PrivateFundsUiState {
             self.disconnect_rails();
             self.overview_tab = OverviewTab::Balances;
             self.clear_overview_drafts();
-            self.tacit_vanity_gen = 0;
-            self.tacit_vanity_iterations = 0;
-            self.tacit_vanity_best = None;
             self.hw_selected_device_id = None;
             self.hw_scanned_once = false;
             self.hw_derivation_path = None;
