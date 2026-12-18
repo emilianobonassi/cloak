@@ -86,7 +86,7 @@ pub(crate) enum StructureSource {
 pub(crate) struct Atom {
     pub pos: [f32; 3],
     pub element: [u8; 2],
-    pub chain: u8,
+    pub chain: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -98,7 +98,7 @@ pub(crate) struct MoleculeModel {
     pub backbone_only: bool,
     pub truncated_atoms: bool,
     pub rg_angstrom: f32,
-    pub rmsd_vs_first: f32,
+    pub rmsd_vs_first: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +113,7 @@ pub(crate) struct ParsedMolecule {
     pub total_models_seen: usize,
     pub models_truncated: bool,
     pub chain_count: usize,
+    pub chain_labels: Vec<String>,
     pub residue_count: usize,
     pub formula: Option<String>,
     pub span_angstrom: [f32; 3],
@@ -320,7 +321,8 @@ struct RawAtom {
     pos: [f32; 3],
     serial: u32,
     element: [u8; 2],
-    chain: u8,
+    chain: u32,
+    residue: (i32, [u8; 4]),
     is_backbone: bool,
     is_phosphorus: bool,
     break_before: bool,
@@ -333,8 +335,8 @@ struct RawModelBuilder {
     has_backbone: bool,
     backbone_only: bool,
     truncated_atoms: bool,
-    chains: BTreeSet<u8>,
-    residues: BTreeSet<(u8, i32, [u8; 4])>,
+    chains: BTreeSet<u32>,
+    residues: BTreeSet<(u32, i32, [u8; 4])>,
     element_counts: BTreeMap<[u8; 2], usize>,
     pending_break: bool,
 }
@@ -343,15 +345,11 @@ struct AtomInput {
     serial: u32,
     pos: [f32; 3],
     element: [u8; 2],
-    chain: u8,
+    chain: u32,
     res_seq: i32,
     res_key: [u8; 4],
     is_backbone: bool,
     is_phosphorus: bool,
-}
-
-fn chain_id(raw: &str) -> u8 {
-    raw.bytes().find(u8::is_ascii_alphanumeric).unwrap_or(b'A')
 }
 
 fn valid_coord(v: f32) -> bool {
@@ -406,6 +404,7 @@ impl RawModelBuilder {
             serial: item.serial,
             element: item.element,
             chain: item.chain,
+            residue: (item.res_seq, item.res_key),
             is_backbone: item.is_backbone,
             is_phosphorus: item.is_phosphorus,
             break_before: self.pending_break,
@@ -547,15 +546,19 @@ fn element_style(el: [u8; 2]) -> ElementStyle {
     }
 }
 
-fn chain_rgb(chain: u8, is_dark: bool) -> u32 {
+fn chain_rgb(chain: u32, is_dark: bool) -> u32 {
     const DARK: [u32; 8] = [
         0x38BDF8, 0x34D399, 0xFBBF24, 0xF472B6, 0xA78BFA, 0xFB923C, 0x2DD4BF, 0xF87171,
     ];
     const LIGHT: [u32; 8] = [
         0x0284C7, 0x059669, 0xD97706, 0xDB2777, 0x7C3AED, 0xEA580C, 0x0D9488, 0xDC2626,
     ];
-    let idx = (chain.wrapping_sub(b'A') as usize) % 8;
-    if is_dark { DARK[idx] } else { LIGHT[idx] }
+    let palette = if is_dark { &DARK } else { &LIGHT };
+    // Spread extra chains over 21 bits. The low three bits avoid the theme's palette.
+    palette
+        .get(chain as usize)
+        .copied()
+        .unwrap_or_else(|| (chain.wrapping_mul(0x9E3778) & 0xFFFFFF) | if is_dark { 5 } else { 3 })
 }
 
 fn spectrum_rgb(t: f32) -> u32 {
@@ -696,7 +699,7 @@ fn compute_bonds(
 
 fn compute_backbone_links(atoms: &[RawAtom]) -> Vec<(u32, u32)> {
     let mut links = Vec::new();
-    let mut prev: Option<(u32, u8, bool, [f32; 3])> = None;
+    let mut prev: Option<(u32, u32, bool, [f32; 3])> = None;
     for (i, a) in atoms.iter().enumerate() {
         if a.break_before {
             prev = None;
@@ -722,6 +725,7 @@ fn compute_backbone_links(atoms: &[RawAtom]) -> Vec<(u32, u32)> {
 struct ParsedRaw {
     header: Option<String>,
     title: Option<String>,
+    chain_indices: HashMap<String, u32>,
     models: Vec<RawModelBuilder>,
     total_models_seen: usize,
     models_truncated: bool,
@@ -730,6 +734,19 @@ struct ParsedRaw {
 }
 
 impl ParsedRaw {
+    fn chain_id(&mut self, raw: &str) -> u32 {
+        let label = match raw.trim() {
+            "" | "." | "?" => "A",
+            label => label,
+        };
+        if let Some(&index) = self.chain_indices.get(label) {
+            return index;
+        }
+        let index = self.chain_indices.len() as u32;
+        self.chain_indices.insert(label.to_owned(), index);
+        index
+    }
+
     fn at_capacity(&self) -> bool {
         self.models_truncated
             || self.models.len() >= MAX_MODELS
@@ -830,7 +847,7 @@ fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
             fallback_serial = fallback_serial.saturating_add(1);
             let atom_name = col(12, 16).to_ascii_uppercase();
             let res_name = col(17, 20).to_ascii_uppercase();
-            let chain = chain_id(col(21, 22));
+            let chain = parsed.chain_id(col(21, 22));
             let res_seq = col(22, 26).parse().unwrap_or(0);
             let element = infer_pdb_element(col(76, 78), &atom_name, &res_name, is_het);
             let is_ca = !is_het && atom_name == "CA" && element != *b"Ca";
@@ -863,6 +880,7 @@ fn parse_pdb(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
 fn parse_xyz(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
     let mut lines = text.lines();
     let mut parsed = ParsedRaw::default();
+    let chain = parsed.chain_id("A");
 
     while let Some(count_line) = lines.next() {
         let trimmed = count_line.trim();
@@ -928,7 +946,7 @@ fn parse_xyz(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                     serial: (i + 1) as u32,
                     pos: [x, y, z],
                     element: el,
-                    chain: b'A',
+                    chain,
                     res_seq: 1,
                     res_key: *b"LIG ",
                     is_backbone: false,
@@ -1240,7 +1258,7 @@ fn parse_mmcif(text: &str, cancel: &AtomicBool) -> Result<ParsedRaw, String> {
                     let is_het = cif_val(&row_buf, cols.group_pdb).eq_ignore_ascii_case("HETATM");
                     let atom_id = preferred(cols.label_atom, cols.auth_atom).to_ascii_uppercase();
                     let comp = preferred(cols.label_comp, cols.auth_comp);
-                    let chain = chain_id(preferred(cols.auth_asym, cols.label_asym));
+                    let chain = parsed.chain_id(preferred(cols.auth_asym, cols.label_asym));
                     let seq = cif_val(&row_buf, cols.auth_seq)
                         .parse::<i32>()
                         .or_else(|_| cif_val(&row_buf, cols.label_seq).parse::<i32>())
@@ -1310,12 +1328,28 @@ pub(crate) fn parse_structure_text(
 fn backbone_points<'a>(
     model: &'a RawModelBuilder,
     points: &'a [[f32; 3]],
-) -> impl Iterator<Item = [f32; 3]> + 'a {
+) -> impl Iterator<Item = RawAtom> + 'a {
     model
         .atoms
         .iter()
         .zip(points)
-        .filter_map(|(atom, &point)| atom.is_backbone.then_some(point))
+        .filter_map(|(&atom, &pos)| atom.is_backbone.then_some(RawAtom { pos, ..atom }))
+}
+
+fn backbone_rmsd(reference: &[RawAtom], mut current: impl Iterator<Item = RawAtom>) -> Option<f32> {
+    if reference.is_empty() {
+        return None;
+    }
+    let mut sq = 0.0;
+    for a in reference {
+        let b = current.next()?;
+        if a.chain != b.chain || a.residue != b.residue || a.is_phosphorus != b.is_phosphorus {
+            return None;
+        }
+        sq += f64::from(dist_sq(a.pos, b.pos));
+    }
+    let rmsd = (sq / reference.len() as f64).sqrt() as f32;
+    (current.next().is_none() && rmsd.is_finite()).then_some(rmsd)
 }
 
 fn finalize_molecule(
@@ -1374,24 +1408,19 @@ fn finalize_molecule(
     }
 
     let ref_bb: Vec<_> = backbone_points(first, &centered_coords[0]).collect();
+    let ref_truncated = first.truncated_atoms;
     let inv_scale = 1.0 / max_radius.max(0.5);
     let mut models = Vec::with_capacity(parsed.models.len());
     for (mi, (raw, pts)) in parsed.models.into_iter().zip(centered_coords).enumerate() {
         if cancel.load(Ordering::Acquire) {
             return Err("Structure load cancelled.".into());
         }
-        let mut count = 0;
-        let mut sq = 0.0;
-        if mi != 0 {
-            for (&reference, current) in ref_bb.iter().zip(backbone_points(&raw, &pts)) {
-                sq += f64::from(dist_sq(reference, current));
-                count += 1;
-            }
-        }
-        let rmsd = if count == 0 {
-            0.0
+        let rmsd = if mi == 0 {
+            (!ref_bb.is_empty()).then_some(0.0)
+        } else if ref_truncated || raw.truncated_atoms {
+            None
         } else {
-            (sq / f64::from(count)).sqrt() as f32
+            backbone_rmsd(&ref_bb, backbone_points(&raw, &pts))
         };
         let bonds = compute_bonds(&raw.atoms, &parsed.conect, raw.backbone_only, cancel)?;
         let backbone_links = compute_backbone_links(&raw.atoms);
@@ -1417,6 +1446,10 @@ fn finalize_molecule(
         });
     }
 
+    let mut chain_labels = vec![String::new(); parsed.chain_indices.len()];
+    for (label, index) in parsed.chain_indices {
+        chain_labels[index as usize] = label;
+    }
     Ok(ParsedMolecule {
         file_name: sanitize_single_line(file_name, 120),
         source_path,
@@ -1428,6 +1461,7 @@ fn finalize_molecule(
         total_models_seen: parsed.total_models_seen,
         models_truncated: parsed.models_truncated,
         chain_count,
+        chain_labels,
         residue_count,
         formula,
         span_angstrom,
@@ -1733,10 +1767,7 @@ fn paint_molecule(
             } else {
                 const DEPTH_BANDS: usize = 8;
                 const COLOR_BANDS: usize = 8;
-                let total_b = DEPTH_BANDS * COLOR_BANDS;
-                let mut paths: Vec<PathBuilder> =
-                    (0..total_b).map(|_| PathBuilder::stroke(px(1.6))).collect();
-                let mut used = vec![false; total_b];
+                let mut paths = BTreeMap::new();
                 let atom_len = model.atoms.len().max(1);
                 for (zm, a, b) in order {
                     let (pa, pb) = (proj[a as usize], proj[b as usize]);
@@ -1746,28 +1777,21 @@ fn paint_molecule(
                         BackboneColorMode::Spectrum => {
                             ((a as usize * COLOR_BANDS) / atom_len).min(COLOR_BANDS - 1)
                         }
-                        BackboneColorMode::Chain => {
-                            (model.atoms[a as usize].chain.wrapping_sub(b'A') as usize)
-                                % COLOR_BANDS
-                        }
+                        BackboneColorMode::Chain => model.atoms[a as usize].chain as usize,
                     };
-                    let bi = db * COLOR_BANDS + cb;
-                    append_segment(&mut paths[bi], pa, pb);
-                    used[bi] = true;
+                    let path = paths
+                        .entry((db, cb))
+                        .or_insert_with(|| PathBuilder::stroke(px(1.6)));
+                    append_segment(path, pa, pb);
                 }
-                for (bi, pb) in paths.into_iter().enumerate() {
-                    if !used[bi] {
-                        continue;
-                    }
+                for ((db, cb), pb) in paths {
                     if let Ok(path) = pb.build() {
-                        let db = bi / COLOR_BANDS;
-                        let cb = bi % COLOR_BANDS;
                         let zm_band = -1.1 + ((db as f32 + 0.5) / DEPTH_BANDS as f32) * 2.2;
                         let hex = match backbone_color {
                             BackboneColorMode::Spectrum => {
                                 spectrum_rgb(cb as f32 / (COLOR_BANDS - 1) as f32)
                             }
-                            BackboneColorMode::Chain => chain_rgb(b'A' + cb as u8, is_dark),
+                            BackboneColorMode::Chain => chain_rgb(cb as u32, is_dark),
                         };
                         window.paint_path(path, blend_hex(hex, bg_hex, fog_of(zm_band), 0.95));
                     }
@@ -2253,9 +2277,9 @@ impl WorkWorkbenchView {
                 model_count.to_string()
             };
             let detail = if model_ix > 0 {
-                format!(
-                    "Unaligned RMSD {:.2} Å vs M1 (centered, no rotation)",
-                    model.rmsd_vs_first
+                model.rmsd_vs_first.map_or_else(
+                    || "Unaligned RMSD —".to_owned(),
+                    |rmsd| format!("Unaligned RMSD {rmsd:.2} Å vs M1 (centered, no rotation)"),
                 )
             } else if model_count == 1 && mol.source == StructureSource::BuiltInSample {
                 "sample (not a disk file)".to_owned()
@@ -2286,6 +2310,11 @@ impl WorkWorkbenchView {
             card = card.child(metrics_rows(tiles, cx));
 
             let mut meta_lines = vec![format!("File: {} ({})", mol.file_name, mol.format_label)];
+            if mol.format_label != "XYZ" {
+                let labels = &mol.chain_labels[..mol.chain_count.min(8)];
+                let more = pick(mol.chain_count > labels.len(), " …", "");
+                meta_lines.push(format!("Chains: {}{more}", labels.join(", ")));
+            }
             let path = mol
                 .source_path
                 .as_ref()
@@ -2334,5 +2363,57 @@ impl WorkWorkbenchView {
         }
 
         card
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ParsedMolecule, StructureSource, build_caffeine_sample, chain_rgb, parse_structure_text,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    fn cif(rows: &str) -> ParsedMolecule {
+        let text = format!(
+            "data_test\nloop_\n_atom_site.pdbx_PDB_model_num\n_atom_site.label_asym_id\n\
+             _atom_site.label_seq_id\n_atom_site.label_comp_id\n_atom_site.label_atom_id\n\
+             _atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n{rows}"
+        );
+        parse_structure_text(
+            &text,
+            "test.cif",
+            "cif",
+            None,
+            StructureSource::File,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn xyz_has_no_backbone_rmsd() {
+        assert_eq!(build_caffeine_sample().models[0].rmsd_vs_first, None);
+    }
+
+    #[test]
+    fn rmsd_requires_the_same_ordered_backbone() {
+        let mol = cif("1 AA 1 ALA CA 0 0 0\n1 AA 2 GLY CA 3 0 0\n\
+             2 AA 1 ALA CA 1 0 0\n2 AA 2 GLY CA 4 0 0\n\
+             3 AA 1 ALA CA 0 0 0\n\
+             4 AA 2 GLY CA 3 0 0\n4 AA 1 ALA CA 0 0 0\n\
+             5 AA 1 ALA CA 0 0 0\n5 AB 2 GLY CA 3 0 0");
+        let rmsds: Vec<_> = mol.models.iter().map(|m| m.rmsd_vs_first).collect();
+        assert_eq!(rmsds, [Some(0.0), Some(0.0), None, None, None]);
+    }
+
+    #[test]
+    fn mmcif_keeps_distinct_chain_labels_and_links() {
+        let mol = cif("1 AA 1 ALA CA 0 0 0\n1 AA 2 GLY CA 3 0 0\n1 AB 1 ALA CA 6 0 0");
+        assert_eq!(mol.chain_labels, ["AA", "AB"]);
+        assert_eq!((mol.chain_count, mol.residue_count), (2, 3));
+        let model = &mol.models[0];
+        assert_eq!(model.backbone_links, [(0, 1)]);
+        let (a, b) = (model.atoms[0].chain, model.atoms[2].chain);
+        assert_ne!(chain_rgb(a, true), chain_rgb(b, true));
     }
 }
