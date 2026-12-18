@@ -36,6 +36,16 @@ use crate::service::{
 
 use self::custody_bridge::LiveAttemptDispatchResult;
 
+fn is_zcash_plan(plan: &ReviewPlanV1) -> bool {
+    plan.chain_context.rail_kind == RailKind::ZcashShielded
+        || plan.operation_kind.starts_with("zcash.")
+}
+
+fn is_pool_plan(plan: &ReviewPlanV1) -> bool {
+    plan.chain_context.rail_kind == RailKind::PrivacyPools
+        || plan.operation_kind.starts_with("ppv2.")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CustodyRoute {
     Live,
@@ -411,6 +421,20 @@ impl DesktopService {
             ));
         }
         faults.interrupt_at(HostInterruptionPoint::BeforeHostDecisionCommit)?;
+        if !fixture_mode {
+            let plan = &rec.plan;
+            let pools = is_pool_plan(plan);
+            if pools
+                || (matches!(plan.semantics, ReviewSemantics::PrivateMultiTx { .. })
+                    && !is_zcash_plan(plan))
+            {
+                return Err(ServiceError::ExecutionBlocked(if pools {
+                    "Review a wallet-prepared Privacy Pools plan before sending.".into()
+                } else {
+                    "A wallet-prepared quote is required for this private send.".into()
+                }));
+            }
+        }
         // Verify custody readiness BEFORE reserving SQLite balance holds or committing authorization.
         self.ensure_custody_ready_for_rail(rec.plan.chain_context.rail_kind)?;
 
@@ -762,11 +786,17 @@ impl DesktopService {
         let mut g = self.inner.lock().expect("service lock");
         let mut att = g.wallet_attempt(attempt_id)?;
         let mut positions = g.ledger.list_positions()?;
-        let p_hold = format!("hold-principal-{}", att.attempt_id);
-        let f_hold = format!("hold-fee-{}", att.attempt_id);
-        for pos in &mut positions {
-            pos.release_hold(&p_hold);
-            pos.release_hold(&f_hold);
+        if att.held_positions.is_empty() {
+            let p_hold = format!("hold-principal-{attempt_id}");
+            let f_hold = format!("hold-fee-{attempt_id}");
+            for pos in &mut positions {
+                pos.release_hold(&p_hold);
+                pos.release_hold(&f_hold);
+            }
+        } else {
+            for binding in &att.held_positions {
+                let _ = release_hold_exact(&mut positions, binding);
+            }
         }
         att.stage = "failed".into();
         att.last_error = Some(reason.to_owned());
@@ -1321,6 +1351,16 @@ fn fee_position_account(plan: &ReviewPlanV1) -> &str {
     payer
 }
 
+fn principal_effects(plan: &ReviewPlanV1) -> impl Iterator<Item = Option<&AssetAmount>> {
+    plan.effects
+        .iter()
+        .filter(|eff| {
+            let action = eff.action.to_ascii_lowercase();
+            !action.contains("approve") && !action.contains("allowance")
+        })
+        .map(|eff| eff.amount.as_ref())
+}
+
 fn estimate_plan_micro_usd(plan: &ReviewPlanV1, positions: &[Position]) -> Option<(u64, u64)> {
     let mut principal_total: u128 = 0;
     let mut fee_total: u128 = 0;
@@ -1344,6 +1384,17 @@ fn estimate_plan_micro_usd(plan: &ReviewPlanV1, positions: &[Position]) -> Optio
     if let ReviewSemantics::EvmTransfer { ref amount, .. } = plan.semantics {
         principal_total = principal_total.checked_add(value_of(amount)?)?;
         any_quoted = true;
+    } else if matches!(plan.semantics, ReviewSemantics::PrivateMultiTx { .. }) {
+        for amount in principal_effects(plan) {
+            let amount = amount?;
+            if !amount.atomic_u256().ok()?.is_zero() {
+                principal_total = principal_total.checked_add(value_of(amount)?)?;
+                any_quoted = true;
+            }
+        }
+        if principal_total == 0 {
+            return None;
+        }
     }
     for fee in &plan.max_fees {
         fee_total = fee_total.checked_add(value_of(fee)?)?;
@@ -1385,14 +1436,8 @@ fn reserve_holds_for_plan(
             )));
         }
         ReviewSemantics::SafeBatchV141(_) | ReviewSemantics::PrivateMultiTx { .. } => {
-            for eff in &plan.effects {
-                let act = eff.action.to_ascii_lowercase();
-                if act.contains("approve") || act.contains("allowance") {
-                    continue;
-                }
-                if let Some(ref amt) = eff.amount
-                    && !amt.atomic_u256()?.is_zero()
-                {
+            for amt in principal_effects(plan).flatten() {
+                if !amt.atomic_u256()?.is_zero() {
                     principal_items.push(amt.clone());
                 }
             }
@@ -2181,7 +2226,7 @@ pub mod private_funds_policy {
                 b"surface_locked" => "Locked",
                 b"offline_devnet_preview" => "Devnet preview",
                 b"private_funds_tor_required" => "Tor required",
-                b"tor_ready" => "Tor active",
+                b"tor_ready" => "Tor proxy reachable",
                 b"all_modes_required" => "Cloud allowed only",
                 b"monerium_prod_gate" => "Prod opt-in",
                 b"all_modes_ready" => "Ready",
@@ -2294,8 +2339,8 @@ pub mod private_funds_policy {
                 true,
                 false,
                 "tor_ready",
-                "Private Funds Tor circuit active",
-                "Isolated Tor routing enforced for Private Funds reads, relays, and packs.",
+                "Private Funds Tor proxy reachable",
+                "This check only confirms proxy access. It can’t verify a separate circuit for each operation.",
             ),
             PrivateTransportPolicy::AllModesOnly
             | PrivateTransportPolicy::HoprMixnetIndependent
@@ -2334,7 +2379,7 @@ pub mod private_funds_policy {
                 false,
                 "all_modes_ready",
                 if i.private_funds_tor_available {
-                    "Cloud allowed · Tor circuit active"
+                    "Cloud allowed · Tor proxy reachable"
                 } else {
                     "Cloud allowed · Direct HTTPS (start Tor for IP isolation)"
                 },
@@ -2814,6 +2859,8 @@ pub mod private_funds_policy {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct PrivateClearSignPlan {
+        #[serde(skip)]
+        pub prepared_pool: Option<Box<super::custody_bridge::PreparedPrivacyPoolsPlan>>,
         pub rail: PrivateFundsRailId,
         pub operation_kind: String,
         pub revision: u64,
@@ -3032,6 +3079,7 @@ pub mod private_funds_policy {
             ));
         }
         Ok(PrivateClearSignPlan {
+            prepared_pool: None,
             rail: req.rail,
             operation_kind: req.operation_kind.clone(),
             revision: req.revision,

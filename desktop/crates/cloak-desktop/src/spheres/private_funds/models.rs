@@ -330,6 +330,27 @@ pub fn wallet_activity(service: &DesktopService) -> Result<Vec<ActivityEntry>, S
         let Some(op) = review.operation else { continue };
         let network = review.plan.chain_context.network_class.persistent_badge();
         let headline = sanitize_untrusted(&review.plan.headline);
+        if op.transactions.is_empty()
+            && matches!(
+                op.execution_stage.as_str(),
+                "outcome_unknown" | "reorged_missing" | "submitted" | "dispatch_claimed"
+            )
+        {
+            entries.push(ActivityEntry {
+                source: "Transactions",
+                network,
+                updated: item.updated_at_rfc3339,
+                row: PrivateListRow::new(
+                    format!("activity-{}-operation", item.proposal_id),
+                    format!("{network} · {headline}"),
+                    wallet_clear_sign_core::types::UNCERTAIN_DISPATCH_MESSAGE,
+                    "",
+                    activity_outcome_badge(ActivityOutcome::OutcomeUnknown),
+                    None,
+                ),
+            });
+            continue;
+        }
         for (index, tx) in op.transactions.into_iter().enumerate() {
             let badge = transaction_badge(&tx);
             entries.push(ActivityEntry {

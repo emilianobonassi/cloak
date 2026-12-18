@@ -3,7 +3,7 @@
 //! framing, hard lifecycle teardown, USB HID hardware scanning, Tor ENS resolution,
 //! `.cloakvault`/seed recovery, and honest 11-rail runtime status probing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -56,12 +56,13 @@ use uuid::Uuid;
 use wallet_clear_sign_core::{
     AssetAmount, PrecisionProvenance, RailKind, ReviewPlanV1, ReviewSemantics, TxObservation,
     TxStatus, U256, eip55_checksum, format_exact_decimal, parse_checked_decimal,
-    parse_eip55_or_hex_address, types::UNCERTAIN_DISPATCH_MESSAGE,
+    parse_eip55_or_hex_address, sha256_prefixed_jcs, types::UNCERTAIN_DISPATCH_MESSAGE,
 };
 
+use super::{is_pool_plan, is_zcash_plan};
 use crate::domains::types::{PresenceEvidence, ServiceError};
 use crate::domains::wallet_review::private_funds_policy::{
-    AllowanceBadgeState, PrivateClearSignPlan, PrivateFundsRailId,
+    AllowanceBadgeState, PrivateClearSignPlan, PrivateClearSignRequest, PrivateFundsRailId,
 };
 use crate::ledger::{ActivityOutcome, AttemptRecord, ProposalRecord};
 use crate::service::{DesktopService, build_policy_snapshot, wire_to_profile};
@@ -432,8 +433,66 @@ pub struct EnsResolutionResult {
     pub ccip_used: bool,
 }
 
-// cloak-wallet is a separate executable. Project only the protocol fields needed for
-// display. Quote IDs, digests and circuit identifiers never reach the UI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedPrivacyPoolsPlan {
+    pub op_id: String,
+    pub plan_sha256: String,
+    pub chain_id: u64,
+    pub kind: String,
+    pub asset_symbol: String,
+    pub amount_decimal: String,
+    pub processor_address: String,
+    pub recipient: Option<String>,
+    pub fee_decimal: String,
+    pub fee_symbol: String,
+    pub expires_at_unix: i64,
+    pub requires_ragequit_ack: bool,
+    pub privacy_impact_summary: Option<String>,
+    // Only a live preparation can bind the wallet and the complete reviewed fields.
+    #[serde(skip)]
+    binding: Option<(OpenedWalletSession, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyPoolsReadiness {
+    pub next_action: Option<String>,
+    pub trees_loaded_in_memory: bool,
+    pub worker_available: bool,
+    pub artifacts_ready: bool,
+    #[serde(skip)]
+    pub in_flight_op_ids: Vec<String>,
+    #[serde(default)]
+    pub max_spendable_note_by_asset: BTreeMap<String, String>,
+    pub spendable_by_asset: BTreeMap<String, String>,
+    pub pending_by_asset: BTreeMap<String, String>,
+}
+
+impl PrivacyPoolsReadiness {
+    fn from_state(state: &Value, chain: u64) -> Result<Self, ServiceError> {
+        let mut ready: Self = decode_wallet_view(state)?;
+        if state["chainId"] != chain {
+            return Err(ServiceError::ExecutionBlocked(
+                "Refresh the selected network.".into(),
+            ));
+        }
+        for row in decode_wallet_view::<Vec<Value>>(&state["inFlightOps"])? {
+            if matches!(
+                row["status"].as_str(),
+                Some("in_flight" | "outcome_unknown")
+            ) {
+                let id: String = decode_wallet_view(&row["opId"])?;
+                if id.is_empty() {
+                    return Err(ServiceError::Worker("Missing wallet operation ID.".into()));
+                }
+                ready.in_flight_op_ids.push(id);
+            }
+        }
+        Ok(ready)
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolStatsSnapshot {
@@ -668,6 +727,7 @@ pub struct VaultRestoreResult {
 #[serde(rename_all = "camelCase")]
 pub enum RailConnectionState {
     ConnectedSynced,
+    ConnectedAwaitingSync,
     StagedDisconnected,
     NotConnected,
 }
@@ -676,6 +736,7 @@ impl RailConnectionState {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ConnectedSynced => "Connected · Synced",
+            Self::ConnectedAwaitingSync => "Connected · Awaiting sync",
             Self::StagedDisconnected => "Sidecar staged · Standby",
             Self::NotConnected => "Sidecar / daemon not connected",
         }
@@ -694,6 +755,8 @@ pub struct RailRuntimeStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllRailsRuntimeStatus {
+    #[serde(skip)]
+    pub wallet_session: Option<Uuid>,
     pub wallet_sidecar: Option<CustodySidecarStatus>,
     pub zcash_sidecar: Option<CustodySidecarStatus>,
     pub tor_endpoint: Option<String>,
@@ -717,6 +780,8 @@ pub struct AllRailsRuntimeStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveClearSignDispatchOutcome {
+    #[serde(skip)]
+    pub pool_readiness: Option<Box<PrivacyPoolsReadiness>>,
     pub proposal_id: String,
     pub attempt_id: String,
     pub stage: String,
@@ -739,6 +804,8 @@ impl LiveClearSignDispatchOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OpenedWalletSession {
+    session: Uuid,
+    wallet_id: String,
     instance_id: u64,
     chain_id: u64,
     private_address: String,
@@ -778,12 +845,13 @@ pub(crate) enum LiveAttemptDispatchResult {
 // ============================================================================
 
 fn probe_socks5_stream(stream: &mut (impl Read + Write)) -> bool {
-    const GREETING: [u8; 4] = [0x05, 0x02, 0x00, 0x02];
+    // Check method availability only. Each CONNECT authenticates with its own tag.
+    const GREETING: [u8; 3] = [0x05, 0x01, 0x02];
     if stream.write_all(&GREETING).is_err() || stream.flush().is_err() {
         return false;
     }
     let mut resp = [0u8; 2];
-    stream.read_exact(&mut resp).is_ok() && resp[0] == 0x05 && matches!(resp[1], 0x00 | 0x02)
+    stream.read_exact(&mut resp).is_ok() && resp == [0x05, 0x02]
 }
 
 /// Probes ONLY Private Funds' own Tor SOCKS5 endpoints (managed Unix socket or loopback TCP).
@@ -905,11 +973,13 @@ fn parse_loopback_socks5(raw: &str) -> Result<SocketAddr, CustodyBridgeError> {
 // Loopback HTTP CONNECT -> Tor SOCKS5h Bridge (for reqwest without `socks`)
 // ============================================================================
 
-struct ActiveConnGuard(Arc<AtomicUsize>);
+type BridgeStreams = Arc<Mutex<BTreeMap<SocketAddr, Vec<TcpStream>>>>;
+
+struct ActiveConnGuard(BridgeStreams, SocketAddr);
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.lock().expect("bridge streams").remove(&self.1);
     }
 }
 
@@ -921,6 +991,7 @@ impl Drop for ActiveConnGuard {
 struct TorConnectBridge {
     listen_addr: SocketAddr,
     shutdown: Arc<AtomicBool>,
+    streams: BridgeStreams,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -936,7 +1007,8 @@ impl TorConnectBridge {
         rand::rngs::OsRng.fill_bytes(&mut nonce);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
-        let active = Arc::new(AtomicUsize::new(0));
+        let streams = BridgeStreams::default();
+        let active = Arc::clone(&streams);
         let handle = std::thread::Builder::new()
             .name(format!("cloak-{}-tor-bridge", kind.binary_stem()))
             .spawn(move || {
@@ -948,18 +1020,21 @@ impl TorConnectBridge {
                         let _ = stream.shutdown(Shutdown::Both);
                         continue;
                     }
-                    let prev = active.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_CONNECT_CONNS {
-                        active.fetch_sub(1, Ordering::AcqRel);
+                    let Ok(client) = stream.try_clone() else {
+                        continue;
+                    };
+                    let mut connections = active.lock().expect("bridge streams");
+                    if connections.len() >= MAX_CONNECT_CONNS || connections.contains_key(&peer) {
                         let _ = stream.shutdown(Shutdown::Both);
                         continue;
                     }
-                    let guard = ActiveConnGuard(Arc::clone(&active));
+                    connections.insert(peer, vec![client]);
+                    drop(connections);
+                    let guard = ActiveConnGuard(Arc::clone(&active), peer);
                     let _ = std::thread::Builder::new()
                         .name("cloak-tor-bridge-conn".into())
                         .spawn(move || {
-                            let _g = guard;
-                            handle_connect_client(stream, kind, &upstream_target, &nonce);
+                            handle_connect_client(stream, kind, &upstream_target, &nonce, &guard);
                         });
                 }
             })
@@ -967,6 +1042,7 @@ impl TorConnectBridge {
         Ok(Self {
             listen_addr,
             shutdown,
+            streams,
             accept_thread: Some(handle),
         })
     }
@@ -987,6 +1063,11 @@ impl Drop for TorConnectBridge {
         if let Some(handle) = self.accept_thread.take() {
             let _ = handle.join();
         }
+        let mut streams = self.streams.lock().expect("bridge streams");
+        for stream in streams.values().flatten() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        streams.clear();
     }
 }
 
@@ -1058,6 +1139,7 @@ fn handle_connect_client(
     kind: CustodySidecarKind,
     upstream_target: &SocketAddr,
     nonce: &[u8; 16],
+    guard: &ActiveConnGuard,
 ) {
     let _ = client.set_read_timeout(Some(CONNECT_HANDSHAKE_TIMEOUT));
     let _ = client.set_write_timeout(Some(CONNECT_HANDSHAKE_TIMEOUT));
@@ -1133,6 +1215,16 @@ fn handle_connect_client(
         send_http_err(&mut client, 502);
         return;
     };
+    let Ok(handle) = upstream.try_clone() else {
+        return;
+    };
+    {
+        let mut streams = guard.0.lock().expect("bridge streams");
+        let Some(pair) = streams.get_mut(&guard.1) else {
+            return;
+        };
+        pair.push(handle);
+    }
     let _ = upstream.set_read_timeout(Some(CONNECT_HANDSHAKE_TIMEOUT));
     let _ = upstream.set_write_timeout(Some(CONNECT_HANDSHAKE_TIMEOUT));
     if socks5h_connect_domain(&mut upstream, &host, port, &tag).is_err() {
@@ -1178,33 +1270,25 @@ fn socks5h_connect_domain(
     port: u16,
     iso_user: &str,
 ) -> std::io::Result<()> {
-    stream.write_all(&[0x05, 0x02, 0x02, 0x00])?;
-    stream.flush()?;
-    let mut greet = [0u8; 2];
-    stream.read_exact(&mut greet)?;
-    if greet[0] != 0x05 {
-        return Err(std::io::Error::other("invalid SOCKS5 version"));
+    if !probe_socks5_stream(stream) {
+        return Err(std::io::Error::other(
+            "SOCKS5 authentication method required",
+        ));
     }
-    match greet[1] {
-        0x02 => {
-            let u = iso_user.as_bytes();
-            let p = b"c";
-            let mut auth = Vec::with_capacity(3 + u.len() + p.len());
-            auth.push(0x01);
-            auth.push(u8::try_from(u.len()).map_err(|_| std::io::Error::other("user len"))?);
-            auth.extend_from_slice(u);
-            auth.push(u8::try_from(p.len()).map_err(|_| std::io::Error::other("pass len"))?);
-            auth.extend_from_slice(p);
-            stream.write_all(&auth)?;
-            stream.flush()?;
-            let mut resp = [0u8; 2];
-            stream.read_exact(&mut resp)?;
-            if resp[1] != 0x00 {
-                return Err(std::io::Error::other("SOCKS5 auth rejected"));
-            }
-        }
-        0x00 => {}
-        _ => return Err(std::io::Error::other("SOCKS5 method rejected")),
+    let u = iso_user.as_bytes();
+    let p = b"c";
+    let mut auth = Vec::with_capacity(3 + u.len() + p.len());
+    auth.push(0x01);
+    auth.push(u8::try_from(u.len()).map_err(|_| std::io::Error::other("user len"))?);
+    auth.extend_from_slice(u);
+    auth.push(u8::try_from(p.len()).map_err(|_| std::io::Error::other("pass len"))?);
+    auth.extend_from_slice(p);
+    stream.write_all(&auth)?;
+    stream.flush()?;
+    let mut resp = [0u8; 2];
+    stream.read_exact(&mut resp)?;
+    if resp != [0x01, 0x00] {
+        return Err(std::io::Error::other("SOCKS5 auth rejected"));
     }
     let hb = host.as_bytes();
     let hlen = u8::try_from(hb.len()).map_err(|_| std::io::Error::other("host len"))?;
@@ -1722,6 +1806,9 @@ impl SupervisedSidecar {
                                 &in_flight,
                                 Err(CustodyBridgeError::ExitedUnexpectedly(msg)),
                             );
+                            if let Some(strong) = weak_sup.upgrade() {
+                                strong.teardown_hard("custody sidecar closed stdout");
+                            }
                             break;
                         }
                         Ok(_) => {
@@ -2307,7 +2394,7 @@ impl DesktopService {
         }
     }
 
-    /// Records the latest verified Private Funds Tor SOCKS5 endpoint (or `None` when Tor stops).
+    /// Records the latest reachable Private Funds Tor SOCKS5 endpoint (or `None` when Tor stops).
     pub fn record_private_funds_tor_endpoint(&self, endpoint: Option<String>) {
         let slot = custody_slot_for_service(self);
         if let Ok(mut g) = slot.cached_tor_endpoint.lock() {
@@ -2441,6 +2528,24 @@ impl DesktopService {
             .ledger
             .record_audit("private_funds", 0, audit_kind, audit_msg);
         Ok((g.meta.service_generation, g.meta.policy_epoch))
+    }
+
+    fn authorize_recovery(
+        &self,
+        presence: &PresenceEvidence,
+        purpose: &str,
+    ) -> Result<(), ServiceError> {
+        self.verify_and_consume_presence(
+            presence,
+            "presence_authorized",
+            &format!("Authorized {purpose}."),
+        )?;
+        Ok(())
+    }
+
+    fn record_custody_success(&self, action: &str, message: &str) {
+        let mut g = self.inner.lock().expect("service lock");
+        let _ = g.ledger.record_audit("private_funds", 0, action, message);
     }
 
     fn acquire_sidecar(
@@ -2767,6 +2872,7 @@ impl DesktopService {
         &self,
         op: &'static str,
         chain: Option<u64>,
+        expected_session: Option<Uuid>,
         fields: Value,
     ) -> Result<(Value, OpenedWalletSession), ServiceError> {
         let slot = custody_slot_for_service(self);
@@ -2792,6 +2898,7 @@ impl DesktopService {
                 .ok()
                 .and_then(|w| w.clone())
                 .filter(|w| chain.is_none_or(|id| id == w.chain_id))
+                .filter(|w| expected_session.is_none_or(|id| id == w.session))
                 .ok_or_else(|| {
                     ServiceError::ExecutionBlocked(
                         "Open the wallet on the selected network.".into(),
@@ -2819,11 +2926,104 @@ impl DesktopService {
         Ok((reply, wallet))
     }
 
-    pub fn sync_privacy_pool(&self, chain_id: u64) -> Result<PoolStatsSnapshot, ServiceError> {
-        let (state, _) = self.wallet_preview_op("privacyPoolsSync", Some(chain_id), json!({}))?;
+    pub fn prepare_privacy_pool(
+        &self,
+        mut req: PrivateClearSignRequest,
+        session: Uuid,
+    ) -> Result<PrivateClearSignPlan, ServiceError> {
+        let invalid = || {
+            ServiceError::ExecutionBlocked(
+                "Wallet or quote details changed. Prepare a fresh review.".into(),
+            )
+        };
+        let kind = match req.operation_kind.as_str() {
+            "ppv2.deposit" => "deposit",
+            "ppv2.relayed_withdraw" => "relayed_withdraw",
+            "ppv2.private_transfer" => "private_transfer",
+            "ppv2.ragequit" | "ppv2.ragequit_public_exit" => "ragequit_public_exit",
+            _ => return Err(invalid()),
+        };
+        let (amount, asset) = req.amount_display.split_once(' ').ok_or_else(invalid)?;
+        let recipient = matches!(kind, "relayed_withdraw" | "private_transfer")
+            .then_some(req.target_address.as_str());
+        let (reply, wallet) = self.wallet_preview_op(
+            "privacyPoolsPrepare", Some(req.chain_id), Some(session),
+            json!({"kind": kind, "assetSymbol": asset, "amountDecimal": amount, "recipient": recipient}),
+        )?;
+        let mut pool: PreparedPrivacyPoolsPlan = decode_wallet_view(&reply)?;
+        if wallet.public_address.is_none()
+            || req.rail != PrivateFundsRailId::PrivacyPoolsV2
+            || pool.chain_id != req.chain_id
+            || pool.kind != kind
+            || pool.asset_symbol != asset
+            || req.token_symbol.as_deref() != Some(asset)
+            || pool.amount_decimal != amount
+            || pool.recipient.as_deref() != recipient
+            || pool.op_id.trim().is_empty()
+            || pool.plan_sha256.len() != 64
+            || !pool.plan_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || pool.requires_ragequit_ack != (kind == "ragequit_public_exit")
+            || pool.expires_at_unix <= Utc::now().timestamp()
+        {
+            return Err(invalid());
+        }
+        req.target_address.clone_from(&pool.processor_address);
+        if let Some(summary) = &pool.privacy_impact_summary {
+            req.disclosure_note.clone_from(summary);
+        }
+        let mut plan = self.build_private_clear_sign_review(&req)?;
+        if pool.requires_ragequit_ack {
+            plan.required_acks.push((
+                "ragequit_public_exit".into(),
+                "I understand this exit is public.".into(),
+            ));
+        }
+        plan.plan_jcs_sha256 = sha256_prefixed_jcs(&(
+            &plan.plan_jcs_sha256,
+            &pool,
+            wallet.instance_id,
+            &wallet.wallet_id,
+            &wallet.public_address,
+            session,
+        ))?;
+        plan.approval_binding
+            .artifact_or_args_sha256
+            .clone_from(&plan.plan_jcs_sha256);
+        pool.binding = Some((wallet, sha256_prefixed_jcs(&(&plan, &pool))?));
+        plan.prepared_pool = Some(Box::new(pool));
+        Ok(plan)
+    }
+
+    pub fn privacy_pool_readiness(
+        &self,
+        chain: u64,
+        session: Uuid,
+        op_id: Option<&str>,
+    ) -> Result<PrivacyPoolsReadiness, ServiceError> {
+        let op = if op_id.is_some() {
+            "privacyPoolsReconcile"
+        } else {
+            "privacyPoolsState"
+        };
+        let (state, _) =
+            self.wallet_preview_op(op, Some(chain), Some(session), json!({"opId": op_id}))?;
+        if op_id.is_some() && state["perTxTorIsolated"] != true {
+            return Err(ServiceError::ExecutionBlocked(
+                "Refresh the wallet connection.".into(),
+            ));
+        }
+        PrivacyPoolsReadiness::from_state(&state, chain)
+    }
+
+    pub fn sync_privacy_pool(
+        &self,
+        chain_id: u64,
+        session: Uuid,
+    ) -> Result<(PoolStatsSnapshot, PrivacyPoolsReadiness), ServiceError> {
+        let (state, _) =
+            self.wallet_preview_op("privacyPoolsSync", Some(chain_id), Some(session), json!({}))?;
         let stats: PoolStatsSnapshot = decode_wallet_view(&state["poolStats"])?;
-        if state["chainId"] != chain_id
-            || state["supportedOnChain"] != true
+        if state["supportedOnChain"] != true
             || state["perTxTorIsolated"] != true
             || state["syncedBlock"] != stats.as_of_block
             || stats.as_of_block == 0
@@ -2834,7 +3034,7 @@ impl DesktopService {
                 "Couldn’t verify the selected pool over Tor. Sync again.".into(),
             ));
         }
-        Ok(stats)
+        Ok((stats, PrivacyPoolsReadiness::from_state(&state, chain_id)?))
     }
 
     pub fn private_ai_fund_quote(
@@ -2857,6 +3057,7 @@ impl DesktopService {
         let (reply, wallet) = self.wallet_preview_op(
             "privateAiFundQuote",
             Some(request.source_chain_id),
+            None,
             json!({
                 "target": target,
                 "sourceChainId": request.source_chain_id,
@@ -2899,6 +3100,7 @@ impl DesktopService {
         let (reply, _) = self.wallet_preview_op(
             "privateSwapQuote",
             Some(request.source_chain_id),
+            None,
             json!({
                 "sourceChainId": request.source_chain_id,
                 "destinationChainId": request.destination_chain_id,
@@ -2921,7 +3123,7 @@ impl DesktopService {
     }
 
     pub fn ephemeral_vaults(&self) -> Result<Vec<EphemeralVaultStatus>, ServiceError> {
-        let (reply, wallet) = self.wallet_preview_op("ephemeralVaults", None, json!({}))?;
+        let (reply, wallet) = self.wallet_preview_op("ephemeralVaults", None, None, json!({}))?;
         let mut vaults: Vec<EphemeralVaultStatus> = decode_wallet_view(&reply["vaults"])?;
         let mut indices = BTreeSet::new();
         let mut addresses = BTreeSet::new();
@@ -2973,7 +3175,7 @@ impl DesktopService {
         let chain = vault
             .polled_chain_id
             .ok_or(ServiceError::PlanDigestMismatch)?;
-        let (reply, wallet) = self.wallet_preview_op("poolStats", Some(chain), json!({}))?;
+        let (reply, wallet) = self.wallet_preview_op("poolStats", Some(chain), None, json!({}))?;
         let stats: PoolStatsSnapshot = decode_wallet_view(&reply)?;
         let (protocol, pool) = if chain == 8453 {
             ("privacy_pools_v2", "Privacy Pools v2")
@@ -3230,7 +3432,7 @@ impl DesktopService {
         field: &str,
         empty_err: &str,
     ) -> Result<String, ServiceError> {
-        let _ = self.verify_and_consume_presence(presence, action, audit_msg)?;
+        self.authorize_recovery(presence, &action.replace('_', " "))?;
         let mut val = self
             .call_wallet_op(op, Map::new(), false, DEFAULT_RPC_TIMEOUT)
             .map_err(CustodyBridgeError::into_service_error)?;
@@ -3241,7 +3443,9 @@ impl DesktopService {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         wipe_json_strings(&mut val);
-        extracted.ok_or_else(|| ServiceError::Worker(empty_err.into()))
+        let secret = extracted.ok_or_else(|| ServiceError::Worker(empty_err.into()))?;
+        self.record_custody_success(action, audit_msg);
+        Ok(secret)
     }
 
     fn open_verified_credential_store(&self) -> Result<EncryptedCredentialStore, ServiceError> {
@@ -3281,11 +3485,7 @@ impl DesktopService {
         presence: &PresenceEvidence,
     ) -> Result<SeedImportResult, ServiceError> {
         let clean = ZeroizingText::new(validate_seed_words(phrase, 12)?);
-        let _ = self.verify_and_consume_presence(
-            presence,
-            "evm_seed_import",
-            &format!("Opened 12-word EVM shielded wallet on chain {chain_id}."),
-        )?;
+        self.authorize_recovery(presence, &format!("EVM wallet import on chain {chain_id}"))?;
         let rpc = default_https_rpc_for_chain(chain_id)?;
         let slot = custody_slot_for_service(self);
         let state_dir = slot.data_dir.join("shielded-wallet");
@@ -3295,6 +3495,7 @@ impl DesktopService {
         fields.insert("secret".into(), json!({ "phrase": &*clean }));
         fields.insert("network".into(), json!({ "chainID": chain_id, "rpc": rpc }));
         fields.insert("stateDirectory".into(), json!(state_dir));
+        *slot.wallet_opened.lock().expect("wallet session") = None;
         let (val, instance_id) = self
             .call_wallet_op_with_id("open", fields, true, BROADCAST_RPC_TIMEOUT)
             .map_err(CustodyBridgeError::into_service_error)?;
@@ -3302,7 +3503,8 @@ impl DesktopService {
         let wallet_id = val
             .get("walletID")
             .and_then(Value::as_str)
-            .unwrap_or("wallet")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ServiceError::Worker("Missing wallet identity.".into()))?
             .to_owned();
         let private_address = val
             .get("privateAddress")
@@ -3321,6 +3523,8 @@ impl DesktopService {
         let balance_summary = val.get("snapshot").and_then(summarize_wallet_snapshot);
         if let Ok(mut opened) = slot.wallet_opened.lock() {
             *opened = Some(OpenedWalletSession {
+                session: Uuid::new_v4(),
+                wallet_id: wallet_id.clone(),
                 instance_id,
                 chain_id,
                 private_address: private_address.clone(),
@@ -3329,6 +3533,10 @@ impl DesktopService {
                 balance_summary,
             });
         }
+        self.record_custody_success(
+            "evm_seed_import",
+            &format!("Opened 12-word EVM shielded wallet on chain {chain_id}."),
+        );
         Ok(SeedImportResult {
             wallet_id,
             chain_id,
@@ -3406,11 +3614,7 @@ impl DesktopService {
         &self,
         presence: &PresenceEvidence,
     ) -> Result<ZcashCreateResult, ServiceError> {
-        let _ = self.verify_and_consume_presence(
-            presence,
-            "zcash_seed_create",
-            "Created isolated 24-word Zcash Orchard wallet via verified sidecar.",
-        )?;
+        self.authorize_recovery(presence, "Zcash wallet creation")?;
         let slot = custody_slot_for_service(self);
         let db_key = ZeroizingText::new(load_or_create_zcash_db_key_hex(&slot.data_dir)?);
         let (mut val, instance_id) = self
@@ -3443,6 +3647,10 @@ impl DesktopService {
         );
         wipe_json_strings(&mut val);
         let (wallet_id, unified_address, birthday_height, _) = reply?;
+        self.record_custody_success(
+            "zcash_seed_create",
+            "Created isolated 24-word Zcash Orchard wallet via verified sidecar.",
+        );
         Ok(ZcashCreateResult {
             wallet_id,
             mnemonic24: mnemonic24.take(),
@@ -3459,11 +3667,7 @@ impl DesktopService {
         presence: &PresenceEvidence,
     ) -> Result<ZcashRestoreResult, ServiceError> {
         let clean = ZeroizingText::new(validate_seed_words(mnemonic24, 24)?);
-        let _ = self.verify_and_consume_presence(
-            presence,
-            "zcash_seed_restore",
-            "Restored isolated 24-word Zcash Orchard wallet via verified sidecar.",
-        )?;
+        self.authorize_recovery(presence, "Zcash wallet restore")?;
         let slot = custody_slot_for_service(self);
         let db_key = ZeroizingText::new(load_or_create_zcash_db_key_hex(&slot.data_dir)?);
         let (val, instance_id) = self
@@ -3495,6 +3699,10 @@ impl DesktopService {
                 birthday_height.unwrap_or(0),
                 "Refused non-Orchard transparent or Sapling Zcash address on restore.",
             )?;
+        self.record_custody_success(
+            "zcash_seed_restore",
+            "Restored isolated 24-word Zcash Orchard wallet via verified sidecar.",
+        );
         Ok(ZcashRestoreResult {
             wallet_id,
             network,
@@ -3535,17 +3743,17 @@ impl DesktopService {
         presence: &PresenceEvidence,
     ) -> Result<VaultBackupResult, ServiceError> {
         Self::require_backup_passphrase(passphrase)?;
-        let _ = self.verify_and_consume_presence(
-            presence,
-            "cloakvault_export",
-            "Exported encrypted 0600 .cloakvault recovery backup.",
-        )?;
+        self.authorize_recovery(presence, ".cloakvault backup export")?;
         let store = self.open_verified_credential_store()?;
         let dest =
             Self::prepare_backup_dest(&self.data_dir(), "Regents-Cloak-Wallets", "cloakvault")?;
         let summary = store
             .export_cloakvault(passphrase, &dest)
             .map_err(|e| ServiceError::Worker(e.to_string()))?;
+        self.record_custody_success(
+            "cloakvault_export",
+            "Exported encrypted 0600 .cloakvault recovery backup.",
+        );
         Ok(VaultBackupResult {
             path: summary.path,
             entry_count: summary.entry_count,
@@ -3569,17 +3777,17 @@ impl DesktopService {
         reject_symlink_path(source_path).map_err(|e| {
             ServiceError::ExecutionBlocked(format!("Refused unsafe backup path: {e}"))
         })?;
-        let _ = self.verify_and_consume_presence(
-            presence,
-            "cloakvault_restore",
-            "Restored encrypted .cloakvault recovery backup into local credential store.",
-        )?;
+        self.authorize_recovery(presence, ".cloakvault backup restore")?;
         let bytes = EncryptedCredentialStore::read_cloakvault(source_path)
             .map_err(|e| ServiceError::Worker(e.to_string()))?;
         let mut store = self.open_verified_credential_store()?;
         let imported = store
             .import_cloakvault_bytes(&bytes, passphrase)
             .map_err(|e| ServiceError::Worker(e.to_string()))?;
+        self.record_custody_success(
+            "cloakvault_restore",
+            "Restored encrypted .cloakvault recovery backup into local credential store.",
+        );
         Ok(VaultRestoreResult {
             imported_count: imported.imported_count,
             skipped_duplicates: imported.skipped_duplicates,
@@ -3595,11 +3803,7 @@ impl DesktopService {
         presence: &PresenceEvidence,
     ) -> Result<VaultBackupResult, ServiceError> {
         Self::require_backup_passphrase(passphrase)?;
-        let _ = self.verify_and_consume_presence(
-            presence,
-            "zcash_backup_export",
-            "Exported encrypted 0600 Zcash recovery backup.",
-        )?;
+        self.authorize_recovery(presence, "Zcash backup export")?;
         let val = self
             .call_zcash_op(
                 "ExportRecovery",
@@ -3614,6 +3818,10 @@ impl DesktopService {
             Self::prepare_backup_dest(&self.data_dir(), "Regents-Cloak-Zcash", "cloakzcash")?;
         write_owner_only_atomically(&dest, &bytes)
             .map_err(|e| ServiceError::Worker(format!("Write Zcash backup: {e}")))?;
+        self.record_custody_success(
+            "zcash_backup_export",
+            "Exported encrypted 0600 Zcash recovery backup.",
+        );
         Ok(VaultBackupResult {
             path: dest.display().to_string(),
             entry_count: 1,
@@ -3751,23 +3959,26 @@ impl DesktopService {
                 RailConnectionState::NotConnected
             }
         };
-        let evm_conn = sidecar_conn(
-            wallet_opened.is_some() && wallet_st.running,
-            wallet_st.staged,
-        );
+        let evm_conn = match wallet_opened.as_ref().filter(|_| wallet_st.running) {
+            Some(w) if w.synced_block > 0 => RailConnectionState::ConnectedSynced,
+            Some(_) => RailConnectionState::ConnectedAwaitingSync,
+            None => sidecar_conn(false, wallet_st.staged),
+        };
         let zcash_synced = zcash_opened
             .as_ref()
             .filter(|z| zcash_st.running && z.tip_height > 0 && z.synced_height == z.tip_height);
 
-        let wallet_bal = wallet_opened.as_ref().map(|w| match &w.balance_summary {
-            Some(bal) => format!("Chain {} · Block {} · {bal}", w.chain_id, w.synced_block),
-            None => format!(
-                "Chain {} · Block {} · {}",
-                w.chain_id,
-                w.synced_block,
-                w.public_address.as_deref().unwrap_or(&w.private_address)
-            ),
-        });
+        let wallet_bal = wallet_opened
+            .as_ref()
+            .filter(|w| w.synced_block > 0)
+            .map(|w| {
+                let detail = w
+                    .balance_summary
+                    .as_ref()
+                    .or(w.public_address.as_ref())
+                    .unwrap_or(&w.private_address);
+                format!("Chain {} · Block {} · {detail}", w.chain_id, w.synced_block)
+            });
         let rail_row = |rail, connection, detail: String, balance_summary| RailRuntimeStatus {
             rail,
             connection,
@@ -3805,7 +4016,7 @@ impl DesktopService {
                 PrivateFundsRailId::PrivacyPoolsV2,
                 evm_conn,
                 wallet_st.detail.clone(),
-                wallet_bal.clone(),
+                None,
             ),
             rail_row(
                 PrivateFundsRailId::Railgun,
@@ -3815,12 +4026,12 @@ impl DesktopService {
             ),
             rail_row(
                 PrivateFundsRailId::Zcash,
-                sidecar_conn(zcash_synced.is_some(), zcash_st.staged),
-                if zcash_opened.is_some() && zcash_synced.is_none() {
-                    "Wallet open. Sync incomplete. Spendable balance unknown.".into()
+                if zcash_st.running && zcash_opened.is_some() && zcash_synced.is_none() {
+                    RailConnectionState::ConnectedAwaitingSync
                 } else {
-                    zcash_st.detail.clone()
+                    sidecar_conn(zcash_synced.is_some(), zcash_st.staged)
                 },
+                zcash_st.detail.clone(),
                 zcash_bal,
             ),
             rail_row(
@@ -3877,6 +4088,7 @@ impl DesktopService {
         ];
 
         AllRailsRuntimeStatus {
+            wallet_session: wallet_opened.as_ref().map(|w| w.session),
             wallet_sidecar: Some(wallet_st),
             zcash_sidecar: Some(zcash_st),
             tor_endpoint: tor_ep,
@@ -3969,33 +4181,40 @@ impl DesktopService {
         ids: (&str, &str),
         rpc_op: &str,
         mut fields: Map<String, Value>,
-        pre_tx_ref: Option<&str>,
+        pool_sidecar: Option<&SupervisedSidecar>,
         hardware_packets_hex: Vec<String>,
     ) -> Result<LiveClearSignDispatchOutcome, ServiceError> {
         let (proposal_id, attempt_id) = ids;
         fields.insert("attemptId".into(), json!(attempt_id));
         let revoke = rpc_op == "allowanceRevokeBroadcast";
         let mut outcome = LiveClearSignDispatchOutcome {
+            pool_readiness: None,
             proposal_id: proposal_id.to_owned(),
             attempt_id: attempt_id.to_owned(),
             stage: "submitted".into(),
-            tx_hash: pre_tx_ref.map(str::to_owned),
+            tx_hash: None,
             receipt_verified: false,
             routed_via_tor: false,
             hardware_packets_hex,
             summary: String::new(),
         };
         self.persist_clear_sign_dispatch_outcome(plan, &outcome)?;
-        let result = self
-            .call_wallet_op(rpc_op, fields, true, BROADCAST_RPC_TIMEOUT)
-            .and_then(|resp| Self::apply_broadcast_reply(&mut outcome, plan, &resp));
+        let result = if let Some(sidecar) = pool_sidecar {
+            fields.insert("op".into(), json!(rpc_op));
+            sidecar
+                .call_request(rpc_op, Value::Object(fields), None, BROADCAST_RPC_TIMEOUT)
+                .map(|(reply, _)| reply)
+        } else {
+            self.call_wallet_op(rpc_op, fields, true, BROADCAST_RPC_TIMEOUT)
+        }
+        .and_then(|resp| Self::apply_broadcast_reply(&mut outcome, plan, &resp));
         if let Err(err) = result {
-            if !revoke {
+            if !revoke && pool_sidecar.is_none() {
                 outcome.stage = "outcome_unknown".into();
                 let _ = self.persist_clear_sign_dispatch_outcome(plan, &outcome);
                 return Err(err.into_service_error());
             }
-            // After a revoke dispatch, return its actual disposition even for a lost reply.
+            // A lost reply must still leave a visible recovery path.
             let refused = match &err {
                 CustodyBridgeError::NotStaged { .. }
                 | CustodyBridgeError::IntegrityFailed(_)
@@ -4017,7 +4236,7 @@ impl DesktopService {
             };
         }
         if let Err(err) = self.persist_clear_sign_dispatch_outcome(plan, &outcome) {
-            if !revoke {
+            if !revoke && pool_sidecar.is_none() {
                 return Err(err);
             }
             outcome
@@ -4073,6 +4292,7 @@ impl DesktopService {
         &self,
         plan: &PrivateClearSignPlan,
         presence: &PresenceEvidence,
+        acknowledgments: &BTreeSet<String>,
         hardware_device: Option<&LiveHardwareDevice>,
         hardware_signature_hex: Option<&str>,
     ) -> Result<LiveClearSignDispatchOutcome, ServiceError> {
@@ -4091,6 +4311,33 @@ impl DesktopService {
                 expected_gen: live_gen,
                 got_gen: plan.service_generation,
             });
+        }
+        let op = plan.operation_kind.as_str();
+        let pool = plan.prepared_pool.as_deref();
+        let stale = || {
+            ServiceError::ExecutionBlocked("Wallet or plan changed. Prepare a fresh review.".into())
+        };
+        if op.starts_with("ppv2.")
+            || pool.is_some()
+            || plan.rail == PrivateFundsRailId::PrivacyPoolsV2
+        {
+            let pool = pool.ok_or_else(stale)?;
+            let (_, digest) = pool.binding.as_ref().ok_or_else(stale)?;
+            if pool.expires_at_unix <= Utc::now().timestamp() {
+                return Err(ServiceError::ExecutionBlocked(
+                    "Quote expired. Prepare a fresh review.".into(),
+                ));
+            }
+            let all_acks = plan
+                .required_acks
+                .iter()
+                .all(|(id, _)| acknowledgments.contains(id));
+            if &sha256_prefixed_jcs(&(plan, pool))? != digest
+                || !all_acks
+                || (pool.requires_ragequit_ack && !acknowledgments.contains("ragequit_public_exit"))
+            {
+                return Err(stale());
+            }
         }
         let (sec_profile, live_policy) = {
             let g = self.inner.lock().expect("service lock");
@@ -4147,7 +4394,6 @@ impl DesktopService {
         )
         .map_err(|e| ServiceError::ApprovalRevalidation(e.to_string()))?;
 
-        let op = plan.operation_kind.as_str();
         let ids = (proposal_id.as_str(), attempt_id.as_str());
         if op == "evm.allowance.revoke" {
             let decoded = plan.decoded_call.as_ref().ok_or_else(|| {
@@ -4262,92 +4508,31 @@ impl DesktopService {
                 None,
                 hw_packets,
             )
-        } else if op.starts_with("ppv2.") {
-            let pp_kind = match op {
-                "ppv2.deposit" => "deposit",
-                "ppv2.relayed_withdraw" => "relayed_withdraw",
-                "ppv2.private_transfer" => "private_transfer",
-                "ppv2.ragequit" | "ppv2.ragequit_public_exit" => "ragequit_public_exit",
-                other => {
-                    return Err(ServiceError::ExecutionBlocked(format!(
-                        "Unsupported Privacy Pools operation '{other}'."
-                    )));
-                }
-            };
-            let mut tokens = plan.amount_display.split_whitespace();
-            let amount_dec = tokens.next().unwrap_or("").trim();
-            let asset_sym = plan
-                .token_symbol
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| tokens.next())
-                .unwrap_or("USDC")
-                .trim();
-            if amount_dec.is_empty() {
-                return Err(ServiceError::ExecutionBlocked(
-                    "Missing exact amount for Privacy Pools operation.".into(),
-                ));
-            }
-            let mut prep_fields = Map::new();
-            prep_fields.insert("kind".into(), json!(pp_kind));
-            prep_fields.insert("assetSymbol".into(), json!(asset_sym));
-            prep_fields.insert("amountDecimal".into(), json!(amount_dec));
-            if !plan.target_display.trim().is_empty() {
-                prep_fields.insert("recipient".into(), json!(plan.target_display));
-            }
-            let prepared = self
-                .call_wallet_op(
-                    "privacyPoolsPrepare",
-                    prep_fields,
-                    true,
-                    DEFAULT_RPC_TIMEOUT,
-                )
-                .map_err(CustodyBridgeError::into_service_error)?;
-            if let Some(cid) = prepared.get("chainId").and_then(Value::as_u64)
-                && cid != plan.chain_id
+        } else if let Some(pool) = pool {
+            let sidecar = self
+                .acquire_sidecar(CustodySidecarKind::CloakWallet, true)
+                .map_err(|_| stale())?;
+            let slot = custody_slot_for_service(self);
+            let (wallet, _) = pool.binding.as_ref().ok_or_else(stale)?;
+            if !sidecar.is_running()
+                || sidecar.instance_id != wallet.instance_id
+                || slot.wallet_opened.lock().expect("wallet session").as_ref() != Some(wallet)
             {
-                return Err(ServiceError::ExecutionBlocked(format!(
-                    "Privacy Pools prepared chain {cid} mismatched plan chain {}.",
-                    plan.chain_id
-                )));
+                return Err(stale());
             }
-            if let Some(sym) = prepared.get("assetSymbol").and_then(Value::as_str)
-                && !sym.eq_ignore_ascii_case(asset_sym)
-            {
-                return Err(ServiceError::ExecutionBlocked(format!(
-                    "Privacy Pools prepared asset '{sym}' mismatched plan asset '{asset_sym}'."
-                )));
+            let mut fields = Map::new();
+            fields.insert("opId".into(), json!(pool.op_id));
+            fields.insert("planSha256".into(), json!(pool.plan_sha256));
+            fields.insert("ownerAuthenticated".into(), json!(true));
+            if pool.kind == "ragequit_public_exit" && pool.requires_ragequit_ack {
+                fields.insert("explicitRagequitAck".into(), json!(true));
             }
-            let op_id = prepared
-                .get("opId")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ServiceError::Worker("Sidecar privacyPoolsPrepare missing opId.".into())
-                })?
-                .to_owned();
-            let plan_sha = prepared
-                .get("planSha256")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ServiceError::Worker("Sidecar privacyPoolsPrepare missing planSha256.".into())
-                })?
-                .to_owned();
-            let mut pp_fields = Map::new();
-            pp_fields.insert("opId".into(), json!(op_id));
-            pp_fields.insert("planSha256".into(), json!(plan_sha));
-            pp_fields.insert("ownerAuthenticated".into(), json!(true));
-            pp_fields.insert(
-                "explicitRagequitAck".into(),
-                json!(pp_kind == "ragequit_public_exit"),
-            );
             self.broadcast_wallet_op_durable(
                 plan,
                 ids,
                 "privacyPoolsExecute",
-                pp_fields,
-                Some(&op_id),
+                fields,
+                Some(&sidecar),
                 Vec::new(),
             )
         } else {
@@ -4433,7 +4618,7 @@ impl DesktopService {
                     "Refused Privacy Pools response reporting non-Tor routing.".into(),
                 ));
             }
-            state_isolated.or(explicit).unwrap_or(true)
+            state_isolated.or(explicit).unwrap_or(false)
         } else if plan.chain_id != 31_337 {
             if resp.get("routedViaTor").and_then(Value::as_bool) != Some(true) {
                 return Err(CustodyBridgeError::Protocol(
@@ -4447,29 +4632,26 @@ impl DesktopService {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
         };
-        let stage = match raw_status.as_str() {
-            "confirmed" | "confirmed_on_chain" | "ragequit_confirmed"
-                if outcome.tx_hash.is_some() =>
-            {
-                "confirmed"
+        let stage = match sidecar_stage(&raw_status) {
+            "confirmed" if outcome.tx_hash.is_some() => "confirmed",
+            stage @ ("asp_screening_pending" | "submitted" | "reverted_with_fees" | "expired") => {
+                stage
             }
-            "asp_screening_pending" | "deposit_asp_screening_pending" => "asp_screening_pending",
-            "submitted"
-            | "broadcast"
-            | "pending"
-            | "awaiting_confirmation"
-            | "in_flight"
-            | "in_flight_submitted"
-            | "ragequit_in_flight"
-            | "ragequit_submitted"
-            | "ragequit_public_exit_submitted" => "submitted",
-            "reverted" | "reverted_with_fees" | "deposit_reverted" | "reverted_on_chain"
-            | "ragequit_reverted" => "reverted_with_fees",
-            "expired" | "expired_not_spent" | "deposit_dropped" | "dropped_on_chain" => "expired",
             "failed" | "rejected" => "failed",
             _ => "outcome_unknown",
         };
         outcome.stage = stage.to_owned();
+        if plan.prepared_pool.is_some() {
+            let mut ready = PrivacyPoolsReadiness::from_state(&resp["state"], plan.chain_id)
+                .map_err(|e| CustodyBridgeError::Protocol(e.to_string()))?;
+            if matches!(stage, "submitted" | "outcome_unknown")
+                && let Some(id) = resp["opId"].as_str().filter(|id| !id.is_empty())
+                && !ready.in_flight_op_ids.iter().any(|known| known == id)
+            {
+                ready.in_flight_op_ids.push(id.to_owned());
+            }
+            outcome.pool_readiness = Some(Box::new(ready));
+        }
         outcome.receipt_verified = stage == "confirmed";
         outcome.summary = match stage {
             "asp_screening_pending" => "Wait for screening before spending this deposit.",
@@ -4573,6 +4755,7 @@ impl DesktopService {
             })
         } else {
             let outcome = LiveClearSignDispatchOutcome {
+                pool_readiness: None,
                 proposal_id: proposal_id.to_owned(),
                 attempt_id: attempt_id.to_owned(),
                 stage: "awaiting_hardware_signature".into(),
@@ -4598,10 +4781,7 @@ impl DesktopService {
         rec: &ProposalRecord,
     ) -> LiveAttemptDispatchResult {
         let plan = &rec.plan;
-        let is_zcash = plan.chain_context.rail_kind == RailKind::ZcashShielded
-            || plan.operation_kind.starts_with("zcash.");
-
-        let rpc_res = if is_zcash {
+        let rpc_res = if is_zcash_plan(plan) {
             self.dispatch_zcash_attempt(attempt, plan)
                 .map_err(DispatchRpcError::Uncertain)
         } else {
@@ -4800,17 +4980,12 @@ impl DesktopService {
                 fields.insert("nonce".into(), json!(safe.nonce));
                 "safeTxExecute"
             }
-            ReviewSemantics::PrivateMultiTx { .. }
-                if plan.chain_context.rail_kind == RailKind::PrivacyPools =>
-            {
-                fields.insert("opId".into(), json!(attempt.attempt_id));
-                fields.insert("planSha256".into(), json!(rec.plan_digest));
-                fields.insert("ownerAuthenticated".into(), json!(true));
-                "privacyPoolsExecute"
-            }
             ReviewSemantics::PrivateMultiTx { .. } => {
-                fields.insert("ownerAuthenticated".into(), json!(true));
-                "send"
+                return Err(DispatchRpcError::PreBroadcast(
+                    CustodyBridgeError::Protocol(
+                        "A wallet-prepared plan or quote is required for private sends.".into(),
+                    ),
+                ));
             }
             ReviewSemantics::EvmTransfer {
                 from_address,
@@ -4930,27 +5105,149 @@ impl DesktopService {
         self.call_zcash_op("Broadcast", params, true, BROADCAST_RPC_TIMEOUT)
     }
 
+    pub fn reconcile_zcash_pending(
+        &self,
+        address: &str,
+        ids: &[String],
+    ) -> Result<Vec<String>, ServiceError> {
+        let (reply, receipts, pending) = self.poll_zcash(Some(address), ids)?;
+        // A restored wallet can have pending transactions without a desktop attempt.
+        let attempts = self
+            .inner
+            .lock()
+            .expect("service lock")
+            .ledger
+            .list_attempts()?;
+        for att in attempts {
+            if !att.expected_tx_refs.iter().any(|id| ids.contains(id)) {
+                continue;
+            }
+            let plan = self
+                .inner
+                .lock()
+                .expect("service lock")
+                .wallet_proposal(&att.proposal_id)?
+                .plan;
+            if is_zcash_plan(&plan)
+                && let Some(poll) = zcash_attempt_status(&att, &plan, &reply, &receipts)
+            {
+                self.apply_observations_and_reconcile(
+                    &att.attempt_id,
+                    poll.observations,
+                    poll.chain_instance,
+                )?;
+            }
+        }
+        Ok(pending)
+    }
+
+    fn poll_zcash(
+        &self,
+        address: Option<&str>,
+        ids: &[String],
+    ) -> Result<(Value, Vec<TxObservation>, Vec<String>), ServiceError> {
+        let slot = custody_slot_for_service(self);
+        let changed = || ServiceError::ExecutionBlocked("Refresh the open Zcash wallet.".into());
+        let wallet = slot
+            .zcash_opened
+            .lock()
+            .expect("Zcash session")
+            .clone()
+            .ok_or_else(changed)?;
+        if ids.is_empty()
+            || address.is_some_and(|a| {
+                a != wallet.unified_address
+                    || ids
+                        .iter()
+                        .any(|id| id.is_empty() || !wallet.pending_txids.contains(id))
+            })
+        {
+            return Err(changed());
+        }
+        let (reply, instance) = self
+            .call_zcash_op_with_id(
+                "Reconcile",
+                json!({"transactionIds": ids}),
+                true,
+                DEFAULT_RPC_TIMEOUT,
+            )
+            .map_err(CustodyBridgeError::into_service_error)?;
+        if instance != wallet.instance_id || reply["routedViaTor"] == false {
+            return Err(changed());
+        }
+        let mut receipts = zcash_observations(&reply);
+        for row in reply["entries"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(status)) = (row["txHash"].as_str(), row["status"].as_str())
+                && row["receiptVerified"] != false
+                && status != "failed"
+                && !receipts.iter().any(|tx| tx.tx_ref == id)
+            {
+                receipts.push(observed_tx(id, status, true));
+            }
+        }
+        receipts.retain(|tx| ids.contains(&tx.tx_ref));
+        let mut opened = slot.zcash_opened.lock().expect("Zcash session");
+        let current = opened
+            .as_mut()
+            .filter(|w| {
+                w.instance_id == instance
+                    && w.wallet_id == wallet.wallet_id
+                    && w.unified_address == wallet.unified_address
+            })
+            .ok_or_else(changed)?;
+        current.pending_txids.retain(|id| {
+            !receipts.iter().any(|tx| {
+                tx.tx_ref == *id
+                    && tx.receipt_verified
+                    && matches!(
+                        tx.status,
+                        TxStatus::Confirmed | TxStatus::RevertedWithFees | TxStatus::Expired
+                    )
+            })
+        });
+        Ok((reply, receipts, current.pending_txids.clone()))
+    }
+
     /// Queries the live custody sidecar for updated status on a previously dispatched attempt.
     pub(crate) fn query_live_attempt_status(
         &self,
         attempt: &AttemptRecord,
         plan: &ReviewPlanV1,
     ) -> Result<Option<LiveStatusPoll>, ServiceError> {
-        let is_zcash = plan.chain_context.rail_kind == RailKind::ZcashShielded
-            || plan.operation_kind.starts_with("zcash.");
-        let reply = if is_zcash {
-            self.call_zcash_op(
-                "Reconcile",
-                json!({ "transactionIds": attempt.expected_tx_refs }),
-                true,
-                DEFAULT_RPC_TIMEOUT,
-            )
-            .map_err(CustodyBridgeError::into_service_error)?
-        } else if plan.chain_context.rail_kind == RailKind::PrivacyPools {
-            let mut fields = Map::new();
-            fields.insert("opId".into(), json!(attempt.attempt_id));
-            self.call_wallet_op("privacyPoolsReconcile", fields, true, DEFAULT_RPC_TIMEOUT)
-                .map_err(CustodyBridgeError::into_service_error)?
+        if is_zcash_plan(plan) {
+            let (reply, receipts, _) = self.poll_zcash(None, &attempt.expected_tx_refs)?;
+            return Ok(zcash_attempt_status(attempt, plan, &reply, &receipts));
+        }
+        let pools = is_pool_plan(plan);
+        let reply = if pools {
+            let chain = parse_eip155_chain_id(&plan.chain_context.caip2).ok_or_else(|| {
+                ServiceError::ExecutionBlocked("Missing Privacy Pools network.".into())
+            })?;
+            let (state, wallet) =
+                self.wallet_preview_op("privacyPoolsState", Some(chain), None, json!({}))?;
+            let known = known_tx_refs(attempt);
+            let Some(rows) = state["inFlightOps"].as_array() else {
+                return Ok(None);
+            };
+            let Some(id) = rows.iter().find_map(|row| {
+                let id = row["opId"].as_str().filter(|id| !id.is_empty())?;
+                let hash = row["txHash"].as_str().unwrap_or_default();
+                (known.contains(&id.to_ascii_lowercase())
+                    || known.contains(&hash.to_ascii_lowercase()))
+                .then_some(id)
+            }) else {
+                return Ok(None);
+            };
+            let (state, _) = self.wallet_preview_op(
+                "privacyPoolsReconcile",
+                Some(chain),
+                Some(wallet.session),
+                json!({"opId": id}),
+            )?;
+            if state["chainId"] != chain || state["perTxTorIsolated"] != true {
+                return Ok(None);
+            }
+            state
         } else {
             self.call_wallet_op("activityHistory", Map::new(), true, DEFAULT_RPC_TIMEOUT)
                 .map_err(CustodyBridgeError::into_service_error)?
@@ -4963,6 +5260,9 @@ impl DesktopService {
                     .and_then(Value::as_str)
                     .map(str::to_owned),
             }));
+        }
+        if pools {
+            return Ok(None);
         }
         match interpret_live_dispatch_reply(attempt, plan, &reply) {
             LiveAttemptDispatchResult::Observations {
@@ -5130,14 +5430,34 @@ fn is_pinned_sidecar_present(
     ok
 }
 
-fn map_status_str_to_tx(status_str: &str) -> (TxStatus, bool, &'static str) {
-    match status_str {
-        "confirmed" | "mined" | "verified" | "settled" | "completed" => (
+fn sidecar_stage(status: &str) -> &str {
+    match status {
+        "confirmed_on_chain" | "ragequit_confirmed" => "confirmed",
+        "deposit_asp_screening_pending" => "asp_screening_pending",
+        "broadcast"
+        | "pending"
+        | "awaiting_confirmation"
+        | "in_flight"
+        | "in_flight_submitted"
+        | "ragequit_in_flight"
+        | "ragequit_submitted"
+        | "ragequit_public_exit_submitted" => "submitted",
+        "reverted" | "deposit_reverted" | "reverted_on_chain" | "ragequit_reverted" => {
+            "reverted_with_fees"
+        }
+        "expired_not_spent" | "deposit_dropped" | "dropped_on_chain" => "expired",
+        other => other,
+    }
+}
+
+fn map_status_str_to_tx(status_str: &str, has_hash: bool) -> (TxStatus, bool, &'static str) {
+    match sidecar_stage(status_str) {
+        "confirmed" | "mined" | "verified" | "settled" | "completed" if has_hash => (
             TxStatus::Confirmed,
             true,
             "Confirmed on chain (custody sidecar receipt verified).",
         ),
-        "reverted" | "reverted_with_fees" | "failed" => (
+        "reverted_with_fees" | "failed" => (
             TxStatus::RevertedWithFees,
             true,
             "Transaction reverted on chain; network fee was charged.",
@@ -5152,14 +5472,17 @@ fn map_status_str_to_tx(status_str: &str) -> (TxStatus, bool, &'static str) {
             false,
             "Previously confirmed receipt disappeared after a reorg.",
         ),
-        "outcome_unknown" | "unknown" => {
-            (TxStatus::OutcomeUnknown, false, UNCERTAIN_DISPATCH_MESSAGE)
-        }
-        _ => (
+        "asp_screening_pending" => (
+            TxStatus::AwaitingConfirmation,
+            false,
+            "Wait for screening before spending this deposit.",
+        ),
+        "submitted" => (
             TxStatus::Submitted,
             false,
             "Broadcast by custody sidecar; awaiting on-chain confirmation.",
         ),
+        _ => (TxStatus::OutcomeUnknown, false, UNCERTAIN_DISPATCH_MESSAGE),
     }
 }
 
@@ -5210,110 +5533,121 @@ fn parse_observed_fee(
     Some(template)
 }
 
-fn extract_reconcile_observations(
-    attempt: &AttemptRecord,
-    plan: &ReviewPlanV1,
-    reply: &Value,
-) -> Option<Vec<TxObservation>> {
-    let mut known_refs: BTreeSet<String> = attempt
+fn known_tx_refs(attempt: &AttemptRecord) -> BTreeSet<String> {
+    attempt
         .expected_tx_refs
         .iter()
         .chain(attempt.tx_observations.iter().map(|o| &o.tx_ref))
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
-        .collect();
-    if let Some(ref err) = attempt.last_error
-        && let Some(h) = extract_tx_hash_from_text(err)
-    {
-        known_refs.insert(h);
-    }
+        .chain(
+            attempt
+                .last_error
+                .as_deref()
+                .and_then(extract_tx_hash_from_text),
+        )
+        .collect()
+}
 
+fn observed_tx(id: &str, status: &str, has_hash: bool) -> TxObservation {
+    let (status, receipt_verified, message) = map_status_str_to_tx(status, has_hash);
+    TxObservation {
+        tx_ref: id.to_owned(),
+        status,
+        status_message: message.to_owned(),
+        block_ref: None,
+        fee_charged: None,
+        principal_settled: status == TxStatus::Confirmed,
+        receipt_verified,
+    }
+}
+
+fn zcash_observations(reply: &Value) -> Vec<TxObservation> {
     let mut obs = Vec::new();
     let mut seen = BTreeSet::new();
-
-    if let Some(entries) = reply.get("entries").and_then(Value::as_array) {
-        for entry in entries {
-            let tx_hash = entry
-                .get("txHash")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let entry_id = entry
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let matched = (!tx_hash.is_empty()
-                && known_refs.contains(&tx_hash.to_ascii_lowercase()))
-                || (!entry_id.is_empty() && entry_id == attempt.attempt_id);
-            if !matched || tx_hash.is_empty() || !seen.insert(tx_hash.to_ascii_lowercase()) {
-                continue;
+    // A conflicting pending report always takes precedence over settlement.
+    for key in [
+        "outcomeUnknown",
+        "pending",
+        "submitted",
+        "confirmed",
+        "expired",
+    ] {
+        for id in reply[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !id.is_empty() && seen.insert(id) {
+                obs.push(observed_tx(id, key, true));
             }
-            let st = entry
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("submitted")
-                .to_ascii_lowercase();
-            let (tx_status, verified, msg) = map_status_str_to_tx(&st);
-            obs.push(TxObservation {
-                tx_ref: tx_hash.to_owned(),
-                status: tx_status,
-                status_message: msg.to_owned(),
-                block_ref: None,
-                fee_charged: (tx_status != TxStatus::Expired)
-                    .then(|| parse_observed_fee(entry, attempt, plan, false))
-                    .flatten(),
-                principal_settled: tx_status == TxStatus::Confirmed,
-                receipt_verified: verified,
-            });
         }
     }
+    obs
+}
 
-    if let Some(in_flight) = reply
-        .get("inFlightOps")
-        .or_else(|| reply.get("state").and_then(|s| s.get("inFlightOps")))
-        .and_then(Value::as_array)
+fn zcash_attempt_status(
+    attempt: &AttemptRecord,
+    plan: &ReviewPlanV1,
+    reply: &Value,
+    receipts: &[TxObservation],
+) -> Option<LiveStatusPoll> {
+    let mut observations: Vec<_> = receipts
+        .iter()
+        .filter(|tx| attempt.expected_tx_refs.contains(&tx.tx_ref))
+        .cloned()
+        .collect();
+    if receipts.len() == 1
+        && let [tx] = observations.as_mut_slice()
+        && tx.status != TxStatus::Expired
     {
-        for row in in_flight {
-            let op_id = row
-                .get("opId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let tx_hash = row
-                .get("txHash")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let matched = op_id == attempt.attempt_id
-                || (!tx_hash.is_empty() && known_refs.contains(&tx_hash.to_ascii_lowercase()));
-            if !matched {
+        tx.fee_charged = parse_observed_fee(reply, attempt, plan, true);
+    }
+    (!observations.is_empty()).then(|| LiveStatusPoll {
+        observations,
+        chain_instance: reply["chainInstanceGen"].as_str().map(str::to_owned),
+    })
+}
+
+fn extract_reconcile_observations(
+    attempt: &AttemptRecord,
+    plan: &ReviewPlanV1,
+    reply: &Value,
+) -> Option<Vec<TxObservation>> {
+    let known = known_tx_refs(attempt);
+    let mut obs = Vec::new();
+    let mut seen = BTreeSet::new();
+    let operations = reply
+        .get("inFlightOps")
+        .unwrap_or(&reply["state"]["inFlightOps"]);
+    for (pool, rows) in [(is_pool_plan(plan), &reply["entries"]), (true, operations)] {
+        for row in rows.as_array().into_iter().flatten() {
+            let hash = row["txHash"].as_str().unwrap_or_default().trim();
+            let op = row["opId"].as_str().unwrap_or_default().trim();
+            let matched = known.contains(&hash.to_ascii_lowercase())
+                || if pool {
+                    known.contains(&op.to_ascii_lowercase())
+                } else {
+                    row["id"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty() && id.trim() == attempt.attempt_id)
+                };
+            let id = if pool && hash.is_empty() { op } else { hash };
+            if !matched || id.is_empty() || !seen.insert(id.to_ascii_lowercase()) {
                 continue;
             }
-            let tx_ref = if !tx_hash.is_empty() { tx_hash } else { op_id };
-            if tx_ref.is_empty() || !seen.insert(tx_ref.to_ascii_lowercase()) {
-                continue;
-            }
-            let st = row
-                .get("status")
-                .and_then(Value::as_str)
+            let status = row["status"]
+                .as_str()
                 .unwrap_or("submitted")
                 .to_ascii_lowercase();
-            let (tx_status, verified, msg) = map_status_str_to_tx(&st);
-            obs.push(TxObservation {
-                tx_ref: tx_ref.to_owned(),
-                status: tx_status,
-                status_message: msg.to_owned(),
-                block_ref: None,
-                fee_charged: (tx_status != TxStatus::Expired)
-                    .then(|| parse_observed_fee(row, attempt, plan, false))
-                    .flatten(),
-                principal_settled: tx_status == TxStatus::Confirmed,
-                receipt_verified: verified,
-            });
+            let mut tx = observed_tx(id, &status, !hash.is_empty());
+            if tx.status != TxStatus::Expired {
+                tx.fee_charged = parse_observed_fee(row, attempt, plan, false);
+            }
+            obs.push(tx);
         }
     }
-
     (!obs.is_empty()).then_some(obs)
 }
 
@@ -5327,65 +5661,21 @@ fn interpret_live_dispatch_reply(
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    // Zcash `Broadcast` / `Reconcile` format (`submitted`, `confirmed`, `expired`, `outcomeUnknown`).
-    if val.get("submitted").is_some()
-        || val.get("confirmed").is_some()
-        || val.get("expired").is_some()
-        || val.get("outcomeUnknown").is_some()
-    {
-        let mut obs = Vec::new();
-        let mut seen = BTreeSet::new();
-        for (key, status, verified, msg) in [
-            (
-                "confirmed",
-                TxStatus::Confirmed,
-                true,
-                "Confirmed on chain (Zcash custody sidecar receipt verified).",
-            ),
-            (
-                "submitted",
-                TxStatus::Submitted,
-                false,
-                "Broadcast by Zcash custody sidecar; awaiting confirmations.",
-            ),
-            (
-                "expired",
-                TxStatus::Expired,
-                true,
-                "Zcash transaction expired before block inclusion; no fee charged.",
-            ),
-            (
-                "outcomeUnknown",
-                TxStatus::OutcomeUnknown,
-                false,
-                UNCERTAIN_DISPATCH_MESSAGE,
-            ),
-        ] {
-            if let Some(arr) = val.get(key).and_then(Value::as_array) {
-                for id in arr.iter().filter_map(Value::as_str) {
-                    if !id.is_empty() && seen.insert(id.to_owned()) {
-                        obs.push(TxObservation {
-                            tx_ref: id.to_owned(),
-                            status,
-                            status_message: msg.to_owned(),
-                            block_ref: None,
-                            fee_charged: None,
-                            principal_settled: status == TxStatus::Confirmed,
-                            receipt_verified: verified,
-                        });
-                    }
-                }
-            }
+    if is_zcash_plan(plan) {
+        let mut observations = zcash_observations(val);
+        if !observations.is_empty() && val["routedViaTor"] == false {
+            return LiveAttemptDispatchResult::OutcomeUnknown(
+                UNCERTAIN_DISPATCH_MESSAGE.to_owned(),
+            );
         }
-        if !obs.is_empty() {
-            if obs.len() == 1
-                && obs[0].status != TxStatus::Expired
-                && let Some(fee) = parse_observed_fee(val, attempt, plan, true)
-            {
-                obs[0].fee_charged = Some(fee);
-            }
+        if let [tx] = observations.as_mut_slice()
+            && tx.status != TxStatus::Expired
+        {
+            tx.fee_charged = parse_observed_fee(val, attempt, plan, true);
+        }
+        if !observations.is_empty() {
             return LiveAttemptDispatchResult::Observations {
-                observations: obs,
+                observations,
                 chain_instance: observed_instance,
             };
         }
@@ -5445,37 +5735,7 @@ fn interpret_live_dispatch_reply(
     if tx_refs.is_empty() {
         return LiveAttemptDispatchResult::OutcomeUnknown(UNCERTAIN_DISPATCH_MESSAGE.to_owned());
     }
-
-    let (tx_status, receipt_verified, status_message) = match status_str.as_str() {
-        "confirmed" | "mined" | "verified" => (
-            TxStatus::Confirmed,
-            true,
-            "Confirmed on chain (custody sidecar receipt verified).",
-        ),
-        "reverted" | "reverted_with_fees" => (
-            TxStatus::RevertedWithFees,
-            true,
-            "Transaction reverted on chain; network fee was charged.",
-        ),
-        "expired" => (
-            TxStatus::Expired,
-            true,
-            "Transaction expired before block inclusion; no network fee was charged.",
-        ),
-        "reorged" | "reorged_missing" => (
-            TxStatus::ReorgedMissing,
-            false,
-            "Previously confirmed receipt disappeared after a reorg.",
-        ),
-        "outcome_unknown" | "unknown" => {
-            (TxStatus::OutcomeUnknown, false, UNCERTAIN_DISPATCH_MESSAGE)
-        }
-        _ => (
-            TxStatus::Submitted,
-            false,
-            "Broadcast by custody sidecar; awaiting on-chain confirmation.",
-        ),
-    };
+    let (tx_status, receipt_verified, status_message) = map_status_str_to_tx(&status_str, true);
 
     let fee_charged = (tx_status != TxStatus::Expired)
         .then(|| parse_observed_fee(val, attempt, plan, false))

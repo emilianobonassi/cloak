@@ -17,9 +17,9 @@ use cloak_core::sidecar_integrity::{
 };
 use cloak_desktop_service::domains::wallet_review::custody_bridge::{
     AllRailsRuntimeStatus, EnsResolutionResult, EphemeralVaultStatus, LiveClearSignDispatchOutcome,
-    LiveHardwareDevice, OWNED_CLIPBOARD_MARKER, PoolStatsSnapshot, PrivateQuotePreview,
-    RailRuntimeStatus, SweepSimulation, VaultBackupResult, random_clipboard_salt,
-    salted_clipboard_digest,
+    LiveHardwareDevice, OWNED_CLIPBOARD_MARKER, PoolStatsSnapshot, PrivacyPoolsReadiness,
+    PrivateQuotePreview, RailRuntimeStatus, SweepSimulation, VaultBackupResult,
+    random_clipboard_salt, salted_clipboard_digest,
 };
 use cloak_desktop_service::domains::wallet_review::private_funds_policy::{
     AllowanceBadgeState, MONERIUM_DEFAULT_DAILY_CAP_CENTS, MoneriumDailyCapLedger,
@@ -49,9 +49,21 @@ pub enum OverviewTab {
 #[derive(Clone, Copy, PartialEq)]
 pub enum WalletRead {
     Pool,
+    PoolState,
+    Prepare,
+    Reconcile,
     Quote,
     Vaults,
     Sweep(u32),
+}
+
+impl WalletRead {
+    pub(super) fn shows_balances(self) -> bool {
+        matches!(
+            self,
+            Self::Pool | Self::Quote | Self::Vaults | Self::Sweep(_)
+        )
+    }
 }
 
 #[derive(Clone, Default)]
@@ -507,14 +519,16 @@ pub struct PrivateFundsUiState {
     pub wallet_private_address: Option<String>,
     pub wallet_chain_id: Option<u64>,
     pub seed_evm_chain_id: u64,
+    pub(super) import_generation: u64,
     pub allowance_chain_ids: BTreeMap<String, u64>,
     pub owned_clipboard_digest: Option<([u8; 16], [u8; 32])>,
     pub owned_clipboard_seq: u64,
     pub pending_clipboard_scrub: bool,
     pub ppv2_chain: &'static str,
-    pub ppv2_pack_installed: bool,
+    pub(super) ppv2_pack_verified: bool,
     pub ppv2_ens_resolved: Option<(String, String)>,
     pub ppv2_unknown_outcome_pending: bool,
+    pub(super) ppv2_readiness: Option<PrivacyPoolsReadiness>,
     pub railgun_viewing_key_revealed: Option<String>,
     pub railgun_self_link_warning: Option<String>,
     pub zcash_pack_installed: bool,
@@ -642,15 +656,17 @@ impl Default for PrivateFundsUiState {
             wallet_public_address: None,
             wallet_private_address: None,
             wallet_chain_id: None,
-            seed_evm_chain_id: 11_155_111,
+            seed_evm_chain_id: 8_453,
+            import_generation: 0,
             allowance_chain_ids: BTreeMap::new(),
             owned_clipboard_digest: None,
             owned_clipboard_seq: 0,
             pending_clipboard_scrub: false,
             ppv2_chain: "Base",
-            ppv2_pack_installed: false,
+            ppv2_pack_verified: false,
             ppv2_ens_resolved: None,
             ppv2_unknown_outcome_pending: false,
+            ppv2_readiness: None,
             railgun_viewing_key_revealed: None,
             railgun_self_link_warning: None,
             zcash_pack_installed: false,
@@ -732,7 +748,7 @@ impl PrivateFundsUiState {
         let target_rail = slug.and_then(|key| {
             use PrivateFundsSubRoute as Route;
             let mut open = |modal| {
-                self.active_modal = modal;
+                self.focus_modal(modal);
                 None
             };
             let route = match key {
@@ -796,9 +812,17 @@ impl PrivateFundsUiState {
         )
     }
 
+    pub(super) fn select_import_chain(&mut self, chain_id: u64) {
+        if self.seed_evm_chain_id != chain_id {
+            self.seed_evm_chain_id = chain_id;
+            self.import_generation = self.import_generation.saturating_add(1);
+        }
+    }
+
     pub fn on_break_ui_mode_changed(&mut self, prev: BreakUiMode, next: BreakUiMode) {
         self.clear_overview_data();
-        if Self::is_synthetic_preview_mode(prev) && !Self::is_synthetic_preview_mode(next) {
+        if prev != next {
+            self.clear_sensitive_operations();
             self.reset_aztec_handoff();
             if matches!(
                 self.gnosis_selected_dest.as_str(),
@@ -807,6 +831,7 @@ impl PrivateFundsUiState {
                 self.gnosis_selected_dest.clear();
             }
             self.dismiss_clear_sign();
+            self.clear_sign_dispatch_gen = None;
             self.clear_sign_mutated_banner = None;
             self.clear_sign_dry_run_confirmed = false;
             self.staged_effect = None;
@@ -815,6 +840,8 @@ impl PrivateFundsUiState {
 
     pub fn bump_generation(&mut self) -> u64 {
         self.tacit.cancel_in_flight();
+        self.discard_pool_review();
+        self.tor_probe_gen = None;
         self.rails_status_gen = None;
         self.wallet_views = WalletViews::default();
         self.discard_quote();
@@ -850,9 +877,14 @@ impl PrivateFundsUiState {
     pub fn apply_rails_runtime_status(&mut self, status: AllRailsRuntimeStatus) {
         if self.wallet_public_address != status.wallet_opened_address
             || self.wallet_chain_id != status.wallet_chain_id
+            || self.rails_runtime.wallet_session != status.wallet_session
         {
-            self.clear_overview_data();
-            self.clear_allowances();
+            super::modals::clear_wallet_reviews(self);
+        }
+        if self.zcash_unified_address != status.zcash_unified_address
+            && matches!(self.wallet_views.pending, Some((WalletRead::Reconcile, _)))
+        {
+            self.wallet_views.pending = None;
         }
         self.zcash_spendable_zatoshis = status.zcash_spendable_zatoshis;
         self.zcash_synced_height = status.zcash_synced_height;
@@ -882,7 +914,10 @@ impl PrivateFundsUiState {
         self.clear_recovery_secrets();
     }
 
-    fn clear_recovery_secrets(&mut self) {
+    pub(super) fn clear_recovery_secrets(&mut self) {
+        if !self.seed_import_draft.is_empty() || !self.vault_passphrase_draft.is_empty() {
+            self.pending_input_sync = Some(self.active_rail);
+        }
         wipe_opt_secret(&mut self.seed_phrase_revealed);
         wipe_opt_secret(&mut self.zcash_seed_revealed);
         wipe_secret_string(&mut self.seed_import_draft);
@@ -1084,7 +1119,65 @@ impl PrivateFundsUiState {
             .filter(|p| p.rail == PrivateFundsRailId::Overview)
     }
 
-    fn dismiss_clear_sign(&mut self) {
+    pub(super) fn stage_review(
+        &mut self,
+        plan: PrivateClearSignPlan,
+        effect: Option<StagedConfirmEffect>,
+    ) {
+        self.staged_effect = effect.map(|e| (plan.revision, e));
+        self.clear_sign_plan = Some(plan);
+        self.clear_sign_acks.clear();
+        self.clear_sign_mutated_banner = None;
+        self.clear_sign_dry_run_confirmed = false;
+        self.clear_sign_live_receipt = None;
+        self.error_banner = None;
+        self.focus_modal(ActivePrivateModal::ClearSign);
+    }
+
+    pub(super) fn apply_pool_readiness(&mut self, ready: PrivacyPoolsReadiness) {
+        let pending = &ready.in_flight_op_ids;
+        if let Some(prior) = &self.ppv2_readiness
+            && let Some(id) = prior
+                .in_flight_op_ids
+                .iter()
+                .find(|id| !pending.contains(id))
+        {
+            self.set_status(format!(
+                "The wallet no longer lists {id}. Check synced notes and Activity for its outcome."
+            ));
+        } else if self.ppv2_unknown_outcome_pending && pending.is_empty() {
+            self.set_status(
+                "No final receipt was returned. Check synced notes and Activity before retrying.",
+            );
+        }
+        self.ppv2_unknown_outcome_pending = !pending.is_empty();
+        self.ppv2_readiness = Some(ready);
+    }
+
+    pub(super) fn discard_pool_review(&mut self) {
+        if matches!(self.wallet_views.pending, Some((WalletRead::Prepare, _))) {
+            self.wallet_views.pending = None;
+        }
+        if self
+            .clear_sign_plan
+            .as_ref()
+            .is_some_and(|p| p.rail == PrivateFundsRailId::PrivacyPoolsV2)
+        {
+            self.dismiss_clear_sign();
+            self.clear_sign_dispatch_gen = None;
+        }
+    }
+
+    pub(super) fn clear_pool(&mut self) {
+        self.discard_pool_review();
+        self.ppv2_readiness = None;
+        self.ppv2_unknown_outcome_pending = false;
+        if self.active_rail == PrivateFundsRailId::PrivacyPoolsV2 {
+            self.wallet_views = WalletViews::default();
+        }
+    }
+
+    pub(super) fn dismiss_clear_sign(&mut self) {
         self.clear_sign_plan = None;
         self.clear_sign_acks.clear();
         if self.active_modal == ActivePrivateModal::ClearSign {
@@ -1103,6 +1196,7 @@ impl PrivateFundsUiState {
     }
 
     pub fn invalidate_clear_sign(&mut self, reason: &str) {
+        self.discard_pool_review();
         self.discard_quote();
         self.staged_effect = None;
         self.clear_sign_live_receipt = None;
@@ -1127,7 +1221,13 @@ impl PrivateFundsUiState {
         }
         if self.privacy_shield_hidden {
             self.activity.load = ActivityLoad::Idle;
-            self.wallet_views = WalletViews::default();
+            self.wallet_views = WalletViews {
+                pending: self
+                    .wallet_views
+                    .pending
+                    .filter(|(kind, _)| !kind.shows_balances()),
+                ..WalletViews::default()
+            };
         }
         if self.privacy_shield_hidden || self.active_modal != ActivePrivateModal::ClearSign {
             self.discard_quote();
@@ -1190,7 +1290,6 @@ impl PrivateFundsUiState {
                 || !self.vault_passphrase_draft.is_empty())
         {
             self.clear_recovery_secrets();
-            self.pending_input_sync = Some(self.active_rail);
             self.pending_clipboard_scrub |= self.owned_clipboard_digest.is_some();
         }
         if sess.security_profile != SecurityProfile::PrivateCloud || sess.offline_session_enforced {
@@ -1241,6 +1340,7 @@ impl PrivateFundsUiState {
 
     fn revoke_network_previews(&mut self) {
         self.bump_generation();
+        self.clear_pool();
         self.cancel_pending_reviews();
         self.ppv2_ens_resolved = None;
         self.ens_last_result = None;
@@ -1251,6 +1351,7 @@ impl PrivateFundsUiState {
     }
 
     fn clear_sensitive_operations(&mut self) {
+        self.clear_pool();
         self.hw_scan_gen = None;
         self.seed_busy_gen = None;
         self.railgun_vk_busy_gen = None;

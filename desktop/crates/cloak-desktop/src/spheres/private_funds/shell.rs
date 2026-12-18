@@ -216,6 +216,9 @@ impl WorkspaceWindow {
                 if stale || applied {
                     cx.notify();
                 }
+                if applied {
+                    this.read_pool_status(None, cx);
+                }
             });
         })
         .detach();
@@ -476,8 +479,7 @@ impl WorkspaceWindow {
             let open = cx.listener(move |this, _: &ClickEvent, window, cx| {
                 ensure_window_inputs(window, cx, &this.window_id);
                 let scan = with_window_state(cx, &this.window_id, |state| {
-                    state.active_modal = modal;
-                    state.pending_modal_focus = modal != Modal::None;
+                    state.focus_modal(modal);
                     modal == Modal::HardwareSigner && !state.hw_scanned_once
                 });
                 if scan {
@@ -580,7 +582,6 @@ impl WorkspaceWindow {
         let probe_gen = with_window_state(cx, &win_id, |s| {
             let g = s.bump_generation();
             s.tor_probe_gen = Some(g);
-            s.set_status("Probing local Private Funds Tor SOCKS5 circuit…");
             g
         });
         cx.notify();
@@ -598,14 +599,17 @@ impl WorkspaceWindow {
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                let Some(now) = this.current_rail_snapshot(sgen, epoch) else {
-                    return;
-                };
                 if !with_window_state(cx, &win_id, |state| {
-                    state.ui_generation == probe_gen && state.tor_probe_gen == Some(probe_gen)
+                    state.tor_probe_gen.take_if(|g| *g == probe_gen).is_some()
+                        && state.ui_generation == probe_gen
                 }) {
+                    cx.notify();
                     return;
                 }
+                let Some(now) = this.current_rail_snapshot(sgen, epoch) else {
+                    cx.notify();
+                    return;
+                };
                 let available = endpoint.is_some();
                 this.service.record_private_funds_tor_endpoint(endpoint.clone());
                 if available || now.tor_available {
@@ -614,18 +618,17 @@ impl WorkspaceWindow {
                     this.refresh_all_stores(cx);
                 }
                 this.pf_update(cx, |state| {
-                    state.tor_probe_gen = None;
                     if let Some(ep) = endpoint {
-                        state.set_status(format!("Verified live Private Funds Tor SOCKS5 ({ep})."));
+                        state.set_status(format!("Tor proxy reachable ({ep}). This check doesn’t verify circuit isolation."));
                     } else {
                         state.set_error(if tor_bin_found {
-                            "Managed Tor binary is installed, but no live SOCKS5 circuit answered \
+                            "Managed Tor is installed, but no SOCKS5 proxy accepted authentication \
                              on the managed Unix socket, CLOAK_TOR_SOCKS_PORT, or 127.0.0.1:9050/9150. \
-                             Start Cloak's Tor daemon and retry; clearnet fallback stays blocked."
+                             Start Cloak's Tor daemon and retry."
                         } else {
-                            "No reachable local Tor SOCKS5 circuit found (and no bundled Tor binary \
+                            "No compatible local Tor SOCKS5 proxy found (and no bundled Tor binary \
                              detected). Start a local Tor SOCKS5 daemon or reinstall Cloak's Tor \
-                             runtime; clearnet fallback stays blocked."
+                             runtime."
                         });
                     }
                 });
@@ -680,8 +683,8 @@ impl WorkspaceWindow {
                 "private-start-tor",
                 pick(
                     probing,
-                    "Probing Tor Circuit…",
-                    "Verify Private Funds Tor Circuit",
+                    "Checking Tor Proxy…",
+                    "Check Private Funds Tor Proxy",
                 ),
                 probing,
                 Self::probe_private_funds_tor_circuit,

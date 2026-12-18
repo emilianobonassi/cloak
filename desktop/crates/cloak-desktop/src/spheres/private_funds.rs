@@ -7,7 +7,6 @@ mod shell;
 mod state;
 mod tacit;
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use cloak_core::security_profile::SecurityProfile;
@@ -24,7 +23,7 @@ use cloak_ui_kit::{
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wallet_clear_sign_core::{ReviewPlanV1, SafeTxInputCore, TxStatus, parse_checked_decimal};
+use wallet_clear_sign_core::{SafeTxInputCore, parse_checked_decimal};
 
 use crate::workspace::WorkspaceWindow;
 
@@ -292,7 +291,7 @@ impl WorkspaceWindow {
             .when(mode != BreakUiMode::Normal, |column| {
                 column.child(dev_preview_banner(
                     mode,
-                    "Synthetic preview rows & hardware devices shown (not live balances).",
+                    "Preview only. Wallet actions are unavailable and nothing will be sent.",
                     cx,
                 ))
             })
@@ -361,14 +360,18 @@ impl WorkspaceWindow {
         apply: impl FnOnce(&mut PrivateFundsUiState, T) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.break_ui_mode(cx) != BreakUiMode::Normal || self.service.is_fixture_mode() {
+        if self.is_any_break_ui_active(cx) || self.service.is_fixture_mode() {
             return;
         }
         let request = with_window_state(cx, &self.window_id, |s| {
-            if s.privacy_shield_hidden || s.wallet_views.pending.is_some() {
+            if !s.last_tor_available
+                || (s.privacy_shield_hidden && kind.shows_balances())
+                || s.wallet_views.pending.is_some()
+            {
                 return None;
             }
             match kind {
+                WalletRead::Prepare | WalletRead::PoolState | WalletRead::Reconcile => {}
                 WalletRead::Quote => {
                     s.clear_sign_plan
                         .as_ref()
@@ -385,9 +388,9 @@ impl WorkspaceWindow {
             let seq = s.next_async_seq();
             s.wallet_views.pending = Some((kind, seq));
             s.error_banner = None;
-            Some((seq, s.wallet_read_scope()))
+            Some((seq, s.wallet_read_scope(), s.ppv2_chain))
         });
-        let Some((seq, (ui_gen, generation, epoch))) = request else {
+        let Some((seq, (ui_gen, generation, epoch), chain)) = request else {
             return;
         };
         cx.notify();
@@ -408,22 +411,36 @@ impl WorkspaceWindow {
         cx.spawn(async move |weak, cx| {
             let result = work.await;
             let _ = weak.update(cx, |this, cx| {
-                let valid = this.break_ui_mode(cx) == BreakUiMode::Normal && current(&this.service);
+                let valid = !this.is_any_break_ui_active(cx) && current(&this.service);
                 let mut expiry = None;
                 this.pf_update(cx, |s| {
                     if s.wallet_views.pending != Some((kind, seq)) {
                         return;
                     }
                     s.wallet_views.pending = None;
-                    let Some(result) = result
-                        .filter(|_| valid && s.ui_generation == ui_gen && !s.privacy_shield_hidden)
+                    if !valid
+                        || s.wallet_read_scope() != (ui_gen, generation, epoch)
+                        || s.ppv2_chain != chain
+                    {
+                        return;
+                    }
+                    let Some(result) =
+                        result.filter(|_| !s.privacy_shield_hidden || !kind.shows_balances())
                     else {
-                        s.clear_overview_data();
                         return;
                     };
                     match result {
                         Ok(value) => {
                             apply(s, value);
+                            if kind == WalletRead::Prepare {
+                                expiry = s
+                                    .clear_sign_plan
+                                    .as_ref()
+                                    .and_then(|p| p.prepared_pool.as_ref())
+                                    .and_then(|q| {
+                                        chrono::DateTime::from_timestamp(q.expires_at_unix, 0)
+                                    });
+                            }
                             if kind == WalletRead::Quote
                                 && let Some(plan) = s.clear_sign_plan.clone()
                             {
@@ -594,15 +611,7 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    pub(super) fn check_offline_pack_installed(&self, pack_id: &str) -> bool {
-        let snap = self.service.readonly_host_snapshot();
-        if snap
-            .offline_packs
-            .iter()
-            .any(|p| p.id == pack_id && p.total_files > 0 && p.installed_files >= p.total_files)
-        {
-            return true;
-        }
+    fn verify_offline_pack_manifest(&self, pack_id: &str) -> bool {
         let Some(manifest) = std::env::current_exe()
             .ok()
             .and_then(|exe| locate_bundled_manifest(Some(&exe)))
@@ -664,145 +673,69 @@ impl WorkspaceWindow {
         });
     }
 
-    /// Reconciles pending unknown-outcome items strictly against rail-matched durable
-    /// `DesktopService` ledger receipts/holds. Never clears pending flags without verified settlement.
     pub(super) fn reconcile_private_rail_pending(
         &mut self,
         rail: PrivateFundsRailId,
         tx_ref: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        let posture = with_window_state(cx, &self.window_id, |s| {
-            s.rail_read_posture(&self.service, rail)
-        });
-        let mut blocked = |reason: String| self.pf_update(cx, |s| s.set_error(reason));
-        if !posture.network_allowed {
-            return blocked(format!(
-                "Cannot reconcile while offline, locked, or without Tor: {}",
-                posture.detail
-            ));
+        if self.service.is_fixture_mode() || self.is_any_break_ui_active(cx) {
+            return;
         }
-        let snap = match self.service.snapshot() {
-            Ok(s) => s,
-            Err(err) => {
-                return blocked(format!(
-                    "Reconciliation blocked — could not read durable ledger: {err}"
-                ));
-            }
-        };
-        if snap.locked
-            || snap.offline_session_enforced
-            || snap.security_profile == SecurityProfile::LocalOnly
+        if rail == PrivateFundsRailId::PrivacyPoolsV2
+            && let Some(id) = tx_ref
         {
-            return blocked(
-                "Reconciliation blocked while locked, Offline Session, or Local only.".into(),
+            self.read_pool_status(Some(id.to_owned()), cx);
+        } else if rail == PrivateFundsRailId::Zcash {
+            let (address, mut ids) = with_window_state(cx, &self.window_id, |s| {
+                (
+                    s.zcash_unified_address.clone(),
+                    s.zcash_unknown_outcome_txs.clone(),
+                )
+            });
+            ids.retain(|id| tx_ref.is_none_or(|target| target == id.as_str()));
+            let Some(address) = address.filter(|_| !ids.is_empty()) else {
+                return;
+            };
+            self.load_wallet_view(
+                WalletRead::Reconcile,
+                move |svc| svc.reconcile_zcash_pending(&address, &ids),
+                |s, pending| {
+                    s.rails_status_gen = None;
+                    s.rails_runtime.zcash_pending_txids.clone_from(&pending);
+                    s.zcash_unknown_outcome_txs = pending;
+                    let count = s.zcash_unknown_outcome_txs.len();
+                    s.set_status(format!("Zcash status checked. {count} still pending."));
+                },
+                cx,
             );
         }
+    }
 
-        let all_held_ops: BTreeSet<_> = snap
-            .positions
-            .iter()
-            .flat_map(|p| &p.holds)
-            .map(|h| h.operation_id.as_str())
-            .collect();
-        let mut verified_settled_refs = BTreeSet::<String>::new();
-        let mut rail_has_unresolved = false;
-        for item in &snap.inbox {
-            let Ok(proj) = self.service.open_owner_review(&item.proposal_id) else {
-                continue;
-            };
-            if !proposal_matches_rail(&proj.plan, rail) {
-                continue;
-            }
-            let Some(op) = proj.operation else {
-                continue;
-            };
-            let still_held = op
-                .attempt_id
-                .as_deref()
-                .is_some_and(|aid| all_held_ops.contains(aid));
-            let settled = matches!(
-                op.execution_stage.as_str(),
-                "confirmed" | "reverted_with_fees"
-            ) && !still_held
-                && !op.transactions.is_empty()
-                && op.transactions.iter().all(|tx| {
-                    tx.receipt_verified
-                        && matches!(tx.status, TxStatus::Confirmed | TxStatus::RevertedWithFees)
-                });
-            if settled {
-                verified_settled_refs.extend(op.transactions.into_iter().map(|tx| tx.tx_ref));
-            } else if still_held
-                || matches!(
-                    op.execution_stage.as_str(),
-                    "outcome_unknown" | "reorged_missing" | "submitted" | "dispatch_claimed"
-                )
+    fn read_pool_status(&self, id: Option<String>, cx: &mut Context<Self>) {
+        let scope = with_window_state(cx, &self.window_id, |s| {
+            let chain = rail_panels::ppv2_chain_meta(s.ppv2_chain).0;
+            if s.active_rail != PrivateFundsRailId::PrivacyPoolsV2
+                || s.wallet_chain_id != Some(chain)
+                || s.clear_sign_dispatch_gen.is_some()
             {
-                rail_has_unresolved = true;
+                return None;
             }
-        }
-
-        let req_ref = tx_ref.filter(|r| !r.is_empty());
-        self.pf_update(cx, |s| match rail {
-            PrivateFundsRailId::PrivacyPoolsV2 => {
-                let matched = match req_ref {
-                    Some(r) => verified_settled_refs.contains(r),
-                    None => !verified_settled_refs.is_empty(),
-                };
-                if matched && !rail_has_unresolved {
-                    s.ppv2_unknown_outcome_pending = false;
-                    s.set_status("Privacy Pools v2 pending exit verified settled in durable ledger.");
-                } else {
-                    s.set_error(
-                        "Cannot mark Privacy Pools v2 pending exit settled: no verified custody \
-                         sidecar receipt confirmed settlement in the durable ledger. Pending guard \
-                         remains active to prevent duplicate exits; verify receipt over Tor first.",
-                    );
-                }
+            if let Some(id) = &id
+                && !s.ppv2_readiness.as_ref()?.in_flight_op_ids.contains(id)
+            {
+                return None;
             }
-            PrivateFundsRailId::Zcash => {
-                // A specific receipt can be verified even after its pending entry was cleared.
-                let pending = &mut s.zcash_unknown_outcome_txs;
-                let before = pending.len();
-                if let Some(target_ref) = req_ref {
-                    if !verified_settled_refs.contains(target_ref) {
-                        return s.set_error(format!(
-                            "Cannot mark Zcash tx {target_ref} settled: no verified custody \
-                             sidecar receipt confirmed block inclusion in the durable ledger. \
-                             Pending holds remain protected."
-                        ));
-                    }
-                    pending.retain(|tx| tx != target_ref);
-                } else {
-                    pending.retain(|tx| !verified_settled_refs.contains(tx));
-                }
-                let rem = pending.len();
-                let cleared = before.saturating_sub(rem);
-                match req_ref {
-                    None if cleared == 0 => s.set_error(
-                        "Cannot mark Zcash pending transaction(s) settled: no verified custody \
-                         sidecar receipt confirmed block inclusion in the durable ledger. Pending \
-                         holds remain protected; attach pinned cloak-zcash-wallet over Tor first.",
-                    ),
-                    _ if rem == 0 => {
-                        s.set_status("Zcash pending transaction verified settled in durable ledger.")
-                    }
-                    Some(target_ref) => s.set_status(format!(
-                        "Verified Zcash tx {target_ref} settled; {rem} pending tx(s) remain protected."
-                    )),
-                    None => s.set_status(format!(
-                        "Verified {cleared} settled Zcash tx(s); {rem} pending tx(s) remain protected until confirmed."
-                    )),
-                }
-            }
-            _ => {
-                s.set_error(format!(
-                    "Cannot mark {} item reconciled: no verified custody sidecar receipt confirmed \
-                     settlement in the durable ledger.",
-                    rail.spec().short_label
-                ));
-            }
+            Some((chain, s.rails_runtime.wallet_session?))
         });
+        if let Some((chain, session)) = scope {
+            self.load_wallet_view(
+                WalletRead::PoolState,
+                move |svc| svc.privacy_pool_readiness(chain, session, id.as_deref()),
+                PrivateFundsUiState::apply_pool_readiness,
+                cx,
+            );
+        }
     }
 
     pub(super) fn stage_rail_clear_sign(
@@ -811,9 +744,9 @@ impl WorkspaceWindow {
         effect: Option<StagedConfirmEffect>,
         cx: &mut Context<Self>,
     ) {
-        let rev = with_window_state(cx, &self.window_id, |s| {
+        let (rev, session) = with_window_state(cx, &self.window_id, |s| {
             s.clear_sign_revision = s.clear_sign_revision.saturating_add(1);
-            s.clear_sign_revision
+            (s.clear_sign_revision, s.rails_runtime.wallet_session)
         });
         let value_wei_dec = resolve_rail_value_wei_dec(&spec);
         let (token_symbol, token_decimals) = spec.token.unzip();
@@ -835,7 +768,27 @@ impl WorkspaceWindow {
             requested_micro_usd: spec.requested_micro_usd,
             revision: rev,
         };
-        self.open_clear_sign_plan(&req, effect, cx);
+        if req.rail == PrivateFundsRailId::PrivacyPoolsV2
+            && !self.service.is_fixture_mode()
+            && !self.is_any_break_ui_active(cx)
+        {
+            if let Some(session) = session {
+                self.load_wallet_view(
+                    WalletRead::Prepare,
+                    move |svc| svc.prepare_privacy_pool(req, session),
+                    |s, plan| {
+                        if s.clear_sign_revision == plan.revision
+                            && rail_panels::ppv2_chain_meta(s.ppv2_chain).0 == plan.chain_id
+                        {
+                            s.stage_review(plan, None);
+                        }
+                    },
+                    cx,
+                );
+            }
+        } else {
+            self.open_clear_sign_plan(&req, effect, cx);
+        }
     }
 
     pub(super) fn open_clear_sign_plan(
@@ -856,18 +809,10 @@ impl WorkspaceWindow {
             s.discard_quote();
             match res {
                 Ok(plan) => {
-                    let rev = plan.revision;
                     if plan.rail == PrivateFundsRailId::Overview && self.service.is_fixture_mode() {
                         s.record_local_preview(&plan);
                     }
-                    s.clear_sign_plan = Some(plan);
-                    s.clear_sign_acks.clear();
-                    s.clear_sign_mutated_banner = None;
-                    s.clear_sign_dry_run_confirmed = false;
-                    s.staged_effect = effect.map(|e| (rev, e));
-                    s.error_banner = None;
-                    s.active_modal = ActivePrivateModal::ClearSign;
-                    s.pending_modal_focus = true;
+                    s.stage_review(plan, effect);
                 }
                 Err(err) => {
                     s.staged_effect = None;
@@ -951,14 +896,4 @@ fn parse_native_wei_from_display(display: &str) -> Option<String> {
         });
     }
     mentions_native_unit(display).then(|| format!("invalid-amount:{display}"))
-}
-
-fn proposal_matches_rail(plan: &ReviewPlanV1, rail: PrivateFundsRailId) -> bool {
-    let op = plan.operation_kind.to_ascii_lowercase();
-    let caip2 = plan.chain_context.caip2.to_ascii_lowercase();
-    match rail {
-        PrivateFundsRailId::PrivacyPoolsV2 => op.starts_with("ppv2."),
-        PrivateFundsRailId::Zcash => op.starts_with("zcash.") || caip2.starts_with("zcash:"),
-        _ => op.starts_with(rail.key()),
-    }
 }
