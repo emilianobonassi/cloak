@@ -366,33 +366,43 @@ mod macos_automation {
             | QueryIsRunning
             | ScrubText { .. }
             | UnloadLocalModels => {
+                let sync_tray = matches!(action, StartCloak | PauseCloak);
                 let service = service.clone();
-                return cx
+                let (reply, status) = cx
                     .background_executor()
                     .spawn(async move {
                         if !automation::pending(ticket) {
-                            return Err(UNAVAILABLE);
+                            return (Err(UNAVAILABLE), None);
                         }
-                        control(&service, action)
+                        let reply = control(&service, action);
+                        let status = sync_tray
+                            .then(|| (service.door_gateway_snapshot(), service.snapshot()));
+                        (reply, status)
                     })
                     .await;
+                if let Some((door, Ok(session))) = status {
+                    cx.update(|cx| {
+                        sync_native_tray_after_lock(
+                            &door,
+                            session.locked,
+                            session.offline_session_enforced,
+                            session.security_profile,
+                            cx,
+                        );
+                    });
+                }
+                return reply;
             }
             ScrubClipboardSecrets => return Err("Provide text to scrub."),
             _ => {}
         }
         let focused_chat = cx.update(|cx| {
-            let main = cx
-                .global::<MainWindowRegistry>()
-                .active
-                .as_ref()
-                .map(|(h, _)| *h);
-            // Chat pop-outs are the shell's secondary windows. Preserve the frontmost
-            // editor even when its parent window has been closed.
+            // Keep the frontmost chat editor, even after its parent window closes.
             if action == ShowChat
                 && let Some(front) = cx
                     .window_stack()
                     .and_then(|windows| windows.first().copied())
-                && Some(front) != main
+                && cloak_desktop::spheres::chat::is_chat_popout(front, cx)
                 && service.snapshot().is_ok_and(|s| !s.locked)
                 && cx
                     .update_window(front, |_, window, cx| {
@@ -402,7 +412,7 @@ mod macos_automation {
             {
                 return true;
             }
-            if main.is_none() {
+            if cx.global::<MainWindowRegistry>().active.is_none() {
                 reopen_main_window(None, cx);
             }
             false

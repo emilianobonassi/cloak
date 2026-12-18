@@ -8,6 +8,12 @@
 
 extern crate gpui_kit as gpui;
 
+#[path = "parity/local_memory.rs"]
+mod local_memory;
+
+#[path = "parity/live_memory.rs"]
+mod live_memory;
+
 use cloak_core::hyperv_guest::zkapi_supported_on_platform;
 use cloak_core::security_profile::{PlatformKind, SecurityProfile};
 use cloak_core::state::{ConnectedAppRecord, generate_app_api_key};
@@ -510,34 +516,6 @@ fn local_apps_and_regents_route_contracts(cx: &mut TestAppContext) {
     }
     assert_eq!(seen_local.len(), 28);
 
-    // `mac.local.media` is dev-only (mirrors `LocalWorkspaceView.swift:33`). Assert both cfg branches
-    // and intentionally omit `emit_pass` so debug/fixture-pilot runs never stamp a public pass.
-    assert_eq!(
-        CloakDestination::parse_cloak_url("cloak://local/media").unwrap(),
-        CloakDestination::Local {
-            sub: LocalSubRoute::Media
-        }
-    );
-    vcx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.navigate_destination(
-                CloakDestination::Local {
-                    sub: LocalSubRoute::Media,
-                },
-                window,
-                cx,
-            )
-        });
-        window.render_frame(cx);
-        if cloak_ui_kit::SHOW_BREAK_UI {
-            assert!(window.find("local-page-voice").visible());
-            assert!(window.find("local-page-media").visible());
-        } else {
-            assert!(window.try_find("local-page-media").is_none());
-            assert!(window.try_find("local-page-voice").is_none());
-        }
-    });
-
     let mac_apps = matrix_ids_for_category("mac.apps");
     let tauri_apps = matrix_ids_for_category("tauri.apps");
     assert_eq!(mac_apps.len(), 4);
@@ -793,6 +771,117 @@ fn rendered_preview(window: &Window, id: &'static str) -> String {
         .join("\n")
 }
 
+// Both configurations are required for mac.local.media. Neither run alone stamps the row.
+fn open_media_fixture(
+    cx: &mut TestAppContext,
+    svc: &DesktopService,
+    folder: &Path,
+) -> (VisualTestContext, String) {
+    let fixtures = repo_root().join("windows/scripts/fixtures/workspace-media");
+    fs::copy(fixtures.join("asset-a.png"), folder.join("chart.png")).unwrap();
+    let snapshot = svc
+        .workspace_grant_folder_path(folder.to_str().unwrap())
+        .unwrap();
+    assert_eq!(snapshot.grants.len(), 1);
+    let row = format!("live-med-{}-0", snapshot.grants[0].id);
+    let (mut vcx, view) = open_test_workspace(cx, svc.clone());
+    vcx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(1100.)));
+    vcx.update(|window, cx| {
+        let url = "cloak://local/media";
+        assert!(view.update(cx, |v, cx| v.apply_deep_link(url, window, cx)));
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_sphere(), CloakSphere::Local);
+        assert_eq!(
+            view.read(cx).last_routed_destination(cx),
+            Some(CloakDestination::Local {
+                sub: LocalSubRoute::Media
+            })
+        );
+    });
+    vcx.run_until_parked();
+    (vcx, row)
+}
+
+#[cfg(any(debug_assertions, feature = "fixture-pilot"))]
+#[gpui_kit::test]
+fn local_media_developer_contract(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let folder = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, row) = open_media_fixture(cx, &svc, folder.path());
+    let attach = format!("media-attach-{row}");
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("local-page-voice").visible());
+        assert_eq!(window.find("local-page-media").selected(), Some(true));
+        assert!(window.find("media-rescan-folders-btn").visible());
+        assert!(window.find(attach.clone()).visible());
+    });
+
+    // The bytes changed after indexing. Attach must refuse until the user rescans.
+    let replacement = repo_root().join("windows/scripts/fixtures/workspace-media/asset-b.png");
+    let bytes = fs::read(replacement).unwrap();
+    fs::write(folder.path().join("chart.png"), &bytes).unwrap();
+    vcx.update(|window, cx| window.click(attach.clone(), cx));
+    vcx.run_until_parked();
+    let thread = svc.workspace_agent_snapshot().active_thread.unwrap();
+    assert!(thread.attachments.is_empty());
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("media-freshness-rescan-btn").visible());
+        window.click("media-rescan-folders-btn", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("media-freshness-rescan-btn").is_none());
+        window.click(attach, cx);
+    });
+    vcx.run_until_parked();
+    let updated = svc.workspace_thread_by_id(&thread.id).unwrap();
+    assert_eq!(updated.attachments.len(), 1);
+    let file = &updated.attachments[0];
+    assert_eq!(file.filename, "chart.png");
+    assert_eq!(file.byte_len, bytes.len() as u64);
+    let digest = cloak_core::rag::media::digest(&bytes);
+    assert_eq!(file.blob_ref.as_deref(), Some(digest.as_str()));
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.within(format!("media-row-{row}")).click("more", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.click(format!("media-verify-copy-{row}"), cx));
+    vcx.run_until_parked();
+    let copied = vcx.read_from_clipboard().unwrap().text().unwrap();
+    assert_eq!(copied, format!("chart.png\nsha256:{digest}"));
+}
+
+#[cfg(not(any(debug_assertions, feature = "fixture-pilot")))]
+#[gpui_kit::test]
+fn local_media_public_unavailable_contract(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let folder = TempDir::new().unwrap();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, row) = open_media_fixture(cx, &svc, folder.path());
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("local-pillar-voice-media").visible());
+        assert!(window.find("voice-dictation-test").visible());
+        assert!(window.try_find("local-page-media").is_none());
+        assert!(window.try_find("local-page-voice").is_none());
+        assert!(window.try_find("media-rescan-folders-btn").is_none());
+        assert!(window.try_find(format!("media-attach-{row}")).is_none());
+        assert!(
+            window
+                .try_find(format!("media-verify-copy-{row}"))
+                .is_none()
+        );
+    });
+    let thread = svc.workspace_agent_snapshot().active_thread.unwrap();
+    assert!(thread.attachments.is_empty());
+}
+
 #[gpui_kit::test]
 fn license_notices_contract(cx: &mut TestAppContext) {
     let dir = TempDir::new().unwrap();
@@ -859,6 +948,103 @@ fn open_websites(vcx: &mut VisualTestContext, view: &Entity<WorkspaceWindow>) {
         window.render_frame(cx);
     });
     vcx.run_until_parked();
+}
+
+#[cfg(feature = "fixture-pilot")]
+#[gpui_kit::test]
+fn save_website_preview_contract(cx: &mut TestAppContext) {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("websites");
+    let library = root.join("library.json");
+    let url = "https://docs.invalid/trails";
+    let pages = json!([
+        {"url": url, "title": "Trails", "text": "Start at the old bridge."},
+        {"url": "https://docs.invalid/map", "title": "Map", "text": "Follow the blue markers."}
+    ]);
+    let mut initial = cx.new_app();
+    let svc = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(&mut initial, svc);
+    open_websites(&mut vcx, &view);
+    vcx.update(|window, cx| window.click("website-scope-1", cx));
+
+    // Supply only the capture result. Every save goes through the rendered review card.
+    let save = |vcx: &mut VisualTestContext, preview: &Value| {
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.stage_website_preview_fixture(url, json!({ "pages": preview }), cx)
+                    .unwrap();
+            });
+            window.render_frame(cx);
+            assert!(window.find("website-preview-dismiss-btn").visible());
+            window.click("local-status-dismiss", cx);
+            window.click("website-save-preview-btn", cx);
+            assert!(window.try_find("website-save-preview-btn").is_none());
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+    };
+    save(&mut vcx, &json!([]));
+    vcx.update(|window, cx| {
+        assert!(window.find("website-save-preview-btn").visible());
+        assert!(window.find("local-status-dismiss").visible());
+        window.click("website-preview-dismiss-btn", cx);
+    });
+    assert!(!library.try_exists().unwrap());
+    assert!(!root.join("pages").try_exists().unwrap());
+
+    save(&mut vcx, &pages);
+    let saved = fs::read(&library).unwrap();
+    let records: Vec<Value> = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["url"], url);
+    assert_eq!(records[0]["title"], "Trails");
+    assert_eq!(records[0]["page_count"], 2);
+    let id = records[0]["id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    let open = format!("website-open-{id}");
+    let snapshots = root.join("pages");
+    let file = snapshots.join(id).join("pages.json");
+    let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(stored, pages);
+
+    save(&mut vcx, &pages);
+    vcx.update(|window, _| {
+        assert!(window.try_find("website-save-preview-btn").is_none());
+        assert_eq!(window.find_all(open.clone()).len(), 1);
+    });
+    assert_eq!(fs::read(&library).unwrap(), saved);
+    assert_eq!(fs::read_dir(&snapshots).unwrap().count(), 1);
+    drop(view);
+    drop(vcx);
+    initial.quit();
+
+    // Recreate both the GPUI state and the service from the same isolated directory.
+    let restarted = DesktopService::open_fixture_pilot(dir.path()).unwrap();
+    let (mut vcx, view) = open_test_workspace(cx, restarted);
+    open_websites(&mut vcx, &view);
+    vcx.update(|window, cx| window.click("websites-reload-btn", cx));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find_all(open.clone()).len(), 1);
+        assert!(window.try_find("website-reader-dismiss-btn").is_none());
+        window.click(open, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        // Copy Markdown exposes the selected reader page through GPUI's test clipboard.
+        window.click("website-reader-copy-btn", cx);
+        let first = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(first, "Start at the old bridge.");
+        window.click("website-reader-next-page-btn", cx);
+        window.click("website-reader-copy-btn", cx);
+        let second = cx.read_from_clipboard().unwrap().text().unwrap();
+        assert_eq!(second, "Follow the blue markers.");
+    });
+    let row = "tauri.command.websites::save_website";
+    assert!(matrix_ids_for_category("tauri.command").contains(row));
+    emit_pass(row, "parity_ui_contracts::save_website_preview_contract");
 }
 
 #[gpui_kit::test]
@@ -1483,6 +1669,8 @@ fn conversation_window_contracts(cx: &mut TestAppContext) {
         assert_eq!(windows.len(), 2);
         let handle = windows.into_iter().find(|h| *h != parent).unwrap();
         main.update(|window, cx| {
+            assert!(cloak_desktop::spheres::chat::is_chat_popout(handle, cx));
+            assert!(!cloak_desktop::spheres::chat::is_chat_popout(parent, cx));
             window.render_frame(cx);
             assert_eq!(window.find(button.clone()).label(), Some("Focus Window"));
         });

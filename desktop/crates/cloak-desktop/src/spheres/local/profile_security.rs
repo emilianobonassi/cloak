@@ -196,7 +196,7 @@ impl WorkspaceWindow {
         (!live.locked).then_some(live.service_generation)
     }
 
-    fn local_action_generation(&self, cx: &App) -> Option<u64> {
+    pub(super) fn local_action_generation(&self, cx: &App) -> Option<u64> {
         if self.is_any_break_ui_active(cx) {
             return None;
         }
@@ -545,8 +545,10 @@ impl WorkspaceWindow {
     pub(crate) fn render_local_memory_and_projects(
         &self,
         narrow_320: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let memory = self.render_memory_editor(window, cx);
         self.sync_snapshots_from_disk(false, cx);
         let ws = self.service.workspace_agent_snapshot();
         let ui_ent = local_ui_entity(&self.window_id, cx);
@@ -584,10 +586,11 @@ impl WorkspaceWindow {
         profile_page(
             "local-memory-projects-surface",
             "Memory & Projects",
-            "Review folder access, project profiles and saved preference snapshots.",
+            "Edit local notes and review project access and saved preferences.",
             Some(actions),
             cx,
         )
+        .child(memory)
         .when(ws.grants.is_empty(), |el| {
             el.child(render_empty_state(
                 "projects-grants-empty",

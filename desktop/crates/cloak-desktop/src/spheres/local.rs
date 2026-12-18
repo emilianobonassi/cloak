@@ -6,6 +6,7 @@ mod catalog;
 mod content_tools;
 mod engines;
 mod library;
+mod memory;
 mod model_download;
 mod models_swarm;
 mod notebooks;
@@ -116,7 +117,7 @@ impl WorkspaceWindow {
     /// Unified 7-Pillar / 17-Page Local sphere renderer.
     pub(crate) fn render_local_sphere_with_tabs(
         &self,
-        window: &Window,
+        window: &mut Window,
         pane_width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -334,7 +335,7 @@ impl WorkspaceWindow {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(self.render_local_active_page(active_page, narrow_320, cx)),
+                    .child(self.render_local_active_page(active_page, narrow_320, window, cx)),
             )
     }
 
@@ -342,6 +343,7 @@ impl WorkspaceWindow {
         &self,
         page: LocalPage,
         narrow_320: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match page {
@@ -375,7 +377,7 @@ impl WorkspaceWindow {
                 .render_local_ai_profile_sphere(narrow_320, cx)
                 .into_any_element(),
             LocalPage::MemoryProjects => self
-                .render_local_memory_and_projects(narrow_320, cx)
+                .render_local_memory_and_projects(narrow_320, window, cx)
                 .into_any_element(),
             LocalPage::SecretsBroker => self
                 .render_local_secrets_page(narrow_320, cx)

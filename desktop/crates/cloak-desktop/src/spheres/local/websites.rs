@@ -41,7 +41,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use uuid::Uuid;
 
 const MAX_WEBSITE_LIBRARY_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_WEBSITE_PAGES_BYTES: u64 = 16 * 1024 * 1024;
@@ -575,22 +574,22 @@ fn read_library_records(lib_path: &Path) -> std::io::Result<Vec<SavedWebsiteReco
     }
 }
 
-fn update_website_library_locked(
-    lib_path: &Path,
-    id: &str,
-    replacement: Option<&SavedWebsiteRecord>,
-) -> std::io::Result<Vec<SavedWebsiteRecord>> {
-    with_file_lock(lib_path, || {
-        let mut records = read_library_records(lib_path)?;
-        records.retain(|r| r.id != id && is_safe_website_id(&r.id));
-        if let Some(rec) = replacement {
-            records.insert(0, rec.clone());
-        }
-        let enc = serde_json::to_vec_pretty(&records)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        write_owner_only_atomically(lib_path, &enc)?;
-        Ok(records)
+fn edit_website_library<T>(
+    paths: &WebsitePaths,
+    edit: impl FnOnce(Vec<SavedWebsiteRecord>) -> Result<T, String>,
+) -> Result<T, String> {
+    with_file_lock(&paths.library, || {
+        let mut records = read_library_records(&paths.library)?;
+        records.retain(|r| is_safe_website_id(&r.id));
+        edit(records).map_err(std::io::Error::other)
     })
+    .map_err(|e| e.to_string())
+}
+
+fn write_library_records(path: &Path, records: &[SavedWebsiteRecord]) -> std::io::Result<()> {
+    let enc = serde_json::to_vec_pretty(records)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_owner_only_atomically(path, &enc)
 }
 
 fn website_index_exists(path: &Path) -> Result<bool, String> {
@@ -643,23 +642,56 @@ pub(crate) fn save_website_snapshot(
     source_url: &str,
     preview: &WebsitePreview,
 ) -> Result<(SavedWebsiteRecord, Vec<SavedWebsiteRecord>), String> {
-    let first = preview.pages.first().ok_or("There are no pages to save.")?;
+    let pages = preview.pages.as_slice();
+    let first = pages.first().ok_or("There are no pages to save.")?;
     let paths = WebsitePaths::from(data_dir);
-    let id = Uuid::new_v4().to_string();
+    let pages_json =
+        serde_json::to_vec_pretty(pages).map_err(|e| format!("serialize website pages: {e}"))?;
+    // Identical pages share a snapshot. A new revision at the same URL gets its own copy.
+    let id = cloak_core::trust_bundle::sha256_hex(&pages_json);
     let site_dir = paths.pages.join(&id);
     website_index_exists(&paths.rag_db)?;
     for p in [&paths.root, &paths.pages, &paths.library, &site_dir] {
         reject_symlink_path(p).map_err(|e| e.to_string())?;
     }
+    edit_website_library(&paths, |mut records| {
+        if let Some(rec) = records.iter().find(|r| r.id == id) {
+            if read_saved_website_pages(data_dir, &id)? != pages {
+                return Err("The saved pages no longer match this preview.".into());
+            }
+            return Ok((rec.clone(), records));
+        }
+        let rec = write_website_snapshot(&paths, id, source_url, first, pages, &pages_json)?;
+        records.insert(0, rec.clone());
+        write_library_records(&paths.library, &records).map_err(|e| {
+            if let Some(fid) = rec.rag_folder_id.as_deref()
+                && let Ok(mut idx) = LocalFolderRagIndex::open(&paths.rag_db)
+            {
+                let _ = idx.remove_folder(fid);
+            }
+            let _ = fs::remove_dir_all(&site_dir);
+            format!("persist websites library: {e}")
+        })?;
+        Ok((rec, records))
+    })
+}
+
+fn write_website_snapshot(
+    paths: &WebsitePaths,
+    id: String,
+    source_url: &str,
+    first: &WebsitePage,
+    pages: &[WebsitePage],
+    pages_json: &[u8],
+) -> Result<SavedWebsiteRecord, String> {
+    let site_dir = paths.pages.join(&id);
     let md_dir = site_dir.join("md");
     for d in [&paths.root, &paths.pages, &site_dir, &md_dir] {
         make_owner_only_dir(d).map_err(|e| format!("create {}: {e}", d.display()))?;
     }
-    let pages_json = serde_json::to_vec_pretty(&preview.pages)
-        .map_err(|e| format!("serialize website pages: {e}"))?;
-    write_owner_only_atomically(&site_dir.join("pages.json"), &pages_json)
+    write_owner_only_atomically(&site_dir.join("pages.json"), pages_json)
         .map_err(|e| format!("write website pages.json: {e}"))?;
-    for (ix, p) in preview.pages.iter().enumerate() {
+    for (ix, p) in pages.iter().enumerate() {
         let md_path = md_dir.join(format!("page-{:03}.md", ix + 1));
         let md = format!(
             "# {}\n\nSource: {}\n\n{}\n",
@@ -685,27 +717,16 @@ pub(crate) fn save_website_snapshot(
         let value = raw.trim();
         pick(value.is_empty(), source_url.trim(), value).to_owned()
     };
-    let rec = SavedWebsiteRecord {
+    Ok(SavedWebsiteRecord {
         id,
         url: or_source(&first.url),
         title: or_source(&first.title),
-        page_count: preview.pages.len(),
+        page_count: pages.len(),
         saved_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
         indexed,
         rag_folder_id,
         index_error,
-    };
-    let updated =
-        update_website_library_locked(&paths.library, &rec.id, Some(&rec)).map_err(|e| {
-            if let Some(fid) = rec.rag_folder_id.as_deref()
-                && let Ok(mut idx) = LocalFolderRagIndex::open(&paths.rag_db)
-            {
-                let _ = idx.remove_folder(fid);
-            }
-            let _ = fs::remove_dir_all(&site_dir);
-            format!("persist websites library: {e}")
-        })?;
-    Ok((rec, updated))
+    })
 }
 
 /// Reopens persisted pages for a saved website snapshot (read-only, symlink-safe).
@@ -785,8 +806,21 @@ pub(crate) fn remove_saved_website(
     for p in [&paths.library, &site_dir, &paths.rag_db] {
         reject_symlink_path(p).map_err(|e| e.to_string())?;
     }
-    let existing =
-        read_library_records(&paths.library).map_err(|e| format!("read websites library: {e}"))?;
+    edit_website_library(&paths, |mut records| {
+        remove_website_files(&paths, &site_dir, id, &records)?;
+        records.retain(|r| r.id != id);
+        write_library_records(&paths.library, &records)
+            .map_err(|e| format!("update websites library: {e}"))?;
+        Ok(records)
+    })
+}
+
+fn remove_website_files(
+    paths: &WebsitePaths,
+    site_dir: &Path,
+    id: &str,
+    existing: &[SavedWebsiteRecord],
+) -> Result<(), String> {
     if let Some(fid) = existing
         .iter()
         .find(|r| r.id == id)
@@ -798,19 +832,18 @@ pub(crate) fn remove_saved_website(
             .remove_folder(fid)
             .map_err(|e| format!("remove indexed website entries ({fid}): {e}"))?;
     }
-    match fs::symlink_metadata(&site_dir) {
+    match fs::symlink_metadata(site_dir) {
         Ok(m) if m.file_type().is_symlink() => {
             return Err("Website snapshot directory is a symlink; refused deletion.".into());
         }
-        Ok(m) if m.is_dir() => fs::remove_dir_all(&site_dir)
+        Ok(m) if m.is_dir() => fs::remove_dir_all(site_dir)
             .map_err(|e| format!("remove saved website pages ({}): {e}", site_dir.display()))?,
-        Ok(_) => fs::remove_file(&site_dir)
+        Ok(_) => fs::remove_file(site_dir)
             .map_err(|e| format!("remove saved website entry ({}): {e}", site_dir.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("inspect saved website pages before removal: {e}")),
     }
-    update_website_library_locked(&paths.library, id, None)
-        .map_err(|e| format!("update websites library: {e}"))
+    Ok(())
 }
 
 enum SiteRowItem {
@@ -844,6 +877,24 @@ impl LocalUiState {
             scope,
             message,
         };
+    }
+
+    fn show_website_preview(
+        &mut self,
+        url: String,
+        scope: WebsiteImportScope,
+        preview: WebsitePreview,
+    ) {
+        let pages = page_count_label(preview.pages.len());
+        self.website_import_phase = WebsiteImportPhase::Preview {
+            url,
+            scope,
+            preview,
+            saving: false,
+        };
+        self.status_notice = Some(format!(
+            "Preview ready ({pages}). Review and click Save Snapshot to store on disk."
+        ));
     }
 
     fn discard_website_preview(&mut self) {
@@ -881,6 +932,21 @@ impl LocalUiState {
 }
 
 impl WorkspaceWindow {
+    /// Supplies the completed capture without running the website helper or resolving DNS.
+    #[cfg(feature = "fixture-pilot")]
+    pub fn stage_website_preview_fixture(
+        &self,
+        url: &str,
+        payload: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Result<()> {
+        let preview = serde_json::from_value(payload)?;
+        self.update_local_ui(cx, |s| {
+            s.show_website_preview(url.to_owned(), s.website_scope, preview)
+        });
+        Ok(())
+    }
+
     fn websites_locked(&self, cx: &App) -> bool {
         self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked)
     }
@@ -950,19 +1016,7 @@ impl WorkspaceWindow {
             },
             move |dir| run_cloak_web_import(&dir, &url_bg, scope, cancel),
             move |s, outcome, _| match outcome {
-                Ok(Some(preview)) => {
-                    let n = preview.pages.len();
-                    s.website_import_phase = WebsiteImportPhase::Preview {
-                        url: trimmed,
-                        scope,
-                        preview,
-                        saving: false,
-                    };
-                    s.status_notice = Some(format!(
-                        "Preview ready ({}). Review and click Save Snapshot to store on disk.",
-                        page_count_label(n)
-                    ));
-                }
+                Ok(Some(preview)) => s.show_website_preview(trimmed, scope, preview),
                 Ok(None) => s.website_import_phase = WebsiteImportPhase::Idle,
                 Err(msg) => s.fail_website_import(trimmed, scope, msg),
             },

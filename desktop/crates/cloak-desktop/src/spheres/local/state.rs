@@ -431,6 +431,7 @@ local_ui_state! {
     pub media_scroll: VirtualListScrollHandle = VirtualListScrollHandle::new(),
 
     // Inbox, AI Profile (Onefold v0.2.3), Memory & Projects
+    pub memory: Option<super::memory::MemoryEditor>,
     pub inbox_items: Vec<LocalInboxEntry>,
     pub inbox_disk_loaded: bool,
     pub inbox_file_stamp: Option<(SystemTime, u64)>,
@@ -614,6 +615,7 @@ impl LocalUiState {
     }
 
     pub fn on_session_locked(&mut self) {
+        self.memory = None;
         self.cancel_workspace_jobs();
         self.recipes_load_gen = self.recipes_load_gen.saturating_add(1);
         self.recipes_mutate_gen = self.recipes_mutate_gen.saturating_add(1);

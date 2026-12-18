@@ -4,6 +4,10 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+- In the Rust desktop app, edit local profile and memory notes, review a Hermes import before saving, and open the workspace’s memory folder.
+- Saving the same website preview twice now keeps a single offline copy.
+- On Mac, AppleScript can bring Chat forward from Settings. Start and pause also refresh the menu bar status.
+
 ## v0.11.5 (Stable + Beta · 3-OS Source Release) — 2026-12-16
 
 Synchronized Stable + Beta release (`origin/main` == `origin/beta`) bumping macOS, Windows, and Linux source manifests to `0.11.5` atop `0.11.4 (1496)`. Published Windows and Linux installers remain on their live prerelease tags until `windows-0.11.5` / `linux-0.11.5` publish, and Aztec, PQAI Ethereum, SEAL (Sepolia), Tacit/STARFISH, and Zama (Sepolia) mainnet locks remain active pending independent security audit.

@@ -205,17 +205,19 @@ pub(crate) fn is_thread_popped_out(thread_id: &str, cx: &App) -> bool {
     PopOutChatGlobal::entry(thread_id, cx).is_some()
 }
 
+pub fn is_chat_popout(handle: AnyWindowHandle, cx: &App) -> bool {
+    cx.try_global::<PopOutChatGlobal>()
+        .is_some_and(|g| g.entries.values().any(|e| e.handle == handle))
+}
+
 /// Returns `true` when a live pop-out chat window (matching `thread_id`, if provided) is active.
 pub(crate) fn is_popout_chat_focused(thread_id: Option<&str>, cx: &App) -> bool {
     let Some(active) = cx.active_window() else {
         return false;
     };
-    let Some(g) = cx.try_global::<PopOutChatGlobal>() else {
-        return false;
-    };
     match thread_id {
-        Some(tid) => g.entries.get(tid).is_some_and(|e| e.handle == active),
-        None => g.entries.values().any(|e| e.handle == active),
+        Some(tid) => PopOutChatGlobal::entry(tid, cx).is_some_and(|e| e.handle == active),
+        None => is_chat_popout(active, cx),
     }
 }
 

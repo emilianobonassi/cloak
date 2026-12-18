@@ -6,6 +6,7 @@ mod picker;
 pub(crate) mod popout;
 pub use popout::{
     close_all_popouts_for_lock, flush_all_locked_windows, has_pending_dock_for_window,
+    is_chat_popout,
 };
 mod review;
 pub mod saved_work;
