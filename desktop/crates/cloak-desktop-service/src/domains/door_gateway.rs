@@ -20,6 +20,7 @@ use cloak_core::models::{
     default_models_dir, detect_system_memory_gib, inspect_rewording_model, rewording_model,
     verify_rewording_model,
 };
+use cloak_core::pearl::{PearlPersistedState, PearlResidency, pearl_state_path};
 use cloak_core::security_profile::{DoorRoute, PlatformKind, SecurityProfile};
 use cloak_core::state::{
     ActivityEntryDto, CloakConfig, FreeMemory, ParanoidSavedPosture, ProofFreshness,
@@ -563,6 +564,16 @@ pub(crate) fn load_readonly_cloak_config(
     }) = serde_json::from_slice(&bytes)
     {
         models.apply(&mut cfg);
+    }
+    if let Ok(Some(bytes)) = read_bounded_regular_file_if_present(
+        &pearl_state_path(data_dir),
+        4 * 1024 * 1024,
+        "pearl_state.json",
+    ) && let Ok(pearl) = serde_json::from_slice::<PearlPersistedState>(&bytes)
+    {
+        cfg.pearl_residency = pearl.profile.residency;
+        cfg.pearl_custom_base_url = pearl.profile.custom_base_url;
+        cfg.pearl_tor = pearl.profile.via_tor;
     }
     cfg
 }
@@ -2173,6 +2184,23 @@ impl DesktopService {
             .get()
             .map(|rt| CloudRouteSettings::from_config(&rt.door_state.config()))
             .unwrap_or_default()
+    }
+
+    pub fn sync_pearl_profile(
+        &self,
+        residency: PearlResidency,
+        custom_base_url: Option<String>,
+        via_tor: bool,
+    ) {
+        let rt = self.lock_inner().door_gateway.get();
+        if let Some(rt) = rt {
+            let cfg = rt.door_state.update_config(|cfg| {
+                cfg.pearl_residency = residency;
+                cfg.pearl_custom_base_url = custom_base_url;
+                cfg.pearl_tor = via_tor;
+            });
+            rt.composite.sync_from_config(&cfg);
+        }
     }
 
     pub(crate) fn init_door_gateway(&self) {

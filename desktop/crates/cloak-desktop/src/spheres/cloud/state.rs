@@ -9,10 +9,10 @@ use cloak_core::cloud_usage::ActivityRangeFilter;
 use cloak_core::credentials::WalletSigningKey as SecretBuf;
 use cloak_core::gray::GrayRoutingMode;
 use cloak_core::pearl::{
-    PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency, StorePromptsPosture,
-    validate_custom_base_url,
+    PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlConnectionProfile, PearlPersistedState,
+    PearlResidency, StorePromptsPosture, preview_pearl_egress, validate_custom_base_url,
 };
-use cloak_core::privacy_shield::{PrivacyShield, PrivacyShieldPolicy, RedactionMap};
+use cloak_core::privacy_shield::PrivacyShieldPolicy;
 use cloak_core::provider_registry::{CloudPrivacyTag, RuntimePrivacyContext};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::ensure_global_window_eviction;
@@ -310,7 +310,7 @@ cloud_ui_state! {
     pub malibu_attribution: bool,
     pub malibu_agent_route_note: Option<StampedNote>,
 
-    pub pearl_residency: PearlResidency = PearlResidency::EnterpriseEu,
+    pub pearl_residency: PearlResidency = PearlResidency::Global,
     pub pearl_saved_custom_url: Option<String>,
     pub pearl_custom_url_draft: String,
     pub pearl_url_input: Option<Entity<InputState>>,
@@ -470,6 +470,13 @@ impl CloudUiState {
         self.chutes_e2ee_enabled = rs.chutes_e2ee_enabled;
         self.malibu_attribution = rs.malibu_attribution;
         self.pearl_residency = rs.pearl_residency;
+        self.pearl_via_tor = rs.pearl_tor;
+        self.pearl_saved_custom_url
+            .clone_from(&rs.pearl_custom_base_url);
+        self.pearl_custom_url_draft = rs.pearl_custom_base_url.clone().unwrap_or_default();
+        self.pearl_url_error = None;
+        self.pearl_residency_verified_host = None;
+        self.pearl_residency_verified_stamp = None;
         self.blackthorn_loopback_port = rs.blackthorn_port;
         self.blackthorn_via_tor = rs.blackthorn_tor;
         self.gray_routing_mode = rs.gray_routing_mode;
@@ -489,6 +496,13 @@ impl CloudUiState {
         self.provider_key_inputs.clear();
         self.vault_passphrase_input = None;
         self.vault_confirm_input = None;
+        self.pearl_url_input = None;
+        self.pearl_custom_url_draft.clear();
+        self.pearl_saved_custom_url = None;
+        self.pearl_url_error = None;
+        self.pearl_local_egress_preview = None;
+        self.pearl_residency_verified_host = None;
+        self.pearl_residency_verified_stamp = None;
         if let Some(slot) = self.pending_vault_passphrase.take()
             && let Ok(mut guard) = slot.lock()
         {
@@ -690,10 +704,19 @@ impl CloudUiState {
     }
 
     pub fn run_pearl_local_egress_preview(&mut self) {
+        let state = PearlPersistedState {
+            profile: PearlConnectionProfile {
+                residency: self.pearl_residency,
+                custom_base_url: self.pearl_saved_custom_url.clone(),
+                store_prompts: self.pearl_store_prompts,
+                via_tor: self.pearl_via_tor,
+                ..PearlConnectionProfile::default()
+            },
+            ..PearlPersistedState::default()
+        };
         let sample = concat!(
-            "{\"model\":\"pearl-llama-70b\",\"messages\":[{\"role\":\"user\",",
-            "\"content\":\"Send Q4 invoice to alex.mercer@northstar.example ",
-            "from /Users/alex/Finance/q4.csv for Northstar Holdings.\"}]}"
+            "Send Q4 invoice to alex.mercer@northstar.example ",
+            "from /Users/alex/Finance/q4.csv for Northstar Holdings."
         );
         let policy = PrivacyShieldPolicy {
             block_secrets: true,
@@ -701,17 +724,23 @@ impl CloudUiState {
             private_terms: vec!["Northstar Holdings".into()],
             ..PrivacyShieldPolicy::default()
         };
-        let mut map = RedactionMap::default();
-        self.pearl_local_egress_preview = Some(
-            match PrivacyShield::protect_request_json(sample.as_bytes(), &mut map, &policy) {
-                Ok(p) => format!(
-                    "$0 Local Preview (0 bytes sent) · {} item(s) masked before leaving device: {}",
-                    p.masked_count,
-                    String::from_utf8_lossy(&p.data)
-                ),
-                Err(e) => format!("$0 Local Preview blocked payload before send: {e}"),
-            },
-        );
+        let prev = preview_pearl_egress(&state, Some("pearl-llama-70b"), "", sample, &policy);
+        self.pearl_local_egress_preview = Some(if prev.allowed {
+            format!(
+                "$0 Local Preview (0 bytes sent · {} · {} · ~{} prompt tok · Local AI $0.00) · \
+                 {} item(s) masked before leaving device: {}",
+                prev.residency_host,
+                prev.transport_label,
+                prev.estimated_prompt_tokens,
+                prev.masked_pii_count,
+                prev.preview_prompt
+            )
+        } else {
+            format!(
+                "$0 Local Preview blocked payload before send ({}).",
+                prev.blocked_secrets.join(", ")
+            )
+        });
     }
 
     pub fn clear_pearl_receipts_preserving_durable_spend(&mut self, live: CloudPostureStamp) {

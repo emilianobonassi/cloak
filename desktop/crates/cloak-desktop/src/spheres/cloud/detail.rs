@@ -33,7 +33,10 @@ use cloak_core::opengradient::{
 use cloak_core::orbio::broker::OrbioNetworkBroker;
 use cloak_core::orbio::oauth::OrbioOAuthManager;
 use cloak_core::orbio::{ORBIO_API_V1_BASE, ORBIO_MAC_REDIRECT_URI, OrbioConnectionState};
-use cloak_core::pearl::{PearlResidency, StorePromptsPosture, validate_custom_base_url};
+use cloak_core::pearl::{
+    PearlConnectionProfile, PearlResidency, StorePromptsPosture, mutate_pearl_state,
+    pearl_state_path, validate_custom_base_url,
+};
 use cloak_core::provider_registry::{
     EvaluatedPrivacyTaxonomy, ExecutionLocation, PaymentVisibility, ProviderAuthType,
     ProviderDefinition, ProviderRegistry,
@@ -993,6 +996,7 @@ impl CloudUiState {
             || !self.provider_key_inputs.is_empty()
             || self.vault_passphrase_input.is_some()
             || self.vault_confirm_input.is_some()
+            || self.pearl_url_input.is_some()
             || self.openrouter_pending_pkce.is_some()
             || self.orbio_auth_url.is_some()
     }
@@ -3249,6 +3253,41 @@ impl WorkspaceWindow {
             .child(grouped_rows("venice-10x-panel", rows, cx))
     }
 
+    fn persist_pearl_profile(
+        &self,
+        live: CloudPostureStamp,
+        cx: &mut Context<Self>,
+        mutate: impl FnOnce(&mut PearlConnectionProfile),
+    ) -> bool {
+        let dir = self.service.data_dir();
+        let seed = self.service.door_route_settings();
+        match mutate_pearl_state(&dir, |state| {
+            let profile = &mut state.profile;
+            if pearl_state_path(&dir).symlink_metadata().is_err() {
+                profile.residency = seed.pearl_residency;
+                profile.custom_base_url = seed.pearl_custom_base_url;
+                profile.via_tor = seed.pearl_tor;
+            }
+            mutate(profile);
+            Ok((
+                profile.residency,
+                profile.custom_base_url.clone(),
+                profile.via_tor,
+            ))
+        }) {
+            Ok((res, custom, tor)) => {
+                self.service.sync_pearl_profile(res, custom, tor);
+                true
+            }
+            Err(err) => {
+                self.update_cloud_ui(cx, |st| {
+                    st.set_notice(format!("Could not save Pearl settings: {err}"), live)
+                });
+                false
+            }
+        }
+    }
+
     fn render_pearl_panel(&self, panel: ProviderPanel<'_>, cx: &mut Context<Self>) -> Div {
         let (ui, stamp) = (panel.ui, panel.stamp);
         let sess_locked = self.session.read(cx).locked;
@@ -3260,10 +3299,11 @@ impl WorkspaceWindow {
             && ui.pearl_residency_verified_stamp == Some(stamp)
             && ui.pearl_residency_verified_host.is_some();
 
-        let mut res_rows = vec![self.cloud_ch(
+        let weak = cx.weak_entity();
+        let mut res_rows = vec![row_sub(
             "Residency pinning",
             "Enterprise EU pins strictly to inference-eu.pearlresearch.ai (never falls back to Global).",
-            (
+            choice_strip(
                 "pearl-res",
                 &[
                     (PearlResidency::Global, "Global"),
@@ -3271,14 +3311,38 @@ impl WorkspaceWindow {
                     (PearlResidency::EnterpriseCustom, "Custom HTTPS"),
                 ],
                 ui.pearl_residency,
+                move |res, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let Some(live) = this.live_cloud_stamp(cx) else {
+                            return;
+                        };
+                        let (same, has_custom) =
+                            this.cloud_state(cx).map_or((false, false), |st| {
+                                (
+                                    st.pearl_residency == res,
+                                    st.pearl_saved_custom_url.is_some(),
+                                )
+                            });
+                        if same {
+                            return;
+                        }
+                        // Keep the current route until the first custom URL is saved.
+                        if (res != PearlResidency::EnterpriseCustom || has_custom)
+                            && !this.persist_pearl_profile(live, cx, |p| p.residency = res)
+                        {
+                            return;
+                        }
+                        this.update_cloud_ui(cx, |st| {
+                            st.abort_in_flight_network_ops();
+                            st.pearl_residency = res;
+                            st.pearl_residency_verified_host = None;
+                            st.pearl_residency_verified_stamp = None;
+                            st.pearl_url_error = None;
+                            st.refresh_generation = st.refresh_generation.saturating_add(1);
+                        });
+                    });
+                },
             ),
-            |st, res| {
-                st.pearl_residency = res;
-                st.pearl_residency_verified_host = None;
-                st.pearl_residency_verified_stamp = None;
-                st.pearl_url_error = None;
-                st.refresh_generation = st.refresh_generation.saturating_add(1);
-            },
             cx,
         )];
         if ui.pearl_residency == PearlResidency::EnterpriseCustom {
@@ -3287,11 +3351,12 @@ impl WorkspaceWindow {
                     .into_any_element(),
             );
         }
+        let weak = cx.weak_entity();
         res_rows.extend([
-            self.cloud_ch(
+            row_sub(
                 "Store prompts honesty posture",
                 ui.pearl_store_prompts.honesty_label(),
-                (
+                choice_strip(
                     "pearl-sp",
                     &[
                         (StorePromptsPosture::UnknownUserDeclared, "Unknown"),
@@ -3299,20 +3364,49 @@ impl WorkspaceWindow {
                         (StorePromptsPosture::DeclaredOn, "Declared On"),
                     ],
                     ui.pearl_store_prompts,
+                    move |p, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let Some(live) = this.live_cloud_stamp(cx) else {
+                                return;
+                            };
+                            if this.cloud_state(cx).is_some_and(|st| st.pearl_store_prompts == p) {
+                                return;
+                            }
+                            if this.persist_pearl_profile(live, cx, |profile| profile.store_prompts = p) {
+                                this.update_cloud_ui(cx, |st| st.pearl_store_prompts = p);
+                            }
+                        });
+                    },
                 ),
-                |st, p| st.pearl_store_prompts = p,
                 cx,
             ),
-            self.cloud_tor_sw(
-                "pearl-tor-switch",
+            switch_row(
                 "Route Pearl over Tor",
                 "Optional Tor circuit; stops cleanly if enabled while Tor is stopped.",
-                ui.pearl_via_tor,
-                |st, v| {
-                    st.pearl_via_tor = v;
-                    st.pearl_residency_verified_host = None;
-                    st.pearl_residency_verified_stamp = None;
-                },
+                ("pearl-tor-switch", ui.pearl_via_tor, sess_locked),
+                cx.listener(move |this, v: &bool, _, cx| {
+                    let Some(live) = this.live_cloud_stamp(cx) else {
+                        return;
+                    };
+                    if this.cloud_state(cx).is_some_and(|st| st.pearl_via_tor == *v) {
+                        return;
+                    }
+                    if !this.persist_pearl_profile(live, cx, |profile| profile.via_tor = *v) {
+                        return;
+                    }
+                    this.update_cloud_ui(cx, |st| {
+                        st.abort_in_flight_network_ops();
+                        st.pearl_via_tor = *v;
+                        st.pearl_residency_verified_host = None;
+                        st.pearl_residency_verified_stamp = None;
+                        st.refresh_generation = st.refresh_generation.saturating_add(1);
+                        st.venice_live = None;
+                        st.orbio_auth_url = None;
+                        if let Some(pending) = st.openrouter_pending_pkce.take() {
+                            pending.clear();
+                        }
+                    });
+                }),
                 cx,
             ),
             row_sub(
@@ -3383,7 +3477,7 @@ impl WorkspaceWindow {
         // These counters and receipts come solely from record_pearl_test_turn.
         if !cloak_ui_kit::SHOW_BREAK_UI || !self.is_any_break_ui_active(cx) {
             return residency.child(padded_quiet(
-                "Live Pearl spending and receipts are unavailable here.",
+                "View live Pearl spending and receipts in Work → Pearl.",
                 cx,
             ));
         }
@@ -3474,6 +3568,7 @@ impl WorkspaceWindow {
         validation: Option<Result<String, cloak_core::pearl::PearlError>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let sess_locked = self.session.read(cx).locked;
         v_flex()
             .id("pearl-custom-url-editor")
             .px_3()
@@ -3501,7 +3596,7 @@ impl WorkspaceWindow {
             })
             .child(
                 row_wrap()
-                    .child(act_btn(
+                    .child(btn(
                         "pearl-edit-url-btn",
                         pick(
                             ui.pearl_url_input.is_some(),
@@ -3509,7 +3604,11 @@ impl WorkspaceWindow {
                             "Edit Custom URL…",
                         ),
                         Btn::Ghost,
+                        sess_locked,
                         cx.listener(|this, _, window, cx| {
+                            if this.live_cloud_stamp(cx).is_none() {
+                                return;
+                            }
                             let st = this.cloud_state_mut(cx);
                             let existing = st.pearl_url_input.clone();
                             let initial = st.pearl_custom_url_draft.clone();
@@ -3549,14 +3648,30 @@ impl WorkspaceWindow {
                         "pearl-save-url-btn",
                         "Save URL",
                         Btn::Primary,
-                        !differs,
+                        !differs || sess_locked,
                         cx.listener(|this, _, window, cx| {
                             let Some((snap, live)) = this.live_cloud_ctx(cx) else {
                                 return;
                             };
                             let d = pearl_draft_text(&snap, cx);
-                            let norm = this.cloud_state_mut(cx).save_pearl_custom_url(&d, live);
-                            if let (Some(n), Some(inp)) = (norm, snap.pearl_url_input) {
+                            let norm = match validate_custom_base_url(&d) {
+                                Ok(norm) => norm,
+                                Err(err) => {
+                                    return this.update_cloud_ui(cx, |st| {
+                                        st.pearl_url_error = Some(err.to_string());
+                                    });
+                                }
+                            };
+                            if !this.persist_pearl_profile(live, cx, |profile| {
+                                profile.residency = PearlResidency::EnterpriseCustom;
+                                profile.custom_base_url = Some(norm.clone());
+                            }) {
+                                return;
+                            }
+                            let st = this.cloud_state_mut(cx);
+                            st.abort_in_flight_network_ops();
+                            let saved = st.save_pearl_custom_url(&norm, live);
+                            if let (Some(n), Some(inp)) = (saved, snap.pearl_url_input) {
                                 inp.update(cx, |i, cx| i.set_value(n, window, cx));
                             }
                             cx.notify();
@@ -3566,8 +3681,11 @@ impl WorkspaceWindow {
                         "pearl-discard-url-btn",
                         "Discard Draft",
                         Btn::Ghost,
-                        !differs,
+                        !differs || sess_locked,
                         cx.listener(|this, _, window, cx| {
+                            if this.live_cloud_stamp(cx).is_none() {
+                                return;
+                            }
                             let (saved, inp_opt) = {
                                 let st = this.cloud_state_mut(cx);
                                 (st.discard_pearl_custom_url(), st.pearl_url_input.clone())
