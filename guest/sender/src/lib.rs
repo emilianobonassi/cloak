@@ -157,6 +157,9 @@ const PROVIDER_PROXY_SPECS: &[ProviderProxySpec] = &[
         headers: &["authorization", "content-type", "accept"],
         paths: &["/v1/models", "/v1/chat/completions"],
     },
+    ProviderProxySpec { id: "boundless_x402", origin: "https://api.inference.boundless.network", label: "Boundless x402's",
+        headers: &["content-type", "accept", "payment-signature"], paths: &["/x402/v1/models",
+            "/x402/v1/chat/completions", "/x402/v1/responses"] },
     ProviderProxySpec {
         id: "chutes", origin: "https://llm.chutes.ai", label: "Chutes'",
         headers: &["authorization", "content-type", "accept", "x-chutes-instance-id", "x-chutes-nonce"],
