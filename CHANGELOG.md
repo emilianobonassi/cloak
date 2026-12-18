@@ -4,6 +4,8 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+- On Mac, the toolbar now refreshes after a Shortcut starts or pauses connected apps or changes cover traffic.
+- When offline media search stops on Windows Server, Cloak suggests searching indexed text in Library or opening the collection on Windows 11.
 - Settings now reads startup registration on Windows and Linux. The expiry test alert reports blocked notifications without changing receipts.
 - Apps shows requests and permission decisions together. Phone Companion asks before clearing a staged Guardian backup.
 - Translate a note with a running local model, keep the original, and open the model overrides file from Local.
@@ -725,6 +727,8 @@ Published as prereleases: [windows-0.11.0-beta.1](https://github.com/regents-ai/
 
 ## Unreleased
 
+- On Mac, the toolbar now refreshes after a Shortcut starts or pauses connected apps or changes cover traffic.
+- When offline media search stops on Windows Server, Cloak suggests searching indexed text in Library or opening the collection on Windows 11.
 - Settings now reads startup registration on Windows and Linux. The expiry test alert reports blocked notifications without changing receipts.
 - Apps shows requests and permission decisions together. Phone Companion asks before clearing a staged Guardian backup.
 - Translate a note with a running local model, keep the original, and open the model overrides file from Local.

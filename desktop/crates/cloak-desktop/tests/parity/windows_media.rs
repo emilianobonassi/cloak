@@ -131,7 +131,7 @@ fn open_verified_sources(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 #[ignore = "Requires the staged Windows QVAC pack in CLOAK_WINDOWS_MEDIA_PACK"]
-fn choose_and_rank(cx: &mut TestAppContext) {
+fn choose_verified_pack(cx: &mut TestAppContext) {
     let pack = PathBuf::from(std::env::var_os("CLOAK_WINDOWS_MEDIA_PACK").unwrap());
     let root = TempDir::new().unwrap();
     let (mut ui, service, id) = open_media(cx, root.path());
@@ -152,6 +152,20 @@ fn choose_and_rank(cx: &mut TestAppContext) {
         );
     });
 
+    emit_pass(
+        "tauri.command.workspace_media::choose_windows_media_pack",
+        "parity_ui_contracts::windows_media::choose_verified_pack",
+    );
+}
+
+#[gpui_kit::test]
+#[ignore = "Requires the staged Windows QVAC pack in CLOAK_WINDOWS_MEDIA_PACK"]
+fn choose_and_rank(cx: &mut TestAppContext) {
+    let pack = PathBuf::from(std::env::var_os("CLOAK_WINDOWS_MEDIA_PACK").unwrap());
+    let root = TempDir::new().unwrap();
+    let (mut ui, service, id) = open_media(cx, root.path());
+    choose(&mut ui, Some(&pack));
+    let installed = service.data_dir().join("qvac-media-v1");
     let search = |ui: &mut VisualTestContext, phrase: &str| {
         ui.update(|window, cx| {
             window.click("media-query", cx);
@@ -190,9 +204,5 @@ fn choose_and_rank(cx: &mut TestAppContext) {
         assert!(window.find_all_by_label("Open").is_empty());
     });
     let tid = "parity_ui_contracts::windows_media::choose_and_rank";
-    emit_pass(
-        "tauri.command.workspace_media::choose_windows_media_pack",
-        tid,
-    );
     emit_pass("tauri.command.workspace_media::search_windows_media", tid);
 }

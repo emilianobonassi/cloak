@@ -89,8 +89,14 @@ fn rank(
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    let status = child.wait()?;
+    if status.code() == Some(36) {
+        anyhow::bail!(
+            "Offline media search stopped on Windows Server. Search indexed text in Library or open the collection on Windows 11."
+        );
+    }
     ensure!(
-        child.wait()?.success(),
+        status.success(),
         "Windows couldn’t finish the offline search."
     );
     let bad = "Incomplete search results. Try again.";

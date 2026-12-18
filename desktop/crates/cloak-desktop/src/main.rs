@@ -366,7 +366,7 @@ mod macos_automation {
             | QueryIsRunning
             | ScrubText { .. }
             | UnloadLocalModels => {
-                let sync_tray = matches!(action, StartCloak | PauseCloak);
+                let sync_tray = matches!(action, StartCloak | PauseCloak | ToggleCoverTraffic);
                 let service = service.clone();
                 let (reply, status) = cx
                     .background_executor()
@@ -389,6 +389,7 @@ mod macos_automation {
                             session.security_profile,
                             cx,
                         );
+                        cx.refresh_windows();
                     });
                 }
                 return reply;

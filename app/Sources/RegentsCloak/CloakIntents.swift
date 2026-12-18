@@ -281,7 +281,8 @@ struct GetCloakStatusIntent: AppIntent {
         let reply = try await dispatch()
         let status = String(reply.prefix { !$0.isNewline })
         let cover = String(reply.dropFirst(status.count + 1))
-        return .result(value: status, dialog: "Cloak is \(status). \(cover)")
+        let summary = status == "Needs attention" ? "Cloak needs attention." : "Cloak is \(status.lowercased())."
+        return .result(value: status, dialog: "\(summary) \(cover)")
         #else
         let supervisor = AppDelegate.current?.supervisor, phase = supervisor?.phase
         let status = (phase?.state == .preparing) ? (supervisor?.startStep?.menuTitle ?? "Starting…") : (phase?.title ?? "Paused")

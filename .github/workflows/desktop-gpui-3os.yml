@@ -173,7 +173,7 @@ jobs:
             $env:CLOAK_WINDOWS_MEDIA_PACK = Join-Path $tools "qvac-media-v1"
             if (Test-Path $env:CLOAK_WINDOWS_MEDIA_PACK) {
               cargo test --manifest-path desktop/Cargo.toml --locked -p cloak-desktop --features fixture-pilot `
-                --test parity_ui_contracts -- --ignored --exact windows_media::choose_and_rank --color never `
+                --test parity_ui_contracts -- --ignored windows_media:: --test-threads=1 --color never `
                 2>&1 | Tee-Object -FilePath $log -Append -Encoding utf8
               if ($LASTEXITCODE) { Write-Warning "Windows offline media search remains unverified." }
             }
