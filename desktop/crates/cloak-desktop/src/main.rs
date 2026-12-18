@@ -586,7 +586,10 @@ mod macos_automation {
                     .ok_or(UNAVAILABLE);
             }
             Action::OpenFunds => "cloak://cloud/wallets",
-            Action::OpenSettings => "cloak://settings",
+            Action::OpenSettings => {
+                let shown = view.present_settings(window, cx);
+                return shown.then_some(Reply::Done).ok_or(UNAVAILABLE);
+            }
             Action::OpenVoiceNotes => "cloak://local/voice",
             Action::ShowAgents => "cloak://apps",
             Action::ShowDarkbloom => "cloak://work/darkbloom",

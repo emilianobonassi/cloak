@@ -510,6 +510,25 @@ impl WorkspaceWindow {
         true
     }
 
+    fn external_navigation_blocked(&self, cx: &App) -> bool {
+        let locked =
+            self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked);
+        locked || self.onboarding.modal_open || self.is_any_break_ui_active(cx)
+    }
+
+    /// AppleScript and Shortcuts present the current pane, like Command-comma.
+    #[cfg(target_os = "macos")]
+    pub fn present_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.external_navigation_blocked(cx) {
+            return false;
+        }
+        let _ = self.service.handle_deep_link("cloak://settings");
+        self.dismiss_command_wheel(window, cx);
+        self.dismiss_quick_bar(window, cx);
+        self.select_sphere(CloakSphere::Settings, window, cx);
+        true
+    }
+
     /// Dispatches a `cloak://` or `cloak-dev://` deep link via typed `ShellCommand` /
     /// `CloakDestination` without echoing secrets, writing host files, or allowing untrusted URLs
     /// to mutate security posture / lifecycle state.
@@ -519,9 +538,7 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let locked =
-            self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked);
-        if locked || self.onboarding.modal_open || self.is_any_break_ui_active(cx) {
+        if self.external_navigation_blocked(cx) {
             return false;
         }
         let parsed = match ShellCommand::parse_cloak_url(raw_url) {
