@@ -15,7 +15,7 @@ use cloak_core::imd::CachedImdSnapshot;
 use cloak_core::imd::paid_flow::ImdRequestProposal;
 use cloak_core::notebooks::{NotebookDocument, NotebookPublishStatus};
 use cloak_core::pearl::{PearlResidency, PearlUsageReceipt};
-use cloak_core::poidh::{PoidhFeedItem, PoidhOpRecord, PoidhOpStatus};
+use cloak_core::poidh::{PoidhFeedItem, PoidhLocalDraft, PoidhOpRecord, PoidhOpStatus};
 use cloak_core::science::{ScienceOpKind, ScienceOpPhase, ScienceOperation, SciencePrivacyProfile};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_core::spend_guard::parse_usd_to_micro;
@@ -84,6 +84,17 @@ const fn poidh_op_status_label(status: PoidhOpStatus) -> &'static str {
         PoidhOpStatus::Confirmed => "Confirmed",
         PoidhOpStatus::Reverted => "Reverted",
         PoidhOpStatus::FailedPreSend => "Failed before send",
+    }
+}
+
+fn poidh_eth_display(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        "0 ETH".into()
+    } else if t.ends_with("ETH") {
+        t.to_owned()
+    } else {
+        format!("{t} ETH")
     }
 }
 
@@ -282,10 +293,14 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
         (WorkTabId::Poidh, "poidh", "POIDH"),
         "Multi-chain proof bounties, EXIF preflight, IPFS pin, Tor Step-1.",
         (Mkt, AllOs, 3),
-        "cloak_poidh_feed, cloak_poidh_preflight_proof, cloak_poidh_pin_proof, cloak_poidh_prepare_tx",
+        concat!(
+            "cloak_poidh_status, cloak_poidh_list_bounties, cloak_poidh_verify_bounty, ",
+            "cloak_poidh_list_claims, cloak_poidh_account_summary, cloak_poidh_pending_withdrawals, ",
+            "cloak_poidh_preflight_proof, cloak_poidh_propose_tx",
+        ),
         "bounty, claim, or chain",
         ("bounty claim", "bounty claims"),
-        "All|Open|Voting|Withdrawable",
+        "All|Open|Voting|Withdrawable|Drafts|Closed",
     ),
     tab(
         (WorkTabId::Arkhai, "arkhai", "Arkhai SCM"),
@@ -927,19 +942,72 @@ impl WorkItemRow {
         }
     }
 
-    pub fn from_poidh_op(op: &PoidhOpRecord) -> Self {
+    pub fn from_poidh_op(
+        op: &PoidhOpRecord,
+        now: chrono::DateTime<chrono::Utc>,
+        live_policy_epoch: Option<u64>,
+    ) -> Self {
         let needs_rec = matches!(
             op.status,
-            PoidhOpStatus::Prepared | PoidhOpStatus::Dispatching | PoidhOpStatus::Submitted
+            PoidhOpStatus::Dispatching | PoidhOpStatus::Submitted
         );
+        let is_prepared = op.status == PoidhOpStatus::Prepared;
+        let expired = is_prepared
+            && !chrono::DateTime::parse_from_rfc3339(&op.expires_at_utc)
+                .is_ok_and(|exp| now < exp.with_timezone(&chrono::Utc));
+        let epoch_checked = op.proposed_by.is_some() || op.policy_epoch.is_some_and(|e| e > 0);
+        let epoch_drifted = is_prepared
+            && epoch_checked
+            && op.policy_epoch.is_none_or(|e| {
+                e == 0 || live_policy_epoch.is_some_and(|live| live > 0 && e != live)
+            });
         let action = op.action_kind.to_ascii_lowercase();
-        let facet = if action.contains("withdraw") {
-            "Withdrawable"
-        } else if action.contains("vote") {
-            "Voting"
-        } else {
-            "Open"
+        let facet = match op.status {
+            _ if action.contains("withdraw") || action.contains("refund") => "Withdrawable",
+            _ if action.contains("vote") => "Voting",
+            PoidhOpStatus::Confirmed | PoidhOpStatus::Reverted | PoidhOpStatus::FailedPreSend => {
+                "Closed"
+            }
+            _ => "Open",
         };
+        let mut notes = vec![
+            note("Contract", &op.contract_address),
+            note("Selector", &op.selector),
+            note(
+                "Verified via Tor",
+                pick(op.verified_via_tor, "Yes", "Direct HTTPS"),
+            ),
+            note("Intent Hash", &op.reviewed_intent_hash),
+        ];
+        if is_prepared {
+            notes.push(note("Expires", &op.expires_at_utc));
+        }
+        let status_label = if expired {
+            notes.push(note(
+                "Status Note",
+                "Quote expired; prepare a fresh transaction.",
+            ));
+            "Expired"
+        } else if epoch_drifted {
+            notes.push(note(
+                "Status Note",
+                "Security policy epoch changed; dismiss and prepare a fresh proposal.",
+            ));
+            "Stale (Policy Drift)"
+        } else {
+            poidh_op_status_label(op.status)
+        };
+        for (label, value) in [
+            ("Tx Hash", nonblank(op.tx_hash.as_deref())),
+            ("Block", op.block_number.map(|b| b.to_string())),
+            ("Proposed By", nonblank(op.proposed_by.as_deref())),
+            ("Rationale", nonblank(op.proposal_rationale.as_deref())),
+            ("Last Error", nonblank(op.last_error.as_deref())),
+        ] {
+            if let Some(value) = value {
+                notes.push(note(label, value));
+            }
+        }
         Self {
             title: format!("{} ({})", op.action_label, op.network.display_name()),
             subtitle: op
@@ -952,52 +1020,84 @@ impl WorkItemRow {
                 .clone()
                 .unwrap_or_else(|| op.contract_address.clone()),
             facet: facet.into(),
-            status_label: poidh_op_status_label(op.status).into(),
-            amount_display: Some(format!("{} ETH", op.value_eth)),
+            status_label: status_label.into(),
+            amount_display: Some(poidh_eth_display(&op.value_eth)),
             chain_id: Some(op.chain_id),
             needs_reconcile: needs_rec,
-            proposal_operation_id: (op.status == PoidhOpStatus::Prepared)
+            proposal_operation_id: (is_prepared && !expired && !epoch_drifted)
                 .then(|| "poidh.review_prepared_tx.v3".into()),
-            detail_notes: vec![
-                note("Contract", &op.contract_address),
-                note("Selector", &op.selector),
-                note(
-                    "Verified via Tor",
-                    pick(op.verified_via_tor, "Yes", "Direct HTTPS"),
-                ),
-                note("Intent Hash", &op.reviewed_intent_hash),
-            ],
+            detail_notes: notes,
             ..Self::base(WorkTabId::Poidh, op.op_id.clone())
         }
     }
 
     pub fn from_poidh_feed_item(item: &PoidhFeedItem) -> Self {
-        let facet = pick(item.is_voting, "Voting", "Open");
+        let (facet, status) = match (item.is_canceled, item.is_voting, item.in_progress) {
+            (true, _, _) => ("Closed", "Canceled"),
+            (_, true, _) => ("Voting", "Voting"),
+            (_, _, false) => ("Closed", "Completed"),
+            _ => ("Open", "Open"),
+        };
+        let title = item.title.trim();
+        let net = item.network.display_name();
+        let mut notes = vec![
+            note("Network", net),
+            note("On-Chain ID", item.on_chain_id.to_string()),
+            note(
+                "Type",
+                pick(item.is_multiplayer, "Open (Multiplayer)", "Solo"),
+            ),
+            note("Issuer", &item.issuer),
+        ];
+        if let Some(usd) = item.price_usd.filter(|p| p.is_finite() && *p >= 0.0) {
+            notes.push(note("USD Estimate", format!("${usd:.2}")));
+        }
+        notes.push(note(
+            "Claims",
+            pick(item.has_claims, "Has claims", "None yet"),
+        ));
+        if let Some(a) = nonblank(item.album.as_deref()) {
+            notes.push(note("Album", a));
+        }
         Self {
-            title: item.title.clone(),
-            subtitle: if item.description.is_empty() {
-                format!("{} · #{}", item.network.display_name(), item.id)
+            title: nonblank(Some(title)).unwrap_or_else(|| format!("{net} Bounty #{}", item.id)),
+            subtitle: if item.description.trim().is_empty() {
+                format!("{net} · #{}", item.id)
             } else {
                 item.description.clone()
             },
             identifier: item.url.clone(),
             facet: facet.into(),
-            status_label: facet.into(),
-            amount_display: Some(format!("{} ETH", item.amount_eth)),
+            status_label: status.into(),
+            amount_display: Some(poidh_eth_display(&item.amount_eth)),
             chain_id: Some(item.chain_id),
-            detail_notes: vec![
-                note("Network", item.network.display_name()),
-                note("On-Chain ID", item.on_chain_id.to_string()),
-                note(
-                    "Type",
-                    pick(item.is_multiplayer, "Open (Multiplayer)", "Solo"),
-                ),
-                note("Issuer", &item.issuer),
-            ],
+            detail_notes: notes,
             ..Self::base(
                 WorkTabId::Poidh,
                 format!("poidh-{}-{}", item.network.slug(), item.id),
             )
+        }
+    }
+
+    pub fn from_poidh_draft(draft: &PoidhLocalDraft) -> Self {
+        let net = draft.network.display_name();
+        let kind = pick(draft.is_open, "Open (Multiplayer)", "Solo");
+        Self {
+            title: nonblank(Some(draft.name.trim()))
+                .unwrap_or_else(|| format!("Untitled {net} Draft")),
+            subtitle: nonblank(Some(draft.description.trim()))
+                .unwrap_or_else(|| format!("{net} · {kind}")),
+            identifier: format!("draft:{}", draft.draft_id),
+            facet: "Drafts".into(),
+            status_label: "Local Draft".into(),
+            amount_display: Some(poidh_eth_display(&draft.amount_eth)),
+            chain_id: Some(draft.network.chain_id()),
+            detail_notes: vec![
+                note("Network", net),
+                note("Type", kind),
+                note("Updated", &draft.updated_at_utc),
+            ],
+            ..Self::base(WorkTabId::Poidh, format!("poidh-draft-{}", draft.draft_id))
         }
     }
 

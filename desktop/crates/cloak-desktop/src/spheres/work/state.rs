@@ -1587,6 +1587,9 @@ impl WorkWorkbenchView {
             self.darkbloom.on_posture_change(s, down, drift);
             if s.service_generation != lp.service_generation {
                 self.local.bio_viewer.cancel_in_flight();
+                self.local.poidh = LiveLoadState::NotLoaded;
+                self.local.poidh_feed = LiveLoadState::NotLoaded;
+                self.local.poidh_note = None;
             }
             if s.locked {
                 self.live_dots.clear();
@@ -1617,8 +1620,9 @@ impl WorkWorkbenchView {
                 self.arkhai.route = None;
                 self.local.poidh_feed = LiveLoadState::NotLoaded;
                 self.local.imd_live = LiveLoadState::NotLoaded;
-                self.sync_tab_rows(WorkTabId::Poidh, cx);
                 if s.locked {
+                    self.local.poidh = LiveLoadState::NotLoaded;
+                    self.local.poidh_note = None;
                     self.proposal_drawer = None;
                     self.local.bio_preview = None;
                     self.local.bio_viewer.on_lock();
@@ -1680,6 +1684,12 @@ impl WorkWorkbenchView {
             d.revalidate(Self::live_posture(s, self.fetch_token.revision));
         }
         self.last_posture = posture;
+        if down
+            || s.policy_epoch != lp.policy_epoch
+            || s.service_generation != lp.service_generation
+        {
+            self.sync_tab_rows(WorkTabId::Poidh, cx);
+        }
         true
     }
 
@@ -1818,7 +1828,17 @@ impl WorkWorkbenchView {
             }
             WorkTabId::Poidh => {
                 if let Some(local) = self.local.poidh.loaded() {
-                    rows.extend(local.ops.iter().map(Row::from_poidh_op));
+                    let now = chrono::Utc::now();
+                    let live_epoch = Some(self.last_posture.policy_epoch)
+                        .filter(|&e| e > 0)
+                        .or_else(|| local.wallet.as_ref().and_then(|w| w.live_policy_epoch));
+                    rows.extend(
+                        local
+                            .ops
+                            .iter()
+                            .map(|op| Row::from_poidh_op(op, now, live_epoch)),
+                    );
+                    rows.extend(local.drafts.iter().map(Row::from_poidh_draft));
                 }
                 if let Some(feed) = self.local.poidh_feed.loaded() {
                     rows.extend(feed.items.iter().map(Row::from_poidh_feed_item));
@@ -3881,8 +3901,11 @@ impl WorkWorkbenchView {
                 .then(|| poidh_pinning_status(dir));
             let wallet =
                 check_non_symlink_file(dir, "poidh/wallet.seal")?.then(|| poidh_wallet_status(dir));
-            let ops: Vec<PoidhOpRecord> = read_json_or_default(dir, "poidh/ops.json", 4)?;
-            let drafts: Vec<PoidhLocalDraft> = read_json_or_default(dir, "poidh/drafts.json", 1)?;
+            let mut ops: Vec<PoidhOpRecord> = read_json_or_default(dir, "poidh/ops.json", 4)?;
+            let mut drafts: Vec<PoidhLocalDraft> =
+                read_json_or_default(dir, "poidh/drafts.json", 1)?;
+            ops.reverse();
+            drafts.reverse();
             let on = human_plural(ops.len(), "op", "ops");
             let dn = human_plural(drafts.len(), "draft", "drafts");
             let ro = PoidhLocalReadout {
@@ -3912,18 +3935,19 @@ impl WorkWorkbenchView {
             );
         }
         const HTTPS: &str = "https://poidh.xyz/";
+        const BARE: &str = "poidh.xyz/";
         let low = raw.to_ascii_lowercase();
-        let is_link = [HTTPS, "http://poidh.xyz/", "poidh.xyz/"]
+        let is_link = [HTTPS, "http://poidh.xyz/", BARE]
             .iter()
             .any(|p| low.starts_with(p));
         let parsed = if is_link {
-            let mut norm = raw.to_owned();
-            if let Some(prefix) = norm
-                .get_mut(..HTTPS.len())
-                .filter(|p| p.eq_ignore_ascii_case(HTTPS))
-            {
-                prefix.make_ascii_lowercase();
-            }
+            let norm = if low.starts_with(HTTPS) {
+                format!("{HTTPS}{}", &raw[HTTPS.len()..])
+            } else if low.starts_with(BARE) {
+                format!("{HTTPS}{}", &raw[BARE.len()..])
+            } else {
+                raw.to_owned()
+            };
             PoidhCanonicalId::parse_link(&norm).map(|id| {
                 let net = id.network.display_name();
                 format!(
@@ -3933,8 +3957,9 @@ impl WorkWorkbenchView {
             })
         } else {
             validate_proof_url(raw).map(|r| {
+                let sep = pick(r.warnings.is_empty(), "", " ");
                 format!(
-                    "Proof URI valid ({}): {} {}",
+                    "Proof URI valid ({}): {}{sep}{}",
                     r.scheme,
                     r.normalized_url,
                     r.warnings.join(" ")

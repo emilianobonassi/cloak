@@ -748,6 +748,20 @@ impl WorkWorkbenchView {
             cx,
         );
         let Some(ro) = self.local.poidh.loaded() else {
+            let eg_detail = eg.reason.clone().unwrap_or_else(|| {
+                pick(
+                    eg.use_tor,
+                    "Allowed over Tor SOCKS5.",
+                    "Allowed over Direct HTTPS.",
+                )
+                .into()
+            });
+            let eg_kv = kv_sub(
+                "Feed Egress Posture",
+                eg_detail,
+                pick(eg.allowed, "Allowed", "Blocked"),
+                cx,
+            );
             return snapshot_prompt(
                 top,
                 &self.local.poidh,
@@ -756,7 +770,7 @@ impl WorkWorkbenchView {
                     "POIDH Local State Not Loaded",
                     "Inspect pinned v3 contracts (Ethereum, Base, Arbitrum), local ops, drafts, and IPFS pinning.",
                 ),
-                (None, None),
+                (None, Some(eg_kv)),
                 Self::load_poidh_state,
                 cx,
             );
@@ -767,15 +781,25 @@ impl WorkWorkbenchView {
             .map(|c| format!("{} ({})", c.display_name, c.chain_id))
             .collect::<Vec<_>>()
             .join(", ");
-        let feed_s = match &self.local.poidh_feed {
-            LiveLoadState::NotLoaded => {
-                "Not fetched yet — click Fetch Live Feed when Cloud is allowed.".into()
+        let why = eg
+            .reason
+            .as_deref()
+            .unwrap_or("Blocked by privacy posture.");
+        let badge = load_badge(&self.local.poidh_feed, |f| f.items.is_empty());
+        let (feed_s, feed_badge) = match &self.local.poidh_feed {
+            LiveLoadState::NotLoaded if s.locked => {
+                ("Unlock Cloak to fetch live bounties.".into(), "Locked")
             }
-            LiveLoadState::Error { reason } => format!("Feed error: {reason}"),
+            LiveLoadState::NotLoaded if !eg.allowed => (why.to_owned(), "Blocked"),
+            LiveLoadState::NotLoaded => ("Not fetched yet — click Fetch Live Feed.".into(), badge),
+            LiveLoadState::Error { reason } => (format!("Feed error: {reason}"), badge),
             LiveLoadState::Loaded(f) => {
                 let n = human_plural(f.items.len(), "v3 bounty", "v3 bounties");
                 let vt = pick(f.verified_via_tor, "Yes", "Direct HTTPS");
-                format!("{n} loaded ({} scanned, via Tor: {vt}).", f.total_scanned)
+                (
+                    format!("{n} loaded ({} scanned, via Tor: {vt}).", f.total_scanned),
+                    badge,
+                )
             }
         };
         let tor_l = pick(self.local.poidh_via_tor, "Feed: Tor", "Feed: Direct HTTPS");
@@ -797,23 +821,49 @@ impl WorkWorkbenchView {
             ),
             cx,
         );
-        let w_ok = ro.wallet.as_ref().is_some_and(|w| w.configured);
-        let w_addr = ro
-            .wallet
-            .as_ref()
-            .and_then(|w| w.wallet_address.clone())
-            .unwrap_or_else(|| "Zero-write check".into());
-        let pin_s = ro.pinning.as_ref().map_or_else(
-            || "No pinning configuration saved.".into(),
-            |x| {
-                let prov = match x.provider {
-                    Some(PoidhPinningProvider::PinataJwt) => "Pinata (JWT)",
-                    Some(PoidhPinningProvider::LocalKubo) => "Local Kubo",
-                    None => "None",
-                };
-                format!("Provider: {prov} · configured: {}", x.configured)
-            },
-        );
+        let (wallet_badge, wallet_detail) = match &ro.wallet {
+            Some(w) if w.configured => (
+                "Configured",
+                w.wallet_address
+                    .clone()
+                    .unwrap_or_else(|| "Address unavailable".into()),
+            ),
+            Some(w) if w.key_stored_in_vault => {
+                ("Locked", "wallet.seal present (could not unlock)".into())
+            }
+            _ => ("Not created", "No wallet.seal (zero-write check)".into()),
+        };
+        let (pin_s, pin_badge) = match &ro.pinning {
+            None => ("No pinning configuration saved.".into(), "Not configured"),
+            Some(x) if !x.configured => {
+                ("pinning.seal present (could not unlock).".into(), "Locked")
+            }
+            Some(x) => {
+                let ep = x
+                    .endpoint_display
+                    .as_ref()
+                    .map(|ep| format!(" · {ep}"))
+                    .unwrap_or_default();
+                match x.provider {
+                    Some(PoidhPinningProvider::PinataJwt) if eg.allowed => {
+                        (format!("Pinata (JWT){ep}"), "Configured")
+                    }
+                    Some(PoidhPinningProvider::PinataJwt) => {
+                        (format!("Pinata (JWT){ep} · paused: {why}"), "Paused")
+                    }
+                    Some(PoidhPinningProvider::LocalKubo) if self.is_network_allowed(s) => {
+                        (format!("Local Kubo{ep}"), "Configured (Local)")
+                    }
+                    Some(PoidhPinningProvider::LocalKubo) => (
+                        format!(
+                            "Local Kubo{ep} · paused: requires Cloud allowed with Offline Session off."
+                        ),
+                        "Paused",
+                    ),
+                    None => (format!("Unknown provider{ep}"), "Configured"),
+                }
+            }
+        };
         let s1_s = s1.reason.clone().unwrap_or_else(|| {
             "Routing strictly through Tor SOCKS5 (zero clearnet fallback).".into()
         });
@@ -821,24 +871,11 @@ impl WorkWorkbenchView {
         let m = [
             count_metric("Pinned v3 Chains", ro.registry.len(), chains),
             ("Local Ops & Drafts", ops_v, "ops.json · drafts.json".into()),
-            (
-                "Dedicated Wallet",
-                pick(w_ok, "Configured", "Not created").into(),
-                w_addr,
-            ),
+            ("Dedicated Wallet", wallet_badge.into(), wallet_detail),
         ];
-        let p_ok = ro.pinning.as_ref().is_some_and(|x| x.configured);
         let kvs = [
-            (
-                "Live Bounty Feed",
-                feed_s,
-                load_badge(&self.local.poidh_feed, |f| f.items.is_empty()),
-            ),
-            (
-                "IPFS Proof Pinning",
-                pin_s,
-                pick(p_ok, "Configured", "Not configured"),
-            ),
+            ("Live Bounty Feed", feed_s, feed_badge),
+            ("IPFS Proof Pinning", pin_s, pin_badge),
             (
                 "Tor Step-1 Egress Policy",
                 s1_s,
