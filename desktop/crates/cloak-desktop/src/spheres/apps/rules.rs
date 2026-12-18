@@ -1243,6 +1243,7 @@ impl WorkspaceWindow {
         };
         v_scroll("apps-rules-scroll")
             .child(hero)
+            .child(self.render_connected_apps_share_card(cx))
             .child(section_sub(
                 "Hermes Agent · Migration & Remote MCP",
                 "Comment-preserving config.yaml wiring, $0 local auxiliary split, and bounded \
@@ -1287,7 +1288,6 @@ impl WorkspaceWindow {
             ))
             .children(store_notice(&ui.firewall_policy_error, cx))
             .child(self.render_firewall_and_neural_pii_group(ui, stamp, can_mutate, cx))
-            .child(self.render_connected_apps_share_card(cx))
     }
 
     fn render_hermes_card(

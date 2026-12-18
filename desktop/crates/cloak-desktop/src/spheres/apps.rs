@@ -24,9 +24,9 @@ use cloak_core::storage;
 use cloak_desktop_service::{DispatchFaultInjector, PresenceEvidence};
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{
-    BreakUiMode, Btn, LucideIcon, act_btn, btn, card_box, dev_preview_banner, end_truncate,
-    icon_choice_btn, middle_truncate, notice_banner, pick, quiet_value, section_heading_sm,
-    section_heading_xs, v_ghost, window_mount_hook, wrap_bar,
+    BreakUiMode, Btn, act_btn, btn, card_box, dev_preview_banner, end_truncate, middle_truncate,
+    notice_banner, pick, quiet_value, section_heading_sm, section_heading_xs, section_picker,
+    v_ghost, window_mount_hook,
 };
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
@@ -568,7 +568,12 @@ impl WorkspaceWindow {
         .detach();
     }
 
-    pub(crate) fn render_apps_and_review(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_apps_and_review(
+        &self,
+        window: &mut Window,
+        pane_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let sess = self.session.read(cx).clone();
         let door_port = effective_door_port(self.host_readonly.read(cx).host.door_port);
         let items = self.inbox.read(cx).items.clone();
@@ -608,6 +613,82 @@ impl WorkspaceWindow {
         let banner = |content: Div| div().px_3().pt_2().child(content);
         let mode = self.break_ui_mode(cx);
 
+        let has_inbox = !items.is_empty() || sess.last_notice.is_some() || sess.locked;
+        let compact = pane_width < px(720.).max(window.rem_size() * 48.);
+        // A compact inbox takes the place of the current page. Keep the wide rail preference separate.
+        let drawer = (compact && has_inbox && self.active_review.is_none()).then(|| {
+            let nav = self.latest_routed_destination(cx).map_or(0, |(seq, _)| seq);
+            window.use_keyed_state(("apps-compact-inbox", nav), cx, |_, _| false)
+        });
+        let inbox_open = if compact {
+            drawer.as_ref().is_some_and(|open| *open.read(cx))
+        } else {
+            has_inbox && !ui.inbox_rail_collapsed
+        };
+        let inbox_only = compact && inbox_open;
+        let toggle = has_inbox && (!compact || drawer.is_some());
+        let button_space = if toggle {
+            window.rem_size() * 8.
+        } else {
+            px(0.)
+        };
+        let tabs = AppsSubTab::ALL
+            .into_iter()
+            .map(|(tab, id, label)| (tab, id, label.into(), None));
+        let close_drawer = drawer.clone();
+        let sections = section_picker(
+            tabs,
+            (!inbox_only && self.active_review.is_none()).then_some(ui.active_tab),
+            pane_width - px(32.) - button_space,
+            window,
+            cx,
+            cx.listener(move |this, tab: &AppsSubTab, window, cx| {
+                if let Some(open) = &close_drawer {
+                    open.update(cx, |open, _| *open = false);
+                }
+                this.select_apps_tab(*tab, window, cx);
+                window.focus(&this.window_focus, cx);
+            }),
+        );
+        let subtab_bar = h_flex()
+            .id("apps-subtab-bar")
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px(px(16.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(sections)
+            .when(toggle, |row| {
+                let label = if inbox_open {
+                    "Hide Inbox".into()
+                } else {
+                    format!("Inbox ({})", items.len())
+                };
+                row.child(
+                    act_btn(
+                        "apps-toggle-inbox-rail",
+                        label,
+                        Btn::Ghost,
+                        cx.listener(move |this, _, _, cx| {
+                            if let Some(open) = &drawer {
+                                open.update(cx, |open, _| *open = !*open);
+                                cx.notify();
+                            } else {
+                                this.update_apps_ui(cx, |st| {
+                                    st.inbox_rail_collapsed = !st.inbox_rail_collapsed
+                                });
+                            }
+                        }),
+                    )
+                    .aria_expanded(inbox_open),
+                )
+            });
+
         v_flex()
             .id("apps-agent-home-surface")
             .size_full()
@@ -626,7 +707,7 @@ impl WorkspaceWindow {
                     }
                 });
             }))
-            .child(self.render_apps_subtab_bar(&ui, items.len(), door_port, cx))
+            .child(subtab_bar)
             .when(mode != BreakUiMode::Normal, |el| {
                 el.child(banner(dev_preview_banner(
                     mode,
@@ -644,17 +725,17 @@ impl WorkspaceWindow {
                     .min_h_0()
                     .w_full()
                     .min_w_0()
-                    .p_3()
-                    .gap_3()
+                    .px(px(if compact { 10. } else { 16. }))
+                    .py(px(10.))
+                    .gap(px(12.))
                     .items_start()
-                    .flex_wrap()
-                    .overflow_y_scroll()
-                    .when(!ui.inbox_rail_collapsed, |el| {
-                        el.child(self.render_apps_inbox_rail(&sess, items, cx))
+                    .when(inbox_open, |el| {
+                        el.child(self.render_apps_inbox_rail(&sess, items, cx)
+                            .when_else(compact, |col| col.w_full(), |col| col.w(px(196.))))
                     })
-                    .child({
-                        let panel = div().flex_1().min_w(px(280.)).max_w_full().h_full();
-                        if let Some(review) = &self.active_review {
+                    .when(!inbox_only, |el| {
+                        let panel = div().flex_1().min_w_0().h_full();
+                        el.child(if let Some(review) = &self.active_review {
                             panel.child(self.render_wallet_review(
                                 review, sess.display_locale, sess.os_auth_in_progress, cx,
                             ))
@@ -669,73 +750,9 @@ impl WorkspaceWindow {
                                 AppsSubTab::LiveActivity => panel.child(self.render_live_activity_tab(&ui, door_port, cx)),
                                 AppsSubTab::Permissions => panel.child(self.render_permissions_tab(&ui, stamp, cx)),
                             }
-                        }
+                        })
                     }),
             )
-    }
-
-    fn render_apps_subtab_bar(
-        &self,
-        ui: &AppsUiState,
-        inbox_count: usize,
-        door_port: u16,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let controls = || h_flex().gap_2().items_center().flex_wrap();
-        wrap_bar()
-            .id("apps-subtab-bar")
-            .px_3()
-            .py_2()
-            .justify_between()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                controls()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .p(px(2.))
-                            .rounded(px(8.))
-                            .bg(cx.theme().secondary)
-                            .border_1()
-                            .border_color(cx.theme().border)
-                            .flex_wrap()
-                            .children(AppsSubTab::ALL.into_iter().map(|(tab, id, label)| {
-                                let active = ui.active_tab == tab && self.active_review.is_none();
-                                let icon = match tab {
-                                    AppsSubTab::AppsAndRules => LucideIcon::Cable,
-                                    AppsSubTab::AgentHome => LucideIcon::Bot,
-                                    AppsSubTab::LiveActivity => LucideIcon::Activity,
-                                    AppsSubTab::Permissions => LucideIcon::KeyRound,
-                                };
-                                icon_choice_btn(
-                                    id,
-                                    icon,
-                                    label,
-                                    active,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.select_apps_tab(tab, window, cx);
-                                    }),
-                                )
-                            })),
-                    )
-                    .child(act_btn(
-                        "apps-toggle-inbox-rail",
-                        if ui.inbox_rail_collapsed {
-                            format!("Show Inbox ({inbox_count})")
-                        } else {
-                            "Hide Inbox".to_owned()
-                        },
-                        Btn::Ghost,
-                        cx.listener(|this, _, _, cx| {
-                            this.update_apps_ui(cx, |st| {
-                                st.inbox_rail_collapsed = !st.inbox_rail_collapsed;
-                            });
-                        }),
-                    )),
-            )
-            .child(controls().child(quiet_value(format!("127.0.0.1:{door_port}"), cx)))
     }
 
     fn select_apps_tab(&mut self, tab: AppsSubTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -784,11 +801,13 @@ impl WorkspaceWindow {
         sess: &crate::state::AppSession,
         items: Vec<wallet_clear_sign_core::InboxProposalRef>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let metadata = |text: String| quiet_value(text, cx);
         v_flex()
             .id("agent-home-inbox-column")
-            .w(px(210.))
+            .min_w_0()
+            .max_h_full()
+            .overflow_y_scroll()
             .max_w_full()
             .flex_shrink_0()
             .gap_2()

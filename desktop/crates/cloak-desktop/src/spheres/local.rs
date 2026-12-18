@@ -27,12 +27,12 @@ use crate::spheres::local::registry::{
 };
 use crate::spheres::local::state::StudioToolTab;
 use crate::state::LocalSubTab;
-use crate::workspace::WorkspaceWindow;
+use crate::workspace::{LayoutTier, WorkspaceWindow};
 use cloak_platform::chrome::{CloakDestination, LocalSubRoute};
 use cloak_preferences::PreferenceStatus;
 use cloak_ui_kit::{
-    BreakUiMode, NoticeTone, SHOW_BREAK_UI, agent_details_strip, icon_choice_btn, notice_banner,
-    pick, quiet_value, v_choice, v_ghost, v_toggle, window_mount_hook,
+    BreakUiMode, NoticeTone, SHOW_BREAK_UI, agent_details_strip, notice_banner, pick, quiet_value,
+    section_picker, v_ghost, v_toggle, window_mount_hook,
 };
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -117,6 +117,7 @@ impl WorkspaceWindow {
     pub(crate) fn render_local_sphere_with_tabs(
         &self,
         window: &Window,
+        pane_width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.ensure_local_session_policy_observer(cx);
@@ -153,7 +154,7 @@ impl WorkspaceWindow {
         let (
             active_page,
             notice,
-            narrow_320,
+            preview_320,
             show_spec,
             inbox_n,
             aborted_model,
@@ -198,7 +199,7 @@ impl WorkspaceWindow {
             (
                 st.active_page,
                 st.status_notice.clone(),
-                st.narrow_320_preview || window.viewport_size().width < px(640.),
+                st.narrow_320_preview,
                 st.show_agent_details,
                 inbox_n,
                 aborted,
@@ -222,66 +223,72 @@ impl WorkspaceWindow {
         let active_spec = page_spec(active_page);
         let active_pillar = pillar_spec(active_spec.pillar);
         let attention = pending_prefs + inbox_n;
-        let nav_bar = |id: &'static str, py_dense: bool, cx: &App| {
-            let b = h_flex()
+        let bar = |id: &'static str, pad, cx: &App| {
+            h_flex()
                 .id(id)
                 .w_full()
                 .min_w_0()
-                .px_3()
-                .gap_1p5()
-                .flex_wrap()
+                .flex_shrink_0()
+                .px(px(16.))
+                .py(px(pad))
                 .border_b_1()
-                .border_color(cx.theme().border);
-            if py_dense {
-                b.py_1p5().bg(cx.theme().secondary)
-            } else {
-                b.py_2()
-            }
+                .border_color(cx.theme().border)
         };
+        let width = if preview_320 {
+            pane_width.min(px(320.))
+        } else {
+            pane_width
+        };
+        let narrow_320 = LayoutTier::from_viewport(width, window.rem_size()).is_compact();
+        let tabs = LOCAL_PILLARS.iter().map(|pillar| {
+            let label = if pillar.id == LocalPillar::InboxProfile && attention > 0 {
+                format!("{} ({attention})", pillar.label).into()
+            } else {
+                pillar.label.into()
+            };
+            (pillar.id, pillar.element_id, label, Some(pillar.icon))
+        });
+        let sections = section_picker(
+            tabs,
+            Some(active_pillar.id),
+            width - px(32.),
+            window,
+            cx,
+            cx.listener(|this, pillar: &LocalPillar, window, cx| {
+                window.focus(&this.window_focus, cx);
+                this.navigate_local_page(pillar_spec(*pillar).default_page, cx);
+            }),
+        );
 
         let win_hook_id = self.window_id.clone();
 
         v_flex()
             .id("local-sphere-root")
             .size_full()
+            .when(preview_320, |el| {
+                el.w(width).border_r_1().border_color(cx.theme().border)
+            })
             .min_w_0()
             .child(window_mount_hook(move |window, cx| {
                 ensure_local_default_eviction(&win_hook_id, window, cx);
             }))
-            .child(
-                nav_bar("local-pillar-bar", false, cx).children(LOCAL_PILLARS.iter().map(
-                    |pillar| {
-                        let target = pillar.default_page;
-                        let label = if pillar.id == LocalPillar::InboxProfile && attention > 0 {
-                            format!("{} ({attention})", pillar.label)
-                        } else {
-                            pillar.label.to_owned()
-                        };
-                        icon_choice_btn(
-                            pillar.element_id,
-                            pillar.icon,
-                            label,
-                            pillar.id == active_pillar.id,
-                            cx.listener(move |this, _, _, cx| {
-                                this.navigate_local_page(target, cx);
-                            }),
-                        )
-                    },
-                )),
-            )
+            .child(bar("local-pillar-bar", 8., cx).child(sections))
             .when(active_pillar.pages.len() > 1, |el| {
-                el.child(nav_bar("local-subpage-bar", true, cx).children(
-                    active_pillar.pages.iter().copied().map(|pg| {
-                        let spec = page_spec(pg);
-                        v_choice(
-                            spec.element_id,
-                            spec.title,
-                            pg == active_page,
-                            move |t, cx| t.navigate_local_page(pg, cx),
-                            cx,
-                        )
+                let pages = active_pillar.pages.iter().map(|pg| {
+                    let spec = page_spec(*pg);
+                    (*pg, spec.element_id, spec.title.into(), None)
+                });
+                el.child(bar("local-subpage-bar", 7., cx).child(section_picker(
+                    pages,
+                    Some(active_page),
+                    width - px(32.),
+                    window,
+                    cx,
+                    cx.listener(|this, page: &LocalPage, window, cx| {
+                        window.focus(&this.window_focus, cx);
+                        this.navigate_local_page(*page, cx)
                     }),
-                ))
+                )))
             })
             .when(show_spec, |el| {
                 let spec_md = active_spec.agent_details.markdown_summary();
@@ -322,20 +329,12 @@ impl WorkspaceWindow {
                 )
             })
             .child(
-                div().flex_1().min_h_0().min_w_0().overflow_hidden().child(
-                    div()
-                        .h_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .map(|el| {
-                            if narrow_320 {
-                                el.w(px(320.)).border_r_1().border_color(cx.theme().border)
-                            } else {
-                                el.w_full()
-                            }
-                        })
-                        .child(self.render_local_active_page(active_page, narrow_320, cx)),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(self.render_local_active_page(active_page, narrow_320, cx)),
             )
     }
 

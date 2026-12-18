@@ -698,7 +698,13 @@ impl WorkspaceWindow {
                     })
             });
         let installed_short = identity.display_version();
+        let manual_updates = cfg!(target_os = "linux");
         let (update_title, upd_status_line, upd_controls) = match &upd_snap.state {
+            _ if manual_updates => (
+                "Cloak Updates".to_owned(),
+                "Install Linux updates manually.".to_owned(),
+                row_wrap(),
+            ),
             UpdaterState::Idle => {
                 let (title, detail) = if sess.offline_session_enforced {
                     (
@@ -962,7 +968,7 @@ impl WorkspaceWindow {
                 .flex_wrap()
                 .child(squircle_icon(LucideIcon::Download, 0x8295a9, 0x415169, 38.))
                 .child(update_summary)
-                .child(upd_controls)
+                .when(!manual_updates, |r| r.child(upd_controls))
                 .into_any_element(),
             Button::new("settings-release-page")
                 .ghost()
@@ -989,69 +995,72 @@ impl WorkspaceWindow {
                         .items_center()
                         .text_color(cx.theme().link)
                         .child(lucide_icon(LucideIcon::ExternalLink, 12.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(10.))
-                                .child(RELEASES_PAGE_URL),
-                        ),
+                        .child(div().min_w_0().truncate().text_size(px(10.)).child(
+                            if manual_updates {
+                                "View GitHub Releases"
+                            } else {
+                                RELEASES_PAGE_URL
+                            },
+                        )),
                 )
                 .into_any_element(),
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .gap_2()
-                .flex_wrap()
-                .px(px(10.))
-                .py(px(8.))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(1.))
-                        .child(div().text_size(px(13.)).child("Update Channel"))
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(cx.theme().muted_foreground)
-                                .child(if channel == UpdateChannel::Stable {
-                                    "Releases for everyone."
-                                } else {
-                                    "Early access to upcoming releases."
-                                }),
-                        ),
-                )
-                .child(channel_menu)
-                .child(info_button(
-                    "settings-channel", "Update Channels",
-                    if channel == UpdateChannel::Stable {
-                        "Checks the public release feed. Switching back to Stable keeps your installed version until a newer public update is available."
-                    } else {
-                        "Checks a separate feed for beta releases. You can switch back to Stable at any time."
-                    }, cx,
-                ))
-                .into_any_element(),
-            info_row(
-                "settings-auto-updates",
-                "Check automatically",
-                "Check for signed releases when the current connection allows it.",
-                self.pref_switch(
+        ];
+        if !manual_updates {
+            let help = if channel == UpdateChannel::Stable {
+                "Checks the public release feed. Switching back to Stable keeps your installed \
+                 version until a newer public update is available."
+            } else {
+                "Checks a separate feed for beta releases. You can switch back to Stable at any time."
+            };
+            update_rows.extend([
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(div().text_size(px(13.)).child("Update Channel"))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(if channel == UpdateChannel::Stable {
+                                        "Releases for everyone."
+                                    } else {
+                                        "Early access to upcoming releases."
+                                    }),
+                            ),
+                    )
+                    .child(channel_menu)
+                    .child(info_button("settings-channel", "Update Channels", help, cx))
+                    .into_any_element(),
+                info_row(
                     "settings-auto-updates",
-                    gate.auto_check_effective,
-                    !gate.check_allowed || disabled,
                     "Check automatically",
-                    |p, v| p.auto_check_updates = v,
+                    "Check for signed releases when the current connection allows it.",
+                    self.pref_switch(
+                        "settings-auto-updates",
+                        gate.auto_check_effective,
+                        !gate.check_allowed || disabled,
+                        "Check automatically",
+                        |p, v| p.auto_check_updates = v,
+                        cx,
+                    ),
                     cx,
                 ),
-                cx,
-            ),
-        ];
-        if let Some(notice) = upd_snap.status_notice
-            && notice != upd_status_line
-        {
-            update_rows.push(text_note_row("settings-updater-notice", notice, true, cx));
+            ]);
+            if let Some(notice) = upd_snap.status_notice
+                && notice != upd_status_line
+            {
+                update_rows.push(text_note_row("settings-updater-notice", notice, true, cx));
+            }
         }
         let mut host_rows = vec![
             wide_row(

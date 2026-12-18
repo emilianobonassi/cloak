@@ -539,7 +539,9 @@ impl SavedWork {
         edit.text = text.to_string();
         if !edit.conflict && self.debounce.is_none() && self.writing.is_none() {
             self.debounce = Some(cx.spawn_in(w, async move |weak, cx| {
-                smol::Timer::after(Duration::from_millis(350)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
                 let _ = weak.update_in(cx, |editor, w, cx| editor.write_next(w, cx));
             }));
         }
@@ -2097,7 +2099,9 @@ fn settle(service: DesktopService, discard: Option<Rc<Unwritten>>, cx: &mut App)
             }
             if targets.is_empty() {
                 // Let the editors finish their asynchronous writes.
-                smol::Timer::after(Duration::from_millis(20)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
             } else {
                 let svc = service.clone();
                 let results = cx

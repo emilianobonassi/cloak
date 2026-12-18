@@ -224,6 +224,114 @@ pub fn horizontal_scroll(strip: Stateful<Div>) -> Stateful<Div> {
         })
 }
 
+/// Match the release's wide segments, tighter segments and finally a menu.
+pub fn section_picker<T: Copy + Eq + 'static>(
+    tabs: impl IntoIterator<Item = (T, &'static str, SharedString, Option<LucideIcon>)>,
+    selected: Option<T>,
+    width: Pixels,
+    window: &Window,
+    cx: &App,
+    select: impl Fn(&T, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+    let select = std::rc::Rc::new(select);
+    let tabs: Vec<_> = tabs.into_iter().collect();
+    let size = window.rem_size() * (12. / 14.);
+    let mut style = window.text_style();
+    style.font_weight = FontWeight::SEMIBOLD;
+    let labels = tabs.iter().fold(px(8.), |total, (_, _, text, _)| {
+        let line =
+            window
+                .text_system()
+                .shape_line(text.clone(), size, &[style.to_run(text.len())], None);
+        total + line.width.ceil() + px(2.)
+    });
+    let Some(padding) = [10., 6.]
+        .into_iter()
+        .find(|pad| labels + px(2. * pad * tabs.len() as f32) <= width)
+    else {
+        let (id, label) = tabs
+            .iter()
+            .find(|(tab, ..)| Some(*tab) == selected)
+            .map_or(("section-menu", "Sections".into()), |(_, id, label, _)| {
+                (*id, label.clone())
+            });
+        return Button::new(id)
+            .small()
+            .max_w_full()
+            .label(label)
+            .child(lucide_icon(LucideIcon::ChevronsUpDown, 12.))
+            .dropdown_menu(move |menu, _, _| {
+                tabs.iter().fold(menu, |menu, (tab, _, label, icon)| {
+                    let tab = *tab;
+                    let select = select.clone();
+                    menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .when_some(icon.filter(|_| Some(tab) != selected), |item, icon| {
+                                item.icon(lucide_icon(icon, 14.))
+                            })
+                            .checked(Some(tab) == selected)
+                            .on_click(move |_, window, cx| {
+                                if Some(tab) != selected {
+                                    select(&tab, window, cx)
+                                }
+                            }),
+                    )
+                })
+            })
+            .into_any_element();
+    };
+    let fg = cx.theme().foreground;
+    let dark = cx.theme().is_dark();
+    h_flex()
+        .p(px(3.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(fg.opacity(0.055))
+        .border(px(0.5))
+        .border_color(fg.opacity(0.08))
+        .children(tabs.into_iter().map(|(tab, id, label, _)| {
+            let active = Some(tab) == selected;
+            let select = select.clone();
+            Button::new(id)
+                .ghost()
+                .rounded(px(6.))
+                .h(size + px(12.))
+                .px(px(padding))
+                .min_w_0()
+                .aria_selected(active)
+                .accessibility_label(label.clone())
+                .when(active, |b| {
+                    b.bg(if dark {
+                        white().opacity(0.14)
+                    } else {
+                        cx.theme().background
+                    })
+                    .border(px(0.5))
+                    .border_color(fg.opacity(if dark { 0.18 } else { 0.10 }))
+                    .shadow_sm()
+                })
+                .child(
+                    div()
+                        .text_size(size)
+                        .whitespace_nowrap()
+                        .text_color(if active { fg } else { fg.opacity(0.65) })
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .child(label),
+                )
+                .on_click(move |_, window, cx| {
+                    if !active {
+                        select(&tab, window, cx)
+                    }
+                })
+        }))
+        .into_any_element()
+}
+
 /// Fit whole columns to the content pane. A partial final row keeps the same tracks.
 #[derive(IntoElement)]
 pub struct GalleryGrid {
@@ -385,7 +493,7 @@ pub fn section_header(
 
 /// Renders a clean Apple Settings grouped container (`10px` radius, hairline border, vertical rows).
 pub fn settings_group(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
-    rounded_surface(id, cx).overflow_hidden()
+    rounded_surface(id, cx).flex_shrink_0().overflow_hidden()
 }
 
 /// Renders an inset hairline divider between rows inside `settings_group`.

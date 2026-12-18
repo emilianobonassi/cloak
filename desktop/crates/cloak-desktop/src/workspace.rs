@@ -65,6 +65,15 @@ impl LayoutTier {
         }
     }
 
+    fn rail_width(self, compact: bool) -> f32 {
+        match self {
+            Self::Compact => 184.,
+            Self::Medium => 56.,
+            Self::Wide if compact => 64.,
+            Self::Wide => 72.,
+        }
+    }
+
     pub(crate) fn is_compact(self) -> bool {
         self == Self::Compact
     }
@@ -2072,7 +2081,9 @@ impl WorkspaceWindow {
     fn render_sidebar(
         &self,
         door: &DoorGatewaySnapshot,
-        layout_tier: LayoutTier,
+        layout: LayoutTier,
+        compact: bool,
+        rail_w: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         const TOP_SPHERES: &[CloakSphere] = &[
@@ -2087,23 +2098,11 @@ impl WorkspaceWindow {
         let pending = self.inbox.read(cx).pending_count();
         let sess = self.session.read(cx).clone();
         let hidden = self.settings_hidden_spheres(cx);
-        let compact = self.settings_pane_density_compact(cx);
         let show_agent_tooltips = !sess.locked && self.settings_show_agent_tooltips(cx);
         let door_port = door.bound_port.unwrap_or(door.configured_port);
         let paranoid_endpoint = format!("http://127.0.0.1:{door_port}/v1/cloak/paranoid/status");
-        let layout = if self.rail_peek_open {
-            LayoutTier::Compact
-        } else {
-            layout_tier
-        };
         let icon_only = layout == LayoutTier::Medium;
         let vertical = layout == LayoutTier::Wide;
-        let rail_w = match layout {
-            LayoutTier::Compact => 184.,
-            LayoutTier::Medium => 56.,
-            LayoutTier::Wide if compact => 64.,
-            LayoutTier::Wide => 72.,
-        };
         let dark = cx.theme().is_dark();
         let orange = rgb(NoticeTone::SecurityOrange.border_hex(dark)).into();
         let green = rgb(NoticeTone::LiveGreen.border_hex(dark)).into();
@@ -2209,8 +2208,7 @@ impl WorkspaceWindow {
 
         v_flex()
             .id("cloak-sphere-rail")
-            .w(px(rail_w))
-            .when(!vertical, |rail| rail.min_w(rems(rail_w / 16.)))
+            .w(rail_w)
             .max_w_full()
             .when(self.rail_peek_open, |rail| {
                 rail.absolute().top_0().left_0().occlude()
@@ -3088,6 +3086,10 @@ impl WorkspaceWindow {
                             .font_semibold()
                             .child(if self.help_open {
                                 "Cloak Guide"
+                            } else if layout_tier.is_narrow()
+                                && self.active_sphere == CloakSphere::Apps
+                            {
+                                self.active_sphere.rail_label()
                             } else {
                                 self.active_sphere.full_title()
                             }),
@@ -3275,6 +3277,20 @@ impl Render for WorkspaceWindow {
                 window.focus(&self.window_focus, cx);
             }
         }
+        let rail_layout = if self.rail_peek_open {
+            LayoutTier::Compact
+        } else {
+            layout_tier
+        };
+        let dense = self.settings_pane_density_compact(cx);
+        let rail_w = rail_layout.rail_width(dense);
+        let rail_w = if rail_layout.is_narrow() {
+            px(rail_w).max(window.rem_size() * (rail_w / 16.))
+        } else {
+            px(rail_w)
+        };
+        let pane_width =
+            window.viewport_size().width - if narrow_collapse { px(0.) } else { rail_w };
         let sess_snap = self.session.read(cx).clone();
         if self.last_locked_title_cleared != sess_snap.locked {
             self.last_locked_title_cleared = sess_snap.locked;
@@ -3465,7 +3481,7 @@ impl Render for WorkspaceWindow {
                         |row| row.pt(px(32.)),
                     )
                     .when(!narrow_collapse, |row| {
-                        row.child(self.render_sidebar(&door_snap, layout_tier, cx))
+                        row.child(self.render_sidebar(&door_snap, rail_layout, dense, rail_w, cx))
                     })
                     .child(
                         v_flex()
@@ -3531,14 +3547,16 @@ impl Render for WorkspaceWindow {
                                     match self.active_sphere {
                                         CloakSphere::Chat => el.child(self.render_chat_sphere(cx)),
                                         CloakSphere::Local => {
-                                            el.child(self.render_local_sphere_with_tabs(window, cx))
+                                            el.child(self.render_local_sphere_with_tabs(
+                                                window, pane_width, cx,
+                                            ))
                                         }
                                         CloakSphere::Cloud => {
                                             el.child(self.render_cloud_sphere(cx))
                                         }
-                                        CloakSphere::Apps => {
-                                            el.child(self.render_apps_and_review(cx))
-                                        }
+                                        CloakSphere::Apps => el.child(
+                                            self.render_apps_and_review(window, pane_width, cx),
+                                        ),
                                         CloakSphere::PrivateFunds => {
                                             el.child(self.render_private_funds_sphere(window, cx))
                                         }
@@ -3552,7 +3570,13 @@ impl Render for WorkspaceWindow {
                                     }
                                 };
                                 body.when(self.rail_peek_open, |body| {
-                                    body.child(self.render_sidebar(&door_snap, layout_tier, cx))
+                                    body.child(self.render_sidebar(
+                                        &door_snap,
+                                        rail_layout,
+                                        dense,
+                                        rail_w,
+                                        cx,
+                                    ))
                                 })
                             }))
                             .when(SHOW_BREAK_UI && !self.session.read(cx).locked, |col| {
