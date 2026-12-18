@@ -178,14 +178,14 @@ fn build_action_graph(
 ) -> Value {
     let policy_reason = if offline {
         concat!(
-            "Offline Session is active. Turn off Offline Session in ",
-            "Cloak -> Settings -> General to earn, download models, or link an account."
+            "Offline Session blocks Darkbloom network requests from Cloak. ",
+            "Review Offline Session in Cloak -> Settings -> General."
         )
         .to_string()
     } else {
         format!(
-            "Security Profile '{}' pauses network serving. Switch to All modes (PrivateCloud) \
-             in Cloak -> Settings -> General.",
+            "Cloak's '{}' Security Profile blocks Darkbloom network requests. \
+             Review Cloud allowed in Cloak -> Settings -> General.",
             profile.as_str()
         )
     };
@@ -199,32 +199,19 @@ fn build_action_graph(
                 "not_connected",
                 "not_connected",
                 "Darkbloom desktop control service is not running",
-                concat!(
-                    "Open Cloak -> Work -> Darkbloom and click Connect ",
-                    "(or run `darkbloom desktop ensure` locally)."
-                ),
+                "Open Darkbloom or run `darkbloom desktop ensure`, then refresh in Cloak.",
                 "connect_service",
-                "Cloak -> Work -> Darkbloom -> Connect",
+                "Cloak -> Work -> Darkbloom -> Refresh Local Service",
             )
         } else {
             (
                 "not_installed",
                 "not_installed",
                 "Darkbloom runtime is not installed",
-                if net_ok {
-                    concat!(
-                        "Open Cloak -> Work -> Darkbloom and click Install Verified Darkbloom ",
-                        "(SHA-256 + SLDQ2GJ6TL verified)."
-                    )
-                } else {
-                    concat!(
-                        "Install Apple-signed Darkbloom manually from darkbloom.dev ",
-                        "or switch Cloak to All modes in Settings -> General."
-                    )
-                },
+                "Install Darkbloom from darkbloom.dev, open it, then refresh in Cloak.",
                 if net_ok { "install_runtime" } else { "open_security_settings" },
                 if net_ok {
-                    "Cloak -> Work -> Darkbloom -> Install Verified Darkbloom"
+                    "https://darkbloom.dev"
                 } else {
                     "Cloak -> Settings -> General"
                 },
@@ -234,7 +221,7 @@ fn build_action_graph(
         if !net_ok {
             blockers.push(blocker(
                 "policy_blocked",
-                "Network serving paused by Cloak security posture",
+                "Cloak blocks Darkbloom network requests",
                 &policy_reason,
             ));
         }
@@ -343,7 +330,7 @@ fn build_action_graph(
             &mut steps,
             (
                 "policy_blocked",
-                "Network earning paused by Cloak security posture",
+                "Cloak blocks Darkbloom network requests",
                 &policy_reason,
             ),
             ("open_security_settings", "Cloak -> Settings -> General"),
@@ -357,12 +344,12 @@ fn build_action_graph(
             &mut steps,
             (
                 "no_fitting_model",
-                "No Darkbloom model fits this Mac's current RAM limit",
-                "Raise Idle Max RAM in Cloak -> Work -> Darkbloom -> Hardware -> Limits.",
+                "No eligible model fits Darkbloom's memory budget",
+                "Review model sizes in Darkbloom, then refresh in Cloak.",
             ),
             (
                 "open_hardware_limits",
-                "Cloak -> Work -> Darkbloom -> Hardware -> Limits",
+                "Darkbloom app",
             ),
         );
     } else if downloaded == 0 {
@@ -372,9 +359,9 @@ fn build_action_graph(
             (
                 "needs_model",
                 "No Darkbloom model is downloaded on this Mac",
-                "Download a fitting model on Cloak -> Work -> Darkbloom -> Models.",
+                "Download an eligible model in Darkbloom, then refresh in Cloak.",
             ),
-            ("download_model", "Cloak -> Work -> Darkbloom -> Models"),
+            ("download_model", "Darkbloom app"),
         );
     }
 
@@ -385,14 +372,11 @@ fn build_action_graph(
             (
                 "linking_in_progress",
                 "Browser sign-in is in progress",
-                concat!(
-                    "Approve the sign-in code in your browser or cancel in ",
-                    "Cloak -> Work -> Darkbloom -> Serve."
-                ),
+                "Finish signing in through your browser, then refresh in Cloak.",
             ),
             (
                 "continue_browser_sign_in",
-                "Cloak -> Work -> Darkbloom -> Serve -> Continue in Browser",
+                "Darkbloom app",
             ),
         );
     } else if !linked {
@@ -402,22 +386,15 @@ fn build_action_graph(
             (
                 "account_not_linked",
                 "Darkbloom account not linked",
-                concat!(
-                    "Link a free Darkbloom provider account in ",
-                    "Cloak -> Work -> Darkbloom -> Serve -> Link Account. ",
-                    "No funding or deposit is required."
-                ),
+                "Link your provider account in Darkbloom, then refresh in Cloak. No deposit is required.",
             ),
             (
                 "link_account",
-                "Cloak -> Work -> Darkbloom -> Serve -> Link Account",
+                "Darkbloom app",
             ),
         );
     } else if unverified {
-        let default_note = concat!(
-            "Darkbloom hasn't verified this Mac yet; ",
-            "paid jobs are held until verification passes."
-        );
+        let default_note = "Check verification in Darkbloom, then refresh in Cloak.";
         push_issue(
             &mut blockers,
             &mut steps,
@@ -428,7 +405,7 @@ fn build_action_graph(
             ),
             (
                 "run_verification_checks",
-                "Cloak -> Work -> Darkbloom -> Hardware -> Troubleshooting -> Run Checks",
+                "Darkbloom app",
             ),
         );
     }
@@ -440,11 +417,11 @@ fn build_action_graph(
             (
                 "dashboard_sign_in_needed",
                 "Dashboard session sign-in needed",
-                "Sign in from Cloak -> Work -> Darkbloom -> Serve -> Sign In to sync payout balance.",
+                "Sign in at console.darkbloom.dev, then refresh in Cloak to check your balance.",
             ),
             (
                 "sign_in_dashboard",
-                "Cloak -> Work -> Darkbloom -> Serve -> Sign In",
+                "https://console.darkbloom.dev",
             ),
         );
     }
@@ -563,7 +540,7 @@ pub fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static
             "darkbloom_not_running",
             concat!(
                 "Darkbloom desktop control service is not running on this Mac. ",
-                "Open Cloak -> Work -> Darkbloom to Install or Connect, ",
+                "Open Darkbloom or run `darkbloom desktop ensure`, ",
                 "or call cloak_darkbloom_status for the full actionGraph."
             )
             .into(),
@@ -616,7 +593,7 @@ pub fn load_connection(home_dir: &Path) -> Result<ConnectionFile, (u16, &'static
                 "darkbloom_not_running",
                 concat!(
                     "Darkbloom desktop control service is not running on this Mac. ",
-                    "Open Cloak -> Work -> Darkbloom and click Connect, ",
+                    "Open Darkbloom or run `darkbloom desktop ensure`, ",
                     "or call cloak_darkbloom_status for the full actionGraph."
                 )
                 .into(),
@@ -724,7 +701,7 @@ pub fn loopback_http_request_raw(
     loopback_http_request_checked(addr, method, path, extra_headers, body, (limits, cancel), || true)
 }
 
-fn loopback_http_request_checked(
+pub fn loopback_http_request_checked(
     addr: SocketAddr,
     method: &str,
     path: &str,
@@ -895,13 +872,33 @@ pub fn map_darkbloom_http_error(err: LoopbackHttpError) -> (u16, &'static str, S
     }
 }
 
-fn loopback_json_request(
+fn optional_loopback_get(
     conn: &ConnectionFile,
-    method: &str,
     path: &str,
-    body: Option<&Value>,
-) -> Result<Value, (u16, &'static str, String)> {
-    loopback_json_request_checked(conn, method, path, body, || true)
+    can_send: impl FnOnce() -> bool,
+) -> Result<Option<Value>, (u16, &'static str, String)> {
+    match loopback_json_request_checked(conn, "GET", path, None, can_send) {
+        Err(err @ (_, "darkbloom_cancelled", _)) => Err(err),
+        result => Ok(result.ok()),
+    }
+}
+
+fn scrub_control_message(message: &str, conn: &ConnectionFile) -> String {
+    crate::diagnostics::redact_and_truncate_line(&message.trim().replace(&conn.token, "[redacted]"), 240)
+}
+
+fn check_action_ack(ack: &Value, conn: &ConnectionFile) -> Result<(), (u16, &'static str, String)> {
+    let state = ack["state"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+    if matches!(state.as_str(), "failed" | "rejected" | "error" | "interrupted" | "cancelled" | "canceled") {
+        let message = ["message", "error"]
+            .iter()
+            .filter_map(|key| ack[*key].as_str())
+            .find(|s| !s.trim().is_empty())
+            .map(|s| scrub_control_message(s, conn))
+            .unwrap_or_else(|| format!("Darkbloom action {state}."));
+        return Err((502, "darkbloom_action_failed", message));
+    }
+    Ok(())
 }
 
 fn loopback_json_request_checked(
@@ -946,7 +943,7 @@ fn loopback_json_request_checked(
             .as_ref()
             .and_then(|p| p.get("error").or_else(|| p.get("message")))
             .and_then(Value::as_str)
-            .map(|s| s.trim().chars().take(240).collect::<String>())
+            .map(|s| scrub_control_message(s, conn))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("Darkbloom control API returned HTTP {status}."));
         return Err((status, "darkbloom_api_error", detail));
@@ -1004,13 +1001,13 @@ pub fn dispatch_darkbloom_mcp_tool(
     dispatch_darkbloom_mcp_tool_with_action_check(home_dir, name, args, ctx, || true)
 }
 
-/// Recheck the caller's session after daemon discovery and immediately before writing an action.
+/// Recheck the caller's session after connecting and before sending each request.
 pub fn dispatch_darkbloom_mcp_tool_with_action_check(
     home_dir: &Path,
     name: &str,
     args: &Value,
     ctx: &DomainMcpCallContext,
-    can_send: impl FnOnce() -> bool,
+    mut can_send: impl FnMut() -> bool,
 ) -> Result<Value, (u16, &'static str, String)> {
     let eff_profile = ctx.security_profile.unwrap_or(SecurityProfile::LocalOnly);
     let egress = evaluate_egress_policy(
@@ -1048,7 +1045,7 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
             }
             Err(err) => return Err(err),
         };
-        let state = match loopback_json_request(&conn, "GET", "/control/v1/state", None) {
+        let state = match loopback_json_request_checked(&conn, "GET", "/control/v1/state", None, &mut can_send) {
             Ok(st) => st,
             Err((503, "darkbloom_unreachable", _)) => {
                 return Ok(offline_status_payload(installed, eff_profile, ctx.offline_session_enforced, &egress));
@@ -1117,9 +1114,9 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
         "cloak_darkbloom_models" => {
             let only_downloaded = args.get("onlyDownloaded").and_then(Value::as_bool).unwrap_or(false);
             let want_net = args.get("includeNetworkEarnings").and_then(Value::as_bool).unwrap_or(true);
-            let state = loopback_json_request(&conn, "GET", "/control/v1/state", None)?;
+            let state = loopback_json_request_checked(&conn, "GET", "/control/v1/state", None, &mut can_send)?;
             let network = if want_net && egress.allowed {
-                loopback_json_request(&conn, "GET", "/control/v1/network", None).ok()
+                optional_loopback_get(&conn, "/control/v1/network", &mut can_send)?
             } else {
                 None
             };
@@ -1145,9 +1142,9 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
         }
         "cloak_darkbloom_hardware" => {
             let include_cooling = args.get("includeCooling").and_then(Value::as_bool).unwrap_or(true);
-            let hardware = loopback_json_request(&conn, "GET", "/control/v1/hardware", None)?;
+            let hardware = loopback_json_request_checked(&conn, "GET", "/control/v1/hardware", None, &mut can_send)?;
             let cooling = if include_cooling {
-                loopback_json_request(&conn, "GET", "/control/v1/cooling", None).ok()
+                optional_loopback_get(&conn, "/control/v1/cooling", &mut can_send)?
             } else {
                 None
             };
@@ -1166,10 +1163,10 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
                 }
             };
             let include_history = args.get("includeHistory").and_then(Value::as_bool).unwrap_or(false);
-            let cloud = loopback_json_request(&conn, "GET", "/control/v1/cloud", None)?;
-            let insights = loopback_json_request(&conn, "GET", &format!("/control/v1/{window}"), None).ok();
+            let cloud = loopback_json_request_checked(&conn, "GET", "/control/v1/cloud", None, &mut can_send)?;
+            let insights = optional_loopback_get(&conn, &format!("/control/v1/{window}"), &mut can_send)?;
             let history = if include_history {
-                loopback_json_request(&conn, "GET", "/control/v1/request-history", None).ok()
+                optional_loopback_get(&conn, "/control/v1/request-history", &mut can_send)?
             } else {
                 None
             };
@@ -1187,7 +1184,7 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
                 .and_then(Value::as_str)
                 .ok_or_else(|| (400, "missing_model", "Field 'model' is required.".into()))?;
             let model = validate_model_id(model_raw)?;
-            let state = loopback_json_request(&conn, "GET", "/control/v1/state", None)?;
+            let state = loopback_json_request_checked(&conn, "GET", "/control/v1/state", None, &mut can_send)?;
             let downloaded = is_model_downloaded(&state, &model);
             let dry_run = args.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
             if dry_run {
@@ -1214,8 +1211,9 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
                 "POST",
                 "/control/v1/actions",
                 Some(&json!({ "id": action_id, "action": "switch", "models": [model] })),
-                can_send,
+                &mut can_send,
             )?;
+            check_action_ack(&ack, &conn)?;
             Ok(json!({
                 "domain": "darkbloom",
                 "action": "switch",
@@ -1255,7 +1253,7 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
                         validated.push(validate_model_id(s)?);
                     }
                     if action_raw == "pin" && !egress.allowed {
-                        let state = loopback_json_request(&conn, "GET", "/control/v1/state", None)?;
+                        let state = loopback_json_request_checked(&conn, "GET", "/control/v1/state", None, &mut can_send)?;
                         if let Some(missing) = validated.iter().find(|m| !is_model_downloaded(&state, m)) {
                             return Err((
                                 403,
@@ -1274,7 +1272,8 @@ pub fn dispatch_darkbloom_mcp_tool_with_action_check(
                     return Err((400, "invalid_action", format!("Unsupported Autopilot action '{other}'.")));
                 }
             };
-            let ack = loopback_json_request_checked(&conn, "POST", "/control/v1/actions", Some(&payload), can_send)?;
+            let ack = loopback_json_request_checked(&conn, "POST", "/control/v1/actions", Some(&payload), &mut can_send)?;
+            check_action_ack(&ack, &conn)?;
             Ok(json!({
                 "domain": "darkbloom",
                 "action": action_raw,
@@ -1333,7 +1332,9 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
-                reader.read_line(&mut req_line).unwrap();
+                if reader.read_line(&mut req_line).unwrap() == 0 {
+                    return; // Cancelled after connect, before writing the request.
+                }
                 let mut auth_ok = false;
                 let mut content_len = 0usize;
                 loop {
@@ -1563,6 +1564,53 @@ mod tests {
             assert_eq!(e3.0, 403);
             assert_eq!(e3.1, "network_gate_blocked");
         }
+    }
+
+    #[test]
+    fn earnings_stops_before_insights_when_session_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let port = spawn_mock_control(
+            TEST_TOKEN,
+            vec![
+                ("GET /control/v1/cloud", 200, "{}".into(), None),
+                ("GET /control/v1/insights-week", 200, "{}".into(), None),
+            ],
+        );
+        write_conn_file(tmp.path(), port, TEST_TOKEN, std::process::id(), 0o600);
+        let ctx = make_ctx(SecurityProfile::PrivateCloud, false, false);
+        let mut checks = 0;
+        let err = dispatch_darkbloom_mcp_tool_with_action_check(
+            tmp.path(),
+            "cloak_darkbloom_earnings",
+            &json!({"includeHistory": true}),
+            &ctx,
+            || {
+                checks += 1;
+                checks == 1
+            },
+        )
+        .unwrap_err();
+        assert_eq!(checks, 2);
+        assert_eq!((err.0, err.1), (499, "darkbloom_cancelled"));
+    }
+
+    #[test]
+    fn autopilot_rejects_failed_ack_and_scrubs_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ack = json!({"state": "failed", "message": format!("Could not pause {TEST_TOKEN}")});
+        let port = spawn_mock_control(
+            TEST_TOKEN,
+            vec![("POST /control/v1/actions", 202, ack.to_string(), None)],
+        );
+        write_conn_file(tmp.path(), port, TEST_TOKEN, std::process::id(), 0o600);
+        let ctx = make_ctx(SecurityProfile::PrivateCloud, false, false);
+        let err = dispatch_darkbloom_mcp_tool(
+            tmp.path(), tmp.path(), "cloak_darkbloom_autopilot", &json!({"action": "pause"}), &ctx,
+        )
+        .unwrap_err();
+        assert_eq!((err.0, err.1), (502, "darkbloom_action_failed"));
+        assert!(err.2.contains("Could not pause"));
+        assert!(!err.2.contains(TEST_TOKEN));
     }
 
     #[test]
