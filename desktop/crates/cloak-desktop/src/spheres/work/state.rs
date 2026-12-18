@@ -33,13 +33,16 @@ use cloak_core::app_platform::{
     DomainMcpCallContext, EgressTransport, MalibuHostJournal, MalibuHostProposal,
     dispatch_domain_mcp_tool_sync, evaluate_egress_policy, read_bounded_json, reject_symlink_path,
 };
-use cloak_core::arkhai::registry::{clear_live_orderbook_cache, fetch_live_listings};
+use cloak_core::arkhai::identity::{ensure_identity, load_signer, rotate_identity};
+use cloak_core::arkhai::registry::clear_live_orderbook_cache;
 use cloak_core::arkhai::{
     AgentDealProposal, AlkahestDeal, AlkahestStage, ArkhaiGpu, ArkhaiJournal, ArkhaiNetwork,
     ArkhaiSnapshot, ComputeIntentRequest, ComputeRouteRecommendation, CreateDealRequest,
     DEFAULT_ARKHAI_REGISTRY_URL, HardwareProbeInput, LiveOrderbookSnapshot, QuoteExtractionResult,
-    build_ephemeral_node_spec, build_shielded_funding_plan, evaluate_arkhai_network_posture,
-    extract_and_scrub_quotes, format_usd_cents, route_compute_intent, verify_arkhai_contract,
+    ScmDiscoveryContext, ScmDiscoveryQuery, ScmDomainKind, ScmRegistryEntry,
+    build_ephemeral_node_spec, build_shielded_funding_plan, discover_registries,
+    evaluate_arkhai_network_posture, extract_and_scrub_quotes, format_usd_cents,
+    route_compute_intent, verify_arkhai_contract,
 };
 use cloak_core::imd::journal::ImdJournalState;
 use cloak_core::imd::models::{ImdCapabilityMatrix, ImdRoute, ImdWatchEntry};
@@ -371,6 +374,7 @@ pub(crate) struct ArkhaiUiState {
     pub sub_tab: ArkhaiSubTab,
     pub snapshot: LiveLoadState<ArkhaiSnapshot>,
     pub orderbook: LiveLoadState<LiveOrderbookSnapshot>,
+    pub domain_filter: Option<ScmDomainKind>,
     pub route: Option<ComputeRouteRecommendation>,
     pub router_vram_gb: u32,
     pub router_hours: u32,
@@ -388,6 +392,7 @@ impl Default for ArkhaiUiState {
             sub_tab: ArkhaiSubTab::Market,
             snapshot: LiveLoadState::NotLoaded,
             orderbook: LiveLoadState::NotLoaded,
+            domain_filter: None,
             route: None,
             router_vram_gb: 80,
             router_hours: 4,
@@ -3273,17 +3278,47 @@ impl WorkWorkbenchView {
         &mut self,
         net: Option<ArkhaiNetwork>,
         live: Option<bool>,
-        reg: Option<Option<String>>,
         cx: &mut Cx,
     ) {
         let lk = "Unlock Cloak before changing Arkhai SCM settings.";
-        self.mutate_arkhai_journal(
-            lk,
-            "Could not update Arkhai settings",
-            |j| j.update_config(net, live, reg, None),
-            |_| None,
-            cx,
-        );
+        let update = |j: &ArkhaiJournal| j.update_config(net, live, None, None);
+        self.mutate_arkhai_journal(lk, "Could not update Arkhai settings", update, |_| None, cx);
+    }
+
+    pub(crate) fn set_arkhai_domain_filter(&mut self, domain: Option<ScmDomainKind>, cx: &mut Cx) {
+        self.arkhai.domain_filter = domain;
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_or_rotate_arkhai_identity(&mut self, rotate: bool, cx: &mut Cx) {
+        let lk = "Unlock Cloak before managing Arkhai identity.";
+        let Some(dir) = self.unlocked_data_dir(lk, cx) else {
+            return;
+        };
+        let result = match rotate {
+            true => rotate_identity(&dir).map(|(id, _)| id),
+            false => ensure_identity(&dir).map(|(id, _)| id),
+        };
+        let principal = match result {
+            Ok(id) => end_truncate(&id.principal, 34),
+            Err(e) => return self.fail(e.to_string(), cx),
+        };
+        self.load_arkhai_snapshot(cx);
+        self.succeed(format!("Arkhai identity ready · {principal}"), cx);
+    }
+
+    pub(crate) fn add_arkhai_registry(&mut self, url: String, cx: &mut Cx) {
+        let lk = "Unlock Cloak before adding a registry.";
+        let save = |j: &ArkhaiJournal| j.upsert_registry(ScmRegistryEntry::new(&url));
+        let ok = |_| Some("Saved SCM registry.".into());
+        self.mutate_arkhai_journal(lk, "Could not save registry", save, ok, cx);
+    }
+
+    pub(crate) fn remove_arkhai_registry(&mut self, url: &str, cx: &mut Cx) {
+        let lk = "Unlock Cloak before removing a registry.";
+        let remove = |j: &ArkhaiJournal| j.remove_registry(url);
+        let ok = |_| Some("Removed SCM registry.".into());
+        self.mutate_arkhai_journal(lk, "Could not remove registry", remove, ok, cx);
     }
 
     pub(crate) fn fetch_arkhai_live_listings(&mut self, cx: &mut Cx) {
@@ -3293,31 +3328,41 @@ impl WorkWorkbenchView {
         };
         let pos = Self::arkhai_posture_sess(&AppSession::from_snapshot(&snap));
         if !pos.allowed {
-            let e = pos
-                .block_reason
-                .unwrap_or_else(|| "Arkhai live listings paused.".into());
-            return self.fail(e, cx);
+            let paused = "Arkhai live listings paused.";
+            return self.fail(pos.block_reason.unwrap_or_else(|| paused.into()), cx);
         }
-        let url = self
-            .arkhai
-            .snapshot
-            .loaded()
-            .and_then(|s| s.config.registry_url.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_ARKHAI_REGISTRY_URL.to_owned());
-        let (prof, off, hrs) = (
-            snap.security_profile,
-            snap.offline_session_enforced,
-            self.arkhai.router_hours.max(1),
-        );
-        let spec = FetchSpec::new(&snap, format!("Loading live SCM orderbook from {url}…"));
+        let snapshot = self.arkhai.snapshot.loaded();
+        let entries = snapshot
+            .map(|s| s.config.effective_registries())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| vec![ScmRegistryEntry::new(DEFAULT_ARKHAI_REGISTRY_URL)]);
+        let dir = self.data_dir();
+        let domain = self.arkhai.domain_filter;
+        let default_hours = self.arkhai.router_hours.max(1);
+        let (security_profile, offline) = (snap.security_profile, snap.offline_session_enforced);
+        let spec = FetchSpec::new(&snap, "Loading live SCM orderbook…");
         let work = async move {
-            let value =
-                fetch_live_listings(&url, None, hrs, true, prof, off, chrono::Utc::now(), false)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            let count = human_plural(value.listings.len(), "listing", "listings");
-            Ok((value, format!("Fetched {count} from Arkhai SCM registry.")))
+            let signer = dir.as_deref().map(load_signer).transpose();
+            let signer = signer.map_err(|e| e.to_string())?.flatten();
+            let query = ScmDiscoveryQuery {
+                domain,
+                default_hours,
+                force_refresh: true,
+                ..Default::default()
+            };
+            let ctx = ScmDiscoveryContext {
+                security_profile,
+                offline,
+                now: chrono::Utc::now(),
+                allow_loopback_http: false,
+                read_api_key: None,
+            };
+            let value = discover_registries(&entries, signer.as_ref(), &query, ctx)
+                .await
+                .map_err(|e| e.to_string())?;
+            let n = value.catalog_entries.len().max(value.listings.len());
+            let count = human_plural(n, "listing", "listings");
+            Ok((value, format!("Fetched {count} from Arkhai SCM.")))
         };
         let assign = |view: &mut Self, state| view.arkhai.orderbook = state;
         let finish = Self::load_completion("Arkhai orderbook fetch failed", assign, |_, _| {});
