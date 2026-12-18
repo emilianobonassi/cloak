@@ -358,33 +358,6 @@ pub const WORK_TAB_SPECS: [WorkTabSpec; 12] = [
     ),
 ];
 
-pub const PEARL_FLAGSHIP_AGENTS: &[(&str, &str, &str)] = &[
-    ("claude-code", "Claude Code", "Anthropic CLI via Cloak Door"),
-    ("codex", "Codex CLI", "OpenAI CLI via Cloak Door"),
-    ("hermes", "Hermes", "Autonomous agent via Cloak Door"),
-    (
-        "grok-build",
-        "Cursor / Grok Build",
-        "Editor agent via Cloak Door",
-    ),
-    (
-        "opencode",
-        "OpenCode",
-        "OpenAI-compat localhost coding agent",
-    ),
-    ("aider", "Aider", "Terminal pair programmer over 127.0.0.1"),
-    (
-        "continue",
-        "Continue",
-        "IDE assistant routed via Cloak Door",
-    ),
-    (
-        "cline",
-        "Cline",
-        "Autonomous editor agent with local approval",
-    ),
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockerSeverity {
     Blocking,
@@ -920,11 +893,38 @@ impl WorkItemRow {
         }
     }
 
-    pub fn from_pearl_receipt(r: &PearlUsageReceipt) -> Self {
+    pub fn from_pearl_receipt(r: &PearlUsageReceipt, custom_base_url: Option<&str>) -> Self {
         let facet = match r.residency {
             PearlResidency::EnterpriseEu => "EU Residency",
             PearlResidency::Global | PearlResidency::EnterpriseCustom => "Global & Custom",
         };
+        let mut detail_notes = vec![
+            note("Residency", r.residency.label()),
+            note(
+                "Residency Proof",
+                if r.residency_verified(custom_base_url) {
+                    "Verified"
+                } else {
+                    "Unverified"
+                },
+            ),
+            note("Endpoint", &r.endpoint_host),
+            note("Transport", r.transport_label()),
+            note("Timestamp", r.timestamp.to_rfc3339()),
+            note("Store Prompts", r.store_prompts_posture.honesty_label()),
+        ];
+        if let Some(ms) = r.latency_ms {
+            detail_notes.push(note("Latency", format!("{ms} ms")));
+        }
+        if r.privacy_masked_count > 0 {
+            detail_notes.push(note(
+                "Privacy Shield",
+                format!("{} masked", r.privacy_masked_count),
+            ));
+        }
+        if let Some(c) = r.cached_prompt_tokens.filter(|&n| n > 0) {
+            detail_notes.push(note("Cached Tokens", c.to_string()));
+        }
         Self {
             title: format!("{} · {}", r.model_id, r.status),
             subtitle: r.redacted_summary.clone(),
@@ -932,12 +932,7 @@ impl WorkItemRow {
             facet: facet.into(),
             status_label: r.status.clone(),
             amount_micro_usd: r.estimated_micro_usd,
-            detail_notes: vec![
-                note("Residency", r.residency.label()),
-                note("Endpoint", &r.endpoint_host),
-                note("Timestamp", r.timestamp.to_rfc3339()),
-                note("Store Prompts", r.store_prompts_posture.honesty_label()),
-            ],
+            detail_notes,
             ..Self::base(WorkTabId::Pearl, r.id.clone())
         }
     }

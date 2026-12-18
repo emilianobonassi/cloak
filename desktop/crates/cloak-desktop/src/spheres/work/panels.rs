@@ -3,8 +3,8 @@
 
 use super::darkbloom::is_apple_silicon_host;
 use super::schema::{
-    ArkhaiSubTab, LiveLoadState, PEARL_FLAGSHIP_AGENTS, PlatformSupportKind, WORK_TAB_SPECS,
-    WorkTabId, arkhai_evidence_label, arkhai_stage_label, is_arkhai_deal_in_flight,
+    ArkhaiSubTab, LiveLoadState, PlatformSupportKind, WORK_TAB_SPECS, WorkTabId,
+    arkhai_evidence_label, arkhai_stage_label, is_arkhai_deal_in_flight,
     parse_canonical_arkhai_quote_line,
 };
 use super::state::{
@@ -24,7 +24,10 @@ use cloak_core::imd::models::ImdRoute;
 use cloak_core::notebooks::{
     NotebookTemplateKind, PINNED_MARIMO_VERSION, PINNED_PYTHON_VERSION, notebook_template_catalog,
 };
-use cloak_core::pearl::{PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency};
+use cloak_core::pearl::{
+    PEARL_CODING_AGENTS, PEARL_EU_BASE_URL, PEARL_GLOBAL_BASE_URL, PearlResidency,
+    summarize_pearl_telemetry,
+};
 use cloak_core::poidh::{PoidhPinningProvider, evaluate_poidh_egress};
 use cloak_core::science::{
     COMPILED_SCIENCE_CONTRACTS, LEGAL_OWNERSHIP_WARNING, RIGHTS_INTERPRETATION_NOT_COMPUTED,
@@ -1625,6 +1628,14 @@ impl WorkWorkbenchView {
                 cb,
             ));
         }
+        bar = bar.child(v_btn(
+            "pearl-reset-session",
+            "Reset Session",
+            Btn::Ghost,
+            s.locked || ro.spend.session_settled_micro_usd == 0,
+            Self::reset_pearl_session_spend,
+            cx,
+        ));
         let clr_l = "Clear UI Receipts (Keeps Spend)";
         bar = bar.child(v_btn(
             "pearl-clear-ui-receipts",
@@ -1634,7 +1645,7 @@ impl WorkWorkbenchView {
             Self::clear_pearl_ui_receipts,
             cx,
         ));
-        let agents = PEARL_FLAGSHIP_AGENTS.iter().map(|&(id, label, detail)| {
+        let agents = PEARL_CODING_AGENTS.iter().map(|&(id, label, detail)| {
             let Some(tool) = ro.detected_tools.iter().find(|t| t.id == id) else {
                 return kv_sub(label, detail, "Not detected", cx);
             };
@@ -1662,12 +1673,52 @@ impl WorkWorkbenchView {
         let sp_v = format_usd_micros(ro.spend.effective_today_micro_usd);
         let catalog = human_plural(models, "model", "models");
         let details = format!("{k_s} · {f_s} · {catalog}");
+        let session_cap = if prof.session_spend_cap_micro_usd > 0 {
+            format!(
+                "Cap {}",
+                format_usd_micros(prof.session_spend_cap_micro_usd)
+            )
+        } else {
+            "No session cap".into()
+        };
+        let tel = summarize_pearl_telemetry(&ro.persisted);
+        let verified = format!(
+            "{}/{} verified",
+            tel.verified_receipt_count, tel.total_receipt_count
+        );
+        let tel_sub = [
+            tel.avg_latency_ms.map(|ms| format!("{ms} ms avg")),
+            tel.cache_hit_pct.map(|p| format!("{p}% cache")),
+            (tel.total_privacy_masked > 0).then(|| format!("{} masked", tel.total_privacy_masked)),
+            Some("Local AI $0.00".into()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
         let m = [
             ("UTC Daily Spend", sp_v, sp_s),
+            (
+                "Session Spend",
+                format_usd_micros(ro.spend.session_effective_micro_usd),
+                session_cap,
+            ),
             count_metric("Displayed Receipts", rcpts, details),
             ("Residency", prof.residency.label().into(), ep),
+            ("Telemetry", verified, tel_sub),
         ];
         top.child(notice_banner(tone, rh, rn, cx))
+            .when(prof.via_tor && !s.tor_available, |el| {
+                el.child(notice_banner(
+                    NoticeTone::SecurityOrange,
+                    "Pearl Tor routing is enabled while Tor is stopped.",
+                    Some(
+                        "Start Tor before sending Pearl requests, or switch to Direct HTTPS."
+                            .into(),
+                    ),
+                    cx,
+                ))
+            })
             .child(metrics_rows(m, cx))
             .child(bar)
             .child(grouped_rows("pearl-agents-group", agents, cx))

@@ -50,10 +50,11 @@ use cloak_core::notebooks::{
     check_wasm_compatibility, load_hub_config, render_marimo_source,
 };
 use cloak_core::pearl::{
-    PearlError, PearlMcpDispatchContext, PearlPersistedState, PearlResidency, PearlSpendSummary,
-    ToolApprovalDecision, canonicalize_and_gate_tool_call, clear_pearl_receipts_preserving_spend,
-    evaluate_pearl_readiness, has_stored_pearl_api_key, mutate_pearl_state,
-    pearl_active_spend_summary, pearl_state_path, pearl_utc_day, validate_custom_base_url,
+    PearlConnectionProfile, PearlError, PearlMcpDispatchContext, PearlPersistedState,
+    PearlResidency, PearlSpendSummary, ToolApprovalDecision, canonicalize_and_gate_tool_call,
+    clear_pearl_receipts_preserving_spend, evaluate_pearl_readiness, has_stored_pearl_api_key,
+    mutate_pearl_state, pearl_active_spend_summary, pearl_reset_session_spend, pearl_state_path,
+    pearl_utc_day, preview_pearl_egress, validate_custom_base_url,
 };
 #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
 use cloak_core::pearl::{PearlReceiptInput, PearlUsageReceipt, record_pearl_receipt_durable};
@@ -63,6 +64,7 @@ use cloak_core::poidh::{
     fetch_poidh_bounties_feed, poidh_pinning_status, poidh_v3_contract_registry,
     poidh_wallet_status, validate_proof_url,
 };
+use cloak_core::privacy_shield::PrivacyShieldPolicy;
 use cloak_core::science::{
     ScienceController, ScienceIdentityStatus, ScienceNetworkGate, ScienceOpJournal,
     ScienceOperation, ScienceRuntimeConfig,
@@ -1312,6 +1314,41 @@ impl WorkWorkbenchView {
         }
     }
 
+    fn mutate_pearl_profile_and_sync(
+        &mut self,
+        lk: &str,
+        err_pfx: &str,
+        f: impl FnOnce(&mut PearlConnectionProfile) -> String,
+        cx: &mut Cx,
+    ) {
+        let Some(dir) = self.unlocked_data_dir(lk, cx) else {
+            return;
+        };
+        let seed = self.service.door_route_settings();
+        match mutate_pearl_state(&dir, |state| {
+            let profile = &mut state.profile;
+            if pearl_state_path(&dir).symlink_metadata().is_err() {
+                profile.residency = seed.pearl_residency;
+                profile.custom_base_url = seed.pearl_custom_base_url;
+                profile.via_tor = seed.pearl_tor;
+            }
+            let msg = f(profile);
+            Ok((
+                msg,
+                profile.residency,
+                profile.custom_base_url.clone(),
+                profile.via_tor,
+            ))
+        }) {
+            Ok((msg, res, custom, tor)) => {
+                self.service.sync_pearl_profile(res, custom, tor);
+                self.load_pearl_state(cx);
+                self.succeed(msg, cx);
+            }
+            Err(e) => self.fail(format!("{err_pfx}: {e}"), cx),
+        }
+    }
+
     fn live_posture(s: &AppSession, revision: u64) -> LivePosture {
         LivePosture {
             policy_epoch: s.policy_epoch,
@@ -1670,12 +1707,26 @@ impl WorkWorkbenchView {
                 m.egress_allowed = eg.allowed;
                 m.egress_reason = eg.reason;
             }
+            let mut pearl_refreshed = false;
             if let LiveLoadState::Loaded(p) = &mut self.local.pearl
                 && let Some(dir) = self.service.db_path().parent()
-                && read_bounded_json::<PearlPersistedState>(&pearl_state_path(dir), 4 * 1024 * 1024)
-                    .is_ok()
+                && let Ok(parsed) = read_bounded_json::<PearlPersistedState>(
+                    &pearl_state_path(dir),
+                    4 * 1024 * 1024,
+                )
             {
+                let exists = parsed.is_some();
+                let mut persisted = parsed.unwrap_or_default();
+                persisted.sync_daily_spend_for_day(now);
+                p.state_file_exists = exists;
+                p.spend = pearl_spend_for_state(dir, exists, &persisted, now);
+                p.has_api_key = !s.locked && has_stored_pearl_api_key(dir);
+                p.persisted = persisted;
                 refresh_pearl_readiness(p, s, dir, now);
+                pearl_refreshed = true;
+            }
+            if pearl_refreshed {
+                self.sync_tab_rows(WorkTabId::Pearl, cx);
             }
         }
         if let Some(d) = self.proposal_drawer.as_mut()
@@ -1823,7 +1874,8 @@ impl WorkWorkbenchView {
             WorkTabId::Pearl => {
                 if let Some(pearl) = self.local.pearl.loaded() {
                     let receipts = &pearl.persisted.recent_receipts;
-                    rows.extend(receipts.iter().map(Row::from_pearl_receipt));
+                    let custom = pearl.persisted.profile.custom_base_url.as_deref();
+                    rows.extend(receipts.iter().map(|r| Row::from_pearl_receipt(r, custom)));
                 }
             }
             WorkTabId::Poidh => {
@@ -1955,11 +2007,16 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn read_only_pearl_spend(&self) -> Option<(PearlSpendSummary, u64)> {
+        self.read_only_pearl_spend_caps().map(|(s, d, _)| (s, d))
+    }
+
+    fn read_only_pearl_spend_caps(&self) -> Option<(PearlSpendSummary, u64, u64)> {
         match &self.local.pearl {
             LiveLoadState::Loaded(ro) => {
                 return Some((
                     ro.spend.clone(),
                     ro.persisted.profile.daily_spend_cap_micro_usd,
+                    ro.persisted.profile.session_spend_cap_micro_usd,
                 ));
             }
             LiveLoadState::Error { .. } => return None,
@@ -1971,11 +2028,15 @@ impl WorkWorkbenchView {
         Some((
             pearl_active_spend_summary(&dir, chrono::Utc::now()),
             p.profile.daily_spend_cap_micro_usd,
+            p.profile.session_spend_cap_micro_usd,
         ))
     }
+
     pub(crate) fn is_pearl_cap_reached(&self) -> bool {
-        self.read_only_pearl_spend()
-            .is_some_and(|(s, cap)| cap > 0 && s.effective_today_micro_usd >= cap)
+        self.read_only_pearl_spend_caps().is_some_and(|(s, d, sc)| {
+            (d > 0 && s.effective_today_micro_usd >= d)
+                || (sc > 0 && s.session_effective_micro_usd >= sc)
+        })
     }
 
     pub(crate) fn proposal_block_reason(
@@ -3130,20 +3191,40 @@ impl WorkWorkbenchView {
         });
         let sample = json!({ "summary": "Local JSON schema preview verified with $0 network egress.", "confidence": 0.98 });
         let res = cloak_core::validate_json_against_schema(&sample, &schema);
-        let gate =
-            canonicalize_and_gate_tool_call("read_notes", &sample.to_string(), Some(&schema));
-        let lbl = self
+        let sample_json = sample.to_string();
+        let gate = canonicalize_and_gate_tool_call("read_notes", &sample_json, Some(&schema));
+        let ok = res.valid && matches!(gate.decision, ToolApprovalDecision::AutoAllowedReadOnly);
+        let defaults = PearlPersistedState::default();
+        let persisted = self
             .local
             .pearl
             .loaded()
-            .map_or(PearlResidency::Global.label(), |p| {
-                p.persisted.profile.residency.label()
-            });
-        let ok = res.valid && matches!(gate.decision, ToolApprovalDecision::AutoAllowedReadOnly);
-        let msg = if ok {
+            .map_or(&defaults, |p| &p.persisted);
+        let prev = preview_pearl_egress(
+            persisted,
+            None,
+            "",
+            &sample_json,
+            &PrivacyShieldPolicy::default(),
+        );
+        let msg = if ok && prev.allowed {
+            let estimate = prev
+                .estimated_micro_usd
+                .map(|est| format!("Pearl est. {} vs ", format_usd_micros(est)))
+                .unwrap_or_default();
             format!(
-                "$0 local egress preview passed ({} · tool gate OK · 0 bytes sent · residency {lbl}).",
-                res.validated_by
+                "$0 local egress preview passed (schema validated by {} · tool gate OK · {} masked · \
+                 ~{} prompt tok · {estimate}Local AI $0.00 · {} · {} · 0 bytes sent).",
+                res.validated_by,
+                prev.masked_pii_count,
+                prev.estimated_prompt_tokens,
+                prev.residency_host,
+                prev.transport_label
+            )
+        } else if !prev.allowed {
+            format!(
+                "Privacy Shield blocked the local preview ({} · 0 bytes sent).",
+                prev.blocked_secrets.join(", ")
             )
         } else {
             "Local JSON schema or tool gate preview flagged validation issues (0 bytes sent)."
@@ -3758,15 +3839,7 @@ impl WorkWorkbenchView {
             let exists = parsed.is_some();
             let mut persisted = parsed.unwrap_or_default();
             persisted.sync_daily_spend_for_day(now);
-            let spend = if exists {
-                pearl_active_spend_summary(dir, now)
-            } else {
-                PearlSpendSummary {
-                    utc_day: pearl_utc_day(now),
-                    daily_spend: persisted.daily_spend.clone(),
-                    ..Default::default()
-                }
-            };
+            let spend = pearl_spend_for_state(dir, exists, &persisted, now);
             let has_key = has_stored_pearl_api_key(dir);
             let door = format!("http://127.0.0.1:{port}");
             let tools =
@@ -3799,52 +3872,58 @@ impl WorkWorkbenchView {
     }
 
     pub(crate) fn set_pearl_residency(&mut self, res: PearlResidency, cx: &mut Cx) {
-        let custom = if res == PearlResidency::EnterpriseCustom {
-            let saved = self
-                .local
-                .pearl
-                .loaded()
-                .and_then(|state| state.persisted.profile.custom_base_url.as_deref());
-            let input = self.filter_query.trim();
-            let raw = pick(input.is_empty(), saved.unwrap_or_default(), input);
-            match validate_custom_base_url(raw) {
+        let custom =
+            if res == PearlResidency::EnterpriseCustom {
+                let saved = self
+                    .local
+                    .pearl
+                    .loaded()
+                    .and_then(|state| state.persisted.profile.custom_base_url.as_deref());
+                let input = self.filter_query.trim();
+                let looks_url = input
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+                    || input
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+                let raw = if looks_url {
+                    input
+                } else {
+                    saved.unwrap_or_default()
+                };
+                match validate_custom_base_url(raw) {
                 Ok(url) => Some(url),
                 Err(error) => return self.fail(format!(
-                    "Enterprise Custom URL rejected ({error}). Enter a public https:// endpoint above first."
+                    "Enterprise Custom URL rejected ({error}). Save one in Cloud → Pearl or \
+                     enter a public https:// endpoint above first."
                 ), cx),
             }
-        } else {
-            None
-        };
-        let f = |dir: &Path| {
-            mutate_pearl_state(dir, |state| {
-                state.profile.residency = res;
-                if custom.is_some() {
-                    state.profile.custom_base_url = custom;
-                }
-                Ok(format!("Persisted Pearl residency: {}.", res.label()))
-            })
-        };
-        self.mutate_pearl_and_reload(
+            } else {
+                None
+            };
+        self.mutate_pearl_profile_and_sync(
             "Unlock Cloak before changing Pearl residency.",
             "Could not save Pearl residency",
-            f,
+            |profile| {
+                profile.residency = res;
+                if custom.is_some() {
+                    profile.custom_base_url = custom;
+                }
+                format!("Persisted Pearl residency: {}.", res.label())
+            },
             cx,
         );
     }
 
     pub(crate) fn toggle_pearl_via_tor(&mut self, cx: &mut Cx) {
-        let f = |dir: &Path| {
-            mutate_pearl_state(dir, |state| {
-                state.profile.via_tor = !state.profile.via_tor;
-                let route = pick(state.profile.via_tor, "Tor SOCKS5", "Direct HTTPS");
-                Ok(format!("Pearl transport saved: {route}."))
-            })
-        };
-        self.mutate_pearl_and_reload(
+        self.mutate_pearl_profile_and_sync(
             "Unlock Cloak before changing Pearl routing.",
             "Could not save Pearl Tor setting",
-            f,
+            |profile| {
+                profile.via_tor = !profile.via_tor;
+                let route = pick(profile.via_tor, "Tor SOCKS5", "Direct HTTPS");
+                format!("Pearl transport saved: {route}.")
+            },
             cx,
         );
     }
@@ -3864,6 +3943,21 @@ impl WorkWorkbenchView {
         );
     }
 
+    pub(crate) fn reset_pearl_session_spend(&mut self, cx: &mut Cx) {
+        self.mutate_pearl_and_reload(
+            "Unlock Cloak before resetting Pearl session spend.",
+            "Could not reset Pearl session spend",
+            |dir| {
+                let s = pearl_reset_session_spend(dir, chrono::Utc::now());
+                Ok(format!(
+                    "Reset Pearl session spend (in-flight {}; durable UTC daily spend preserved).",
+                    format_usd_micros(s.in_flight_reserved_micro_usd)
+                ))
+            },
+            cx,
+        );
+    }
+
     #[cfg(any(debug_assertions, feature = "fixture-pilot"))]
     pub(crate) fn record_pearl_preview_usage(&mut self, micro_usd: u64, cx: &mut Cx) {
         let prof = self
@@ -3872,19 +3966,19 @@ impl WorkWorkbenchView {
             .loaded()
             .map(|p| p.persisted.profile.clone())
             .unwrap_or_default();
-        let host = prof
-            .resolved_base_url()
-            .unwrap_or_else(|_| cloak_core::pearl::PEARL_GLOBAL_BASE_URL.into());
         let f = |dir: &Path| {
             let inp = PearlReceiptInput {
-                endpoint_host: &host,
+                endpoint_host: "inference.pearlresearch.ai",
                 model_id: "pearl-dev-preview",
                 estimated_micro_usd: Some(micro_usd),
                 status: "preview_recorded",
                 raw_summary: "Dev/fixture durable spend verification receipt",
                 ..Default::default()
             };
-            let rcpt = PearlUsageReceipt::new_redacted(&prof, inp);
+            let mut rcpt = PearlUsageReceipt::new_redacted(&prof, inp);
+            if let Some(h) = rcpt.expected_residency_host(prof.custom_base_url.as_deref()) {
+                rcpt.endpoint_host = h;
+            }
             record_pearl_receipt_durable(dir, rcpt, 0, chrono::Utc::now())?;
             Ok(format!(
                 "Recorded {} into durable Pearl UTC daily spend ledger.",
@@ -4452,6 +4546,23 @@ impl WorkWorkbenchView {
     ) {
         if let Some(ws) = self.workspace.upgrade() {
             ws.update(cx, |ws, cx| ws.open_settings_at(anchor, w, cx));
+        }
+    }
+}
+
+fn pearl_spend_for_state(
+    dir: &Path,
+    exists: bool,
+    persisted: &PearlPersistedState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> PearlSpendSummary {
+    if exists {
+        pearl_active_spend_summary(dir, now)
+    } else {
+        PearlSpendSummary {
+            utc_day: pearl_utc_day(now),
+            daily_spend: persisted.daily_spend.clone(),
+            ..Default::default()
         }
     }
 }
