@@ -841,7 +841,9 @@ impl DesktopService {
     ) {
         let svc = OffRuntimeServiceHandle::new(self.clone());
         drop(self.runtime_bridge().spawn(async move {
-            let _ = svc.get().model_share_sync_live_policy().await;
+            if let Err(err) = svc.get().model_share_sync_live_policy().await {
+                eprintln!("Model Share policy sync failed: {err}");
+            }
         }));
     }
 
