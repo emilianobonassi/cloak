@@ -13,10 +13,17 @@ mod shell;
 mod state;
 
 use crate::workspace::WorkspaceWindow;
+use cloak_desktop_service::DesktopService;
 use cloak_platform::chrome::CloakDestination;
 use cloak_ui_kit::{BreakUiMode, SphereViewRegistry};
 use gpui_kit::*;
 use state::RegentsWorkbenchView;
+
+pub(super) fn browser_session_allowed(service: &DesktopService) -> bool {
+    service.snapshot().is_ok_and(|s| {
+        !s.locked && schema::regents_online_allowed(s.security_profile, s.offline_session_enforced)
+    })
+}
 
 pub(crate) fn remove_regents_view(ws_id: EntityId, cx: &mut App) {
     SphereViewRegistry::<RegentsWorkbenchView>::remove(ws_id, cx);
@@ -29,6 +36,35 @@ pub(crate) fn notify_regents_break_ui_changed(ws_id: EntityId, next: BreakUiMode
 }
 
 impl WorkspaceWindow {
+    #[cfg(feature = "fixture-pilot")]
+    pub fn stage_regents_fixture_url(&self, url: &str, cx: &mut Context<Self>) {
+        assert!(self.service.is_fixture_mode());
+        self.regents_view(cx)
+            .update(cx, |view, cx| view.stage_external_url(url, cx));
+    }
+
+    #[cfg(feature = "fixture-pilot")]
+    pub fn install_regents_device_link_fixture(
+        &self,
+        id: &str,
+        url: &str,
+        expires_at_unix: i64,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(self.service.is_fixture_mode());
+        self.regents_view(cx).update(cx, |view, cx| {
+            view.account_state = schema::PkceDeviceLinkState::Pending {
+                link_id: id.into(),
+                short_code: id.into(),
+                qr_url: url.into(),
+                expires_at_unix,
+                poll_interval_secs: 5,
+            };
+            view.pkce_qr_matrix = cloak_ui_kit::encode_qr(url.as_bytes());
+            cx.notify();
+        });
+    }
+
     fn regents_view(&self, cx: &mut Context<Self>) -> Entity<RegentsWorkbenchView> {
         let (ws_id, ws_entity, svc) = (cx.entity_id(), cx.entity(), self.service.clone());
         let (sess_ent, host_ent) = (self.session.clone(), self.host_readonly.clone());

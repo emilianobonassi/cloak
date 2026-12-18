@@ -1327,7 +1327,9 @@ fn main() {
                         g.pending_urls.clear();
                     });
                 }
-                let _ = quit_service.handle_lifecycle_event(LifecycleEvent::WindowClosed);
+                let imports = cloak_desktop::updater::stop_workspace_imports(cx);
+                let _ = quit_service.handle_lifecycle_event(LifecycleEvent::PreparingForExit);
+                quit_service.door_gateway_shutdown();
                 set_pending_tray_action(None, cx);
                 set_closed_window_tray_handler(None, cx);
                 cancel_active_update(None, cx);
@@ -1335,7 +1337,7 @@ fn main() {
                 if let Some(dir) = cleanup_dir.as_ref() {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                async {}
+                imports
             }
         })
         .detach();

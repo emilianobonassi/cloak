@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use chrono::Utc;
+use cloak_core::app_platform::OwnerOnlyJournal;
 use cloak_core::encrypted_kv_cache::{
     DEFAULT_KV_CACHE_MAX_BYTES, EncryptedKvCache, KvCacheKeyMode, ShredReport,
 };
@@ -40,6 +41,7 @@ use cloak_core::storage::{
     read_bounded_regular_file_if_present, reject_symlink_path, remove_verified_file,
     set_owner_only_file_permissions, write_owner_only_atomically,
 };
+use cloak_core::{CloakConfig, DoorRoute, RedactionMap};
 use cloak_platform::OwnerPresenceAuth;
 use rand::RngCore;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
@@ -98,6 +100,7 @@ struct ServiceKvSlot {
     inference_policy_lock: Mutex<()>,
     inference_policy: Mutex<Option<LocalInferencePolicy>>,
     import_lock: Mutex<()>,
+    recipe_review: Mutex<Option<RecipeReview>>,
     secrets_broker: Mutex<Option<SecretsBrokerSlot>>,
 }
 
@@ -129,6 +132,7 @@ fn kv_slot_for_service(svc: &DesktopService) -> Arc<ServiceKvSlot> {
             inference_policy_lock: Mutex::new(()),
             inference_policy: Mutex::new(None),
             import_lock: Mutex::new(()),
+            recipe_review: Mutex::new(None),
             secrets_broker: Mutex::new(None),
         })
     })
@@ -924,6 +928,14 @@ struct StoredRecipeWire {
     phrases: Vec<String>,
 }
 
+struct RecipeReview {
+    id: Uuid,
+    brief: String,
+    policy: (u64, u64, String),
+    wire: Vec<u8>,
+    aliases: RedactionMap,
+}
+
 impl DocumentRecipe {
     pub fn built_in_renewal_review() -> Self {
         Self {
@@ -1709,44 +1721,25 @@ pub fn draft_recipe_locally_from_brief(brief: &str) -> Result<DocumentRecipe, St
     DocumentRecipe::validate(&title, phrases)
 }
 
-/// Builds an honest, Privacy-Shield-checked cloud brief preview gated strictly by Security Profile.
-/// Blocked in `LocalOnly` and `OfflineSession`; refuses briefs containing unremoved secrets.
+/// Preview only a brief that the selected profile permits sending to NEAR.
 pub fn prepare_cloud_recipe_brief_preview(
     brief: &str,
     profile: SecurityProfile,
     offline_session_enforced: bool,
 ) -> Result<CloudRecipeBriefPreview, String> {
-    if offline_session_enforced {
-        return Err(
-            "Cloud recipe brief preview is blocked while Offline Session is enabled. \
-             Use Draft Locally or Write Manually."
-                .into(),
-        );
-    }
-    if profile == SecurityProfile::LocalOnly {
-        return Err(
-            "Local only blocks all cloud recipe drafting. Switch to Anonymous cloud or \
-             Private cloud, or use Draft Locally."
-                .into(),
-        );
+    if offline_session_enforced || !profile.allows_near() {
+        return Err("Your privacy settings block NEAR. You can still draft locally.".into());
     }
     let trimmed = brief.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 2_000 {
         return Err("Describe the recipe brief in 1–2,000 characters.".into());
     }
-    let detected = PrivacyShield::detect_secrets(trimmed);
-    if !detected.is_empty() {
-        let kinds: Vec<String> = detected
-            .into_iter()
-            .map(|h| h.kind)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        return Err(format!(
-            "Secret detected ({}). Remove credentials from this brief before previewing or \
-             sending to a cloud model.",
-            kinds.join(", ")
-        ));
+    let kinds: Vec<_> = PrivacyShield::detect_secrets(trimmed)
+        .into_iter()
+        .map(|hit| hit.kind)
+        .collect();
+    if !kinds.is_empty() {
+        return Err(PrivacyShield::secret_blocked_message(&kinds));
     }
     let (scrubbed_brief, secrets_scrubbed) = PrivacyShield::scrub_secrets(trimmed);
     let request_prompt = DocumentRecipe::drafting_prompt(&scrubbed_brief);
@@ -1756,21 +1749,14 @@ pub fn prepare_cloud_recipe_brief_preview(
         "stream": false,
         "attachments": [],
     });
-    let wire_preview_json = serde_json::to_string_pretty(&wire_payload)
-        .map_err(|e| format!("Could not build cloud brief preview: {e}"))?;
-    let privacy_profile = match profile {
-        SecurityProfile::LocalOnly => "Local only",
-        SecurityProfile::AnonCloud => "Anonymous cloud (NEAR TEE)",
-        SecurityProfile::PrivateCloud => "Private cloud (NEAR TEE)",
-    };
     Ok(CloudRecipeBriefPreview {
         source_brief: trimmed.to_owned(),
         destination: "NEAR Cloud (reviewed brief only — zero Library files attached)".into(),
-        privacy_profile: privacy_profile.into(),
+        privacy_profile: profile.title().into(),
         scrubbed_brief,
         secrets_scrubbed,
         request_prompt,
-        wire_preview_json,
+        wire_preview_json: format!("{wire_payload:#}"),
         zero_library_attached: true,
     })
 }
@@ -1966,6 +1952,35 @@ impl DesktopService {
             snapshot_from_kv_state(&st, false)
         };
         Ok(KvCacheShredOutcome { report, snapshot })
+    }
+
+    fn local_model_pins(&self) -> OwnerOnlyJournal<Vec<String>> {
+        OwnerOnlyJournal::new(self.data_dir().join("pinned-models.json"))
+    }
+
+    pub fn pinned_local_model_ids(&self) -> Result<Vec<String>, String> {
+        self.unlocked_generation_for("viewing pinned models")?;
+        self.local_model_pins()
+            .load_read_only()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn toggle_pin_local_model(&self, model_id: &str) -> Result<Vec<String>, String> {
+        let id = model_id.trim();
+        if !cloak_core::models::is_safe_model_id(id) {
+            return Err("Invalid model ID.".into());
+        }
+        self.unlocked_generation_for("pinning a local model")?;
+        self.local_model_pins()
+            .mutate(|ids| {
+                if let Some(index) = ids.iter().position(|pin| pin == id) {
+                    ids.remove(index);
+                } else {
+                    ids.push(id.to_owned());
+                }
+                Ok(ids.clone())
+            })
+            .map_err(|e| e.to_string())
     }
 
     // --- Local Inference Policy ---
@@ -2598,6 +2613,94 @@ impl DesktopService {
     }
 
     // --- 0.11.5 Document-Recipe Shelf (`recipes.sqlite3`) ---
+
+    fn recipe_policy(&self) -> Result<((u64, u64, String), CloakConfig), String> {
+        let cfg = self
+            .door_spend_sink()
+            .ok_or("Gateway unavailable.")?
+            .config();
+        let g = self.lock_inner();
+        if g.meta.locked
+            || g.meta.apps_paused
+            || g.meta.offline_session_enforced
+            || !wire_to_profile(&g.meta.security_profile).allows_near()
+            || !cfg.effective_security_profile().allows_near()
+            || cfg.door_paused
+            || cfg.default_route != DoorRoute::Near
+        {
+            return Err("Resume Cloak and select NEAR before reviewing a cloud brief.".into());
+        }
+        let (generation, epoch) = (g.meta.service_generation, g.meta.policy_epoch);
+        drop(g);
+        let stamp = sha256_hex(&serde_json::to_vec(&cfg).map_err(|e| e.to_string())?);
+        Ok(((generation, epoch, stamp), cfg))
+    }
+
+    pub fn recipes_review(&self, brief: &str) -> Result<(Uuid, Vec<u8>), String> {
+        let (policy, cfg) = self.recipe_policy()?;
+        let preview = prepare_cloud_recipe_brief_preview(
+            brief,
+            cfg.security_profile(),
+            cfg.offline_session_enforced,
+        )?;
+        let model = cfg
+            .chat_models
+            .get(&DoorRoute::Near)
+            .map_or(cloak_door::DEFAULT_NEAR_MODEL, String::as_str);
+        let body = serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": preview.request_prompt}],
+            "stream": false,
+        });
+        let mut aliases = RedactionMap::new();
+        let protected = PrivacyShield::protect_request_json(
+            body.to_string().as_bytes(),
+            &mut aliases,
+            &cfg.privacy_shield_policy(),
+        )
+        .map_err(|e| e.to_string())?;
+        let id = Uuid::new_v4();
+        *lock_slot(&kv_slot_for_service(self).recipe_review) = Some(RecipeReview {
+            id,
+            brief: preview.source_brief,
+            policy,
+            wire: protected.data.clone(),
+            aliases,
+        });
+        Ok((id, protected.data))
+    }
+
+    pub async fn recipes_send(
+        &self,
+        id: Uuid,
+        brief: &str,
+        upstream: &dyn cloak_door::UpstreamAdapter,
+    ) -> Result<DocumentRecipe, String> {
+        let review = lock_slot(&kv_slot_for_service(self).recipe_review)
+            .take_if(|r| r.id == id)
+            .ok_or("Review the current brief first.")?;
+        if review.brief != brief.trim() || review.policy != self.recipe_policy()?.0 {
+            return Err("The brief or settings changed. Review again.".into());
+        }
+        let reply = upstream
+            .complete(DoorRoute::Near, review.wire, "recipe")
+            .await
+            .map_err(|e| e.message)?;
+        if review.policy != self.recipe_policy()?.0 {
+            return Err("Settings changed while drafting.".into());
+        }
+        let (reply, _) = PrivacyShield::restore_completion_json(&reply, &review.aliases);
+        let value: serde_json::Value =
+            serde_json::from_slice(&reply).map_err(|_| "Invalid reply.")?;
+        let draft = value["choices"][0]["message"]["content"]
+            .as_str()
+            .map(str::trim);
+        let text = draft
+            .filter(|s| s.len() <= 12_000)
+            .ok_or("Missing or oversized draft.")?;
+        let recipe: StoredRecipeWire = serde_json::from_str(text).map_err(|_| "Invalid recipe.")?;
+        DocumentRecipe::validate(&recipe.title, recipe.phrases)
+    }
 
     pub fn recipes_list(&self) -> Result<Vec<DocumentRecipe>, String> {
         list_document_recipes_readonly(&self.data_dir())

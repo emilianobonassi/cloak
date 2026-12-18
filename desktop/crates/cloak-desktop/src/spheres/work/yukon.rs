@@ -1555,6 +1555,25 @@ impl YukonPanelView {
             let cb = cx.listener(move |this, _, _, cx| this.start_fetch(kind.clone(), cx));
             btn(id, label, style, refresh_disabled, cb)
         };
+        let browser_link = |id: &'static str, label: &'static str, url: &str| {
+            let approved = cloak_core::yukon::valid_external_url(url);
+            let destination = url.to_owned();
+            btn(
+                id,
+                pick(approved, label, "Unapproved source"),
+                Btn::Ghost,
+                !approved || self.fetch_guard(cx).is_none(),
+                cx.listener(move |this, _, _, cx| {
+                    if approved
+                        && this.fetch_guard(cx).is_some()
+                        && crate::spheres::regents::browser_session_allowed(&this.service)
+                    {
+                        cx.open_url(&destination);
+                    }
+                }),
+            )
+            .tooltip(url.to_owned())
+        };
         let mut body = col()
             .child(metrics_rows(
                 [
@@ -1577,6 +1596,17 @@ impl YukonPanelView {
                         Btn::Primary,
                         YukonFetchKind::Catalog,
                     ))
+                    .child(browser_link(
+                        "yukon-open-web",
+                        "Open Yukon ↗",
+                        "https://www.yukon.org/",
+                    ))
+                    .when_some(
+                        selected.and_then(|t| t.source_url.as_deref()),
+                        |bar, url| {
+                            bar.child(browser_link("yukon-open-source", "Open Source ↗", url))
+                        },
+                    )
                     .when_some(selected, |bar, tr| {
                         let history = YukonFetchKind::History {
                             track_id: tr.id,

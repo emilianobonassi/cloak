@@ -462,7 +462,8 @@ impl DesktopService {
                 preserved_claimed = g.claimed_attempt_ids()?;
                 reason
             }
-            LifecycleEvent::SystemSleep
+            LifecycleEvent::PreparingForExit
+            | LifecycleEvent::SystemSleep
             | LifecycleEvent::ScreenSleep
             | LifecycleEvent::SessionLock
             | LifecycleEvent::UserSwitch
@@ -498,6 +499,13 @@ impl DesktopService {
                 g.pending_oauth_callbacks.clear();
                 clipboard_cleared = g.meta.owned_clipboard_token.take().is_some();
                 let reason = match event {
+                    LifecycleEvent::PreparingForExit => {
+                        door_action = Some(DoorLifecycleAction::HardSuspend(
+                            "Connected Apps stopped. Unlock Cloak to resume.",
+                        ));
+                        custody_teardown_reason = Some("application exit");
+                        "Locked to stop background work".to_owned()
+                    }
                     LifecycleEvent::SystemSleep | LifecycleEvent::ScreenSleep => {
                         door_action = Some(DoorLifecycleAction::HardSuspend(
                             "CloakDoor stopped on system sleep. Unlock to restart.",

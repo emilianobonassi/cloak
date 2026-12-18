@@ -11,8 +11,8 @@ use super::state::RegentsWorkbenchView;
 use crate::state::{AppSession, CloakSphere};
 use cloak_core::security_profile::SecurityProfile;
 use cloak_ui_kit::{
-    Btn, NoticeTone, QrMatrix, act_btn, banner, btn, btn_pair, col, end_truncate, grouped_rows,
-    human_plural, input_bar, kv_sub, middle_truncate, modal_frame, muted_card_box, padded_notice,
+    Btn, NoticeTone, QrMatrix, act_btn, adaptive_row, banner, btn, btn_pair, col, end_truncate,
+    grouped_rows, human_plural, input_bar, kv_sub, middle_truncate, modal_frame, muted_card_box,
     pick, qr_code_card, quiet_value, row_sub, row_wrap, section_heading_xs, section_sub,
     switch_row, v_btn, v_choice, v_ghost, v_primary, v_row_btn,
 };
@@ -154,11 +154,44 @@ impl RegentsWorkbenchView {
                 } else {
                     "PKCE challenge expired — cancel and start a fresh link.".into()
                 };
-                acct_rows.push(v_row_btn(
+                let reviewed_id = link_id.clone();
+                let reviewed_url = qr_url.clone();
+                let open = v_btn(
+                    "regents-open-pkce-url",
+                    "Open in Browser",
+                    Btn::Primary,
+                    network_blocked || self.account_busy || rem <= 0,
+                    move |this, cx| {
+                        // The account manager checked the QR origin when it issued this challenge.
+                        if let PkceDeviceLinkState::Pending {
+                            link_id,
+                            qr_url,
+                            expires_at_unix,
+                            ..
+                        } = &this.account_state
+                            && link_id == &reviewed_id
+                            && qr_url == &reviewed_url
+                            && chrono::Utc::now().timestamp() < *expires_at_unix
+                            && !this.account_busy
+                            && !this.regents_via_tor
+                            && super::browser_session_allowed(&this.service)
+                        {
+                            cx.open_url(qr_url);
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                );
+                let cancel = v_ghost(
+                    "regents-cancel-pkce",
+                    "Cancel",
+                    Self::cancel_pkce_device_link,
+                    cx,
+                );
+                acct_rows.push(row_sub(
                     format!("Approve Regents Link ({short_code})"),
                     sub,
-                    ("regents-cancel-pkce", "Cancel", Btn::Ghost, false),
-                    Self::cancel_pkce_device_link,
+                    btn_pair(open, cancel),
                     cx,
                 ));
                 if rem > 0 {
@@ -268,12 +301,12 @@ impl RegentsWorkbenchView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let comp = &self.companion;
-        let has_bin = comp.sidecar_path.is_some();
+        let has_bin = comp.available;
         let local_only = !online || !has_bin;
         let persisted = if local_only {
             comp.bridge.has_local_pairing_files()
         } else {
-            comp.bridge.has_persisted_pairing()
+            !comp.bridge.has_peer() && comp.bridge.has_persisted_pairing()
         };
         let unpair_disabled = sess.locked || comp.busy.is_some();
         let can_pair = !local_only && !unpair_disabled;
@@ -283,7 +316,7 @@ impl RegentsWorkbenchView {
         } else if local_only && persisted {
             "Phone Companion data saved on this computer".to_owned()
         } else if !has_bin {
-            "Phone Companion sidecar not installed".to_owned()
+            "Phone Companion unavailable".to_owned()
         } else if let Some(pending) = &comp.pending_device {
             format!("Pairing request waiting: {pending}")
         } else if !comp.devices.is_empty() {
@@ -293,22 +326,28 @@ impl RegentsWorkbenchView {
             )
         } else if let Some(device) = &comp.paired_device {
             format!("Paired: {device}")
+        } else if comp
+            .invite
+            .as_ref()
+            .is_some_and(|inv| inv.expires_at_unix > now)
+        {
+            "Waiting for your phone to scan the QR code".to_owned()
         } else if persisted {
             "Saved phone pairing on disk (click Refresh to connect)".to_owned()
         } else {
             "Ready to pair (no phone paired yet)".to_owned()
         };
         let sub = if !has_bin {
-            "Build `handoff` (`cloak-handoff`) or install a signed Cloak bundle to enable LAN/Tailscale phone pairing.".to_owned()
+            "Install a signed copy of Cloak that includes Phone Companion.".to_owned()
         } else if !online {
             "Paused by Local only, Anonymous cloud, or Offline Session (sidecar stopped)."
                 .to_owned()
         } else {
             format!(
-                "LAN {} · Failover {} · FP {} · {}",
+                "Fingerprint {} · LAN {} · Failover {} · {}",
+                comp.fingerprint.as_deref().unwrap_or("pending"),
                 comp.lan_origin.as_deref().unwrap_or("detecting on check"),
                 comp.tailscale_origin.as_deref().unwrap_or("none"),
-                comp.fingerprint.as_deref().unwrap_or("pending"),
                 end_truncate(CLOAK_HANDOFF_CAPABILITIES, 42)
             )
         };
@@ -327,15 +366,29 @@ impl RegentsWorkbenchView {
             Self::start_companion_pairing_invite,
             cx,
         );
-        let mut rows = vec![row_sub(title, sub, btn_pair(refresh, create).gap_1(), cx)];
+        let actions = btn_pair(refresh, create).gap_1();
+        let status = adaptive_row(title.clone(), Some(sub.clone().into()), actions, cx)
+            .id("phone-status")
+            .role(Role::Status)
+            .aria_label(title)
+            .aria_description(sub)
+            .test_support();
+        let mut rows = vec![status.into_any_element()];
 
         if let Some(err) = &comp.error {
-            rows.push(padded_notice(
-                NoticeTone::ErrorRed,
-                "Phone Companion Error",
-                Some(err.clone().into()),
-                cx,
-            ));
+            rows.push(
+                banner(
+                    NoticeTone::ErrorRed,
+                    "Phone Companion Error",
+                    err.clone(),
+                    cx,
+                )
+                .id("phone-error")
+                .role(Role::Status)
+                .aria_label(err.clone())
+                .test_support()
+                .into_any_element(),
+            );
         }
 
         if let Some(inv) = &comp.invite {
@@ -379,10 +432,10 @@ impl RegentsWorkbenchView {
                     Self::copy_companion_invite_url,
                     cx,
                 );
-                let countdown = format_countdown_secs(rem);
+                let heading = format!("Pairing QR · Expires in {}", format_countdown_secs(rem));
                 let panel = qr_detail_row(
                     ("phone-companion-qr-canvas", inv.qr_matrix.clone(), 196.0),
-                    format!("5-Minute Pairing QR · Expires in {countdown}"),
+                    heading.clone(),
                     Some(format!("{addr}{pin} · Single-use invitation").into()),
                     &inv.url,
                     btn_pair(copy, regenerate).gap_1().child(cancel),
@@ -392,6 +445,9 @@ impl RegentsWorkbenchView {
                     panel
                         .id("phone-companion-qr-panel")
                         .py_2p5()
+                        .role(Role::Group)
+                        .aria_label(heading)
+                        .test_support()
                         .into_any_element(),
                 );
             }
@@ -412,7 +468,7 @@ impl RegentsWorkbenchView {
                     id,
                     label,
                     kind,
-                    !can_pair,
+                    !can_pair || comp.pending_request_id.is_none(),
                     move |this, cx| this.resolve_pending_companion_device(allow, cx),
                     cx,
                 )
@@ -425,6 +481,31 @@ impl RegentsWorkbenchView {
                 row_wrap().children(actions),
                 cx,
             ));
+        }
+
+        for (items, approval) in [(&comp.approvals, true), (&comp.inbox, false)] {
+            let (prefix, label, detail) = if approval {
+                (
+                    "phone-cancel",
+                    "Cancel Request",
+                    "Waiting for phone approval",
+                )
+            } else {
+                ("phone-dismiss", "Dismiss", "Received from phone")
+            };
+            for item in items {
+                let id = item.id.clone();
+                let action = v_btn(
+                    format!("{prefix}-{id}"),
+                    label,
+                    Btn::Ghost,
+                    !can_pair,
+                    move |this, cx| this.dismiss_companion_item(&id, approval, cx),
+                    cx,
+                )
+                .accessibility_label(format!("{label} · {}", item.title));
+                rows.push(row_sub(item.title.clone(), detail, action, cx));
+            }
         }
 
         for dev in &comp.devices {

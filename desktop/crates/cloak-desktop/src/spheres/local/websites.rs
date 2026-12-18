@@ -947,6 +947,26 @@ impl WorkspaceWindow {
         Ok(())
     }
 
+    #[cfg(feature = "fixture-pilot")]
+    pub fn stage_active_import_fixture(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (Arc<AtomicBool>, smol::channel::Sender<()>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (done, finished) = smol::channel::bounded(1);
+        self.update_local_ui(cx, |s| {
+            s.website_import_phase = WebsiteImportPhase::InProgress {
+                handle: ActiveWebsiteImportHandle {
+                    url: "https://capture.invalid/".into(),
+                    scope: s.website_scope,
+                    cancel: Arc::clone(&cancel),
+                    finished,
+                },
+            };
+        });
+        (cancel, done)
+    }
+
     fn websites_locked(&self, cx: &App) -> bool {
         self.session.read(cx).locked || !self.service.snapshot().is_ok_and(|s| !s.locked)
     }
@@ -985,6 +1005,7 @@ impl WorkspaceWindow {
             return self.update_local_ui(cx, |s| s.fail_website_import(trimmed, scope, msg));
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let (done, finished) = smol::channel::bounded(1);
         let exp_gen = ui.update(cx, |s, _| {
             let generation = advance_generation(&mut s.website_import_gen);
             advance_generation(&mut s.website_save_gen);
@@ -993,6 +1014,7 @@ impl WorkspaceWindow {
                     url: trimmed.clone(),
                     scope,
                     cancel: Arc::clone(&cancel),
+                    finished,
                 },
             };
             s.status_notice = Some(format!(
@@ -1014,7 +1036,10 @@ impl WorkspaceWindow {
                     )
                     && !cancel_chk.load(Ordering::Acquire)
             },
-            move |dir| run_cloak_web_import(&dir, &url_bg, scope, cancel),
+            move |dir| {
+                let _done = done;
+                run_cloak_web_import(&dir, &url_bg, scope, cancel)
+            },
             move |s, outcome, _| match outcome {
                 Ok(Some(preview)) => s.show_website_preview(trimmed, scope, preview),
                 Ok(None) => s.website_import_phase = WebsiteImportPhase::Idle,

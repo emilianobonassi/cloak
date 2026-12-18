@@ -85,6 +85,12 @@ jobs:
           env -u DBUS_SESSION_BUS_ADDRESS CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
             cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never \
             2>&1 | tee -a "$EV_DIR/test.log"
+          # Include the public build in the media route evidence alongside the developer build.
+          cargo test --manifest-path desktop/Cargo.toml --locked -p cloak-desktop \
+            --config 'profile.test.package.cloak-desktop.debug-assertions=false' \
+            --config 'profile.test.package.cloak-ui-kit.debug-assertions=false' \
+            --test parity_ui_contracts local_media_public_unavailable_contract -- --color never \
+            2>&1 | tee -a "$EV_DIR/test.log"
           python3 scripts/gpui/record_parity_evidence.py --platform macos \
             --evidence "$EV_DIR/evidence.jsonl" --log "$EV_DIR/test.log" --commit "${{ github.sha }}" --dry-run
 
@@ -153,6 +159,12 @@ jobs:
           $env:CLOAK_PARITY_EVIDENCE_OUT = $ev
           cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never 2>&1 | Tee-Object -FilePath $log -Append -Encoding utf8
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Include the public build in the media route evidence alongside the developer build.
+          cargo test --manifest-path desktop/Cargo.toml --locked -p cloak-desktop `
+            --config 'profile.test.package.cloak-desktop.debug-assertions=false' `
+            --config 'profile.test.package.cloak-ui-kit.debug-assertions=false' `
+            --test parity_ui_contracts local_media_public_unavailable_contract -- --color never `
+            2>&1 | Tee-Object -FilePath $log -Append -Encoding utf8
           python scripts/gpui/record_parity_evidence.py --platform windows --evidence $ev --log $log --commit "${{ github.sha }}" --dry-run
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
@@ -242,6 +254,12 @@ jobs:
             2>&1 | tee "$EV_DIR/test.log"
           env -u DBUS_SESSION_BUS_ADDRESS CLOAK_PARITY_EVIDENCE_OUT="$EV_DIR/evidence.jsonl" \
             cargo test --manifest-path desktop/Cargo.toml --locked --workspace --features fixture-pilot -- --color never \
+            2>&1 | tee -a "$EV_DIR/test.log"
+          # Include the public build in the media route evidence alongside the developer build.
+          cargo test --manifest-path desktop/Cargo.toml --locked -p cloak-desktop \
+            --config 'profile.test.package.cloak-desktop.debug-assertions=false' \
+            --config 'profile.test.package.cloak-ui-kit.debug-assertions=false' \
+            --test parity_ui_contracts local_media_public_unavailable_contract -- --color never \
             2>&1 | tee -a "$EV_DIR/test.log"
           python3 scripts/gpui/record_parity_evidence.py --platform linux \
             --evidence "$EV_DIR/evidence.jsonl" --log "$EV_DIR/test.log" --commit "${{ github.sha }}" --dry-run

@@ -162,6 +162,7 @@ pub(crate) struct ActiveWebsiteImportHandle {
     pub url: String,
     pub scope: WebsiteImportScope,
     pub cancel: Arc<AtomicBool>,
+    pub finished: smol::channel::Receiver<()>,
 }
 
 impl Drop for ActiveWebsiteImportHandle {
@@ -633,7 +634,7 @@ impl LocalUiState {
         self.engines.cancel_all(true);
     }
 
-    fn cancel_all_jobs(&mut self) {
+    pub(super) fn cancel_all_jobs(&mut self) {
         self.cancel_workspace_jobs();
         self.notebook_load_gen = self.notebook_load_gen.saturating_add(1);
         self.notebook_mutate_gen = self.notebook_mutate_gen.saturating_add(1);

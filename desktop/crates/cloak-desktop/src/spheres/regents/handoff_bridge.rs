@@ -60,9 +60,19 @@ pub(crate) struct HandoffWireStatus {
     #[serde(rename = "requestID")]
     pub request_id: Option<String>,
     pub devices: Vec<CompanionPairedDevice>,
+    pub inbox: Vec<CompanionItem>,
+    pub approvals: Vec<CompanionItem>,
     pub inviting: bool,
     pub has_guardian_bundle: bool,
     pub tailscale_origin: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct CompanionItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -77,7 +87,7 @@ pub(crate) struct CompanionInvite {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CompanionStatusOutcome {
-    pub sidecar_path: Option<PathBuf>,
+    pub action: Option<Value>,
     pub lan_origin: Option<String>,
     pub fingerprint: Option<String>,
     pub wire: HandoffWireStatus,
@@ -135,8 +145,14 @@ impl HandoffIo {
     }
 }
 
+#[cfg(feature = "fixture-pilot")]
+type FixtureExchange = dyn Fn(&Value) -> Result<Value, String> + Send + Sync;
+
 pub(crate) struct HandoffBridge {
     data_dir: PathBuf,
+    fixture_mode: bool,
+    #[cfg(feature = "fixture-pilot")]
+    pub(super) fixture_peer: Option<(String, Box<FixtureExchange>)>,
     active_child: Mutex<Option<ActiveChild>>,
     io: Mutex<Option<HandoffIo>>,
     shutdown_epoch: AtomicU64,
@@ -144,14 +160,39 @@ pub(crate) struct HandoffBridge {
 }
 
 impl HandoffBridge {
-    pub(crate) fn new(data_dir: PathBuf) -> Arc<Self> {
+    pub(crate) fn new(data_dir: PathBuf, fixture_mode: bool) -> Arc<Self> {
         Arc::new(Self {
             data_dir,
+            fixture_mode,
+            #[cfg(feature = "fixture-pilot")]
+            fixture_peer: None,
             active_child: Mutex::new(None),
             io: Mutex::new(None),
             shutdown_epoch: AtomicU64::new(1),
             next_spawn_id: AtomicU64::new(1),
         })
+    }
+
+    pub(super) fn available(&self) -> bool {
+        if self.fixture_mode {
+            return self.has_peer();
+        }
+        Self::locate_sidecar().is_some()
+    }
+
+    pub(super) fn has_peer(&self) -> bool {
+        #[cfg(feature = "fixture-pilot")]
+        if self.fixture_mode {
+            return self.fixture_peer.is_some();
+        }
+        self.is_running()
+    }
+
+    pub(super) fn lan_origin(&self, port: u16) -> Option<String> {
+        if self.fixture_mode {
+            return None;
+        }
+        detect_primary_lan_origin(port)
     }
 
     /// Mirrors `cloak_door::locate_handoff_sidecar()` via `cloak_core::sidecar_integrity`.
@@ -280,6 +321,13 @@ impl HandoffBridge {
     }
 
     pub(crate) fn fingerprint(&self, allow_create: bool) -> Result<String, String> {
+        if self.fixture_mode {
+            #[cfg(feature = "fixture-pilot")]
+            if let Some((fingerprint, _)) = &self.fixture_peer {
+                return Ok(fingerprint.clone());
+            }
+            return Err("Phone Companion unavailable".into());
+        }
         let mut key = self.load_or_create_key(allow_create)?;
         let mut pre = Vec::with_capacity(29 + key.len());
         pre.extend_from_slice(b"cloak-companion-public-fp-v1:");
@@ -443,6 +491,13 @@ impl HandoffBridge {
         if self.is_stale(expected_epoch) {
             // This request may have waited behind a newer connection.
             return Err(PAUSED_MSG.into());
+        }
+        if self.fixture_mode {
+            #[cfg(feature = "fixture-pilot")]
+            if let Some((_, exchange)) = &self.fixture_peer {
+                return exchange(req);
+            }
+            return Err("Phone Companion unavailable".into());
         }
         if io_slot.is_some() && self.child_has_exited() {
             *io_slot = None;

@@ -290,6 +290,8 @@ cloud_ui_state! {
     pub near_proof_inspector_open: bool,
     pub near_proof_verified_stamp: Option<CloudPostureStamp>,
     pub near_selected_trace_idx: usize,
+    pub near_exports: Option<super::traces::TraceList>,
+    pub near_traces_busy: bool,
     pub venice_pays_with_key: bool = true,
     pub venice_all_tiers: bool,
     pub venice_topup_open: bool,
@@ -490,6 +492,8 @@ impl CloudUiState {
     /// Immediately drops masked secret inputs, clears ephemeral PKCE material, aborts in-flight
     /// remote tasks, and fences pending vault/key operations whenever Cloak locks.
     pub fn on_session_locked(&mut self) {
+        self.near_exports = None;
+        self.near_proof_inspector_open = false;
         self.hydrated_from_config = false;
         self.last_observed_locked = Some(true);
         self.abort_in_flight_network_ops();
@@ -610,6 +614,7 @@ impl CloudUiState {
         let clear = stamp.cloud_blocked();
         if clear || posture_changed {
             self.abort_in_flight_network_ops();
+            self.near_exports = None;
         }
         if clear || !is_cloud_tab_allowed(self.active_tab, profile, offline) {
             self.active_tab = CloudTab::Overview;

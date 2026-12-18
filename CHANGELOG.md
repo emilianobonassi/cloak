@@ -4,6 +4,10 @@ All notable changes to Cloak are documented in this file.
 
 ## Unreleased
 
+- The Rust desktop app can download, cancel, open and remove individual offline datasets, and export and remove redacted NEAR chat traces.
+- Saved chats now show agent activity on the correct thread. Local model pins survive a restart, and two chats starting the same model share one process.
+- Device links expire when cancelled or replaced. Browser actions respect offline mode, and Tor shows when it is still connecting.
+- Quitting and preparing an update now stop imports and close active sessions.
 - In the Rust desktop app, edit local profile and memory notes, review a Hermes import before saving, and open the workspace’s memory folder.
 - Saving the same website preview twice now keeps a single offline copy.
 - On Mac, AppleScript can bring Chat forward from Settings. Start and pause also refresh the menu bar status.

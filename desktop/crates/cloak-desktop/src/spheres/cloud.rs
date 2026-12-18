@@ -7,6 +7,7 @@ mod detail;
 mod overview;
 mod schema;
 mod state;
+mod traces;
 
 use self::schema::{CloudProviderKey, CloudTab, build_provider_schemas, visible_cloud_tabs};
 use self::state::{CloudSphereGlobal, CloudUiState};

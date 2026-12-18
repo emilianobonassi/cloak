@@ -72,8 +72,7 @@ use super::{
     AgentRunState, ConversationThread, GuestCheckState, MessageCompletionStatus, ProjectGrant,
     StagedFileEdit, StagedFileStatus, StagedPatch, TurnReceipt, UsageKind, WorkspaceAgentState,
     WorkspaceMessage, build_unified_diff, build_workspace_approval_binding,
-    compute_candidate_digest, refresh_local_models_from_weak, restore_unsent_draft, sha256_hex,
-    short_now,
+    compute_candidate_digest, restore_unsent_draft, sha256_hex, short_now,
 };
 use crate::runtime_bridge::RuntimeBridge;
 use crate::service::{
@@ -2207,10 +2206,26 @@ async fn spawn_sender_cancellable(
 }
 
 async fn start_local_model(
-    target: &StreamTarget,
+    service: &DesktopService,
     runtime: &ManagedLlamaRuntime,
     auto: AutoStartGguf,
 ) -> Result<(String, String), String> {
+    // Two chats can plan an auto-start before either has a ready endpoint.
+    // Starting again would terminate the first chat's worker.
+    let gateway = service.door_rt();
+    let starting = gateway.local_model_start.lock().await;
+    let active = runtime.status();
+    if active.running
+        && let Some(url) = active.base_url
+    {
+        if active.model_id.as_deref() != Some(auto.model_id.as_str()) {
+            return Err(
+                "Another local model started. Switch models in Local Models. Your draft was preserved."
+                    .into(),
+            );
+        }
+        return Ok((url, active.model_name.unwrap_or(auto.display_name)));
+    }
     let mut cfg = ManagedLlamaConfig::new(&auto.model_id, &auto.display_name, auto.weights_path);
     cfg.mmproj_path = auto.mmproj_path;
     if auto.context_tokens > 0 {
@@ -2222,7 +2237,8 @@ async fn start_local_model(
         .start(cfg)
         .await
         .map_err(|e| format!("{e} Your draft was preserved."))?;
-    refresh_local_models_from_weak(&target.inner);
+    drop(starting);
+    let _ = service.refresh_local_models_off_lock();
     let url = st
         .base_url
         .ok_or("Local engine started without a loopback URL. Your draft was preserved.")?;
@@ -2486,7 +2502,7 @@ async fn execute_ask_async(
             } else if let Some(auto) = auto_start_model {
                 set_thread_activity(target, format!("Starting {}...", auto.display_name), 1);
                 let (url, exact_model) = cancel
-                    .until_stopped(start_local_model(target, managed_llama, auto))
+                    .until_stopped(start_local_model(service, managed_llama, auto))
                     .await?
                     .map_err(AskFailure::NotSent)?;
                 model_id = exact_model;
@@ -3445,7 +3461,7 @@ async fn execute_agent_inner(
             () = task.cancel.wait_cancelled() => {
                 return AgentExecOutcome::Stopped(Ok("Local model startup stopped cleanly."));
             }
-            result = start_local_model(target, &task.managed_llama, auto) => result,
+            result = start_local_model(service.get(), &task.managed_llama, auto) => result,
         } {
             Ok((url, model)) => {
                 pinned_model = model;

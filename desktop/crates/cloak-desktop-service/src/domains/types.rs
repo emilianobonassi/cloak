@@ -223,6 +223,7 @@ impl PresenceEvidence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleEvent {
+    PreparingForExit,
     SystemSleep,
     ScreenSleep,
     SessionLock,

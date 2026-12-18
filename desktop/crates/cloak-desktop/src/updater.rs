@@ -403,6 +403,16 @@ enum UpdateEvent {
     Finished(Result<UpdaterState, String>),
 }
 
+pub fn stop_workspace_imports(cx: &mut App) -> impl Future<Output = ()> + use<> {
+    crate::runtime_packs::RuntimePacksGlobal::stop_downloads(cx);
+    let imports = crate::spheres::local::stop_imports(cx);
+    async move {
+        for finished in imports {
+            let _ = finished.recv().await;
+        }
+    }
+}
+
 impl WorkspaceWindow {
     fn updater_policy_block_reason(&self, cx: &mut App) -> Option<String> {
         if cfg!(test) || self.service.is_fixture_mode() || is_headless_cli_probe() {
@@ -673,7 +683,11 @@ impl WorkspaceWindow {
             g.op_gen
         });
         cx.notify();
+        let drain = (!identity.is_dev).then(|| stop_workspace_imports(cx));
         cx.spawn(async move |weak, cx| {
+            if let Some(drain) = drain {
+                drain.await;
+            }
             let check = cx
                 .background_executor()
                 .spawn(async move {
@@ -715,7 +729,15 @@ impl WorkspaceWindow {
                             ));
                         }
                         Ok((path, _, release)) => {
-                            g.status_notice = Some(launch_verified_installer(&path, &release));
+                            let service = host.read(cx).service.clone();
+                            let result = service.handle_lifecycle_event(
+                                cloak_desktop_service::LifecycleEvent::PreparingForExit,
+                            );
+                            let g = cx.global_mut::<UpdaterGlobal>();
+                            match result {
+                                Ok(_) => g.status_notice = Some(launch_verified_installer(&path, &release)),
+                                Err(_) => g.set_error("Couldn’t stop background work. Try again.".into()),
+                            }
                         }
                     }
                 }

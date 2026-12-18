@@ -221,20 +221,8 @@ struct RuntimeManifestPack {
     parts: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawDatasetScanEntry {
-    id: String,
-    #[serde(default)]
-    files: Vec<RawDatasetScanFile>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawDatasetScanFile {
-    #[serde(default)]
-    installed_name: String,
-}
+pub(crate) mod offline_data;
+use offline_data::{DATASETS, Dataset, DatasetDisk};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RuntimePackStatus {
@@ -340,13 +328,13 @@ pub(crate) struct PackCardMeta {
 pub(crate) struct PackDiskCatalogScan {
     pub statuses: BTreeMap<&'static str, RuntimePackStatus>,
     pub card_meta: BTreeMap<&'static str, PackCardMeta>,
-    pub dataset_installed: BTreeMap<String, usize>,
+    pub dataset_installed: BTreeMap<&'static str, DatasetDisk>,
 }
 
 pub(crate) struct RuntimePacksSnapshot {
     pub statuses: BTreeMap<&'static str, RuntimePackStatus>,
     pub card_meta: BTreeMap<&'static str, PackCardMeta>,
-    pub dataset_installed: BTreeMap<String, usize>,
+    pub dataset_installed: BTreeMap<&'static str, DatasetDisk>,
     pub cancelled_any: bool,
 }
 
@@ -522,7 +510,7 @@ struct WindowRuntimePacksState {
     scanned_dir: Option<PathBuf>,
     statuses: BTreeMap<&'static str, RuntimePackStatus>,
     card_meta: BTreeMap<&'static str, PackCardMeta>,
-    dataset_installed: BTreeMap<String, usize>,
+    dataset_installed: BTreeMap<&'static str, DatasetDisk>,
     active_jobs: BTreeMap<&'static str, ActivePackJob>,
     last_notice: Option<String>,
 }
@@ -531,13 +519,19 @@ cloak_ui_kit::impl_window_store_global!(pub(crate) RuntimePacksGlobal, WindowRun
 
 impl WindowRuntimePacksState {
     fn request_cancel(&mut self, id: &'static str) {
-        if let Some(job) = self.active_jobs.get(id) {
+        if find_spec(id).is_none() {
+            self.active_jobs.remove(id);
+            self.statuses.remove(id);
+        } else if let Some(job) = self.active_jobs.get(id) {
             job.cancel.store(true, Ordering::SeqCst);
             self.statuses.insert(id, RuntimePackStatus::Cancelling);
         }
     }
 
     fn apply_scan(&mut self, mut fresh: PackDiskCatalogScan) {
+        if self.scan.is_some() {
+            fresh.dataset_installed.append(&mut self.dataset_installed);
+        }
         self.dataset_installed = fresh.dataset_installed;
         for (id, status) in fresh.statuses {
             if !self.active_jobs.contains_key(id)
@@ -557,6 +551,15 @@ impl WindowRuntimePacksState {
 }
 
 impl RuntimePacksGlobal {
+    pub(crate) fn stop_downloads(cx: &mut App) {
+        if cx.has_global::<Self>() {
+            for state in cx.global_mut::<Self>().inner.windows.values_mut() {
+                state.active_jobs.clear();
+                state.last_scope = None;
+            }
+        }
+    }
+
     fn pack_in_use(data_dir: &Path, pack_id: &str, cx: &App) -> bool {
         cx.try_global::<Self>().is_some_and(|g| {
             g.inner.windows.values().any(|state| {
@@ -609,9 +612,10 @@ impl RuntimePacksGlobal {
         let mut cancelled_any = false;
         if st.last_scope != Some(scope) || st.scanned_dir.as_deref() != Some(data_dir) {
             cancelled_any = !st.active_jobs.is_empty();
-            for job in st.active_jobs.values() {
+            st.active_jobs.retain(|id, job| {
                 job.cancel.store(true, Ordering::SeqCst);
-            }
+                find_spec(id).is_some()
+            });
             st.scan = None;
             st.policy_gen = st.policy_gen.saturating_add(1);
             st.last_scope = Some(scope);
@@ -716,6 +720,7 @@ impl RuntimePacksGlobal {
 
 #[derive(Clone, Copy)]
 enum PackRequest {
+    Dataset(&'static Dataset, u8),
     CheckOrInstall { force_reinstall: bool },
     Remove,
 }
@@ -1093,31 +1098,6 @@ pub(crate) fn inspect_single_pack_readonly(data_dir: &Path, pack_id: &str) -> Ru
     inspect_single_pack_and_meta_readonly(data_dir, pack_id).0
 }
 
-pub(crate) fn scan_offline_datasets_readonly(data_dir: &Path) -> BTreeMap<String, usize> {
-    let offline_root = data_dir.join("offline-data");
-    let mut out = BTreeMap::new();
-    let Ok(datasets) = serde_json::from_str::<Vec<RawDatasetScanEntry>>(OFFLINE_DATASETS_JSON)
-    else {
-        return out;
-    };
-    for ds in datasets {
-        if !is_safe_rel_path(&ds.id) {
-            continue;
-        }
-        let dir = offline_root.join(&ds.id);
-        let count = ds
-            .files
-            .iter()
-            .filter(|f| {
-                is_safe_rel_path(&f.installed_name)
-                    && safe_regular_file_size(&dir.join(&f.installed_name)).is_some()
-            })
-            .count();
-        out.insert(ds.id, count);
-    }
-    out
-}
-
 /// Single-pass read-only scan of all cataloged runtime packs (status + card metadata) and
 /// `<data_dir>/offline-data` datasets.
 pub(crate) fn scan_all_packs_and_datasets_readonly(data_dir: &Path) -> PackDiskCatalogScan {
@@ -1131,7 +1111,10 @@ pub(crate) fn scan_all_packs_and_datasets_readonly(data_dir: &Path) -> PackDiskC
     PackDiskCatalogScan {
         statuses,
         card_meta,
-        dataset_installed: scan_offline_datasets_readonly(data_dir),
+        dataset_installed: DATASETS
+            .iter()
+            .map(|ds| (ds.id, ds.scan(data_dir)))
+            .collect(),
     }
 }
 
@@ -1996,7 +1979,7 @@ impl WorkspaceWindow {
             .items_start()
             .child(div().flex_1().min_w_0().child(banner(
                 NoticeTone::InfoBlue,
-                "Runtime Pack Check",
+                "Pack Activity",
                 msg,
                 cx,
             )))
@@ -2155,6 +2138,7 @@ impl WorkspaceWindow {
         }
         let (removing, force_reinstall) = match request {
             PackRequest::Remove => (true, false),
+            PackRequest::Dataset(..) => (false, true),
             PackRequest::CheckOrInstall { force_reinstall } => (false, force_reinstall),
         };
         let is_network_download = !removing
@@ -2184,6 +2168,7 @@ impl WorkspaceWindow {
             }
         }
         if is_network_download
+            && !matches!(request, PackRequest::Dataset(..))
             && let Err((msg, record_error)) = check_pack_download_policy(pack, &data_dir, policy)
         {
             if record_error && !force_reinstall {
@@ -2201,7 +2186,14 @@ impl WorkspaceWindow {
         let service = Arc::new(self.service.clone());
         let worker_service = Arc::downgrade(&service);
         let data_dir_worker = data_dir.clone();
+        let fixture = self.service.is_fixture_mode().then(|| cx.http_client());
         let join = self.service.runtime_bridge().spawn(async move {
+            if let PackRequest::Dataset(ds, level) = request {
+                return match ds.stage(data_dir_worker, level, fixture, tx).await {
+                    Ok(stage) => (None, format!("Downloaded {}.", ds.name), Some(stage)),
+                    Err(err) => (None, err.to_string(), None),
+                };
+            }
             if removing {
                 let notice = run_blocking_io(move || {
                     let current = worker_service.upgrade().is_some_and(|svc| {
@@ -2218,7 +2210,7 @@ impl WorkspaceWindow {
                 })
                 .await
                 .unwrap_or_else(|err| err);
-                (None, notice)
+                (None, notice, None)
             } else {
                 let (status, notice) = run_pack_verify_or_install(
                     pack,
@@ -2231,7 +2223,7 @@ impl WorkspaceWindow {
                 )
                 .await
                 .unwrap_or_else(pack_err);
-                (Some(status), notice)
+                (Some(status), notice, None)
             }
         });
         let abort = join.abort_handle();
@@ -2282,16 +2274,20 @@ impl WorkspaceWindow {
                     cx.notify();
                 });
             }
-            // The final file swap can win a race with Cancel. Only the worker knows the outcome.
-            let (result, notice) = join.await.unwrap_or_else(|_| {
+            // Only a current dataset job may publish staged files. Runtime archives swap in the worker.
+            let (result, notice, stage) = join.await.unwrap_or_else(|_| {
                 (
                     None,
                     format!("The worker for '{}' stopped unexpectedly.", pack.title),
+                    None,
                 )
             });
-            let (disk, meta) = cx
+            let inspected = cx
                 .background_executor()
-                .spawn(async move { inspect_single_pack_and_meta_readonly(&data_dir, pack.id) })
+                .spawn(async move {
+                    (!matches!(request, PackRequest::Dataset(..)))
+                        .then(|| inspect_single_pack_and_meta_readonly(&data_dir, pack.id))
+                })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let current = live(this, cx);
@@ -2311,7 +2307,22 @@ impl WorkspaceWindow {
                     {
                         return;
                     }
-                    let mut status = disk;
+                    if let PackRequest::Dataset(ds, _) = request {
+                        let root = service.data_dir();
+                        if current && st.policy_gen == policy_gen {
+                            let result = stage
+                                .ok_or_else(|| anyhow::anyhow!(notice.clone()))
+                                .and_then(|stage| ds.publish(&root, stage));
+                            if result.is_ok() {
+                                st.last_notice = Some(notice);
+                            }
+                            st.finish_dataset(ds, &root, result);
+                        } else {
+                            st.statuses.remove(ds.id);
+                        }
+                        return;
+                    }
+                    let (mut status, meta) = inspected.expect("runtime pack scan");
                     if current && st.policy_gen == policy_gen {
                         st.last_notice = Some(notice);
                         refresh_guest = pack.id == "linux_vm";

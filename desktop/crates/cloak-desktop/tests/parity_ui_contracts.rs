@@ -8,6 +8,23 @@
 
 extern crate gpui_kit as gpui;
 
+#[path = "parity/offline_data.rs"]
+mod offline_data;
+
+#[path = "parity/traces.rs"]
+mod traces;
+
+#[cfg(feature = "fixture-pilot")]
+#[path = "parity/exit.rs"]
+mod exit;
+#[cfg(feature = "fixture-pilot")]
+#[path = "parity/links.rs"]
+mod links;
+
+#[cfg(feature = "fixture-pilot")]
+#[path = "parity/phone.rs"]
+mod phone;
+
 #[path = "parity/local_memory.rs"]
 mod local_memory;
 

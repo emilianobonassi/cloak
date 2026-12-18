@@ -7,8 +7,8 @@
 //!   explicit `is_visible` pause/resume lifecycle & `cloak_core::regents_account::generate_pkce_pair()`.
 
 use super::handoff_bridge::{
-    CompanionInvite, CompanionPairedDevice, CompanionStatusOutcome, HandoffBridge,
-    HandoffWireStatus, detect_primary_lan_origin,
+    CompanionInvite, CompanionItem, CompanionPairedDevice, CompanionStatusOutcome, HandoffBridge,
+    HandoffWireStatus,
 };
 use super::schema::{
     AZTEC_PREVIEW_STUB_ENABLED, AztecCompanionSummary, AztecFiatCurrency, AztecHandoffQRCodec,
@@ -38,11 +38,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-const DEFAULT_INVITE_TTL_SECS: i64 = 300;
 const MAX_REGENTS_STATE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DEFEND_RECORD_BYTES: u64 = 256 * 1024;
 const REGENTS_ACCOUNT_TOR_BLOCK_MSG: &str = "Regents Account & Techtree order sync uses direct \
@@ -217,13 +216,18 @@ pub struct RegentsAsyncToken {
 pub(crate) struct CompanionUiState {
     pub bridge: Arc<HandoffBridge>,
     pub gen_id: u64,
-    pub sidecar_path: Option<PathBuf>,
+    pub available: bool,
     pub fingerprint: Option<String>,
     pub paired_device: Option<String>,
     pub devices: Vec<CompanionPairedDevice>,
+    pub inbox: Vec<CompanionItem>,
+    pub approvals: Vec<CompanionItem>,
+    revoked: BTreeSet<String>,
+    cancelled: BTreeSet<String>,
     pub pending_device: Option<String>,
     pub pending_request_id: Option<String>,
     pub invite: Option<CompanionInvite>,
+    invite_deadline: Option<i64>,
     pub lan_origin: Option<String>,
     pub tailscale_origin: Option<String>,
     pub busy: Option<&'static str>,
@@ -231,6 +235,25 @@ pub(crate) struct CompanionUiState {
     pub task: Option<Task<()>>,
     task_requires_online: bool,
     pub poll_task: Option<Task<()>>,
+}
+
+#[cfg(feature = "fixture-pilot")]
+impl WorkspaceWindow {
+    #[doc(hidden)]
+    pub fn install_phone_fixture_peer(
+        &self,
+        fingerprint: &str,
+        exchange: impl Fn(&Value) -> Result<Value, String> + Send + Sync + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(self.service.is_fixture_mode());
+        self.regents_view(cx).update(cx, |view, cx| {
+            let bridge = Arc::get_mut(&mut view.companion.bridge).expect("idle fixture bridge");
+            bridge.fixture_peer = Some((fingerprint.to_owned(), Box::new(exchange)));
+            view.companion.available = bridge.available();
+            cx.notify();
+        });
+    }
 }
 
 impl CompanionInvite {
@@ -244,18 +267,23 @@ impl CompanionInvite {
 }
 
 impl CompanionUiState {
-    fn new(data_dir: PathBuf) -> Self {
-        let bridge = HandoffBridge::new(data_dir);
+    fn new(service: &DesktopService) -> Self {
+        let bridge = HandoffBridge::new(service.data_dir(), service.is_fixture_mode());
         Self {
+            available: bridge.available(),
             bridge,
             gen_id: 1,
-            sidecar_path: HandoffBridge::locate_sidecar(),
             fingerprint: None,
             paired_device: None,
             devices: Vec::new(),
+            inbox: Vec::new(),
+            approvals: Vec::new(),
+            revoked: BTreeSet::new(),
+            cancelled: BTreeSet::new(),
             pending_device: None,
             pending_request_id: None,
             invite: None,
+            invite_deadline: None,
             lan_origin: None,
             tailscale_origin: None,
             busy: None,
@@ -285,18 +313,32 @@ impl CompanionUiState {
     fn teardown(&mut self) {
         self.pause();
         self.invite = None;
-        self.pending_device = None;
-        self.pending_request_id = None;
+        self.invite_deadline = None;
+        self.apply_wire(HandoffWireStatus::default());
         self.lan_origin = None;
         self.fingerprint = None;
         self.tailscale_origin = None;
         self.bridge.shutdown_async();
     }
 
-    fn apply_wire(&mut self, wire: HandoffWireStatus) -> bool {
-        self.paired_device = wire.name;
+    fn apply_wire(&mut self, mut wire: HandoffWireStatus) -> bool {
+        // A delayed snapshot can still contain a device or request the helper already removed.
+        let id = wire.request_id.as_deref().unwrap_or_default();
+        let legacy = wire
+            .name
+            .filter(|_| wire.devices.is_empty() && !self.revoked.contains(id));
+        wire.devices.retain(|d| !self.revoked.contains(&d.id));
+        self.paired_device = wire.devices.first().map(|d| d.name.clone()).or(legacy);
         self.devices = wire.devices;
-        self.pending_device = wire.pending;
+        self.inbox = wire.inbox;
+        wire.approvals
+            .retain(|a| a.status == "pending" && !self.cancelled.contains(&a.id));
+        self.approvals = wire.approvals;
+        // Scanning hides the QR, but the helper gives the request the same deadline.
+        self.pending_device = wire.pending.filter(|_| {
+            self.invite_deadline
+                .is_none_or(|end| chrono::Utc::now().timestamp() < end)
+        });
         self.pending_request_id = self.pending_device.as_ref().and(wire.request_id);
         if let Some(ts) = wire.tailscale_origin.filter(|s| !s.trim().is_empty()) {
             self.tailscale_origin = Some(ts);
@@ -468,7 +510,7 @@ impl RegentsWorkbenchView {
         };
         let selected_siwa_id = live_agents.first().map(|a| a.agent_id.clone());
         let account_state = PkceDeviceLinkState::Disconnected;
-        let companion = CompanionUiState::new(service.data_dir());
+        let companion = CompanionUiState::new(&service);
         let ws_id = workspace.entity_id();
         let sess_sub = cx.observe(&session, |this, s, cx| {
             let snap = s.read(cx).clone();
@@ -623,6 +665,7 @@ impl RegentsWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let op_gen = advance_generation(&mut self.companion.gen_id);
+        self.status_notice = None;
         self.companion.busy = Some(busy_label);
         self.companion.task_requires_online = require_online;
         self.companion.error = None;
@@ -667,12 +710,12 @@ impl RegentsWorkbenchView {
             busy_label,
             true,
             move |bridge, expected_epoch| -> Result<CompanionStatusOutcome, String> {
-                if let Some(cmd) = pre_cmd {
-                    bridge.exchange_at_epoch(expected_epoch, &cmd, spawn_if_missing)?;
+                if let Some(cmd) = &pre_cmd {
+                    bridge.exchange_at_epoch(expected_epoch, cmd, spawn_if_missing)?;
                 }
-                let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
+                let lan = bridge.lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
                 let fp = bridge.fingerprint(false).ok();
-                let wire = if spawn_if_missing || bridge.is_running() {
+                let wire = if spawn_if_missing || bridge.has_peer() {
                     let raw = bridge.exchange_at_epoch(
                         expected_epoch,
                         &json!({ "command": "status", "policyEpoch": policy_epoch }),
@@ -684,14 +727,29 @@ impl RegentsWorkbenchView {
                     HandoffWireStatus::default()
                 };
                 Ok(CompanionStatusOutcome {
-                    sidecar_path: HandoffBridge::locate_sidecar(),
+                    action: pre_cmd,
                     lan_origin: lan,
                     fingerprint: fp,
                     wire,
                 })
             },
-            move |this, _, out, cx| {
-                this.companion.sidecar_path = out.sidecar_path;
+            move |this, op_gen, out, cx| {
+                if let Some(cmd) = out.action
+                    && let Some(id) = cmd["id"].as_str()
+                {
+                    match cmd["command"].as_str() {
+                        Some("revoke") if id != "pending" => {
+                            this.companion.revoked.insert(id.to_owned());
+                        }
+                        Some("approve") => {
+                            this.companion.revoked.remove(id);
+                        }
+                        Some("approval-cancel") => {
+                            this.companion.cancelled.insert(id.to_owned());
+                        }
+                        _ => {}
+                    }
+                }
                 this.companion.lan_origin = out.lan_origin;
                 if out.fingerprint.is_some() {
                     this.companion.fingerprint = out.fingerprint;
@@ -701,8 +759,9 @@ impl RegentsWorkbenchView {
                 if this.companion.pending_device.is_some() || !inviting {
                     this.companion.invite = None;
                     this.companion.poll_task = None;
+                } else if this.companion.invite.is_some() {
+                    this.start_companion_invite_ticker(op_gen, cx);
                 }
-                this.companion.error = None;
                 this.ok_note(ok_msg, cx);
             },
             cx,
@@ -726,9 +785,9 @@ impl RegentsWorkbenchView {
             });
             return cx.notify();
         }
-        self.companion.sidecar_path = HandoffBridge::locate_sidecar();
-        if self.companion.sidecar_path.is_none() {
-            self.companion.busy = None;
+        self.companion.available = self.companion.bridge.available();
+        if !self.companion.available {
+            self.companion.teardown();
             self.companion.error = None;
             return cx.notify();
         }
@@ -751,20 +810,22 @@ impl RegentsWorkbenchView {
         ) {
             return;
         }
-        self.companion.sidecar_path = HandoffBridge::locate_sidecar();
-        if self.companion.sidecar_path.is_none() {
+        self.companion.available = self.companion.bridge.available();
+        if !self.companion.available {
             self.companion.error =
                 Some("Bundled `cloak-handoff` sidecar is not installed in this build.".into());
             return cx.notify();
         }
         self.companion.poll_task = None;
         self.companion.invite = None;
+        self.companion.pending_device = None;
+        self.companion.pending_request_id = None;
         let saved_ts = self.companion.tailscale_origin.clone();
         self.spawn_companion_op(
             "Starting cloak-handoff & generating 5m QR…",
             true,
             move |bridge, expected_epoch| -> Result<(CompanionInvite, String), String> {
-                let lan = detect_primary_lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
+                let lan = bridge.lan_origin(CLOAK_HANDOFF_DEFAULT_PORT);
                 let ts = saved_ts.or_else(|| bridge.saved_tailscale_origin());
                 if lan.is_none() && ts.is_none() {
                     return Err("Connect to Wi-Fi / LAN (or configure an HTTPS Tailscale address) before generating a pairing QR.".into());
@@ -791,7 +852,7 @@ impl RegentsWorkbenchView {
                     .and_then(Value::as_str)
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.timestamp())
-                    .unwrap_or_else(|| chrono::Utc::now().timestamp() + DEFAULT_INVITE_TTL_SECS);
+                    .ok_or("Pairing invitation has no valid expiration. Generate a new QR.")?;
                 Ok((
                     CompanionInvite {
                         url,
@@ -807,10 +868,10 @@ impl RegentsWorkbenchView {
             |this, op_gen, (inv, fp), cx| {
                 this.companion.lan_origin = inv.lan_origin.clone();
                 this.companion.fingerprint = Some(fp);
+                this.companion.invite_deadline = Some(inv.expires_at_unix);
                 this.companion.invite = Some(inv);
-                this.companion.error = None;
                 this.start_companion_invite_ticker(op_gen, cx);
-                this.ok_note("Prepared live 5-minute pairing QR from `cloak-handoff`.", cx);
+                cx.notify();
             },
             cx,
         );
@@ -839,7 +900,7 @@ impl RegentsWorkbenchView {
                     break;
                 };
                 let poll_due = ticks == 1 || ticks.is_multiple_of(3);
-                if !poll_due || !bridge.is_running() {
+                if !poll_due || !bridge.has_peer() {
                     continue;
                 }
                 let poll_bridge = Arc::clone(&bridge);
@@ -903,7 +964,7 @@ impl RegentsWorkbenchView {
         self.companion.poll_task = None;
         self.companion.invite = None;
         self.companion.error = None;
-        if !self.companion.bridge.is_running() {
+        if !self.companion.bridge.has_peer() {
             advance_generation(&mut self.companion.gen_id);
             self.companion.bridge.shutdown_async();
             return self.ok_note("Cancelled pairing QR.", cx);
@@ -971,6 +1032,33 @@ impl RegentsWorkbenchView {
         self.spawn_companion_status_cmd(busy, Some(cmd), true, policy_epoch, ok_msg, cx);
     }
 
+    pub(super) fn dismiss_companion_item(
+        &mut self,
+        id: &str,
+        approval: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snap) = self.live_snapshot(cx) else {
+            return;
+        };
+        if !request_allowed(&snap, true) {
+            return self.fail("Unlock Cloak and reconnect Phone Companion.", cx);
+        }
+        let (command, notice) = if approval {
+            ("approval-cancel", "Cancelled the phone approval request.")
+        } else {
+            ("ack", "Dismissed the received chat.")
+        };
+        self.spawn_companion_status_cmd(
+            "Updating Phone Companion…",
+            Some(json!({ "command": command, "id": id })),
+            true,
+            snap.policy_epoch,
+            notice,
+            cx,
+        );
+    }
+
     pub(crate) fn unpair_companion_device(
         &mut self,
         device_id: Option<String>,
@@ -983,7 +1071,7 @@ impl RegentsWorkbenchView {
             return self.fail("Unlock Cloak before unpairing a phone.", cx);
         }
         if !regents_online_allowed(snap.security_profile, snap.offline_session_enforced)
-            || self.companion.sidecar_path.is_none()
+            || !self.companion.available
         {
             if device_id.is_some() {
                 return self.fail(
@@ -992,8 +1080,6 @@ impl RegentsWorkbenchView {
                 );
             }
             self.companion.teardown();
-            self.companion.devices.clear();
-            self.companion.paired_device = None;
             self.guardian_vault_staged = false;
             self.status_notice = None;
             self.error_notice = None;

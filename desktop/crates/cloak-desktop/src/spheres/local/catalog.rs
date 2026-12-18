@@ -1,19 +1,19 @@
 //! Local Models catalog (`cloak-core`), hardware-matched recommendations,
 //! and categorized Offline Packs.
 
+use crate::runtime_packs::offline_data::{DATASETS, DatasetDisk};
 use crate::runtime_packs::{
     PackCardMeta, RELEASES_FALLBACK_URL, RuntimePackGroup, RuntimePackStatus,
     catalog as runtime_pack_catalog,
 };
 use cloak_core::models::{
     CatalogCategory, CatalogModelSpec, DEFAULT_HUGGINGFACE_BASE_URL, InstalledModelStatus,
-    OFFLINE_DATASETS_JSON, TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib,
-    load_curated_catalog,
+    TESTED_LOCAL_MODELS_JSON, detect_gpu_backend, detect_system_memory_gib, load_curated_catalog,
 };
 use cloak_desktop_service::domains::workspace_agent::execution_guest::{
     ExecutionBackendDescriptor, ExecutionHostBackendKind, current_host_has_execution_backend,
 };
-use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry, OfflinePackStatus};
+use cloak_desktop_service::{LocalPickerModel, ModelInventoryEntry};
 use cloak_ui_kit::{format_bytes, pick};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -571,22 +571,6 @@ pub(crate) struct CategorizedOfflinePack {
     pub searchable: bool,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawOfflineDataset {
-    id: String,
-    name: String,
-    subtitle_pc: String,
-    website_url: String,
-    searchable: bool,
-    files: Vec<RawOfflineFile>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawOfflineFile {
-    bytes: u64,
-}
-
 fn map_runtime_pack_group(group: RuntimePackGroup) -> OfflinePackGroup {
     match group {
         RuntimePackGroup::LocalAi => OfflinePackGroup::LocalAi,
@@ -595,12 +579,11 @@ fn map_runtime_pack_group(group: RuntimePackGroup) -> OfflinePackGroup {
     }
 }
 
-/// Builds categorized Offline Packs purely from cached `RuntimePacksGlobal` metadata +
-/// `host_packs` (zero per-frame disk I/O on the UI thread).
+/// Render from the current workspace scan without touching disk on each frame.
 pub(crate) fn build_categorized_offline_packs(
-    host_packs: &[OfflinePackStatus],
+    levels: &BTreeMap<String, u8>,
     card_meta: &BTreeMap<&'static str, PackCardMeta>,
-    dataset_installed: &BTreeMap<String, usize>,
+    dataset_installed: &BTreeMap<&'static str, DatasetDisk>,
     runtime_statuses: &BTreeMap<&'static str, RuntimePackStatus>,
 ) -> Vec<CategorizedOfflinePack> {
     let mut out = Vec::new();
@@ -625,25 +608,22 @@ pub(crate) fn build_categorized_offline_packs(
             searchable: false,
         });
     }
-    if let Ok(datasets) = serde_json::from_str::<Vec<RawOfflineDataset>>(OFFLINE_DATASETS_JSON) {
-        for ds in datasets {
-            let live = host_packs.iter().find(|p| p.id == ds.id);
-            let total_bytes: u64 = ds.files.iter().map(|f| f.bytes).sum();
-            let local_installed = dataset_installed.get(&ds.id).copied().unwrap_or(0);
-            out.push(CategorizedOfflinePack {
-                id: ds.id,
-                group: OfflinePackGroup::LocalAi,
-                name: ds.name,
-                summary: ds.subtitle_pc,
-                source_url: ds.website_url,
-                installed_files: live
-                    .map_or(local_installed, |p| p.installed_files.max(local_installed)),
-                total_files: live.map_or(ds.files.len(), |p| p.total_files),
-                size_label: format_bytes(total_bytes),
-                requires_tor: false,
-                searchable: ds.searchable,
-            });
-        }
+    for ds in DATASETS.iter() {
+        let level = levels.get(ds.id).copied().unwrap_or(1);
+        let files = ds.files.iter().filter(|f| f.min_level <= level);
+        let disk = dataset_installed.get(ds.id);
+        out.push(CategorizedOfflinePack {
+            id: ds.id.to_owned(),
+            group: OfflinePackGroup::LocalAi,
+            name: ds.name.into(),
+            summary: ds.subtitle_pc.into(),
+            source_url: ds.website_url.clone(),
+            installed_files: disk.map_or(0, |d| d.installed),
+            total_files: files.clone().count(),
+            size_label: format_bytes(files.map(|f| f.bytes).sum()),
+            requires_tor: false,
+            searchable: ds.searchable,
+        });
     }
     out
 }

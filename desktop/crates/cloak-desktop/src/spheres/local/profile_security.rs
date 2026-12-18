@@ -2,6 +2,7 @@
 //! Audit), and Pillar 7 (`datasets`, `archive` + PRD §11.2 Legacy Chat History Continuity,
 //! `local_access`, `overview`) renderers.
 
+use crate::runtime_packs::offline_data::{DATASETS, DatasetAction};
 use crate::runtime_packs::{
     PackPolicy, RuntimePackStatus, RuntimePacksGlobal, find_spec as find_runtime_pack_spec,
     pack_action_view,
@@ -55,7 +56,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -1032,13 +1033,18 @@ impl WorkspaceWindow {
         let ui_ent = local_ui_entity(&self.window_id, cx);
         let ui = ui_ent.read(cx);
         let break_mode = self.break_ui_mode(cx);
-        let pack_levels = ui.offline_pack_levels.clone();
+        let mut pack_levels = ui.offline_pack_levels.clone();
+        for (&id, disk) in &pack_snap.dataset_installed {
+            if let Some(level) = disk.level {
+                pack_levels.insert(id.to_owned(), level);
+            }
+        }
         let packs_scroll = ui.packs_scroll.clone();
         let return_link = ui.return_deep_link;
         let tor_ready = policy.tor_available && !policy.offline;
         let packs = apply_packs_break_ui(
             build_categorized_offline_packs(
-                &self.host_readonly.read(cx).host.offline_packs,
+                &pack_levels,
                 &pack_snap.card_meta,
                 &pack_snap.dataset_installed,
                 &pack_snap.statuses,
@@ -1099,11 +1105,8 @@ impl WorkspaceWindow {
                 )
             })
             .child(page_header(
-                "Offline Packs",
-                Some(
-                    "Install only the optional packs you use. Every runtime pack verifies pinned SHA-256 digests before activation."
-                        .into(),
-                ),
+                "Offline Data",
+                Some("Datasets download directly from their publishers. Runtime packs are verified before use.".into()),
                 Some(header_actions),
                 cx,
             ))
@@ -1173,7 +1176,7 @@ impl WorkspaceWindow {
                 &pack_levels,
                 &pack_snap.statuses,
                 policy,
-                &data_dir,
+                self.service.has_external_readonly_host(),
                 cx,
             )
         }))
@@ -1456,23 +1459,18 @@ impl WorkspaceWindow {
             &ui.observed_model_statuses,
             &detect_host_hardware(),
         );
-        let host_datasets = host
-            .offline_packs
-            .iter()
-            .filter(|p| p.installed_files > 0)
-            .map(|p| p.id.as_str());
-        let installed = pack_snap
+        let active_datasets = pack_snap
             .dataset_installed
-            .iter()
-            .filter_map(|(id, &count)| (count > 0).then_some(id.as_str()));
-        let active_datasets: BTreeSet<_> = host_datasets.chain(installed).collect();
+            .values()
+            .filter(|d| d.complete)
+            .count();
         let (inst_m, inst_p, inbox_n, snap_n, pref_n, guide_n) = match self.break_ui_mode(cx) {
             BreakUiMode::Empty => (0, 0, 0, 0, 0, 0),
             BreakUiMode::One => (1, 1, 1, 1, 1, 1),
             BreakUiMode::Huge => (42, 12, 1_284, 1_024, 1_024, 64),
             _ => (
                 catalog.iter().filter(|m| m.installed).count(),
-                active_datasets.len()
+                active_datasets
                     + pack_snap
                         .statuses
                         .values()
@@ -2208,7 +2206,7 @@ fn render_offline_pack_group(
     pack_levels: &BTreeMap<String, u8>,
     runtime_statuses: &BTreeMap<&'static str, RuntimePackStatus>,
     policy: PackPolicy,
-    data_dir: &Path,
+    read_only: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) -> Option<Div> {
     let mut matching = packs.iter().filter(|p| p.group == group).peekable();
@@ -2249,18 +2247,16 @@ fn render_offline_pack_group(
                 controls,
             )
         } else {
-            let note = if pack.requires_tor {
-                "Transport: Over Tor only (opt-in)"
-            } else if pack.searchable {
-                "Searchable in Local chats once installed"
-            } else {
-                "Offline reference dataset"
-            };
+            let note = pick(
+                pack.searchable,
+                "Reference documents",
+                "Offline reference dataset",
+            );
             (
                 pack_title(pack, &pack.name, &pack.size_label),
                 pack.summary.clone(),
                 note,
-                dataset_controls(pack, pack_levels, data_dir, cx),
+                dataset_controls(pack, pack_levels, runtime_statuses, policy, read_only, cx),
             )
         };
         section_card(format!("pack-card-{pid}"), title, Some(summary.into()), cx)
@@ -2272,7 +2268,7 @@ fn render_offline_pack_group(
             )
             .child(render_wrapped_url_row(
                 format!("pack-url-{pid}"),
-                "Verified source URL",
+                "Source",
                 &pack.source_url,
                 cx,
             ))
@@ -2282,57 +2278,70 @@ fn render_offline_pack_group(
 
 fn dataset_controls(
     pack: &CategorizedOfflinePack,
-    pack_levels: &BTreeMap<String, u8>,
-    data_dir: &Path,
+    levels: &BTreeMap<String, u8>,
+    statuses: &BTreeMap<&'static str, RuntimePackStatus>,
+    policy: PackPolicy,
+    read_only: bool,
     cx: &mut Context<WorkspaceWindow>,
 ) -> AnyElement {
-    let pid = &pack.id;
-    let active_level = pack_levels.get(pid).copied().unwrap_or(1);
-    let has_tiers = matches!(pid.as_str(), "devdocs" | "kiwix" | "courtlistener");
-    let button_id = format!("pack-install-{pid}");
-    let action = if pack.total_files > 0 && pack.installed_files >= pack.total_files {
-        btn(button_id, "Installed", Btn::Ghost, true, |_, _, _| {})
-    } else {
-        let drop_dir = data_dir.join("offline-data").join(pid);
-        let (name, url) = (pack.name.clone(), pack.source_url.clone());
-        act_btn(
-            button_id,
-            "Copy Source URL",
-            Btn::Ghost,
-            cx.listener(move |this, _, _, cx| {
-                let tier = if has_tiers {
-                    format!(" (tier L{active_level})")
-                } else {
-                    String::new()
-                };
-                let notice = format!(
-                    "Copied verified source URL for {name}{tier}. \
-                     Place offline files in {} and click Rescan Disk.",
-                    drop_dir.display()
-                );
-                this.copy_with_local_notice(url.clone(), notice, cx);
-            }),
-        )
+    use DatasetAction::*;
+    let Some(ds) = DATASETS.iter().find(|ds| ds.id == pack.id) else {
+        return div().into_any_element();
     };
-    row_wrap()
-        .gap_1()
-        .when(has_tiers, |el| {
-            el.children((1..=4).map(|lvl| {
-                let id = pid.clone();
-                choice_btn(
-                    format!("pack-tier-{id}-{lvl}"),
-                    format!("L{lvl}"),
-                    lvl == active_level,
-                    cx.listener(move |this, _, _, cx| {
-                        this.update_local_ui(cx, |s| {
-                            s.offline_pack_levels.insert(id.clone(), lvl);
-                        });
-                    }),
-                )
-            }))
-        })
-        .child(action)
-        .into_any_element()
+    if read_only {
+        return quiet_value("Read-only workspace", cx).into_any_element();
+    }
+    if ds.files.iter().any(|f| f.extract_tar_gz) {
+        return quiet_value("Install this archive manually.", cx).into_any_element();
+    }
+    let id = ds.id;
+    let level = levels.get(id).copied().unwrap_or(1);
+    let status = statuses.get(id);
+    let action = |a| cx.listener(move |this, _, _, cx| this.dataset_action(ds, a, cx));
+    let button = |key: &str, label: &'static str, style, disabled, a| {
+        let key = format!("pack-{key}-{id}");
+        btn(key, label, style, disabled, action(a))
+    };
+    let mut row = row_wrap().gap_1();
+    if let Some(busy) = status.filter(|s| s.is_busy()) {
+        row = row
+            .child(quiet_value(busy.status_label(), cx))
+            .child(button("cancel", "Cancel", Btn::Ghost, false, Cancel));
+    } else {
+        row = row.children((1..=4).map(|n| {
+            let key = format!("pack-tier-{id}-{n}");
+            choice_btn(key, format!("L{n}"), level == n, action(Level(n)))
+        }));
+        if let Some(RuntimePackStatus::Error(msg)) = status {
+            row = row.child(quiet_value(msg.clone(), cx));
+        }
+        if pack.installed_files < pack.total_files {
+            let blocked = !super::direct_downloads_allowed(policy.profile, policy.offline);
+            let label = pick(status.is_some(), "Retry", "Download");
+            let install = button("install", label, Btn::Primary, blocked, Download(level));
+            row = row.child(match status {
+                Some(RuntimePackStatus::Error(msg)) => install.tooltip(msg.clone()),
+                _ => install,
+            });
+            if blocked {
+                let reason = "Use Private cloud and turn off Offline Session to download.";
+                row = row.child(quiet_value(reason, cx));
+            }
+        }
+        if pack.installed_files > 0 && pack.installed_files == pack.total_files {
+            let label = pick(cfg!(target_os = "macos"), "Show in Finder", "Open Folder");
+            row = row.child(button("open", label, Btn::Ghost, false, Open));
+        }
+        if pack.installed_files > 0 {
+            row = row.child(button("remove", "Remove", Btn::Danger, false, Remove));
+        }
+    }
+    let files = ds.files.iter().filter(|file| file.min_level <= level);
+    let links = files.map(|file| {
+        let name = &file.installed_name;
+        render_wrapped_url_row(format!("{id}-{name}"), name, &file.url, cx)
+    });
+    col().child(row).children(links).into_any_element()
 }
 
 fn legacy_import_empty(rep: &LegacyChatImportReport) -> bool {

@@ -6,6 +6,9 @@
 //! `scripts/gpui/record_parity_evidence.py`.
 
 use chrono::Utc;
+
+#[path = "parity/managed.rs"]
+mod managed;
 use cloak_core::agent_home::{PolicyDimensions, PolicySnapshot};
 use cloak_core::approval_contract::APPROVAL_BINDING_SCHEMA_VERSION;
 use cloak_core::models::{ModelFileSpec, reuse_cached_model_file};
@@ -8275,6 +8278,280 @@ fn tauri_offline_dataset_level_and_download_policy() {
             "tauri.command.offline_data::download_offline_data",
         ],
         "parity_contracts::tauri_offline_dataset_level_and_download_policy",
+    );
+}
+
+#[test]
+fn tauri_offline_toggle_pin_local_model() {
+    use cloak_desktop_service::{DesktopService, LifecycleEvent};
+
+    let tmp = TempDir::new().expect("model preferences");
+    let other = TempDir::new().expect("separate workspace");
+    let open = || DesktopService::open_production(tmp.path(), None).expect("open model settings");
+    let pins = tmp.path().join("pinned-models.json");
+    fs::write(&pins, br#"["llama-3.2-3b"]"#).expect("legacy favorite");
+    let svc = open();
+    let policy = svc
+        .update_local_inference_policy(|p| p.thinking_budget_tokens = 512)
+        .expect("custom inference settings");
+    assert_eq!(svc.pinned_local_model_ids().unwrap(), ["llama-3.2-3b"]);
+    let both = ["llama-3.2-3b", "qwen3-4b"];
+    assert_eq!(svc.toggle_pin_local_model(" qwen3-4b ").unwrap(), both);
+    let saved = fs::read(&pins).unwrap();
+    assert_eq!(serde_json::from_slice::<Vec<String>>(&saved).unwrap(), both);
+    for invalid in [" ", "../model", "bad/id", ".hidden"] {
+        assert!(svc.toggle_pin_local_model(invalid).is_err());
+        assert_eq!(fs::read(&pins).unwrap(), saved);
+    }
+    let isolated = DesktopService::open_production(other.path(), None).unwrap();
+    assert!(isolated.pinned_local_model_ids().unwrap().is_empty());
+    drop(svc);
+
+    let reopened = open();
+    assert_eq!(reopened.pinned_local_model_ids().unwrap(), both);
+    assert_eq!(reopened.local_inference_policy(), policy);
+    assert_eq!(
+        reopened.toggle_pin_local_model("qwen3-4b").unwrap(),
+        ["llama-3.2-3b"]
+    );
+    drop(reopened);
+
+    let final_session = open();
+    assert_eq!(
+        final_session.pinned_local_model_ids().unwrap(),
+        ["llama-3.2-3b"]
+    );
+    assert_eq!(final_session.local_inference_policy(), policy);
+    let before_lock = fs::read(&pins).unwrap();
+    final_session
+        .handle_lifecycle_event(LifecycleEvent::WindowHidden)
+        .unwrap();
+    assert!(
+        final_session
+            .toggle_pin_local_model("llama-3.2-3b")
+            .is_err()
+    );
+    assert_eq!(fs::read(&pins).unwrap(), before_lock);
+    fs::write(other.path().join("pinned-models.json"), b"[").unwrap();
+    assert!(isolated.toggle_pin_local_model("qwen3-4b").is_err());
+    assert_eq!(
+        fs::read(other.path().join("pinned-models.json")).unwrap(),
+        b"["
+    );
+    emit_pass(
+        "tauri.command.toggle_pin_local_model",
+        "parity_contracts::tauri_offline_toggle_pin_local_model",
+    );
+}
+
+#[cfg(feature = "fixture-pilot")]
+#[test]
+fn tauri_offline_ran_agent_chats() {
+    use cloak_desktop_service::domains::workspace_agent::TurnSubmissionOutcome;
+    use cloak_desktop_service::{
+        ChatMode, DeleteThreadPolicy, DesktopService, HostLedger, ServiceMeta,
+    };
+
+    let tmp = TempDir::new().expect("agent workspace");
+    let other = TempDir::new().expect("separate workspace");
+    HostLedger::open(&tmp.path().join("host_ledger.sqlite"))
+        .unwrap()
+        .save_meta(&ServiceMeta {
+            offline_session_enforced: true,
+            ..ServiceMeta::default()
+        })
+        .unwrap();
+    let svc = DesktopService::open_fixture_pilot(tmp.path()).unwrap();
+    assert!(svc.snapshot().unwrap().offline_session_enforced);
+    svc.workspace_set_default_save_history(true);
+    let a = svc.workspace_try_juniper_sample().unwrap().active_thread_id;
+    let (b, _) = svc
+        .workspace_new_thread(ChatMode::Agent, Some("B".into()))
+        .unwrap();
+    assert!(matches!(
+        svc.workspace_submit_turn_checked("Review the workshop").unwrap(),
+        TurnSubmissionOutcome::Rejected { thread_id, .. } if thread_id == b
+    ));
+    assert!(svc.ran_agent_chats().is_empty());
+
+    svc.workspace_select_thread(&a);
+    let result = svc
+        .workspace_submit_turn_checked("Correct the workshop time")
+        .unwrap();
+    let TurnSubmissionOutcome::Dispatched {
+        thread_id,
+        snapshot,
+        ..
+    } = result
+    else {
+        panic!("expected the disposable project task to run");
+    };
+    assert_eq!(thread_id, a);
+    let completed = snapshot.active_thread.as_ref().unwrap();
+    assert!(completed.saved && completed.persistence_error.is_none());
+    let patch = completed.staged_patch.as_ref().expect("workshop update");
+    assert!(patch.edits.iter().any(|edit| edit.rel_path == "index.md"));
+    assert_eq!(completed.turn_receipts.len(), 1);
+    assert_eq!(completed.turn_receipts[0].cost_micros, Some(0));
+    let switched = svc.workspace_set_mode(ChatMode::Ask);
+    assert_eq!(switched.active_thread.unwrap().mode, ChatMode::Ask);
+    let fork = svc.workspace_fork_thread(&a, None).active_thread_id;
+    assert_ne!(fork, a);
+    let refreshed = svc.workspace_select_thread(&b);
+    for id in [&a, &b, &fork] {
+        assert!(refreshed.thread_summaries.iter().any(|s| &s.id == id));
+    }
+    let expected = BTreeSet::from([a.clone()]);
+    assert_eq!(svc.ran_agent_chats(), expected);
+    let isolated = DesktopService::open_production(other.path(), None).unwrap();
+    assert!(isolated.ran_agent_chats().is_empty());
+    drop(svc);
+
+    let reopened = DesktopService::open_fixture_pilot(tmp.path()).unwrap();
+    let copied = reopened.chat_get_thread(&fork).expect("saved fork");
+    assert_eq!(copied.thread.messages, completed.messages);
+    assert!(copied.thread.turn_receipts.is_empty());
+    assert_eq!(reopened.ran_agent_chats(), expected);
+    reopened
+        .chat_delete_thread(&a, DeleteThreadPolicy::default())
+        .unwrap();
+    assert!(reopened.ran_agent_chats().is_empty());
+    assert!(reopened.chat_get_thread(&fork).is_some());
+    emit_pass(
+        "tauri.command.agent_tasks::ran_agent_chats",
+        "parity_contracts::tauri_offline_ran_agent_chats",
+    );
+}
+
+#[tokio::test]
+async fn tauri_offline_recipe_send_reviewed_brief() {
+    use cloak_core::CloakConfig;
+    use cloak_core::state::ProofFreshness;
+    use cloak_desktop_service::{
+        DesktopService, HostLedger, LifecycleEvent, ServiceMeta, prepare_cloud_recipe_brief_preview,
+    };
+    use cloak_door::{BoxFuture, DoorFailure, UpstreamAdapter};
+
+    struct RecipePeer {
+        requests: Mutex<Vec<Vec<u8>>>,
+        draft: Value,
+    }
+
+    impl UpstreamAdapter for RecipePeer {
+        fn list_models(&self, _: DoorRoute) -> BoxFuture<'_, Result<Vec<u8>, DoorFailure>> {
+            panic!("sending a reviewed brief must use the reviewed model");
+        }
+
+        fn complete<'a>(
+            &'a self,
+            route: DoorRoute,
+            body: Vec<u8>,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<u8>, DoorFailure>> {
+            assert_eq!(route, DoorRoute::Near);
+            self.requests.lock().unwrap().push(body);
+            let message = json!({"role": "assistant", "content": self.draft.to_string()});
+            let reply = json!({"choices": [{"message": message}]});
+            Box::pin(async move { Ok(serde_json::to_vec(&reply).unwrap()) })
+        }
+    }
+
+    fn open(dir: &Path) -> DesktopService {
+        DesktopService::open_production(dir, None).expect("open isolated recipe workspace")
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let brief = "Find cancellation terms for reader@example.com";
+    let config = CloakConfig {
+        default_route: DoorRoute::Near,
+        chat_models: [(DoorRoute::Near, "fixture-model".into())].into(),
+        ..CloakConfig::default()
+    };
+    for dir in [tmp.path(), other.path()] {
+        fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        HostLedger::open(&dir.join("host_ledger.sqlite"))
+            .unwrap()
+            .save_meta(&ServiceMeta {
+                security_profile: SecurityProfile::PrivateCloud.as_str().into(),
+                ..ServiceMeta::default()
+            })
+            .unwrap();
+    }
+    let svc = open(tmp.path());
+    let isolated = open(other.path());
+    let mut peer = RecipePeer {
+        requests: Mutex::new(Vec::new()),
+        draft: json!({"title": "Cancellation terms", "phrases": ["notice period", "[EMAIL_1]"]}),
+    };
+    let shelf = svc.recipes_list().unwrap();
+    assert!(prepare_cloud_recipe_brief_preview(brief, SecurityProfile::AnonCloud, false).is_err());
+    assert!(svc.recipes_review(" ").is_err());
+    let (old, _) = svc.recipes_review(brief).unwrap();
+    let (edited, _) = svc.recipes_review(brief).unwrap();
+    assert!(svc.recipes_send(old, brief, &peer).await.is_err());
+    assert!(
+        svc.recipes_send(edited, "Changed terms", &peer)
+            .await
+            .is_err()
+    );
+    assert!(svc.recipes_send(edited, brief, &peer).await.is_err());
+
+    let (stale, _) = svc.recipes_review(brief).unwrap();
+    let mut settings = svc.model_preferences();
+    assert_ne!(settings.proof_freshness, ProofFreshness::EveryMessage);
+    settings.proof_freshness = ProofFreshness::EveryMessage;
+    svc.apply_model_preferences(settings);
+    assert!(svc.recipes_send(stale, brief, &peer).await.is_err());
+    let (expired, _) = svc.recipes_review(brief).unwrap();
+    drop(svc);
+    let svc = open(tmp.path());
+    assert!(svc.recipes_send(expired, brief, &peer).await.is_err());
+
+    let (id, reviewed) = svc.recipes_review(brief).unwrap();
+    assert!(isolated.recipes_send(id, brief, &peer).await.is_err());
+    assert!(peer.requests.lock().unwrap().is_empty());
+    let body: Value = serde_json::from_slice(&reviewed).unwrap();
+    assert_eq!(body["model"], "fixture-model");
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(body["messages"][0]["role"], "user");
+    let prompt = body["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("Find cancellation terms for [EMAIL_1]"));
+    assert!(!body.to_string().contains("reader@example.com"));
+    assert!(body.get("attachments").is_none());
+    let recipe = svc
+        .recipes_send(id, brief, &peer)
+        .await
+        .expect("reviewed send");
+    assert_eq!(recipe.title, "Cancellation terms");
+    assert_eq!(recipe.phrases, ["notice period", "reader@example.com"]);
+    assert!(!recipe.built_in);
+    assert!(svc.recipes_send(id, brief, &peer).await.is_err());
+    assert_eq!(*peer.requests.lock().unwrap(), [reviewed]);
+
+    peer.draft["extra"] = json!("unexpected field");
+    let (malformed, _) = svc.recipes_review(brief).unwrap();
+    assert!(svc.recipes_send(malformed, brief, &peer).await.is_err());
+    peer.draft = json!({"title": "Bad draft", "phrases": ["x".repeat(12_001)]});
+    let (oversized, _) = svc.recipes_review(brief).unwrap();
+    assert!(svc.recipes_send(oversized, brief, &peer).await.is_err());
+    let (paused, _) = svc.recipes_review(brief).unwrap();
+    svc.handle_lifecycle_event(LifecycleEvent::DoorPaused(true))
+        .unwrap();
+    assert!(svc.recipes_send(paused, brief, &peer).await.is_err());
+    assert!(svc.recipes_review(brief).is_err());
+    assert_eq!(peer.requests.lock().unwrap().len(), 3);
+    assert_eq!(svc.recipes_list().unwrap(), shelf);
+    drop(svc);
+    assert_eq!(open(tmp.path()).recipes_list().unwrap(), shelf);
+    emit_pass(
+        "tauri.command.recipes::recipe_send",
+        "parity_contracts::tauri_offline_recipe_send_reviewed_brief",
     );
 }
 

@@ -40,6 +40,23 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 cloak_ui_kit::impl_window_store_global!(LocalDefaultPageInitGlobal, bool);
 
+pub(crate) fn stop_imports(cx: &mut App) -> Vec<smol::channel::Receiver<()>> {
+    let Some(g) = cx.try_global::<state::LocalWorkspaceGlobal>() else {
+        return Vec::new();
+    };
+    let windows = g.windows.values().cloned().collect::<Vec<_>>();
+    let mut imports = Vec::new();
+    for window in windows {
+        window.update(cx, |ui, _| {
+            if let state::WebsiteImportPhase::InProgress { handle } = &ui.website_import_phase {
+                imports.push(handle.finished.clone());
+            }
+            ui.cancel_all_jobs();
+        });
+    }
+    imports
+}
+
 fn ensure_local_default_eviction(window_id: &str, window: &mut Window, cx: &mut App) {
     cloak_ui_kit::ensure_global_window_eviction::<bool, LocalDefaultPageInitGlobal>(
         window_id, window, cx,

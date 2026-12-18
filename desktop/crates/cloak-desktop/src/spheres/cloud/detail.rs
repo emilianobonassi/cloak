@@ -978,7 +978,7 @@ fn pearl_draft_text(ui: &CloudUiState, cx: &App) -> String {
 }
 
 impl CloudPostureStamp {
-    fn matches_session(self, session: &cloak_desktop_service::ServiceSnapshot) -> bool {
+    pub(super) fn matches_session(self, session: &cloak_desktop_service::ServiceSnapshot) -> bool {
         !session.locked
             && session.service_generation == self.service_generation
             && session.policy_epoch == self.policy_epoch
@@ -1112,7 +1112,7 @@ impl WorkspaceWindow {
         Some(token)
     }
 
-    fn live_cloud_stamp(&self, cx: &App) -> Option<CloudPostureStamp> {
+    pub(super) fn live_cloud_stamp(&self, cx: &App) -> Option<CloudPostureStamp> {
         if self.session.read(cx).locked {
             return None;
         }
@@ -3015,10 +3015,11 @@ impl WorkspaceWindow {
                         pick(
                             ui.near_proof_inspector_open,
                             "Hide Inspector",
-                            "Inspect Proof…",
+                            "Inspect Proof & Traces",
                         ),
                         cloud_action(|st| {
-                            st.near_proof_inspector_open = !st.near_proof_inspector_open
+                            st.near_proof_inspector_open = !st.near_proof_inspector_open;
+                            st.near_exports = None;
                         }),
                         cx,
                     ),
@@ -3052,23 +3053,27 @@ impl WorkspaceWindow {
                     .px_3()
                     .py_2p5()
                     .gap_1p5()
-                    .when(traces.is_empty(), |el| {
-                        el.child(quiet_value(
-                            "This desktop build can’t show verified NEAR AI traces or load receipts from disk.",
-                            cx,
-                        ))
+                    .when(!self.is_any_break_ui_active(cx), |el| {
+                        el.child(self.render_near_exports(ui, stamp, cx))
+                    })
+                    .when(self.is_any_break_ui_active(cx) && traces.is_empty(), |el| {
+                        el.child(quiet_value("No preview traces.", cx))
                     })
                     .when(!traces.is_empty(), |el| {
-                        el.child(row_wrap().children(traces.iter().enumerate().map(|(ix, tr)| {
-                            choice_btn(
-                                format!("near-trace-{ix}"),
-                                format!("{} · {}", tr.id, end_truncate(&tr.model, 28)),
-                                ix == ui.near_selected_trace_idx,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.update_cloud_ui(cx, |st| st.near_selected_trace_idx = ix);
-                                }),
-                            )
-                        })))
+                        el.child(
+                            row_wrap().children(traces.iter().enumerate().map(|(ix, tr)| {
+                                choice_btn(
+                                    format!("near-trace-{ix}"),
+                                    format!("{} · {}", tr.id, end_truncate(&tr.model, 28)),
+                                    ix == ui.near_selected_trace_idx,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.update_cloud_ui(cx, |st| {
+                                            st.near_selected_trace_idx = ix
+                                        });
+                                    }),
+                                )
+                            })),
+                        )
                         .when_some(trace, |inner, tr| {
                             inner
                                 .child(div().text_xs().font_medium().child(format!(

@@ -203,6 +203,7 @@ pub(crate) struct DoorGatewayRuntime {
     cover_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     tor_cache: Mutex<Option<CachedTorProxy>>,
     tor_probe: Mutex<Option<TorProbeCache>>,
+    pub(super) local_model_start: tokio::sync::Mutex<()>,
     rewriter_worker: Arc<ManagedLlamaRuntime>,
     rewriter_start_lock: tokio::sync::Mutex<()>,
     rewriter_stop_tx: watch::Sender<u64>,
@@ -1006,6 +1007,7 @@ impl DoorGatewayRuntime {
             cover_task: Mutex::new(None),
             tor_cache: Mutex::new(None),
             tor_probe: Mutex::new(None),
+            local_model_start: tokio::sync::Mutex::new(()),
             rewriter_worker: Arc::new(ManagedLlamaRuntime::new()),
             rewriter_start_lock: tokio::sync::Mutex::new(()),
             rewriter_stop_tx,
@@ -1316,17 +1318,22 @@ impl DoorGatewayRuntime {
     }
 
     fn discover_tor_proxy(&self) -> Option<String> {
+        let status = self.tor_manager.status();
         #[cfg(unix)]
-        if let Some(sock) = self.tor_manager.unix_socks_path()
-            && is_non_symlink_unix_socket(&sock)
-            && let Some(s) = sock.to_str()
+        if let Some(sock) = status.unix_socks_path
+            && is_non_symlink_unix_socket(Path::new(&sock))
         {
-            return Some(s.to_owned());
+            return Some(sock);
         }
-        if let Some(addr) = self.tor_manager.socks_addr() {
-            return Some(format!("socks5h://{addr}"));
+        match status.state {
+            TorState::Bootstrapped => status.socks_addr.map(|addr| format!("socks5h://{addr}")),
+            // Tor creates its socket before bootstrap finishes. Directory discovery
+            // would mistake that socket for a ready external proxy.
+            TorState::Starting => None,
+            TorState::Stopped | TorState::Failed | TorState::Unavailable => {
+                discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), true)
+            }
         }
-        discover_live_tor_proxy(&self.data_dir, self.readonly_host_dir.as_deref(), true)
     }
 
     fn should_run_managed_tor(&self) -> bool {
@@ -1372,10 +1379,11 @@ impl DoorGatewayRuntime {
         {
             return;
         }
-        let my_gen = self.next_tor_generation();
         if self.tor_start_inflight.swap(true, Ordering::AcqRel) {
             return;
         }
+        // A duplicate start must not invalidate the bootstrap already in flight.
+        let my_gen = self.next_tor_generation();
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let started = {
@@ -2232,7 +2240,7 @@ impl DesktopService {
         }
     }
 
-    fn door_rt(&self) -> Arc<DoorGatewayRuntime> {
+    pub(super) fn door_rt(&self) -> Arc<DoorGatewayRuntime> {
         self.lock_inner()
             .door_gateway
             .get()

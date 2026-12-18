@@ -225,7 +225,7 @@ impl RegentsWorkbenchView {
             )
     }
 
-    fn stage_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
+    pub(super) fn stage_external_url(&mut self, url: &str, cx: &mut Context<Self>) {
         self.pending_external_url = Some(url.to_owned());
         cx.notify();
     }
@@ -275,6 +275,7 @@ impl RegentsWorkbenchView {
         online: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let approved = cloak_core::regents_work::valid_url(url);
         let url_owned = url.to_owned();
         wrap_bar()
             .id("regents-external-url-confirm")
@@ -285,13 +286,19 @@ impl RegentsWorkbenchView {
             .rounded(px(10.))
             .bg(cx.theme().secondary)
             .border_1()
-            .border_color(rgb(NoticeTone::SecurityOrange.border_hex(cx.theme().is_dark())))
+            .border_color(rgb(
+                NoticeTone::SecurityOrange.border_hex(cx.theme().is_dark())
+            ))
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(section_heading_xs("Confirm External Browser Link"))
+                    .child(section_heading_xs(pick(
+                        approved,
+                        "Open this link in your browser?",
+                        "This link isn’t an approved Regents destination.",
+                    )))
                     .child(quiet_value(middle_truncate(url, 64), cx)),
             )
             .child(btn_pair(
@@ -306,35 +313,20 @@ impl RegentsWorkbenchView {
                 ),
                 btn(
                     "regents-ext-confirm",
-                    "Validate Link",
+                    "Open in Browser",
                     Btn::Primary,
-                    !online || sess.locked,
+                    !approved || !online || sess.locked,
                     cx.listener(move |this, _, _, cx| {
-                        this.pending_external_url = None;
-                        let Ok(snap) = this.service.snapshot() else {
+                        if this.pending_external_url.as_ref() != Some(&url_owned) {
                             return;
-                        };
-                        let live_ok = !snap.locked
-                            && regents_online_allowed(
-                                snap.security_profile,
-                                snap.offline_session_enforced,
-                            );
-                        if !live_ok {
-                            this.error_notice = Some(
-                                "External links are blocked while locked, offline, or in Local only mode."
-                                    .into(),
-                            );
-                        } else if cloak_core::regents_work::valid_url(&url_owned) {
-                            this.status_notice = Some(format!(
-                                "Validated official Regents URL ({}).",
-                                middle_truncate(&url_owned, 48)
-                            ));
+                        }
+                        this.pending_external_url = None;
+                        if approved && super::browser_session_allowed(&this.service) {
+                            cx.open_url(&url_owned);
                             this.error_notice = None;
                         } else {
-                            this.error_notice = Some(format!(
-                                "Blocked unapproved external destination: {}",
-                                middle_truncate(&url_owned, 52)
-                            ));
+                            this.error_notice =
+                                Some("This link is unavailable in this session.".into());
                         }
                         cx.notify();
                     }),

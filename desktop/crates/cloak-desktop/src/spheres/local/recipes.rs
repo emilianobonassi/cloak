@@ -22,7 +22,6 @@ use crate::spheres::local::state::{
 };
 use crate::workspace::WorkspaceWindow;
 use cloak_core::privacy_shield::PrivacyShield;
-use cloak_core::security_profile::SecurityProfile;
 use cloak_desktop_service::{
     BUILTIN_RENEWAL_RECIPE_ID, CloudRecipeBriefPreview, ConversationThread, DocumentRecipe,
     ProjectGrant, RecipeComparisonReport, RecipeReadinessCheckItem, RecipeRunResult,
@@ -1380,10 +1379,8 @@ impl WorkspaceWindow {
             Some(
                 "Offline Session is enforced: cloud recipe brief preview is disabled. Use Draft Locally or Write Manually.",
             )
-        } else if profile == SecurityProfile::LocalOnly {
-            Some(
-                "Local only blocks cloud recipe brief preview. Switch to Anonymous cloud or Private cloud, or use Draft Locally.",
-            )
+        } else if !profile.allows_near() {
+            Some("NEAR requires Private cloud. You can still draft locally.")
         } else {
             None
         };
